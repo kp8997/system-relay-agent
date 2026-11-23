@@ -9,6 +9,7 @@ export interface ServerConfig {
   host: string;
   port: number;
   dbPath: string;
+  reposRoot: string;
   auth: TailscaleAuthOptions;
   runtimeMode: RuntimeMode;
   staticDir?: string;
@@ -64,6 +65,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     host: parseLoopbackHost(env.HOST),
     port: parsePort(env.PORT),
     dbPath: env.DB_PATH?.trim() || "./data/relay.db",
+    reposRoot: env.REPOS_ROOT?.trim() || "./workspace/repos",
     auth: {
       allowedTailscaleUser,
       isProduction,
