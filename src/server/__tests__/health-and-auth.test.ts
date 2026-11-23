@@ -12,6 +12,7 @@ function createTestConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
     host: "127.0.0.1",
     port: 8787,
     dbPath: ":memory:",
+    reposRoot: "./workspace/repos",
     auth: {
       allowedTailscaleUser: "owner@example.com",
       isProduction: false,

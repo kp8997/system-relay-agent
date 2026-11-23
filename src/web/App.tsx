@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ChatWorkspace } from "./ChatWorkspace";
 import { fetchHealth, type HealthState } from "./healthClient";
 
 const STATUS_BADGE: Record<HealthState["kind"], { label: string; className: string }> = {
@@ -151,36 +152,45 @@ export function App() {
         )}
 
         {state.kind === "connected" && (
-          <section className="flex flex-col gap-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-medium text-slate-200">Relay Readiness</h2>
-              <button
-                type="button"
-                onClick={() => void loadHealth()}
-                className="rounded-xl border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
-              >
-                Refresh
-              </button>
-            </div>
-            <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                <dt className="text-xs text-slate-400">Relay Status</dt>
-                <dd className="mt-1 text-sm font-medium text-emerald-300">{state.data.status}</dd>
+          <>
+            <section className="flex flex-col gap-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-medium text-slate-200">Relay Readiness</h2>
+                <button
+                  type="button"
+                  onClick={() => void loadHealth()}
+                  className="rounded-xl border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
+                >
+                  Refresh
+                </button>
               </div>
-              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                <dt className="text-xs text-slate-400">SQLite Store</dt>
-                <dd className="mt-1 text-sm font-medium text-emerald-300">{state.data.database}</dd>
-              </div>
-              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                <dt className="text-xs text-slate-400">Runtime Mode</dt>
-                <dd className="mt-1 font-mono text-sm text-slate-100">{state.data.runtimeMode}</dd>
-              </div>
-              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                <dt className="text-xs text-slate-400">Tailscale Identity</dt>
-                <dd className="mt-1 truncate font-mono text-sm text-slate-100">{state.data.user}</dd>
-              </div>
-            </dl>
-          </section>
+              <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+                  <dt className="text-xs text-slate-400">Relay Status</dt>
+                  <dd className="mt-1 text-sm font-medium text-emerald-300">{state.data.status}</dd>
+                </div>
+                <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+                  <dt className="text-xs text-slate-400">SQLite Store</dt>
+                  <dd className="mt-1 text-sm font-medium text-emerald-300">
+                    {state.data.database}
+                  </dd>
+                </div>
+                <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+                  <dt className="text-xs text-slate-400">Runtime Mode</dt>
+                  <dd className="mt-1 font-mono text-sm text-slate-100">
+                    {state.data.runtimeMode}
+                  </dd>
+                </div>
+                <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+                  <dt className="text-xs text-slate-400">Tailscale Identity</dt>
+                  <dd className="mt-1 truncate font-mono text-sm text-slate-100">
+                    {state.data.user}
+                  </dd>
+                </div>
+              </dl>
+            </section>
+            <ChatWorkspace />
+          </>
         )}
       </div>
     </div>
