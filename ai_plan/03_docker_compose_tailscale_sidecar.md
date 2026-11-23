@@ -118,7 +118,7 @@ Using your familiar `pratice-ruby-wogi` secrets (`SERVER_IP`, `SSH_PRIVATE_KEY`,
 1. **CI Gate (`verify` job)**: Runs `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm build`, and `bash -n`.
 2. **Deploy Directory Separation**: Deploys into `~/system-relay-agent-deploy` (strictly outside `/srv/agent-workspace/repos/system-relay-agent`), so mid-turn agent edits never affect your live Relay.
 3. **Atomic Image Rollback Flow**:
-   - Pulls latest `master` in `~/system-relay-agent-deploy` (since your `ubuntu` host already has private repo credentials).
+   - Packs the verified commit with `git archive` on the GitHub Actions runner and streams it over SSH into `~/system-relay-agent-deploy` (preserving `.env`), so no GitHub PAT or deploy key is needed on the server.
    - Tags the currently running `system-relay-app:latest` as `system-relay-app:previous` (if present).
    - Rebuilds `system-relay-sandbox:latest` natively for the server's CPU arch (`uname -m`).
    - Runs `docker compose -f deploy/docker-compose.prod.yml --env-file .env up -d --build`.

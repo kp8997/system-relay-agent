@@ -10,24 +10,7 @@ System Relay Agent runs as a self-contained Docker Compose stack (**zero host No
 
 ---
 
-## Step 1: One-Time Host Bootstrap
-SSH into your Ubuntu server (`ubuntu@<SERVER_IP>`), clone into `~/system-relay-agent-deploy` (strictly separate from `/srv/agent-workspace/repos/system-relay-agent`), and run:
-```bash
-git clone https://github.com/kp8997/system-relay-agent.git ~/system-relay-agent-deploy
-cd ~/system-relay-agent-deploy
-bash deploy/bootstrap-host.sh
-```
-This detects your host `DOCKER_GID` and CPU arch (`uname -m`), creates `/srv/agent-workspace/{repos,context,uploaded_documents}` owned by `1001:1001`, initializes the persistent Docker volumes, and generates `.env`.
-
-## Step 2: Configure `.env` & Tailscale Admin Console
-1. In **Tailscale Admin Console**:
-   - Ensure **MagicDNS** and **HTTPS Certificates** are enabled.
-   - Generate a reusable Auth Key under **Settings → Keys** (if you use `--advertise-tags=tag:relay-agent`, node key expiry is automatically disabled).
-2. Edit `~/system-relay-agent-deploy/.env`:
-   - `TS_AUTHKEY=tskey-auth-...`
-   - `ALLOWED_TAILSCALE_USER=<your-tailscale-email>`
-
-## Step 3: Add GitHub Repository Secrets
+## Step 1: Add GitHub Repository Secrets
 In **GitHub → Settings → Secrets and variables → Actions**, add:
 
 | Secret | Required | Description |
@@ -37,8 +20,27 @@ In **GitHub → Settings → Secrets and variables → Actions**, add:
 | `SERVER_USER` | No | SSH username (defaults to `ubuntu`) |
 | `SERVER_PORT` | No | SSH port (defaults to `22`) |
 
-## Step 4: Deploy & Run One-Time Gemini Pro OAuth Login
-Merge PR #7 into `master` (or run `./deploy/deploy-compose.sh` directly on the server for your initial deploy). Then authenticate Gemini CLI once into the persistent `system-relay-gemini-oauth` volume:
+## Step 2: Push / Sync Release via GitHub Actions
+Merging PR #7 into `master` triggers **Deploy to Cloud Server**, which verifies the build on the runner, packs the private repository commit with `git archive`, and streams it over SSH into `~/system-relay-agent-deploy` (strictly separate from `/srv/agent-workspace/repos/system-relay-agent`, preserving `.env`). Because the Actions runner checks out the repository itself, **zero GitHub PATs or deploy keys** need to be stored on the server.
+
+> Note: On a brand-new server before `.env` exists, the first workflow run still syncs all release files into `~/system-relay-agent-deploy` cleanly and `deploy-compose.sh` exits instructing you to run Step 3.
+
+## Step 3: One-Time Host Bootstrap & `.env` Setup
+1. SSH into your Ubuntu server (`ubuntu@<SERVER_IP>`) and run:
+   ```bash
+   cd ~/system-relay-agent-deploy
+   bash deploy/bootstrap-host.sh
+   ```
+   This detects your host `DOCKER_GID` and CPU arch (`uname -m`), creates `/srv/agent-workspace/{repos,context,uploaded_documents}` owned by `1001:1001`, initializes the persistent Docker volumes, and generates `.env`.
+2. In **Tailscale Admin Console**:
+   - Ensure **MagicDNS** and **HTTPS Certificates** are enabled.
+   - Generate a reusable Auth Key under **Settings → Keys** (if you use `--advertise-tags=tag:relay-agent`, node key expiry is automatically disabled).
+3. Edit `~/system-relay-agent-deploy/.env`:
+   - `TS_AUTHKEY=tskey-auth-...`
+   - `ALLOWED_TAILSCALE_USER=<your-tailscale-email>`
+
+## Step 4: Start Stack & Run One-Time Gemini Pro OAuth Login
+Start the stack by running `cd ~/system-relay-agent-deploy && bash ./deploy/deploy-compose.sh` on the server (or by triggering **Actions → Deploy to Cloud Server → Run workflow**). Then authenticate Gemini CLI once into the persistent `system-relay-gemini-oauth` volume:
 ```bash
 docker run --rm -it \
   --user 1001:1001 \

@@ -7,7 +7,7 @@ COMPOSE_FILE="${REPO_ROOT}/deploy/docker-compose.prod.yml"
 ENV_FILE="${ENV_FILE:-${REPO_ROOT}/.env}"
 
 if [ ! -f "$ENV_FILE" ]; then
-  echo "Missing ${ENV_FILE}. Run bash deploy/bootstrap-host.sh first." >&2
+  echo "Missing ${ENV_FILE}. Run: cd \"${REPO_ROOT}\" && bash deploy/bootstrap-host.sh" >&2
   exit 1
 fi
 

@@ -50,7 +50,12 @@ jobs:
   deploy:
     needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Validate SSH secrets
         env:
           SERVER_IP: ${{ secrets.SERVER_IP }}
@@ -63,20 +68,38 @@ jobs:
             fi
           done
 
-      - name: Deploy Docker Compose stack via SSH
-        uses: appleboy/ssh-action@v1.0.3
-        with:
-          host: ${{ secrets.SERVER_IP }}
-          username: ${{ secrets.SERVER_USER || 'ubuntu' }}
-          port: ${{ secrets.SERVER_PORT || 22 }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          script: |
-            set -euo pipefail
-            PROJECT_DIR="$HOME/system-relay-agent-deploy"
-            if [ ! -d "$PROJECT_DIR" ]; then
-              git clone "https://github.com/${{ github.repository }}.git" "$PROJECT_DIR"
-            fi
-            cd "$PROJECT_DIR"
-            git fetch origin master
-            git reset --hard origin/master
-            ./deploy/deploy-compose.sh
+      - name: Sync release archive and deploy via SSH
+        env:
+          SERVER_IP: ${{ secrets.SERVER_IP }}
+          SERVER_USER: ${{ secrets.SERVER_USER || 'ubuntu' }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT || '22' }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$KEY_FILE"
+
+          SSH_OPTS=(-i "$KEY_FILE" -p "$SERVER_PORT" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20)
+
+          git archive --format=tar.gz HEAD | ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_IP}" \
+            'cat > "$HOME/.system-relay-release.tar.gz"'
+
+          ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_IP}" 'bash -euo pipefail -s' <<'EOF'
+          PROJECT_DIR="$HOME/system-relay-agent-deploy"
+          ARCHIVE_PATH="$HOME/.system-relay-release.tar.gz"
+          STAGING_DIR="$(mktemp -d "$HOME/.system-relay-agent-deploy.staging.XXXXXX")"
+          trap 'rm -rf "$STAGING_DIR" "$ARCHIVE_PATH"' EXIT
+
+          mkdir -p "$PROJECT_DIR"
+          tar -xzf "$ARCHIVE_PATH" -C "$STAGING_DIR"
+
+          # Replace synced repo files cleanly while preserving host .env
+          find "$PROJECT_DIR" -mindepth 1 -maxdepth 1 ! -name '.env' -exec rm -rf {} +
+          cp -a "$STAGING_DIR"/. "$PROJECT_DIR"/
+
+          cd "$PROJECT_DIR"
+          bash ./deploy/deploy-compose.sh
+          EOF
