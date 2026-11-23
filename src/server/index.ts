@@ -19,6 +19,11 @@ const running = await startRelayServer({
 console.log(
   `Relay server listening on http://${baseConfig.host}:${running.port} (${baseConfig.runtimeMode})`
 );
+if (baseConfig.runtimeMode === "docker-acp") {
+  console.log(
+    `Docker sandbox active (image=${baseConfig.sandbox.image}, network=${baseConfig.sandbox.network}, proxy=${baseConfig.sandbox.proxyUrl})`
+  );
+}
 
 function shutdown() {
   void running.close().then(() => {
