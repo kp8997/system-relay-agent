@@ -1,0 +1,9 @@
+{
+  "name": "System Relay Agent",
+  "short_name": "Relay Agent",
+  "description": "Private Tailscale PWA control surface for your workspace Gemini agent",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#0f172a"
+}
