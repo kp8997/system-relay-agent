@@ -1,0 +1,32 @@
+networks:
+  system-relay-internal:
+    name: system-relay-internal
+    internal: true
+  system-relay-egress:
+    name: system-relay-egress
+    internal: false
+
+services:
+  relay-proxy:
+    build:
+      context: ..
+      dockerfile: docker/proxy.Dockerfile
+    image: system-relay-proxy:latest
+    container_name: system-relay-proxy
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: "0.5"
+    pids_limit: 64
+    environment:
+      PROXY_HOST: "0.0.0.0"
+      PROXY_PORT: "3128"
+    networks:
+      system-relay-internal:
+        aliases:
+          - relay-proxy
+      system-relay-egress: {}

@@ -240,21 +240,22 @@ Because `system-relay-agent` itself will live in `/srv/agent-workspace/repos/` s
 ### Multi-Repo Push Support
 - Any legitimate active Git repository under `/workspace/repos/<repo>` (verified by canonical `realpath`, valid `.git` directory, and configured `origin` remote) can be inspected, diffed, committed, and pushed from the PWA via the host **GitHub Action Broker** after Tier-2 tap approval—triggering that repo's own CI/CD workflow (e.g., `gomoku`, `english-app`, `wogi-ruby`, or `system-relay-agent`).
 
-### Automated Self-Deploy via GitHub Actions
-1. **Commit & Push from PWA**: You review diffs in `system-relay-agent` on iPad/iPhone and tap **Approve Commit & Push**.
-2. **CI Gate (GitHub Actions)**: Pushing to `main` triggers typecheck, lint, unit/integration tests, and production build (matching your Oracle server CPU architecture).
-3. **Safe Atomic Deploy**: Only when CI passes, GitHub Actions connects over Tailscale (ephemeral OAuth client node) or a restricted deploy SSH key, unpacks the release into `/opt/system-relay-agent/releases/<sha>`, swaps the `current` symlink, restarts `systemctl restart system-relay-agent`, and polls `http://127.0.0.1:8787/api/health`. If the health check fails, it immediately rolls the symlink back to the previous release.
-4. **PWA Update**: On next reconnect or reload, `vite-plugin-pwa` detects the new Service Worker and shows a 1-tap **"New version ready — Refresh"** banner on your iPad/iPhone without losing active session history.
+### Automated Self-Deploy via GitHub Actions (SSH to Oracle Cloud)
+1. **Commit & Push from PWA (or local dev)**: Review diffs in `system-relay-agent` and push/merge to `master`.
+2. **CI Gate (`ci.yml` / `deploy.yml` `verify` job)**: PRs and pushes to `master` run `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm build`, and shell syntax checks.
+3. **Safe Atomic SSH Deploy (`deploy.yml` + `deploy/deploy-release.sh`)**: Only when `verify` passes, GitHub Actions packages the release archive (`git archive`), transfers it over SSH (`DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`), extracts into `/opt/system-relay-agent/releases/<sha>`, builds native Node/PWA assets and Docker sandbox/proxy images directly on the Oracle host (matching `uname -m` automatically), swaps the `current` symlink, installs/restarts `system-relay-agent.service`, and polls `http://127.0.0.1:8787/api/health`. If the health check fails, it immediately rolls the symlink back to the previous release.
+4. **PWA Update**: On next reconnect or reload, `vite-plugin-pwa` (Phase 4) detects the new Service Worker and shows a 1-tap **"New version ready — Refresh"** banner on your iPad/iPhone without losing active session history.
 
 ---
 
 ## 7. Phased Delivery Roadmap
 
-### Phase 1 — Hardened Sandbox, Allowlist Proxy & Core Relay
-- Provision Docker sandbox container on Oracle Cloud (`relay-agent` UID/GID, matching server CPU arch) mounting `/workspace/repos` (`:rw`), `/workspace/context` (`:ro`), and `/workspace/uploaded_documents` (`:ro`), plus dedicated `~/.gemini` OAuth volume and Google-only Outbound Allowlist Proxy on a `--internal` network.
-- Configure `tailscale serve --https=8443` proxy to `127.0.0.1:8787` with `Tailscale-User-Login` enforcement, leaving Nginx untouched.
-- Build Relay backend in `/opt/system-relay-agent` with SQLite (`/var/lib/system-relay-agent/relay.db`) and `gemini --acp` streaming chat scoped to a single repository.
-- **Done looks like**: Opening `https://<host>.<tailnet>.ts.net:8443` on iPad/iPhone streams a `gemini --acp` response powered by your Gemini Pro plan, while existing Nginx apps and host files stay isolated.
+### Phase 1 — Hardened Sandbox, Allowlist Proxy, Core Relay & SSH CI/CD
+- Provision Docker sandbox container on Oracle Cloud (`relay-agent` UID/GID, matching server CPU arch) mounting `/workspace/repos` (`:rw`), `/workspace/context` (`:ro`), and `/workspace/uploaded_documents` (`:ro`), plus dedicated `~/.gemini` OAuth volume and Google-only Outbound Allowlist Proxy on a `--internal` network (`deploy/docker-compose.proxy.yml`).
+- Set up GitHub Actions CI (`ci.yml`) and SSH atomic CD (`deploy.yml` + `deploy/bootstrap-oracle-host.sh` + `deploy/deploy-release.sh`) deploying green `master` builds to `/opt/system-relay-agent` with persistent SQLite in `/var/lib/system-relay-agent/relay.db` and `/api/health` auto-rollback.
+- Configure `tailscale serve --bg --https=8443` proxy to `127.0.0.1:8787` with `Tailscale-User-Login` enforcement, leaving Nginx untouched.
+- Build Relay backend with SQLite and `gemini --acp` streaming chat scoped to a single repository.
+- **Done looks like**: Merging to `master` deploys cleanly via SSH to Oracle Cloud, and opening `https://<host>.<tailnet>.ts.net:8443` on iPad/iPhone streams a `gemini --acp` response powered by your Gemini Pro plan, while existing Nginx apps and host files stay isolated.
 
 ### Phase 2 — Interactive ACP Approvals & Mobile Resilience
 - Bridge ACP `session/request_permission` and `--approval-mode=plan` to PWA **Plan vs. Execute Mode** and inline **Permission Cards**.
@@ -269,11 +270,11 @@ Because `system-relay-agent` itself will live in `/srv/agent-workspace/repos/` s
 - Add host-side **GitHub Action Broker** (using Fine-Grained GitHub PAT) for approval-gated `git commit`, `git push`, and PR/issue actions across any legitimate repo in `/workspace/repos`.
 - **Done looks like**: You can switch repos, manage original PRDs and Git-tracked `.md` notes, review every diff on iPad/iPhone, revert files, and tap to commit/push to GitHub.
 
-### Phase 4 — iOS/iPadOS PWA Polish, Web Push & Self-Deploy CI/CD
+### Phase 4 — iOS/iPadOS PWA Polish & Web Push Notifications
 - Configure PWA manifest, icons, safe-area insets, virtual keyboard handling, Service Worker caching, and **"New version ready — Refresh"** update banner.
 - Implement VAPID `web-push` notifications (from the host Relay to Apple APNs) when the agent pauses for permission/input or completes a turn while disconnected.
-- Set up GitHub Actions CI/CD deploying green `main` builds atomically to `/opt/system-relay-agent` with `/api/health` auto-rollback.
-- **Done looks like**: Installed on iPad/iPhone Home Screens, wakes you via lock-screen notification when review is needed, and safely self-deploys new PWA + Relay updates after you push commits from the app itself.
+- Polish iPad split-pane workspace and iPhone bottom-sheet ergonomics.
+- **Done looks like**: Installed on iPad/iPhone Home Screens, wakes you via lock-screen notification when review is needed, and refreshes smoothly whenever SSH CI/CD rolls out a new build.
 
 ---
 
@@ -286,7 +287,7 @@ Because `system-relay-agent` itself will live in `/srv/agent-workspace/repos/` s
 - **Auth**: Zero-password **Tailscale identity header** (`Tailscale-User-Login`) for PWA → Relay, plus host-only **Fine-Grained GitHub PAT** for solo multi-repo Git push/PRs.
 - **Document Library (`uploaded_documents`)**: Split into immutable `originals/` (`:ro` forever for PRDs/PDFs/docs) and Markdown-only `notes/` (host-brokered diff approval + local Git commits reusing the repo diff/revert UI).
 - **Issue Tracker & Repo Setup (`/setup-matt-pocock-skills`)**: Complete (`AGENTS.md`, `docs/agents/*`, GitHub repo `kp8997/system-relay-agent`, and all 5 default triage labels created).
-- **CI/CD & Two-Copy Isolation**: Working source in `/srv/agent-workspace/repos/system-relay-agent`, live deployed Relay in `/opt/system-relay-agent`, persistent SQLite in `/var/lib/system-relay-agent/`, updated atomically via GitHub Actions with health-check rollback + PWA refresh prompt.
+- **CI/CD & Two-Copy Isolation (Pulled Forward into Phase 1.5)**: Working source in `/srv/agent-workspace/repos/system-relay-agent`, live deployed Relay in `/opt/system-relay-agent`, persistent SQLite in `/var/lib/system-relay-agent/`, deployed over **SSH** via GitHub Actions (`ci.yml` + `deploy.yml`) with native on-host builds and `/api/health` rollback.
 
-### Remaining Pre-Flight Check
-1. **Oracle Cloud CPU Architecture**: Confirm `uname -m` (`aarch64` / ARM64 vs `x86_64`) on the server before building and running the host Docker sandbox.
+### Remaining Pre-Flight Check (Covered by `deploy/bootstrap-oracle-host.sh`)
+1. **Oracle Cloud One-Time Bootstrap & Secrets**: Run `deploy/bootstrap-oracle-host.sh` (which detects `uname -m` automatically for native builds), set `ALLOWED_TAILSCALE_USER` in `/etc/system-relay-agent/relay.env`, add `DEPLOY_HOST`/`DEPLOY_USER`/`DEPLOY_SSH_KEY` GitHub secrets, and complete one-time Gemini OAuth login.
