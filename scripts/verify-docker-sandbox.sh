@@ -10,16 +10,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RUN_ID="$$-$(date +%s)"
 IMAGE_TAG="${SANDBOX_IMAGE:-system-relay-sandbox-verify:${RUN_ID}}"
+PROXY_IMAGE_TAG="${PROXY_IMAGE:-system-relay-proxy-verify:${RUN_ID}}"
+PROXY_CONTAINER="system-relay-verify-proxy-${RUN_ID}"
 NETWORK_NAME="system-relay-verify-net-${RUN_ID}"
 OAUTH_VOLUME="system-relay-verify-oauth-${RUN_ID}"
 TMP_DIR="$(mktemp -d)"
 SENTINEL_FILE="$(mktemp)"
 
 cleanup() {
+  docker rm -f "${PROXY_CONTAINER}" >/dev/null 2>&1 || true
   docker network rm "${NETWORK_NAME}" >/dev/null 2>&1 || true
   docker volume rm "${OAUTH_VOLUME}" >/dev/null 2>&1 || true
   if [[ "${KEEP_VERIFY_IMAGE:-0}" != "1" ]]; then
-    docker image rm -f "${IMAGE_TAG}" >/dev/null 2>&1 || true
+    docker image rm -f "${IMAGE_TAG}" "${PROXY_IMAGE_TAG}" >/dev/null 2>&1 || true
   fi
   rm -rf "${TMP_DIR}" "${SENTINEL_FILE}"
 }
@@ -40,14 +43,22 @@ printf 'Immutable PRD specification\n' > "${TMP_DIR}/uploaded_documents/original
 chmod -R a+rX "${TMP_DIR}"
 chmod 0777 "${TMP_DIR}/repos" "${TMP_DIR}/repos/demo-repo"
 
-echo "[1/4] Building sandbox image ${IMAGE_TAG}..."
+echo "[1/5] Building sandbox image ${IMAGE_TAG} and proxy image ${PROXY_IMAGE_TAG}..."
 docker build -f "${ROOT_DIR}/docker/sandbox.Dockerfile" -t "${IMAGE_TAG}" "${ROOT_DIR}"
+docker build -f "${ROOT_DIR}/docker/proxy.Dockerfile" -t "${PROXY_IMAGE_TAG}" "${ROOT_DIR}"
 
-echo "[2/4] Creating --internal Docker network ${NETWORK_NAME} and OAuth volume ${OAUTH_VOLUME}..."
+echo "[2/5] Creating --internal Docker network ${NETWORK_NAME} and OAuth volume ${OAUTH_VOLUME}..."
 docker network create --internal "${NETWORK_NAME}" >/dev/null
 docker volume create "${OAUTH_VOLUME}" >/dev/null
 
-echo "[3/4] Running hardened sandbox isolation checks..."
+echo "[3/5] Launching allowlist proxy container ${PROXY_CONTAINER} on ${NETWORK_NAME}..."
+docker run -d --rm \
+  --name "${PROXY_CONTAINER}" \
+  --network="${NETWORK_NAME}" \
+  --network-alias relay-proxy \
+  "${PROXY_IMAGE_TAG}" >/dev/null
+
+echo "[4/5] Running hardened sandbox and allowlist proxy isolation checks..."
 docker run --rm -i --init \
   --user 1001:1001 \
   --read-only \
@@ -59,12 +70,16 @@ docker run --rm -i --init \
   --cpus=1.5 \
   --pids-limit=256 \
   --network="${NETWORK_NAME}" \
-  -e HTTP_PROXY=http://127.0.0.1:9 \
-  -e HTTPS_PROXY=http://127.0.0.1:9 \
-  -e http_proxy=http://127.0.0.1:9 \
-  -e https_proxy=http://127.0.0.1:9 \
+  -e HTTP_PROXY=http://relay-proxy:3128 \
+  -e HTTPS_PROXY=http://relay-proxy:3128 \
+  -e http_proxy=http://relay-proxy:3128 \
+  -e https_proxy=http://relay-proxy:3128 \
   -e NO_PROXY= \
   -e HOME=/home/relay-agent \
+  -e XDG_CONFIG_HOME=/tmp/.config \
+  -e XDG_CACHE_HOME=/tmp/.cache \
+  -e XDG_STATE_HOME=/tmp/.local/state \
+  -e npm_config_cache=/tmp/.npm \
   -v "${OAUTH_VOLUME}:/home/relay-agent/.gemini:rw" \
   -v "${TMP_DIR}/repos:/workspace/repos:rw" \
   -v "${TMP_DIR}/context:/workspace/context:ro" \
@@ -84,11 +99,14 @@ if [ "${ACTUAL_UID}" -eq 0 ] || [ "${ACTUAL_UID}" != "1001" ] || [ "${ACTUAL_GID
   exit 1
 fi
 
-# 2. Verify read-only root filesystem
+# 2. Verify read-only root filesystem and writable /tmp XDG directories
 if touch /root-should-fail 2>/dev/null; then
   echo "FAIL: Root filesystem / is unexpectedly writable" >&2
   exit 1
 fi
+mkdir -p "${XDG_CONFIG_HOME}" "${XDG_CACHE_HOME}" "${XDG_STATE_HOME}" "${npm_config_cache}"
+touch "${XDG_CONFIG_HOME}/.xdg-write-ok"
+rm -f "${XDG_CONFIG_HOME}/.xdg-write-ok"
 
 # 3. Verify writable /workspace/repos
 touch /workspace/repos/demo-repo/.sandbox-write-ok
@@ -126,45 +144,133 @@ fi
 command -v gemini >/dev/null
 command -v git >/dev/null
 
-# 9. Verify network egress is blocked to loopback and external hosts
+# 9. Verify direct egress stays blocked AND allowlist proxy rejects 127.0.0.1 and example.com with HTTP 403
 node -e '
+const http = require("node:http");
 const net = require("node:net");
 
-const targets = [
+const directTargets = [
   { host: "127.0.0.1", port: 8787 },
   { host: "1.1.1.1", port: 443 },
   { host: "example.com", port: 443 }
 ];
 
-Promise.all(
-  targets.map(
-    ({ host, port }) =>
-      new Promise((resolve, reject) => {
-        const socket = net.connect({ host, port });
-        socket.setTimeout(2000);
+function checkDirectBlocked() {
+  return Promise.all(
+    directTargets.map(
+      ({ host, port }) =>
+        new Promise((resolve, reject) => {
+          const socket = net.connect({ host, port });
+          socket.setTimeout(2000);
+          socket.once("connect", () => {
+            socket.destroy();
+            reject(new Error(`Unexpected direct egress connection succeeded to ${host}:${port}`));
+          });
+          socket.once("timeout", () => {
+            socket.destroy();
+            resolve();
+          });
+          socket.once("error", () => {
+            socket.destroy();
+            resolve();
+          });
+        })
+    )
+  );
+}
+
+async function waitForProxyReady(maxAttempts = 25) {
+  for (let i = 0; i < maxAttempts; i += 1) {
+    try {
+      await new Promise((resolve, reject) => {
+        const socket = net.connect({ host: "relay-proxy", port: 3128 });
+        socket.setTimeout(500);
         socket.once("connect", () => {
           socket.destroy();
-          reject(new Error(`Unexpected egress connection succeeded to ${host}:${port}`));
+          resolve();
         });
         socket.once("timeout", () => {
           socket.destroy();
-          resolve();
+          reject(new Error("timeout"));
         });
-        socket.once("error", () => {
+        socket.once("error", (err) => {
           socket.destroy();
-          resolve();
+          reject(err);
         });
-      })
-  )
-)
-  .then(() => {
-    console.log("PASS: All sandbox isolation checks succeeded.");
-  })
-  .catch((err) => {
-    console.error(err.message);
-    process.exit(1);
+      });
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+  throw new Error("Timed out waiting for relay-proxy:3128 to accept connections");
+}
+
+function assertProxyHttp403(targetUrl, hostHeader) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "relay-proxy",
+        port: 3128,
+        method: "GET",
+        path: targetUrl,
+        headers: { Host: hostHeader }
+      },
+      (res) => {
+        res.resume();
+        if (res.statusCode !== 403) {
+          reject(new Error(`Expected HTTP 403 from proxy for GET ${targetUrl}, got ${res.statusCode}`));
+          return;
+        }
+        resolve();
+      }
+    );
+    req.setTimeout(3000, () => {
+      req.destroy(new Error(`Proxy HTTP request timed out for ${targetUrl}`));
+    });
+    req.once("error", reject);
+    req.end();
   });
+}
+
+function assertProxyConnect403(authority) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: "relay-proxy",
+      port: 3128,
+      method: "CONNECT",
+      path: authority,
+      headers: { Host: authority }
+    });
+    req.setTimeout(3000, () => {
+      req.destroy(new Error(`Proxy CONNECT timed out for ${authority}`));
+    });
+    req.once("connect", (res, socket) => {
+      socket.destroy();
+      if (res.statusCode !== 403) {
+        reject(new Error(`Expected HTTP 403 from proxy for CONNECT ${authority}, got ${res.statusCode}`));
+        return;
+      }
+      resolve();
+    });
+    req.once("error", reject);
+    req.end();
+  });
+}
+
+(async () => {
+  await checkDirectBlocked();
+  await waitForProxyReady();
+  await assertProxyHttp403("http://127.0.0.1:8787/", "127.0.0.1:8787");
+  await assertProxyConnect403("127.0.0.1:8787");
+  await assertProxyHttp403("http://example.com/", "example.com");
+  await assertProxyConnect403("example.com:443");
+  console.log("PASS: All sandbox and allowlist proxy isolation checks succeeded.");
+})().catch((err) => {
+  console.error(err.message);
+  process.exit(1);
+});
 '
 EOS
 
-echo "[4/4] Sandbox isolation verification passed."
+echo "[5/5] Sandbox and proxy isolation verification passed."

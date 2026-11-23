@@ -57,16 +57,16 @@ afterEach(() => {
 });
 
 describe("Docker Sandbox Launcher", () => {
-  it("builds hardened docker run args with cgroup limits, internal network, proxy envs, oauth volume, and workspace mounts", () => {
+  it("builds hardened docker run args with cgroup limits, internal network, proxy/XDG envs, oauth volume, and workspace mounts", () => {
     const args = buildDockerSandboxArgs(
       {
         image: "system-relay-sandbox:v1",
-        sandboxNetwork: "relay-internal",
+        network: "relay-internal",
         proxyUrl: "http://relay-proxy:3128",
         oauthVolume: "relay-gemini-oauth",
-        reposHostDir: "/srv/agent-workspace/repos",
-        contextHostDir: "/srv/agent-workspace/context",
-        uploadsHostDir: "/srv/agent-workspace/uploaded_documents",
+        reposRoot: "/srv/agent-workspace/repos",
+        contextRoot: "/srv/agent-workspace/context",
+        uploadedDocsRoot: "/srv/agent-workspace/uploaded_documents",
         uid: 1001,
         gid: 1001,
         memoryLimit: "2g",
@@ -108,7 +108,11 @@ describe("Docker Sandbox Launcher", () => {
         "http_proxy=http://relay-proxy:3128",
         "https_proxy=http://relay-proxy:3128",
         "NO_PROXY=",
-        "HOME=/home/relay-agent"
+        "HOME=/home/relay-agent",
+        "XDG_CONFIG_HOME=/tmp/.config",
+        "XDG_CACHE_HOME=/tmp/.cache",
+        "XDG_STATE_HOME=/tmp/.local/state",
+        "npm_config_cache=/tmp/.npm"
       ])
     );
 
@@ -134,9 +138,9 @@ describe("Docker Sandbox Launcher", () => {
 
   it("rejects empty, relative, dot-prefixed, and path-traversal repoName values", () => {
     const baseOptions = {
-      reposHostDir: "/srv/agent-workspace/repos",
-      contextHostDir: "/srv/agent-workspace/context",
-      uploadsHostDir: "/srv/agent-workspace/uploaded_documents"
+      reposRoot: "/srv/agent-workspace/repos",
+      contextRoot: "/srv/agent-workspace/context",
+      uploadedDocsRoot: "/srv/agent-workspace/uploaded_documents"
     };
 
     for (const invalidRepo of [
@@ -172,12 +176,12 @@ describe("Docker Sandbox Launcher", () => {
     const runtime = createDockerAcpRuntime({
       dockerBin: fakeDockerBin,
       image: "system-relay-sandbox:test",
-      sandboxNetwork: "relay-net-test",
+      network: "relay-net-test",
       proxyUrl: "http://relay-proxy:3128",
       oauthVolume: "relay-oauth-test",
-      reposHostDir,
-      contextHostDir,
-      uploadsHostDir,
+      reposRoot: reposHostDir,
+      contextRoot: contextHostDir,
+      uploadedDocsRoot: uploadsHostDir,
       uid: 1001,
       gid: 1001,
       memoryLimit: "2g",
@@ -221,9 +225,9 @@ describe("Docker Sandbox Launcher", () => {
     const runtime = createDockerAcpRuntime({
       dockerBin: fakeDockerBin,
       image: "system-relay-sandbox:test",
-      reposHostDir: path.join(baseDir, "repos"),
-      contextHostDir: path.join(baseDir, "context"),
-      uploadsHostDir: path.join(baseDir, "uploaded_documents")
+      reposRoot: path.join(baseDir, "repos"),
+      contextRoot: path.join(baseDir, "context"),
+      uploadedDocsRoot: path.join(baseDir, "uploaded_documents")
     });
 
     await expect(

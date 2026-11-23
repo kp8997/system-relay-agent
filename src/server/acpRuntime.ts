@@ -1,14 +1,15 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, URL as NodeURL } from "node:url";
+import type { ChatMessage } from "../shared/chat.js";
 
 export interface RunTurnInput {
   sessionId: string;
   repoName: string;
   repoPath: string;
   prompt: string;
+  priorMessages?: ChatMessage[];
   onDelta: (delta: string) => void | Promise<void>;
-  signal?: AbortSignal;
 }
 
 export interface RunTurnResult {
@@ -27,9 +28,7 @@ export interface AcpProcessSpec {
   sessionCwd?: string;
 }
 
-export type BuildAcpProcessSpec = (
-  input: Omit<RunTurnInput, "onDelta" | "signal">
-) => AcpProcessSpec;
+export type BuildAcpProcessSpec = (input: Omit<RunTurnInput, "onDelta">) => AcpProcessSpec;
 
 export interface StdioAcpRuntimeOptions {
   buildProcessSpec: BuildAcpProcessSpec;
@@ -37,7 +36,7 @@ export interface StdioAcpRuntimeOptions {
 }
 
 interface JsonRpcResponseMessage {
-  id?: number | string;
+  id?: number | string | null;
   method?: string;
   params?: Record<string, unknown>;
   result?: Record<string, unknown>;
@@ -49,6 +48,53 @@ interface JsonRpcResponseMessage {
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const MAX_STDERR_BYTES = 16_384;
+const MAX_PRIOR_MESSAGES = 20;
+const MAX_PRIOR_MESSAGE_CHARS = 2_000;
+const MAX_PRIOR_CONTEXT_CHARS = 12_000;
+
+function formatPromptWithHistory(
+  prompt: string,
+  priorMessages?: readonly ChatMessage[]
+): string {
+  if (!priorMessages || priorMessages.length === 0) {
+    return prompt;
+  }
+
+  const selectedLines: string[] = [];
+  let totalChars = 0;
+  const recent = priorMessages.slice(-MAX_PRIOR_MESSAGES);
+
+  for (let i = recent.length - 1; i >= 0; i -= 1) {
+    const msg = recent[i];
+    if (!msg) {
+      continue;
+    }
+    const roleLabel = msg.role === "user" ? "User" : "Assistant";
+    const trimmedContent =
+      msg.content.length > MAX_PRIOR_MESSAGE_CHARS
+        ? `${msg.content.slice(0, MAX_PRIOR_MESSAGE_CHARS)}... [truncated]`
+        : msg.content;
+    const line = `${roleLabel}: ${trimmedContent}`;
+    if (selectedLines.length > 0 && totalChars + line.length > MAX_PRIOR_CONTEXT_CHARS) {
+      break;
+    }
+    selectedLines.push(line);
+    totalChars += line.length;
+  }
+
+  selectedLines.reverse();
+  if (selectedLines.length === 0) {
+    return prompt;
+  }
+
+  return [
+    "Previous conversation context (most recent turns):",
+    ...selectedLines,
+    "",
+    "Current user request:",
+    prompt
+  ].join("\n");
+}
 
 function resolveFakeAcpScriptPath(): string {
   if (import.meta.url.startsWith("file:")) {
@@ -97,15 +143,12 @@ export class StdioAcpRuntime implements AgentRuntime {
   }
 
   async runTurn(input: RunTurnInput): Promise<RunTurnResult> {
-    if (input.signal?.aborted) {
-      throw new Error("ACP turn aborted before start");
-    }
-
     const spec = this.buildProcessSpec({
       sessionId: input.sessionId,
       repoName: input.repoName,
       repoPath: input.repoPath,
-      prompt: input.prompt
+      prompt: input.prompt,
+      priorMessages: input.priorMessages
     });
 
     return await new Promise<RunTurnResult>((resolve, reject) => {
@@ -160,7 +203,6 @@ export class StdioAcpRuntime implements AgentRuntime {
         if (termTimer) {
           clearTimeout(termTimer);
         }
-        input.signal?.removeEventListener("abort", onAbort);
       };
 
       const fail = (error: Error) => {
@@ -186,11 +228,6 @@ export class StdioAcpRuntime implements AgentRuntime {
         terminateChild(false);
         resolve(result);
       };
-
-      const onAbort = () => {
-        fail(new Error("ACP turn aborted"));
-      };
-      input.signal?.addEventListener("abort", onAbort, { once: true });
 
       const timeoutHandle = setTimeout(() => {
         fail(new Error(`ACP turn timed out after ${this.timeoutMs}ms`));
@@ -225,6 +262,21 @@ export class StdioAcpRuntime implements AgentRuntime {
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           fail(new Error(`Invalid JSON-RPC output from ACP process: ${detail}`));
+          return;
+        }
+
+        if (message.id !== undefined && message.id !== null && typeof message.method === "string") {
+          if (!settled && !child.stdin.destroyed && child.stdin.writable) {
+            const errorResponse = {
+              jsonrpc: "2.0",
+              id: message.id,
+              error: {
+                code: -32601,
+                message: "Interactive client capabilities are disabled in Phase 1"
+              }
+            };
+            child.stdin.write(`${JSON.stringify(errorResponse)}\n`, () => {});
+          }
           return;
         }
 
@@ -308,6 +360,11 @@ export class StdioAcpRuntime implements AgentRuntime {
 
       void (async () => {
         try {
+          await sendRequest("initialize", {
+            protocolVersion: 1,
+            clientCapabilities: {}
+          });
+
           const newSessionResult = await sendRequest("session/new", {
             cwd: spec.sessionCwd ?? spec.cwd ?? input.repoPath,
             mcpServers: []
@@ -317,9 +374,10 @@ export class StdioAcpRuntime implements AgentRuntime {
               ? newSessionResult.sessionId
               : input.sessionId;
 
+          const promptText = formatPromptWithHistory(input.prompt, input.priorMessages);
           await sendRequest("session/prompt", {
             sessionId: acpSessionId,
-            prompt: [{ type: "text", text: input.prompt }]
+            prompt: [{ type: "text", text: promptText }]
           });
 
           await deltaChain;

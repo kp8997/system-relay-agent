@@ -9,11 +9,44 @@ import {
   subscribeToSessionEvents
 } from "./chatClient.js";
 
+const INITIAL_SSE_RECONNECT_DELAY_MS = 250;
+const MAX_SSE_RECONNECT_DELAY_MS = 10_000;
+
 function upsertMessage(existing: ChatMessage[], incoming: ChatMessage): ChatMessage[] {
   if (existing.some((msg) => msg.id === incoming.id)) {
     return existing;
   }
   return [...existing, incoming];
+}
+
+function mergeMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
+  const byId = new Map<string, ChatMessage>();
+  for (const msg of incoming) {
+    byId.set(msg.id, msg);
+  }
+  for (const msg of existing) {
+    if (!byId.has(msg.id)) {
+      byId.set(msg.id, msg);
+    }
+  }
+  return Array.from(byId.values());
+}
+
+function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export function ChatWorkspace() {
@@ -77,23 +110,43 @@ export function ChatWorkspace() {
     }
 
     const controller = new AbortController();
+    const seenEventIds = new Set<number>();
+    let detailLatestEventId = 0;
+    let detailCompletedAssistantTurn = false;
+    let highestAppliedLiveEventId = 0;
+
+    lastEventIdRef.current = 0;
+    setMessages([]);
     setTurnError(null);
     setStreamingText("");
     setIsSending(false);
 
     const handleSessionEvent = (event: SessionEvent) => {
+      if (seenEventIds.has(event.id)) {
+        return;
+      }
+      seenEventIds.add(event.id);
       lastEventIdRef.current = Math.max(lastEventIdRef.current, event.id);
+      highestAppliedLiveEventId = Math.max(highestAppliedLiveEventId, event.id);
+      const isHistoricalAlreadyLoaded =
+        detailCompletedAssistantTurn && event.id <= detailLatestEventId;
+
       if (event.type === "user_message") {
         setMessages((prev) => upsertMessage(prev, event.payload.message));
       } else if (event.type === "assistant_delta") {
-        setStreamingText((prev) => prev + event.payload.delta);
+        if (!isHistoricalAlreadyLoaded) {
+          setStreamingText((prev) => prev + event.payload.delta);
+        }
       } else if (event.type === "turn_done") {
         setStreamingText("");
+        setTurnError(null);
         setMessages((prev) => upsertMessage(prev, event.payload.message));
         setIsSending(false);
       } else if (event.type === "turn_error") {
         setStreamingText("");
-        setTurnError(event.payload.error);
+        if (!isHistoricalAlreadyLoaded) {
+          setTurnError(event.payload.error);
+        }
         setIsSending(false);
       }
     };
@@ -104,17 +157,13 @@ export function ChatWorkspace() {
         if (controller.signal.aborted) {
           return;
         }
-        setMessages(detail.messages);
-        const startCursor = detail.latestEventId ?? 0;
-        lastEventIdRef.current = startCursor;
-
-        await subscribeToSessionEvents({
-          sessionId: activeSessionId,
-          afterEventId: startCursor,
-          signal: controller.signal,
-          onEvent: handleSessionEvent,
-          onError: (err) => setTurnError(err.message)
-        });
+        detailLatestEventId = detail.latestEventId ?? 0;
+        detailCompletedAssistantTurn = detail.messages.at(-1)?.role === "assistant";
+        lastEventIdRef.current = Math.max(lastEventIdRef.current, detailLatestEventId);
+        setMessages((prev) => mergeMessages(prev, detail.messages));
+        if (detailCompletedAssistantTurn && highestAppliedLiveEventId <= detailLatestEventId) {
+          setStreamingText("");
+        }
       } catch (error) {
         if (
           controller.signal.aborted ||
@@ -123,6 +172,47 @@ export function ChatWorkspace() {
           return;
         }
         setTurnError(error instanceof Error ? error.message : "Failed to load session");
+      }
+    })();
+
+    void (async () => {
+      let reconnectAttempt = 0;
+      let hadStreamConnectionError = false;
+
+      while (!controller.signal.aborted) {
+        let streamError: Error | null = null;
+        await subscribeToSessionEvents({
+          sessionId: activeSessionId,
+          afterEventId: lastEventIdRef.current,
+          signal: controller.signal,
+          onEvent: (event) => {
+            reconnectAttempt = 0;
+            if (hadStreamConnectionError) {
+              hadStreamConnectionError = false;
+              setTurnError(null);
+            }
+            handleSessionEvent(event);
+          },
+          onError: (err) => {
+            streamError = err;
+          }
+        });
+
+        if (controller.signal.aborted) {
+          break;
+        }
+
+        if (streamError) {
+          hadStreamConnectionError = true;
+          setTurnError((current) => current ?? streamError!.message);
+        }
+
+        const delayMs = Math.min(
+          INITIAL_SSE_RECONNECT_DELAY_MS * 2 ** reconnectAttempt,
+          MAX_SSE_RECONNECT_DELAY_MS
+        );
+        reconnectAttempt = Math.min(reconnectAttempt + 1, 10);
+        await waitWithAbort(delayMs, controller.signal);
       }
     })();
 

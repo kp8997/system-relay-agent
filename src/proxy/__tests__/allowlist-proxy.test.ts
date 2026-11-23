@@ -265,6 +265,34 @@ describe("OutboundAllowlistProxy allowlist and IP guard", () => {
     ).rejects.toBeInstanceOf(ProxyDeniedError);
   });
 
+  it("validates all DNS records and prefers IPv4 when lookupAll returns [AAAA, A]", async () => {
+    const preferred = await validateProxyDestination({
+      host: "generativelanguage.googleapis.com",
+      port: 443,
+      lookupAll: async () => [
+        { address: "2607:f8b0:4005:80b::200e", family: 6 },
+        { address: "142.250.0.1", family: 4 }
+      ]
+    });
+    expect(preferred).toEqual({
+      hostname: "generativelanguage.googleapis.com",
+      ip: "142.250.0.1",
+      family: 4,
+      port: 443
+    });
+
+    await expect(
+      validateProxyDestination({
+        host: "generativelanguage.googleapis.com",
+        port: 443,
+        lookupAll: async () => [
+          { address: "fc00::1", family: 6 },
+          { address: "142.250.0.1", family: 4 }
+        ]
+      })
+    ).rejects.toBeInstanceOf(ProxyDeniedError);
+  });
+
   it("blocks unspecified, loopback, unique-local, link-local, multicast, and IPv4-mapped local/private IPv6 addresses", () => {
     const blockedIpv6 = [
       "::",
@@ -287,6 +315,25 @@ describe("OutboundAllowlistProxy allowlist and IP guard", () => {
       "::ffff:192.168.1.1",
       "::ffff:100.64.0.10",
       "0:0:0:0:0:ffff:7f00:1",
+      // NAT64 (64:ff9b::/96 and 64:ff9b:1::/48, including embedded IPv4)
+      "64:ff9b::127.0.0.1",
+      "64:ff9b::7f00:1",
+      "64:ff9b::10.0.0.1",
+      "64:ff9b::8.8.8.8",
+      "64:ff9b:1::1",
+      "64:ff9b:1::127.0.0.1",
+      "64:ff9b:1:ffff::1",
+      // 6to4 (2002::/16)
+      "2002:7f00:1::1",
+      "2002:0808:0808::1",
+      // Teredo (2001:0000::/32)
+      "2001::1",
+      "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+      // Discard-Only (100::/64) and Documentation (2001:db8::/32)
+      "100::1",
+      "100::ffff",
+      "2001:db8::1",
+      "2001:db8:abcd::1",
       "not-an-ip"
     ];
 
@@ -372,10 +419,10 @@ describe("OutboundAllowlistProxy HTTPS CONNECT tunnel", () => {
     expect(initialOutput.startsWith("HTTP/1.1 200 Connection Established\r\n\r\n")).toBe(true);
     expect(lookupAll).toHaveBeenCalledWith("generativelanguage.googleapis.com");
     expect(connectTarget).toHaveBeenCalledWith({
-      host: "142.250.0.10",
-      port: 443,
+      hostname: "generativelanguage.googleapis.com",
+      ip: "142.250.0.10",
       family: 4,
-      hostname: "generativelanguage.googleapis.com"
+      port: 443
     });
 
     const echoPromise = readUntil(clientSocket, (text) => text.includes("echo:ping"));
@@ -437,6 +484,100 @@ describe("OutboundAllowlistProxy HTTPS CONNECT tunnel", () => {
       expect(connectTarget).not.toHaveBeenCalled();
 
       server.close();
+    }
+  });
+
+  it("prefers IPv4 in CONNECT and falls back across validated targets on ENETUNREACH/EHOSTUNREACH", async () => {
+    const lookupAll = vi.fn(async () => [
+      { address: "2607:f8b0:4005:80b::200e", family: 6 },
+      { address: "142.250.0.10", family: 4 }
+    ]);
+    const connectTarget = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        const err = new Error("connect ENETUNREACH") as NodeJS.ErrnoException;
+        err.code = "ENETUNREACH";
+        throw err;
+      })
+      .mockImplementationOnce(() => createEchoUpstream());
+
+    const server = createAllowlistProxyServer({ lookupAll, connectTarget });
+    const [clientSocket, serverSocket] = createSocketPair();
+    server.emit("connection", serverSocket);
+
+    const handshakePromise = readUntil(clientSocket, (text) => text.includes("\r\n\r\n"));
+    clientSocket.write(
+      "CONNECT generativelanguage.googleapis.com:443 HTTP/1.1\r\nHost: generativelanguage.googleapis.com:443\r\n\r\n"
+    );
+
+    const handshake = await handshakePromise;
+    expect(handshake).toBe("HTTP/1.1 200 Connection Established\r\n\r\n");
+    expect(connectTarget).toHaveBeenNthCalledWith(1, {
+      hostname: "generativelanguage.googleapis.com",
+      ip: "142.250.0.10",
+      family: 4,
+      port: 443
+    });
+    expect(connectTarget).toHaveBeenNthCalledWith(2, {
+      hostname: "generativelanguage.googleapis.com",
+      ip: "2607:f8b0:4005:80b::200e",
+      family: 6,
+      port: 443
+    });
+
+    clientSocket.destroy();
+    server.close();
+  });
+
+  it("restricts CONNECT strictly to port 443 and rejects non-443 CONNECT requests with 403", async () => {
+    for (const authority of ["oauth2.googleapis.com:80", "accounts.google.com:8443"]) {
+      const lookupAll = vi.fn(async () => [{ address: "142.250.0.10", family: 4 }]);
+      const connectTarget = vi.fn(() => createEchoUpstream());
+      const server = createAllowlistProxyServer({ lookupAll, connectTarget });
+
+      const [clientSocket, serverSocket] = createSocketPair();
+      server.emit("connection", serverSocket);
+      const closed = new Promise<void>((resolve) => {
+        serverSocket.once("close", () => resolve());
+      });
+      const responsePromise = readUntil(clientSocket, () => false);
+      clientSocket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+
+      expect(await responsePromise).toBe("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      await closed;
+      expect(connectTarget).not.toHaveBeenCalled();
+      server.close();
+    }
+  });
+
+  it("times out stalled upstream CONNECT dials after 15_000ms with 502 Bad Gateway", async () => {
+    vi.useFakeTimers();
+    try {
+      const lookupAll = vi.fn(async () => [{ address: "142.250.0.10", family: 4 }]);
+      const stalledUpstream = createEchoUpstream() as Duplex & { connecting?: boolean };
+      stalledUpstream.connecting = true;
+      const server = createAllowlistProxyServer({
+        lookupAll,
+        connectTarget: () => stalledUpstream
+      });
+
+      const [clientSocket, serverSocket] = createSocketPair();
+      server.emit("connection", serverSocket);
+      const closed = new Promise<void>((resolve) => {
+        serverSocket.once("close", () => resolve());
+      });
+      const responsePromise = readUntil(clientSocket, () => false);
+      clientSocket.write(
+        "CONNECT generativelanguage.googleapis.com:443 HTTP/1.1\r\nHost: generativelanguage.googleapis.com:443\r\n\r\n"
+      );
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await responsePromise).toBe("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+      expect(stalledUpstream.destroyed).toBe(true);
+      await closed;
+      server.close();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

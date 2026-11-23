@@ -12,23 +12,28 @@ export const DEFAULT_SANDBOX_MEMORY = "2g";
 export const DEFAULT_SANDBOX_CPUS = "1.5";
 export const DEFAULT_SANDBOX_PIDS_LIMIT = 256;
 export const DEFAULT_DOCKER_BIN = "docker";
+export const DEFAULT_CONTEXT_ROOT = "./workspace/context";
+export const DEFAULT_UPLOADED_DOCS_ROOT = "./workspace/uploaded_documents";
 export const CONTAINER_WORKSPACE_ROOT = "/workspace";
 export const CONTAINER_HOME_DIR = "/home/relay-agent";
 
-export interface DockerSandboxOptions {
-  dockerBin?: string;
-  image?: string;
-  sandboxNetwork?: string;
-  proxyUrl?: string;
-  oauthVolume?: string;
-  reposHostDir: string;
-  contextHostDir: string;
-  uploadsHostDir: string;
-  uid?: number;
-  gid?: number;
-  memoryLimit?: string;
-  cpus?: string | number;
-  pidsLimit?: number;
+export interface SandboxConfig {
+  dockerBin: string;
+  image: string;
+  network: string;
+  proxyUrl: string;
+  oauthVolume: string;
+  contextRoot: string;
+  uploadedDocsRoot: string;
+  uid: number;
+  gid: number;
+  memoryLimit: string;
+  cpus: string;
+  pidsLimit: number;
+}
+
+export interface DockerSandboxOptions extends Partial<SandboxConfig> {
+  reposRoot: string;
   timeoutMs?: number;
 }
 
@@ -97,21 +102,18 @@ export function buildDockerSandboxArgs(
   assertValidRepoName(repoName);
 
   const image = assertNonFlagOption(options.image ?? DEFAULT_SANDBOX_IMAGE, "image");
-  const sandboxNetwork = assertNonFlagOption(
-    options.sandboxNetwork ?? DEFAULT_SANDBOX_NETWORK,
-    "sandboxNetwork"
-  );
+  const network = assertNonFlagOption(options.network ?? DEFAULT_SANDBOX_NETWORK, "network");
   const proxyUrl = assertValidProxyUrl(options.proxyUrl ?? DEFAULT_SANDBOX_PROXY_URL);
   const oauthVolume = assertNonFlagOption(
     options.oauthVolume ?? DEFAULT_SANDBOX_OAUTH_VOLUME,
     "oauthVolume"
   );
-  const reposHostDir = path.resolve(assertNonEmptyOption(options.reposHostDir, "reposHostDir"));
-  const contextHostDir = path.resolve(
-    assertNonEmptyOption(options.contextHostDir, "contextHostDir")
+  const reposRoot = path.resolve(assertNonEmptyOption(options.reposRoot, "reposRoot"));
+  const contextRoot = path.resolve(
+    assertNonEmptyOption(options.contextRoot ?? DEFAULT_CONTEXT_ROOT, "contextRoot")
   );
-  const uploadsHostDir = path.resolve(
-    assertNonEmptyOption(options.uploadsHostDir, "uploadsHostDir")
+  const uploadedDocsRoot = path.resolve(
+    assertNonEmptyOption(options.uploadedDocsRoot ?? DEFAULT_UPLOADED_DOCS_ROOT, "uploadedDocsRoot")
   );
 
   const uid = assertPositiveInt(options.uid ?? DEFAULT_SANDBOX_UID, "uid");
@@ -138,7 +140,7 @@ export function buildDockerSandboxArgs(
     `--memory-swap=${memoryLimit}`,
     `--cpus=${cpus}`,
     `--pids-limit=${pidsLimit}`,
-    `--network=${sandboxNetwork}`,
+    `--network=${network}`,
     "-e",
     `HTTP_PROXY=${proxyUrl}`,
     "-e",
@@ -151,14 +153,22 @@ export function buildDockerSandboxArgs(
     "NO_PROXY=",
     "-e",
     `HOME=${CONTAINER_HOME_DIR}`,
+    "-e",
+    "XDG_CONFIG_HOME=/tmp/.config",
+    "-e",
+    "XDG_CACHE_HOME=/tmp/.cache",
+    "-e",
+    "XDG_STATE_HOME=/tmp/.local/state",
+    "-e",
+    "npm_config_cache=/tmp/.npm",
     "-v",
     `${oauthVolume}:${CONTAINER_HOME_DIR}/.gemini:rw`,
     "-v",
-    `${reposHostDir}:${CONTAINER_WORKSPACE_ROOT}/repos:rw`,
+    `${reposRoot}:${CONTAINER_WORKSPACE_ROOT}/repos:rw`,
     "-v",
-    `${contextHostDir}:${CONTAINER_WORKSPACE_ROOT}/context:ro`,
+    `${contextRoot}:${CONTAINER_WORKSPACE_ROOT}/context:ro`,
     "-v",
-    `${uploadsHostDir}:${CONTAINER_WORKSPACE_ROOT}/uploaded_documents:ro`,
+    `${uploadedDocsRoot}:${CONTAINER_WORKSPACE_ROOT}/uploaded_documents:ro`,
     "-w",
     containerRepoDir,
     image,

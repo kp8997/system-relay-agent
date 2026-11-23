@@ -9,6 +9,7 @@ import {
   assertValidCpus,
   assertValidMemoryLimit,
   assertValidProxyUrl,
+  DEFAULT_CONTEXT_ROOT,
   DEFAULT_DOCKER_BIN,
   DEFAULT_SANDBOX_CPUS,
   DEFAULT_SANDBOX_GID,
@@ -18,26 +19,12 @@ import {
   DEFAULT_SANDBOX_OAUTH_VOLUME,
   DEFAULT_SANDBOX_PIDS_LIMIT,
   DEFAULT_SANDBOX_PROXY_URL,
-  DEFAULT_SANDBOX_UID
+  DEFAULT_SANDBOX_UID,
+  DEFAULT_UPLOADED_DOCS_ROOT,
+  type SandboxConfig
 } from "./sandboxLauncher.js";
 
-export const DEFAULT_CONTEXT_ROOT = "./workspace/context";
-export const DEFAULT_UPLOADED_DOCS_ROOT = "./workspace/uploaded_documents";
-
-export interface SandboxConfig {
-  dockerBin: string;
-  image: string;
-  network: string;
-  proxyUrl: string;
-  oauthVolume: string;
-  contextRoot: string;
-  uploadedDocsRoot: string;
-  uid: number;
-  gid: number;
-  memoryLimit: string;
-  cpus: string;
-  pidsLimit: number;
-}
+export { DEFAULT_CONTEXT_ROOT, DEFAULT_UPLOADED_DOCS_ROOT, type SandboxConfig };
 
 export interface ServerConfig {
   host: string;

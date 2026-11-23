@@ -19,43 +19,56 @@ async function readErrorMessage(response: Response, fallback: string): Promise<s
   return `${fallback} (HTTP ${response.status})`;
 }
 
-export async function fetchRepos(signal?: AbortSignal): Promise<RepoSummary[]> {
-  const response = await fetch("/api/repos", {
-    signal,
-    headers: { Accept: "application/json" }
+async function requestJson<T>(
+  url: string,
+  init: RequestInit = {},
+  fallbackError = "Request failed"
+): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (!headers.has("Accept")) {
+    headers.set("Accept", "application/json");
+  }
+  if (init.body !== undefined && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const response = await fetch(url, {
+    ...init,
+    headers
   });
   if (!response.ok) {
-    throw new Error(await readErrorMessage(response, "Failed to load repositories"));
+    throw new Error(await readErrorMessage(response, fallbackError));
   }
-  const data = (await response.json()) as ListReposResponse;
+  return (await response.json()) as T;
+}
+
+export async function fetchRepos(signal?: AbortSignal): Promise<RepoSummary[]> {
+  const data = await requestJson<ListReposResponse>(
+    "/api/repos",
+    { signal },
+    "Failed to load repositories"
+  );
   return data.repos;
 }
 
 export async function fetchSessions(signal?: AbortSignal): Promise<SessionRecord[]> {
-  const response = await fetch("/api/sessions", {
-    signal,
-    headers: { Accept: "application/json" }
-  });
-  if (!response.ok) {
-    throw new Error(await readErrorMessage(response, "Failed to load sessions"));
-  }
-  const data = (await response.json()) as ListSessionsResponse;
+  const data = await requestJson<ListSessionsResponse>(
+    "/api/sessions",
+    { signal },
+    "Failed to load sessions"
+  );
   return data.sessions;
 }
 
 export async function createSession(input: CreateSessionRequest): Promise<SessionRecord> {
-  const response = await fetch("/api/sessions", {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json"
+  const data = await requestJson<CreateSessionResponse>(
+    "/api/sessions",
+    {
+      method: "POST",
+      body: JSON.stringify(input)
     },
-    body: JSON.stringify(input)
-  });
-  if (!response.ok) {
-    throw new Error(await readErrorMessage(response, "Failed to create session"));
-  }
-  const data = (await response.json()) as CreateSessionResponse;
+    "Failed to create session"
+  );
   return data.session;
 }
 
@@ -63,32 +76,25 @@ export async function fetchSessionDetail(
   sessionId: string,
   signal?: AbortSignal
 ): Promise<GetSessionResponse> {
-  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
-    signal,
-    headers: { Accept: "application/json" }
-  });
-  if (!response.ok) {
-    throw new Error(await readErrorMessage(response, "Failed to load session"));
-  }
-  return (await response.json()) as GetSessionResponse;
+  return await requestJson<GetSessionResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}`,
+    { signal },
+    "Failed to load session"
+  );
 }
 
 export async function sendSessionMessage(
   sessionId: string,
   content: string
 ): Promise<SendMessageResponse> {
-  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json"
+  return await requestJson<SendMessageResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+    {
+      method: "POST",
+      body: JSON.stringify({ content })
     },
-    body: JSON.stringify({ content })
-  });
-  if (!response.ok) {
-    throw new Error(await readErrorMessage(response, "Failed to send message"));
-  }
-  return (await response.json()) as SendMessageResponse;
+    "Failed to send message"
+  );
 }
 
 function parseSseDataBlock(block: string): SessionEvent | null {

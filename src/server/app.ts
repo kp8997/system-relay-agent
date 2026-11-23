@@ -3,10 +3,11 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { serve, type ServerType } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import type {
   ChatApiErrorResponse,
+  ChatMessage,
   CreateSessionRequest,
   CreateSessionResponse,
   ListReposResponse,
@@ -37,6 +38,8 @@ export interface RunningRelayServer {
   close(): Promise<void>;
 }
 
+const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
+
 function parseCursorValue(raw: string | undefined): number {
   if (!raw) {
     return 0;
@@ -66,19 +69,8 @@ function resolveActiveRuntime(
   if (config.runtimeMode === "docker-acp") {
     const sandbox = config.sandbox ?? loadSandboxConfig({});
     return createDockerAcpRuntime({
-      dockerBin: sandbox.dockerBin,
-      image: sandbox.image,
-      sandboxNetwork: sandbox.network,
-      proxyUrl: sandbox.proxyUrl,
-      oauthVolume: sandbox.oauthVolume,
-      reposHostDir: config.reposRoot,
-      contextHostDir: sandbox.contextRoot,
-      uploadsHostDir: sandbox.uploadedDocsRoot,
-      uid: sandbox.uid,
-      gid: sandbox.gid,
-      memoryLimit: sandbox.memoryLimit,
-      cpus: sandbox.cpus,
-      pidsLimit: sandbox.pidsLimit
+      ...sandbox,
+      reposRoot: config.reposRoot
     });
   }
   return undefined;
@@ -204,11 +196,16 @@ export function createRelayApp({
       });
 
       let cleanedUp = false;
+      let heartbeatTimer: NodeJS.Timeout | undefined;
       const cleanupSubscription = () => {
         if (cleanedUp) {
           return;
         }
         cleanedUp = true;
+        if (heartbeatTimer) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = undefined;
+        }
         unsubscribe();
       };
 
@@ -251,12 +248,58 @@ export function createRelayApp({
 
           stream.onAbort(finish);
           c.req.raw.signal?.addEventListener("abort", onReqAbort, { once: true });
+
+          heartbeatTimer = setInterval(() => {
+            if (stream.aborted || stream.closed) {
+              finish();
+              return;
+            }
+            writeQueue = writeQueue
+              .then(async () => {
+                if (stream.aborted || stream.closed) {
+                  return;
+                }
+                await stream.write(": keepalive\n\n");
+              })
+              .catch(() => {
+                // Ignore write failures when the client disconnects.
+              });
+          }, SSE_HEARTBEAT_INTERVAL_MS);
+          heartbeatTimer.unref?.();
         });
       } finally {
         cleanupSubscription();
       }
     });
   });
+
+  const failTurn = (
+    c: Context<{ Variables: AuthVariables }>,
+    sessionId: string,
+    userMessage: ChatMessage,
+    errorCode: "runtime_unavailable" | "runtime_error",
+    message: string
+  ) => {
+    try {
+      const errEvent = db.appendEvent({
+        sessionId,
+        type: "turn_error",
+        payload: { error: message }
+      });
+      eventBus.publish(sessionId, errEvent);
+    } catch {
+      // Database may already be closed during shutdown.
+    }
+    return c.json(
+      {
+        error: errorCode,
+        message,
+        status: "error",
+        userMessage
+      } satisfies ChatApiErrorResponse,
+      502
+    );
+  };
 
   app.post("/api/sessions/:id/messages", async (c) => {
     const sessionId = c.req.param("id");
@@ -298,21 +341,12 @@ export function createRelayApp({
       eventBus.publish(sessionId, userEvent);
 
       if (!activeRuntime) {
-        const message = `Runtime mode "${config.runtimeMode}" is not configured`;
-        const errEvent = db.appendEvent({
+        return failTurn(
+          c,
           sessionId,
-          type: "turn_error",
-          payload: { error: message }
-        });
-        eventBus.publish(sessionId, errEvent);
-        return c.json(
-          {
-            error: "runtime_unavailable",
-            message,
-            status: "error",
-            userMessage
-          } satisfies ChatApiErrorResponse,
-          502
+          userMessage,
+          "runtime_unavailable",
+          `Runtime mode "${config.runtimeMode}" is not configured`
         );
       }
 
@@ -322,6 +356,7 @@ export function createRelayApp({
           repoName: detail.session.repoName,
           repoPath,
           prompt: body.content,
+          priorMessages: detail.messages,
           onDelta(delta) {
             if (!delta) {
               return;
@@ -355,25 +390,7 @@ export function createRelayApp({
         return c.json(payload, 201);
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        try {
-          const errEvent = db.appendEvent({
-            sessionId,
-            type: "turn_error",
-            payload: { error: errorMessage }
-          });
-          eventBus.publish(sessionId, errEvent);
-        } catch {
-          // Database may already be closed during shutdown.
-        }
-        return c.json(
-          {
-            error: "runtime_error",
-            message: errorMessage,
-            status: "error",
-            userMessage
-          } satisfies ChatApiErrorResponse,
-          502
-        );
+        return failTurn(c, sessionId, userMessage, "runtime_error", errorMessage);
       }
     } finally {
       activeTurnSessions.delete(sessionId);

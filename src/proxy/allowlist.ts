@@ -177,6 +177,30 @@ function isBlockedIpv6Hextets(hextets: readonly number[]): boolean {
     return isBlockedIpv4Uint32(unwrappedIpv4);
   }
 
+  // 64:ff9b::/96 (well-known NAT64) and 64:ff9b:1::/48 (local-use NAT64)
+  if (
+    h0 === 0x0064 &&
+    h1 === 0xff9b &&
+    ((h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) || h2 === 0x0001)
+  ) {
+    return true;
+  }
+
+  // 100::/64 (Discard-Only IPv6, RFC 6666)
+  if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) {
+    return true;
+  }
+
+  // 2001::/32 (Teredo tunneling) and 2001:db8::/32 (Documentation)
+  if (h0 === 0x2001 && (h1 === 0x0000 || h1 === 0x0db8)) {
+    return true;
+  }
+
+  // 2002::/16 (6to4 tunneling)
+  if (h0 === 0x2002) {
+    return true;
+  }
+
   // fc00::/7 (unique local IPv6)
   if ((h0 & 0xfe00) === 0xfc00) {
     return true;
@@ -267,11 +291,12 @@ export function defaultLookupAll(hostname: string): Promise<readonly ResolvedAdd
 
 /**
  * Validates that a proxy destination matches the exact hostname allowlist, allowed port set,
- * and resolves exclusively to non-blocked public IP addresses, returning the pinned IP.
+ * and resolves exclusively to non-blocked public IP addresses, returning all validated
+ * destinations sorted with IPv4 addresses preferred first.
  */
-export async function validateProxyDestination(
+export async function validateProxyDestinations(
   options: ValidateProxyDestinationOptions
-): Promise<ValidatedProxyDestination> {
+): Promise<ValidatedProxyDestination[]> {
   const hostname = normalizeHostname(options.host);
   if (!hostname || hostname.includes("%") || net.isIP(hostname) !== 0) {
     throw new ProxyDeniedError(`Target host is invalid or a raw IP literal: "${options.host}"`);
@@ -289,10 +314,13 @@ export async function validateProxyDestination(
 
   const lookupAll = options.lookupAll ?? defaultLookupAll;
   const records = await lookupAll(hostname);
-  const firstRecord = records[0];
-  if (!firstRecord) {
+  if (records.length === 0) {
     throw new ProxyDeniedError(`DNS lookup returned no addresses for "${hostname}"`);
   }
+
+  const ipv4Targets: ValidatedProxyDestination[] = [];
+  const ipv6Targets: ValidatedProxyDestination[] = [];
+  const seenIps = new Set<string>();
 
   for (const record of records) {
     if (isBlockedIpAddress(record.address)) {
@@ -300,13 +328,38 @@ export async function validateProxyDestination(
         `Target host "${hostname}" resolved to blocked IP address "${record.address}"`
       );
     }
+    if (seenIps.has(record.address)) {
+      continue;
+    }
+    seenIps.add(record.address);
+    const family: 4 | 6 = net.isIP(record.address) === 6 ? 6 : 4;
+    const destination: ValidatedProxyDestination = {
+      hostname,
+      ip: record.address,
+      family,
+      port: options.port
+    };
+    if (family === 4) {
+      ipv4Targets.push(destination);
+    } else {
+      ipv6Targets.push(destination);
+    }
   }
 
-  const family = net.isIP(firstRecord.address) === 6 ? 6 : 4;
-  return {
-    hostname,
-    ip: firstRecord.address,
-    family,
-    port: options.port
-  };
+  return [...ipv4Targets, ...ipv6Targets];
+}
+
+/**
+ * Validates that a proxy destination matches the exact hostname allowlist, allowed port set,
+ * and resolves exclusively to non-blocked public IP addresses, returning the preferred pinned IP.
+ */
+export async function validateProxyDestination(
+  options: ValidateProxyDestinationOptions
+): Promise<ValidatedProxyDestination> {
+  const destinations = await validateProxyDestinations(options);
+  const preferred = destinations[0];
+  if (!preferred) {
+    throw new ProxyDeniedError(`DNS lookup returned no addresses for "${options.host}"`);
+  }
+  return preferred;
 }

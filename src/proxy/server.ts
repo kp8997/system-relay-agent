@@ -6,18 +6,12 @@ import {
   parseAllowedProxyHosts,
   ProxyDeniedError,
   validateProxyDestination,
+  validateProxyDestinations,
   type LookupAll,
   type ValidatedProxyDestination
 } from "./allowlist.js";
 
-export interface ConnectTargetParams {
-  host: string;
-  port: number;
-  family: 4 | 6;
-  hostname: string;
-}
-
-export type ConnectTarget = (params: ConnectTargetParams) => Duplex | Promise<Duplex>;
+export type ConnectTarget = (target: ValidatedProxyDestination) => Duplex | Promise<Duplex>;
 
 export interface ForwardHttpParams {
   target: ValidatedProxyDestination;
@@ -47,12 +41,26 @@ export class ProxyBadRequestError extends Error {
   }
 }
 
-export function defaultConnectTarget(params: ConnectTargetParams): Duplex {
-  return net.connect({
-    host: params.host,
-    port: params.port,
-    family: params.family
+export const UPSTREAM_DIAL_TIMEOUT_MS = 15_000;
+
+export function defaultConnectTarget(target: ValidatedProxyDestination): Duplex {
+  const socket = net.connect({
+    host: target.ip,
+    port: target.port,
+    family: target.family,
+    timeout: UPSTREAM_DIAL_TIMEOUT_MS
   });
+  const onTimeout = () => {
+    socket.destroy(
+      new Error(`Upstream dial timed out after ${UPSTREAM_DIAL_TIMEOUT_MS}ms`)
+    );
+  };
+  socket.once("timeout", onTimeout);
+  socket.once("connect", () => {
+    socket.off("timeout", onTimeout);
+    socket.setTimeout(0);
+  });
+  return socket;
 }
 
 export function defaultForwardHttp({
@@ -70,7 +78,8 @@ export function defaultForwardHttp({
       family: target.family,
       method,
       path,
-      headers
+      headers,
+      timeout: UPSTREAM_DIAL_TIMEOUT_MS
     },
     (upstreamRes) => {
       if (!res.headersSent) {
@@ -79,6 +88,12 @@ export function defaultForwardHttp({
       upstreamRes.pipe(res);
     }
   );
+
+  upstreamReq.on("timeout", () => {
+    upstreamReq.destroy(
+      new Error(`Upstream HTTP request timed out after ${UPSTREAM_DIAL_TIMEOUT_MS}ms`)
+    );
+  });
 
   upstreamReq.on("error", () => {
     if (!res.headersSent) {
@@ -126,41 +141,71 @@ function sendJsonResponse(
   res.end(body);
 }
 
-function parseHostHeader(rawHostHeader: string): { host: string; port: number | null } {
-  const value = rawHostHeader.trim();
-  const bracketMatch = /^\[([^\]]+)\](?::(.*))?$/.exec(value);
-  if (bracketMatch) {
-    const portPart = bracketMatch[2];
-    if (portPart !== undefined) {
-      if (!/^\d+$/.test(portPart)) {
-        throw new ProxyBadRequestError(`Invalid port in Host header: "${rawHostHeader}"`);
-      }
-      return {
-        host: `[${(bracketMatch[1] ?? "").toLowerCase()}]`,
-        port: Number(portPart)
-      };
-    }
-    return {
-      host: `[${(bracketMatch[1] ?? "").toLowerCase()}]`,
-      port: null
-    };
+function rejectIpLiteralOrBadAuthority(
+  ipCandidate: string,
+  authority: string,
+  badRequestMessage: string
+): never {
+  if (net.isIP(ipCandidate) !== 0) {
+    throw new ProxyDeniedError(`Target host is a raw IP literal: "${authority}"`);
+  }
+  throw new ProxyBadRequestError(badRequestMessage);
+}
+
+function parseAuthority(
+  rawAuthority: string,
+  defaultPort: number | null
+): { host: string; port: number } {
+  const authority = rawAuthority.trim();
+  if (!authority) {
+    throw new ProxyBadRequestError("Missing authority");
   }
 
-  const parts = value.split(":");
-  if (parts.length > 2) {
-    return { host: value.toLowerCase(), port: null };
-  }
-  if (parts.length === 2) {
-    const portPart = parts[1] ?? "";
-    if (!/^\d+$/.test(portPart)) {
-      throw new ProxyBadRequestError(`Invalid port in Host header: "${rawHostHeader}"`);
+  const bracketMatch = /^\[([^\]]+)\](?::(.*))?$/.exec(authority);
+  if (bracketMatch) {
+    const innerHost = (bracketMatch[1] ?? "").toLowerCase();
+    const portPart = bracketMatch[2];
+    if (!innerHost) {
+      throw new ProxyBadRequestError(`Invalid authority: "${authority}"`);
     }
-    return {
-      host: (parts[0] ?? "").toLowerCase(),
-      port: Number(portPart)
-    };
+    if (portPart === undefined) {
+      if (defaultPort !== null) {
+        return { host: `[${innerHost}]`, port: defaultPort };
+      }
+      rejectIpLiteralOrBadAuthority(
+        innerHost,
+        authority,
+        `Missing port in authority: "${authority}"`
+      );
+    }
+    if (!/^\d+$/.test(portPart)) {
+      throw new ProxyBadRequestError(`Invalid port in authority: "${authority}"`);
+    }
+    return { host: `[${innerHost}]`, port: Number(portPart) };
   }
-  return { host: value.toLowerCase(), port: null };
+
+  const parts = authority.split(":");
+  if (parts.length > 2) {
+    if (defaultPort !== null && net.isIP(authority) !== 0) {
+      return { host: authority.toLowerCase(), port: defaultPort };
+    }
+    rejectIpLiteralOrBadAuthority(authority, authority, `Malformed authority: "${authority}"`);
+  }
+
+  if (parts.length === 1) {
+    if (defaultPort !== null) {
+      return { host: authority.toLowerCase(), port: defaultPort };
+    }
+    rejectIpLiteralOrBadAuthority(authority, authority, `Missing port in authority: "${authority}"`);
+  }
+
+  const host = (parts[0] ?? "").toLowerCase();
+  const portPart = parts[1] ?? "";
+  if (!host || !/^\d+$/.test(portPart)) {
+    throw new ProxyBadRequestError(`Invalid authority: "${authority}"`);
+  }
+
+  return { host, port: Number(portPart) };
 }
 
 function parseHttpProxyTarget(
@@ -193,9 +238,8 @@ function parseHttpProxyTarget(
   }
 
   if (rawHostHeader && rawHostHeader.trim()) {
-    const headerTarget = parseHostHeader(rawHostHeader);
-    const headerPort = headerTarget.port ?? 80;
-    if (headerTarget.host !== parsed.hostname.toLowerCase() || headerPort !== port) {
+    const headerTarget = parseAuthority(rawHostHeader, 80);
+    if (headerTarget.host !== parsed.hostname.toLowerCase() || headerTarget.port !== port) {
       throw new ProxyDeniedError("Host header does not match proxy URL authority");
     }
   }
@@ -233,64 +277,36 @@ function buildForwardHeaders(
   return outgoing;
 }
 
-function rejectIpLiteralOrBadAuthority(
-  ipCandidate: string,
-  authority: string,
-  badRequestMessage: string
-): never {
-  if (net.isIP(ipCandidate) !== 0) {
-    throw new ProxyDeniedError(`Target host is a raw IP literal: "${authority}"`);
-  }
-  throw new ProxyBadRequestError(badRequestMessage);
+interface MappedProxyError {
+  statusCode: 400 | 403 | 502;
+  statusText: string;
+  errorCode: "bad_request" | "forbidden" | "bad_gateway";
+  message: string;
 }
 
-function parseConnectAuthority(rawAuthority: string): { host: string; port: number } {
-  const authority = rawAuthority.trim();
-  if (!authority) {
-    throw new ProxyBadRequestError("Missing CONNECT authority");
+function mapProxyError(error: unknown, fallbackMessage: string): MappedProxyError {
+  if (error instanceof ProxyDeniedError) {
+    return {
+      statusCode: 403,
+      statusText: "403 Forbidden",
+      errorCode: "forbidden",
+      message: error.message
+    };
   }
-
-  const bracketMatch = /^\[([^\]]+)\](?::(.+))?$/.exec(authority);
-  if (bracketMatch) {
-    const host = bracketMatch[1] ?? "";
-    const portPart = bracketMatch[2];
-    if (!portPart) {
-      rejectIpLiteralOrBadAuthority(
-        host,
-        authority,
-        `Missing port in CONNECT authority: "${authority}"`
-      );
-    }
-    if (!/^\d+$/.test(portPart)) {
-      throw new ProxyBadRequestError(`Invalid port in CONNECT authority: "${authority}"`);
-    }
-    return { host: `[${host}]`, port: Number(portPart) };
+  if (error instanceof ProxyBadRequestError) {
+    return {
+      statusCode: 400,
+      statusText: "400 Bad Request",
+      errorCode: "bad_request",
+      message: error.message
+    };
   }
-
-  const parts = authority.split(":");
-  if (parts.length > 2) {
-    rejectIpLiteralOrBadAuthority(
-      authority,
-      authority,
-      `Malformed CONNECT authority: "${authority}"`
-    );
-  }
-
-  if (parts.length === 1) {
-    rejectIpLiteralOrBadAuthority(
-      authority,
-      authority,
-      `Missing port in CONNECT authority: "${authority}"`
-    );
-  }
-
-  const host = parts[0] ?? "";
-  const portPart = parts[1] ?? "";
-  if (!host || !/^\d+$/.test(portPart)) {
-    throw new ProxyBadRequestError(`Malformed CONNECT authority: "${authority}"`);
-  }
-
-  return { host, port: Number(portPart) };
+  return {
+    statusCode: 502,
+    statusText: "502 Bad Gateway",
+    errorCode: "bad_gateway",
+    message: fallbackMessage
+  };
 }
 
 function closeSocketWithHttpError(socket: Duplex, statusText: string): void {
@@ -319,6 +335,7 @@ async function waitForSocketConnection(
 
   await new Promise<void>((resolve, reject) => {
     const cleanup = () => {
+      clearTimeout(dialTimer);
       upstreamSocket.off("connect", onConnect);
       upstreamSocket.off("error", onError);
       clientSocket.off("close", onClientClose);
@@ -338,6 +355,14 @@ async function waitForSocketConnection(
       }
       reject(new Error("Client closed before upstream connect completed"));
     };
+    const dialTimer = setTimeout(() => {
+      cleanup();
+      if (!upstreamSocket.destroyed) {
+        upstreamSocket.destroy();
+      }
+      reject(new Error(`Upstream dial timed out after ${UPSTREAM_DIAL_TIMEOUT_MS}ms`));
+    }, UPSTREAM_DIAL_TIMEOUT_MS);
+    dialTimer.unref();
 
     upstreamSocket.once("connect", onConnect);
     upstreamSocket.once("error", onError);
@@ -372,6 +397,11 @@ function pipeTunnelBidirectionally(clientSocket: Duplex, upstreamSocket: Duplex)
   clientSocket.pipe(upstreamSocket);
 }
 
+function isReachabilityError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === "ENETUNREACH" || code === "EHOSTUNREACH";
+}
+
 export interface AllowlistProxyHandlers {
   handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void>;
   handleConnect(req: http.IncomingMessage, clientSocket: Duplex, head: Buffer): Promise<void>;
@@ -384,6 +414,35 @@ export function createAllowlistProxyHandlers(
   const connectTarget = options.connectTarget ?? defaultConnectTarget;
   const forwardHttp = options.forwardHttp ?? defaultForwardHttp;
 
+  async function dialFirstReachableTarget(
+    targets: readonly ValidatedProxyDestination[],
+    clientSocket: Duplex
+  ): Promise<Duplex> {
+    let lastError: unknown;
+    for (let i = 0; i < targets.length; i += 1) {
+      const candidate = targets[i]!;
+      try {
+        const socket = await connectTarget(candidate);
+        try {
+          await waitForSocketConnection(socket, clientSocket);
+          return socket;
+        } catch (err) {
+          if (!socket.destroyed) {
+            socket.destroy();
+          }
+          throw err;
+        }
+      } catch (error) {
+        lastError = error;
+        const hasMoreCandidates = i < targets.length - 1;
+        if (!hasMoreCandidates || !isReachabilityError(error) || clientSocket.destroyed) {
+          throw error;
+        }
+      }
+    }
+    throw lastError ?? new Error("No validated target addresses available");
+  }
+
   async function handleConnect(
     req: http.IncomingMessage,
     clientSocket: Duplex,
@@ -395,24 +454,22 @@ export function createAllowlistProxyHandlers(
       }
     });
 
-    let target: ValidatedProxyDestination;
+    let targets: ValidatedProxyDestination[];
     try {
-      const { host, port } = parseConnectAuthority(req.url ?? "");
-      target = await validateProxyDestination({
+      const { host, port } = parseAuthority(req.url ?? "", null);
+      const connectAllowedPorts = options.allowedPorts
+        ? [...options.allowedPorts].filter((allowedPort) => allowedPort === 443)
+        : [443];
+      targets = await validateProxyDestinations({
         host,
         port,
         allowedHosts: options.allowedHosts,
-        allowedPorts: options.allowedPorts,
+        allowedPorts: connectAllowedPorts,
         lookupAll: options.lookupAll
       });
     } catch (error) {
-      if (error instanceof ProxyDeniedError) {
-        closeSocketWithHttpError(clientSocket, "403 Forbidden");
-      } else if (error instanceof ProxyBadRequestError) {
-        closeSocketWithHttpError(clientSocket, "400 Bad Request");
-      } else {
-        closeSocketWithHttpError(clientSocket, "502 Bad Gateway");
-      }
+      const mapped = mapProxyError(error, "Failed to resolve proxy target");
+      closeSocketWithHttpError(clientSocket, mapped.statusText);
       return;
     }
 
@@ -422,13 +479,7 @@ export function createAllowlistProxyHandlers(
 
     let upstreamSocket: Duplex;
     try {
-      upstreamSocket = await connectTarget({
-        host: target.ip,
-        port: target.port,
-        family: target.family,
-        hostname: target.hostname
-      });
-      await waitForSocketConnection(upstreamSocket, clientSocket);
+      upstreamSocket = await dialFirstReachableTarget(targets, clientSocket);
     } catch {
       closeSocketWithHttpError(clientSocket, "502 Bad Gateway");
       return;
@@ -465,16 +516,11 @@ export function createAllowlistProxyHandlers(
         lookupAll: options.lookupAll
       });
     } catch (error) {
-      if (error instanceof ProxyDeniedError) {
-        sendJsonResponse(res, 403, { error: "forbidden", message: error.message });
-      } else if (error instanceof ProxyBadRequestError) {
-        sendJsonResponse(res, 400, { error: "bad_request", message: error.message });
-      } else {
-        sendJsonResponse(res, 502, {
-          error: "bad_gateway",
-          message: "Failed to resolve proxy target"
-        });
-      }
+      const mapped = mapProxyError(error, "Failed to resolve proxy target");
+      sendJsonResponse(res, mapped.statusCode, {
+        error: mapped.errorCode,
+        message: mapped.message
+      });
       return;
     }
 
@@ -563,25 +609,22 @@ export function loadProxyConfig(env: NodeJS.ProcessEnv = process.env): ProxyConf
 export interface StartAllowlistProxyServerOptions extends AllowlistProxyOptions {
   host?: string;
   port?: number;
-  socketPath?: string;
 }
 
 export interface RunningAllowlistProxyServer {
   server: http.Server;
   host: string;
   port: number;
-  socketPath?: string;
   close(): Promise<void>;
 }
 
-/** Starts an allowlist proxy server on a TCP port or Unix domain socket. */
+/** Starts an allowlist proxy server on a TCP host and port. */
 export async function startAllowlistProxyServer(
   options: StartAllowlistProxyServerOptions = {}
 ): Promise<RunningAllowlistProxyServer> {
   const server = createAllowlistProxyServer(options);
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 3128;
-  const socketPath = options.socketPath;
 
   return await new Promise<RunningAllowlistProxyServer>((resolve, reject) => {
     const onError = (err: Error) => {
@@ -597,9 +640,8 @@ export async function startAllowlistProxyServer(
 
       resolve({
         server,
-        host: socketPath ? "unix" : host,
+        host,
         port: boundPort,
-        ...(socketPath ? { socketPath } : {}),
         close: () =>
           new Promise<void>((resolveClose) => {
             server.close(() => {
@@ -612,11 +654,6 @@ export async function startAllowlistProxyServer(
 
     server.once("error", onError);
     server.once("listening", onListening);
-
-    if (socketPath) {
-      server.listen(socketPath);
-    } else {
-      server.listen(port, host);
-    }
+    server.listen(port, host);
   });
 }

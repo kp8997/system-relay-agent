@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionEvent } from "../../shared/chat.js";
 import { createRelayApp } from "../app.js";
 import { loadServerConfig, type ServerConfig } from "../config.js";
@@ -350,6 +350,105 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
         expect(errorEvent.payload.error).toMatch(/FORCE_ERROR|Forced error/i);
       }
     } finally {
+      db.close();
+    }
+  });
+
+  it("retains prior turn context across multi-turn and reopened SQLite sessions", async () => {
+    const tempDir = makeTempDir("relay-multiturn-");
+    const reposRoot = createWorkspaceWithRepos(["wogi"]);
+    const dbPath = path.join(tempDir, "relay.db");
+
+    const db1 = createDatabase(dbPath);
+    let sessionId = "";
+    try {
+      const app1 = createRelayApp({ config: createTestConfig(reposRoot, { dbPath }), db: db1 });
+      const createRes = await app1.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "wogi" })
+      });
+      const created = (await createRes.json()) as { session: { id: string } };
+      sessionId = created.session.id;
+
+      const turn1Res = await app1.request(`/api/sessions/${sessionId}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Remember keyword BANANA" })
+      });
+      expect(turn1Res.status).toBe(201);
+
+      // Failed turn should not prevent subsequent turns from succeeding
+      const errTurnRes = await app1.request(`/api/sessions/${sessionId}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Ignore [FORCE_ERROR]" })
+      });
+      expect(errTurnRes.status).toBe(502);
+    } finally {
+      db1.close();
+    }
+
+    // Reopen SQLite database in a fresh app instance (simulating server restart / ephemeral docker run --rm)
+    const db2 = createDatabase(dbPath);
+    try {
+      const app2 = createRelayApp({ config: createTestConfig(reposRoot, { dbPath }), db: db2 });
+      const turn2Res = await app2.request(`/api/sessions/${sessionId}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "What keyword did I mention?" })
+      });
+      expect(turn2Res.status).toBe(201);
+      const turn2Body = (await turn2Res.json()) as {
+        assistantMessage: { content: string };
+      };
+      expect(turn2Body.assistantMessage.content).toContain("Remember keyword BANANA");
+      expect(turn2Body.assistantMessage.content).toContain("What keyword did I mention?");
+    } finally {
+      db2.close();
+    }
+  });
+
+  it("sends : keepalive SSE heartbeat every 15_000ms and cleans up timer/listeners on cancel", async () => {
+    const reposRoot = createWorkspaceWithRepos(["alpha"]);
+    const db = createDatabase(":memory:");
+    const eventBus = createSessionEventBus();
+
+    vi.useFakeTimers();
+    try {
+      const app = createRelayApp({ config: createTestConfig(reposRoot), db, eventBus });
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "alpha" })
+      });
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const sseRes = await app.request(`/api/sessions/${session.id}/events`, {
+        headers: AUTH_HEADERS
+      });
+      expect(sseRes.status).toBe(200);
+      expect(eventBus.listenerCount(session.id)).toBe(1);
+
+      const reader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+
+      const firstChunk = await reader.read();
+      expect(firstChunk.done).toBe(false);
+      expect(decoder.decode(firstChunk.value)).toContain(": connected");
+
+      const heartbeatRead = reader.read();
+      await vi.advanceTimersByTimeAsync(15_000);
+      const heartbeatChunk = await heartbeatRead;
+      expect(heartbeatChunk.done).toBe(false);
+      expect(decoder.decode(heartbeatChunk.value)).toBe(": keepalive\n\n");
+
+      await reader.cancel();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(eventBus.listenerCount(session.id)).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
       db.close();
     }
   });

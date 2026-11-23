@@ -36,6 +36,18 @@ async function handleMessage(msg) {
     return;
   }
 
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {}
+      }
+    });
+    return;
+  }
+
   if (msg.method === "session/new") {
     if (typeof msg.params?.cwd === "string" && msg.params.cwd.length > 0) {
       sessionCwd = msg.params.cwd;
@@ -55,7 +67,15 @@ async function handleMessage(msg) {
     const targetSessionId =
       typeof msg.params?.sessionId === "string" ? msg.params.sessionId : activeSessionId;
 
-    if (promptText.includes("[FORCE_ERROR]")) {
+    const historyHeader = "Previous conversation context (most recent turns):\n";
+    const currentMarker = "\n\nCurrent user request:\n";
+    const markerIndex = promptText.startsWith(historyHeader)
+      ? promptText.lastIndexOf(currentMarker)
+      : -1;
+    const currentPromptText =
+      markerIndex === -1 ? promptText : promptText.slice(markerIndex + currentMarker.length);
+
+    if (currentPromptText.includes("[FORCE_ERROR]")) {
       process.stderr.write("fake-acp-agent: forced error requested via [FORCE_ERROR]\n");
       send({
         jsonrpc: "2.0",
