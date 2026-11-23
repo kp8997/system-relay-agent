@@ -39,5 +39,7 @@ jobs:
       - name: Build server, proxy, and PWA
         run: pnpm build
 
-      - name: Check shell script syntax
-        run: bash -n scripts/verify-docker-sandbox.sh deploy/bootstrap-oracle-host.sh deploy/deploy-release.sh
+      - name: Validate shell scripts and Tailscale serve config
+        run: |
+          bash -n scripts/verify-docker-sandbox.sh deploy/bootstrap-host.sh deploy/deploy-compose.sh
+          node -e 'JSON.parse(require("node:fs").readFileSync("deploy/tailscale-serve.json", "utf8"))'

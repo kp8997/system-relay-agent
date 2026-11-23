@@ -1,4 +1,4 @@
-name: Deploy to Oracle Cloud
+name: Deploy to Cloud Server
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: deploy-oracle
+  group: deploy-cloud-compose
   cancel-in-progress: false
 
 jobs:
@@ -42,78 +42,41 @@ jobs:
       - name: Build server, proxy, and PWA
         run: pnpm build
 
-      - name: Check shell script syntax
-        run: bash -n scripts/verify-docker-sandbox.sh deploy/bootstrap-oracle-host.sh deploy/deploy-release.sh
+      - name: Validate shell scripts and Tailscale serve config
+        run: |
+          bash -n scripts/verify-docker-sandbox.sh deploy/bootstrap-host.sh deploy/deploy-compose.sh
+          node -e 'JSON.parse(require("node:fs").readFileSync("deploy/tailscale-serve.json", "utf8"))'
 
   deploy:
     needs: verify
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Validate deploy secrets
+      - name: Validate SSH secrets
         env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SERVER_IP: ${{ secrets.SERVER_IP }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         run: |
-          for name in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY; do
+          for name in SERVER_IP SSH_PRIVATE_KEY; do
             if [ -z "${!name}" ]; then
               echo "Missing required repository secret: ${name}" >&2
               exit 1
             fi
           done
 
-      - name: Package clean source archive
-        run: git archive --format=tar.gz -o /tmp/sra-release.tar.gz HEAD
-
-      - name: Configure SSH
-        env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
-        run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-
-          PORT="${DEPLOY_PORT:-22}"
-          if [ -n "$DEPLOY_SSH_KNOWN_HOSTS" ]; then
-            printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-            chmod 600 ~/.ssh/known_hosts
-            STRICT_CHECKING="yes"
-          else
-            touch ~/.ssh/known_hosts
-            chmod 600 ~/.ssh/known_hosts
-            STRICT_CHECKING="accept-new"
-          fi
-
-          cat > ~/.ssh/config <<EOF
-          Host oracle-relay
-            HostName ${DEPLOY_HOST}
-            Port ${PORT}
-            IdentityFile ~/.ssh/deploy_key
-            IdentitiesOnly yes
-            UserKnownHostsFile ~/.ssh/known_hosts
-            StrictHostKeyChecking ${STRICT_CHECKING}
-          EOF
-          chmod 600 ~/.ssh/config
-
-      - name: Upload archive and run on-host release deploy
-        env:
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          RELEASE_SHA: ${{ github.sha }}
-        run: |
-          REMOTE_TARBALL="/tmp/sra-${RELEASE_SHA}.tar.gz"
-          REMOTE_SCRIPT="/tmp/sra-deploy-${RELEASE_SHA}.sh"
-          scp /tmp/sra-release.tar.gz "${DEPLOY_USER}@oracle-relay:${REMOTE_TARBALL}"
-          ssh "${DEPLOY_USER}@oracle-relay" "
+      - name: Deploy Docker Compose stack via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_IP }}
+          username: ${{ secrets.SERVER_USER || 'ubuntu' }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
             set -euo pipefail
-            trap 'rm -f ${REMOTE_SCRIPT}' EXIT
-            tar -xzOf ${REMOTE_TARBALL} deploy/deploy-release.sh > ${REMOTE_SCRIPT}
-            chmod 700 ${REMOTE_SCRIPT}
-            ${REMOTE_SCRIPT} ${RELEASE_SHA} ${REMOTE_TARBALL}
-          "
+            PROJECT_DIR="$HOME/system-relay-agent-deploy"
+            if [ ! -d "$PROJECT_DIR" ]; then
+              git clone "https://github.com/${{ github.repository }}.git" "$PROJECT_DIR"
+            fi
+            cd "$PROJECT_DIR"
+            git fetch origin master
+            git reset --hard origin/master
+            ./deploy/deploy-compose.sh
