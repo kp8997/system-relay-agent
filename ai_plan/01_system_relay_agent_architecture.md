@@ -282,14 +282,11 @@ Because `system-relay-agent` itself will live in `/srv/agent-workspace/repos/` s
 ### Decided
 - **Agent Runtime**: **Gemini CLI (`gemini --acp`)** inside Docker, backed by your Gemini Pro subscription + Google-only Outbound Allowlist Proxy.
 - **Server & Proxy**: **Oracle Cloud Ubuntu (20 GB RAM, 200 GB storage)** with existing **Nginx** untouched on `:80`/`:443` and Relay exposed solely via `tailscale serve --https=8443`.
+- **Docker Engine**: Installed on the Oracle Cloud Ubuntu server.
 - **Auth**: Zero-password **Tailscale identity header** (`Tailscale-User-Login`) for PWA → Relay, plus host-only **Fine-Grained GitHub PAT** for solo multi-repo Git push/PRs.
 - **Document Library (`uploaded_documents`)**: Split into immutable `originals/` (`:ro` forever for PRDs/PDFs/docs) and Markdown-only `notes/` (host-brokered diff approval + local Git commits reusing the repo diff/revert UI).
-- **Issue Tracker**: **GitHub Issues** (with `docs/agents/` committed in the GitHub repo).
+- **Issue Tracker & Repo Setup (`/setup-matt-pocock-skills`)**: Complete (`AGENTS.md`, `docs/agents/*`, GitHub repo `kp8997/system-relay-agent`, and all 5 default triage labels created).
 - **CI/CD & Two-Copy Isolation**: Working source in `/srv/agent-workspace/repos/system-relay-agent`, live deployed Relay in `/opt/system-relay-agent`, persistent SQLite in `/var/lib/system-relay-agent/`, updated atomically via GitHub Actions with health-check rollback + PWA refresh prompt.
 
-### Remaining Open Items Before Building
-1. **Oracle Cloud CPU Architecture & Docker Check**: Confirm `uname -m` (`aarch64` / ARM64 vs `x86_64`) and whether Docker Engine is already installed on the Ubuntu server.
-2. **Finish `/setup-matt-pocock-skills`**:
-   - Provide your **GitHub repo URL** for `system-relay-agent`.
-   - Confirm keeping the 5 default triage labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`).
-   - Choose whether to create **`AGENTS.md`** or **`CLAUDE.md`** at the repo root.
+### Remaining Pre-Flight Check
+1. **Oracle Cloud CPU Architecture**: Confirm `uname -m` (`aarch64` / ARM64 vs `x86_64`) on the server before building and running the host Docker sandbox.
