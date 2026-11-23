@@ -4,14 +4,41 @@ import {
   normalizeTailscaleUser,
   type TailscaleAuthOptions
 } from "./auth.js";
+import {
+  assertPositiveInt,
+  assertValidCpus,
+  assertValidMemoryLimit,
+  assertValidProxyUrl,
+  DEFAULT_CONTEXT_ROOT,
+  DEFAULT_DOCKER_BIN,
+  DEFAULT_SANDBOX_CPUS,
+  DEFAULT_SANDBOX_GID,
+  DEFAULT_SANDBOX_IMAGE,
+  DEFAULT_SANDBOX_MEMORY,
+  DEFAULT_SANDBOX_NETWORK,
+  DEFAULT_SANDBOX_OAUTH_VOLUME,
+  DEFAULT_SANDBOX_PIDS_LIMIT,
+  DEFAULT_SANDBOX_PROXY_URL,
+  DEFAULT_SANDBOX_UID,
+  DEFAULT_UPLOADED_DOCS_ROOT,
+  type SandboxConfig
+} from "./sandboxLauncher.js";
+
+export { DEFAULT_CONTEXT_ROOT, DEFAULT_UPLOADED_DOCS_ROOT, type SandboxConfig };
 
 export interface ServerConfig {
   host: string;
   port: number;
   dbPath: string;
+  reposRoot: string;
   auth: TailscaleAuthOptions;
   runtimeMode: RuntimeMode;
   staticDir?: string;
+  sandbox?: SandboxConfig;
+}
+
+export interface LoadedServerConfig extends ServerConfig {
+  sandbox: SandboxConfig;
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -45,7 +72,50 @@ function parseRuntimeMode(rawMode: string | undefined): RuntimeMode {
   throw new Error(`Invalid RUNTIME_MODE value: "${rawMode}"`);
 }
 
-export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
+function parsePositiveIntEnv(
+  rawValue: string | undefined,
+  defaultValue: number,
+  envName: string
+): number {
+  const trimmed = rawValue?.trim();
+  if (!trimmed) {
+    return defaultValue;
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${envName} value: "${rawValue}"`);
+  }
+  return assertPositiveInt(Number(trimmed), envName);
+}
+
+/** Builds default sandbox settings merged with any provided environment overrides. */
+export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): SandboxConfig {
+  return {
+    dockerBin: env.DOCKER_BIN?.trim() || DEFAULT_DOCKER_BIN,
+    image: env.SANDBOX_IMAGE?.trim() || DEFAULT_SANDBOX_IMAGE,
+    network: env.SANDBOX_NETWORK?.trim() || DEFAULT_SANDBOX_NETWORK,
+    proxyUrl: assertValidProxyUrl(
+      env.SANDBOX_PROXY_URL?.trim() || DEFAULT_SANDBOX_PROXY_URL,
+      "SANDBOX_PROXY_URL"
+    ),
+    oauthVolume: env.SANDBOX_OAUTH_VOLUME?.trim() || DEFAULT_SANDBOX_OAUTH_VOLUME,
+    contextRoot: env.CONTEXT_ROOT?.trim() || DEFAULT_CONTEXT_ROOT,
+    uploadedDocsRoot: env.UPLOADED_DOCS_ROOT?.trim() || DEFAULT_UPLOADED_DOCS_ROOT,
+    uid: parsePositiveIntEnv(env.SANDBOX_UID, DEFAULT_SANDBOX_UID, "SANDBOX_UID"),
+    gid: parsePositiveIntEnv(env.SANDBOX_GID, DEFAULT_SANDBOX_GID, "SANDBOX_GID"),
+    memoryLimit: assertValidMemoryLimit(
+      env.SANDBOX_MEMORY?.trim() || DEFAULT_SANDBOX_MEMORY,
+      "SANDBOX_MEMORY"
+    ),
+    cpus: assertValidCpus(env.SANDBOX_CPUS?.trim() || DEFAULT_SANDBOX_CPUS, "SANDBOX_CPUS"),
+    pidsLimit: parsePositiveIntEnv(
+      env.SANDBOX_PIDS_LIMIT,
+      DEFAULT_SANDBOX_PIDS_LIMIT,
+      "SANDBOX_PIDS_LIMIT"
+    )
+  };
+}
+
+export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): LoadedServerConfig {
   const isProduction = env.NODE_ENV === "production";
   const devAuthBypass = env.DEV_AUTH_BYPASS === "true";
   const allowedTailscaleUser = normalizeTailscaleUser(env.ALLOWED_TAILSCALE_USER);
@@ -64,6 +134,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     host: parseLoopbackHost(env.HOST),
     port: parsePort(env.PORT),
     dbPath: env.DB_PATH?.trim() || "./data/relay.db",
+    reposRoot: env.REPOS_ROOT?.trim() || "./workspace/repos",
     auth: {
       allowedTailscaleUser,
       isProduction,
@@ -71,6 +142,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
       devAuthUser: normalizeTailscaleUser(env.DEV_AUTH_USER) || DEFAULT_DEV_AUTH_USER
     },
     runtimeMode: parseRuntimeMode(env.RUNTIME_MODE?.trim()),
+    sandbox: loadSandboxConfig(env),
     ...(staticDir ? { staticDir } : {})
   };
 }

@@ -1,0 +1,105 @@
+name: Deploy to Cloud Server
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-cloud-compose
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Run tests
+        run: pnpm test
+
+      - name: Build server, proxy, and PWA
+        run: pnpm build
+
+      - name: Validate shell scripts and Tailscale serve config
+        run: |
+          bash -n scripts/verify-docker-sandbox.sh deploy/bootstrap-host.sh deploy/deploy-compose.sh
+          node -e 'JSON.parse(require("node:fs").readFileSync("deploy/tailscale-serve.json", "utf8"))'
+
+  deploy:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate SSH secrets
+        env:
+          SERVER_IP: ${{ secrets.SERVER_IP }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          for name in SERVER_IP SSH_PRIVATE_KEY; do
+            if [ -z "${!name}" ]; then
+              echo "Missing required repository secret: ${name}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Sync release archive and deploy via SSH
+        env:
+          SERVER_IP: ${{ secrets.SERVER_IP }}
+          SERVER_USER: ${{ secrets.SERVER_USER || 'ubuntu' }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT || '22' }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$KEY_FILE"
+
+          SSH_OPTS=(-i "$KEY_FILE" -p "$SERVER_PORT" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20)
+
+          git archive --format=tar.gz HEAD | ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_IP}" \
+            'cat > "$HOME/.system-relay-release.tar.gz"'
+
+          ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_IP}" 'bash -euo pipefail -s' <<'EOF'
+          PROJECT_DIR="$HOME/system-relay-agent-deploy"
+          ARCHIVE_PATH="$HOME/.system-relay-release.tar.gz"
+          STAGING_DIR="$(mktemp -d "$HOME/.system-relay-agent-deploy.staging.XXXXXX")"
+          trap 'rm -rf "$STAGING_DIR" "$ARCHIVE_PATH"' EXIT
+
+          mkdir -p "$PROJECT_DIR"
+          tar -xzf "$ARCHIVE_PATH" -C "$STAGING_DIR"
+
+          # Replace synced repo files cleanly while preserving host .env
+          find "$PROJECT_DIR" -mindepth 1 -maxdepth 1 ! -name '.env' -exec rm -rf {} +
+          cp -a "$STAGING_DIR"/. "$PROJECT_DIR"/
+
+          cd "$PROJECT_DIR"
+          bash ./deploy/deploy-compose.sh
+          EOF

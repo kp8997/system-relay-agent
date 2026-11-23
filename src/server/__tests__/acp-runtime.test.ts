@@ -1,0 +1,256 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createFakeAcpRuntime, StdioAcpRuntime } from "../acpRuntime.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
+  it("streams deterministic chunks echoing prompt and repo context over real JSON-RPC stdio", async () => {
+    const repoDir = path.join(makeTempDir("relay-acp-repo-"), "my-repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const runtime = createFakeAcpRuntime();
+    const deltas: string[] = [];
+
+    const result = await runtime.runTurn({
+      sessionId: "sess-1",
+      repoName: "my-repo",
+      repoPath: repoDir,
+      prompt: "Summarize the architecture",
+      onDelta(delta) {
+        deltas.push(delta);
+      }
+    });
+
+    expect(deltas.length).toBeGreaterThan(1);
+    expect(result.fullText).toBe(deltas.join(""));
+    expect(result.fullText).toContain("my-repo");
+    expect(result.fullText).toContain("Summarize the architecture");
+  });
+
+  it("rejects cleanly when prompt contains [FORCE_ERROR]", async () => {
+    const repoDir = makeTempDir("relay-acp-err-");
+    const runtime = createFakeAcpRuntime();
+    const deltas: string[] = [];
+
+    await expect(
+      runtime.runTurn({
+        sessionId: "sess-err",
+        repoName: "my-repo",
+        repoPath: repoDir,
+        prompt: "Please trigger [FORCE_ERROR] now",
+        onDelta(delta) {
+          deltas.push(delta);
+        }
+      })
+    ).rejects.toThrow(/FORCE_ERROR|Forced error/i);
+  });
+
+  it("sends initialize -> session/new -> session/prompt in order, handles split stdout lines, and passes buildProcessSpec cwd/env", async () => {
+    const repoDir = makeTempDir("relay-acp-custom-");
+    const runtime = new StdioAcpRuntime({
+      buildProcessSpec(input) {
+        const script = [
+          "const readline = require('node:readline');",
+          "const rl = readline.createInterface({ input: process.stdin });",
+          "const seen = [];",
+          "rl.on('line', (line) => {",
+          "  const msg = JSON.parse(line);",
+          "  seen.push(msg);",
+          "  if (msg.method === 'initialize') {",
+          "    if (msg.params?.protocolVersion !== 1 || JSON.stringify(msg.params?.clientCapabilities) !== '{}') {",
+          "      process.stderr.write('unexpected initialize params');",
+          "      process.exit(1);",
+          "    }",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }) + '\\n');",
+          "  } else if (msg.method === 'session/new') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-42' } }) + '\\n');",
+          "  } else if (msg.method === 'session/prompt') {",
+          "    const methods = seen.map((m) => m.method).join('->');",
+          "    const newSessionMsg = seen.find((m) => m.method === 'session/new');",
+          "    const payload = JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: methods + '|' + process.env.TEST_TAG + ':' + newSessionMsg.params.cwd } } } }) + '\\n';",
+          "    process.stdout.write(payload.slice(0, 15));",
+          "    setTimeout(() => {",
+          "      process.stdout.write(payload.slice(15));",
+          "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');",
+          "    }, 10);",
+          "  }",
+          "});"
+        ].join("\n");
+        return {
+          command: process.execPath,
+          args: ["-e", script],
+          cwd: input.repoPath,
+          env: { ...process.env, TEST_TAG: "custom-env" }
+        };
+      }
+    });
+
+    const deltas: string[] = [];
+    const result = await runtime.runTurn({
+      sessionId: "sess-custom",
+      repoName: "demo",
+      repoPath: repoDir,
+      prompt: "hello",
+      onDelta(delta) {
+        deltas.push(delta);
+      }
+    });
+
+    expect(deltas).toEqual([`initialize->session/new->session/prompt|custom-env:${repoDir}`]);
+    expect(result.fullText).toBe(`initialize->session/new->session/prompt|custom-env:${repoDir}`);
+  });
+
+  it("surfaces stderr and non-zero exit codes as errors and kills timed-out processes", async () => {
+    const repoDir = makeTempDir("relay-acp-fail-");
+
+    const crashRuntime = new StdioAcpRuntime({
+      buildProcessSpec() {
+        return {
+          command: process.execPath,
+          args: ["-e", "process.stderr.write('boom on stderr'); process.exit(2);"]
+        };
+      }
+    });
+
+    await expect(
+      crashRuntime.runTurn({
+        sessionId: "sess-crash",
+        repoName: "demo",
+        repoPath: repoDir,
+        prompt: "hi",
+        onDelta() {}
+      })
+    ).rejects.toThrow(/boom on stderr/);
+
+    const hangRuntime = new StdioAcpRuntime({
+      timeoutMs: 100,
+      buildProcessSpec() {
+        return {
+          command: process.execPath,
+          args: ["-e", "setInterval(() => {}, 1000);"]
+        };
+      }
+    });
+
+    await expect(
+      hangRuntime.runTurn({
+        sessionId: "sess-hang",
+        repoName: "demo",
+        repoPath: repoDir,
+        prompt: "hi",
+        onDelta() {}
+      })
+    ).rejects.toThrow(/timed out/i);
+  });
+
+  it("responds immediately with -32601 error to incoming agent->client JSON-RPC requests", async () => {
+    const repoDir = makeTempDir("relay-acp-req-");
+    const runtime = new StdioAcpRuntime({
+      timeoutMs: 1000,
+      buildProcessSpec() {
+        const script = [
+          "const readline = require('node:readline');",
+          "const rl = readline.createInterface({ input: process.stdin });",
+          "let promptReqId = null;",
+          "const replies = [];",
+          "rl.on('line', (line) => {",
+          "  const msg = JSON.parse(line);",
+          "  if (msg.method === 'initialize') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');",
+          "  } else if (msg.method === 'session/new') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-req' } }) + '\\n');",
+          "  } else if (msg.method === 'session/prompt') {",
+          "    promptReqId = msg.id;",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 'perm-1', method: 'session/request_permission', params: { options: [] } }) + '\\n');",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'fs/read_text_file', params: { path: 'a.txt' } }) + '\\n');",
+          "  } else if (msg.id === 'perm-1' || msg.id === 99) {",
+          "    replies.push(msg);",
+          "    if (replies.length === 2) {",
+          "      const summary = replies.map((r) => `${r.id}:${r.error?.code}:${r.error?.message}`).join('|');",
+          "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-req', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: summary } } } }) + '\\n');",
+          "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: promptReqId, result: { stopReason: 'end_turn' } }) + '\\n');",
+          "    }",
+          "  }",
+          "});"
+        ].join("\n");
+        return {
+          command: process.execPath,
+          args: ["-e", script]
+        };
+      }
+    });
+
+    const result = await runtime.runTurn({
+      sessionId: "sess-req",
+      repoName: "demo",
+      repoPath: repoDir,
+      prompt: "hello",
+      onDelta() {}
+    });
+
+    expect(result.fullText).toBe(
+      "perm-1:-32601:Interactive client capabilities are disabled in Phase 1|99:-32601:Interactive client capabilities are disabled in Phase 1"
+    );
+  });
+
+  it("formats concise priorMessages context into session/prompt while keeping empty priorMessages unchanged", async () => {
+    const repoDir = path.join(makeTempDir("relay-acp-history-"), "demo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const runtime = createFakeAcpRuntime();
+
+    const firstTurn = await runtime.runTurn({
+      sessionId: "sess-history",
+      repoName: "demo",
+      repoPath: repoDir,
+      prompt: "What language is this repo?",
+      priorMessages: [],
+      onDelta() {}
+    });
+    expect(firstTurn.fullText).not.toContain("Previous conversation context");
+
+    const secondTurn = await runtime.runTurn({
+      sessionId: "sess-history",
+      repoName: "demo",
+      repoPath: repoDir,
+      prompt: "Now list the entry points",
+      priorMessages: [
+        {
+          id: "m1",
+          sessionId: "sess-history",
+          role: "user",
+          content: "What language is this repo?",
+          createdAt: "2026-01-01T00:00:00.000Z"
+        },
+        {
+          id: "m2",
+          sessionId: "sess-history",
+          role: "assistant",
+          content: "It is TypeScript.",
+          createdAt: "2026-01-01T00:00:01.000Z"
+        }
+      ],
+      onDelta() {}
+    });
+
+    expect(secondTurn.fullText).toContain("User: What language is this repo?");
+    expect(secondTurn.fullText).toContain("Assistant: It is TypeScript.");
+    expect(secondTurn.fullText).toContain("Now list the entry points");
+  });
+});

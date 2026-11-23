@@ -14,6 +14,6 @@
     "outDir": "dist",
     "types": ["node"]
   },
-  "include": ["src/server/**/*", "src/shared/**/*"],
-  "exclude": ["src/server/__tests__/**"]
+  "include": ["src/server/**/*", "src/proxy/**/*", "src/shared/**/*"],
+  "exclude": ["src/server/__tests__/**", "src/proxy/__tests__/**"]
 }
