@@ -1,0 +1,439 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createRelayApp } from "../app.js";
+import { loadServerConfig } from "../config.js";
+import { createDatabase } from "../db.js";
+import { buildDockerSandboxArgs, createDockerAcpRuntime } from "../sandboxLauncher.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createFakeDockerBinary(
+  dir: string,
+  argsLogPath: string,
+  options: { failStderr?: string; exitCode?: number } = {}
+): string {
+  const fakeAcpPath = path.resolve(process.cwd(), "scripts/fake-acp-agent.mjs");
+  const scriptPath = path.join(dir, "fake-docker");
+  const lines = [
+    `#!${process.execPath}`,
+    `import fs from "node:fs";`,
+    `import { spawn } from "node:child_process";`,
+    `const args = process.argv.slice(2);`,
+    `fs.writeFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(args));`
+  ];
+  if (options.failStderr) {
+    lines.push(
+      `process.stderr.write(${JSON.stringify(options.failStderr)});`,
+      `process.exit(${options.exitCode ?? 125});`
+    );
+  } else {
+    lines.push(
+      `const child = spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(fakeAcpPath)}], { stdio: ["pipe", "pipe", "pipe"] });`,
+      `process.stdin.pipe(child.stdin);`,
+      `child.stdout.pipe(process.stdout);`,
+      `child.stderr.pipe(process.stderr);`,
+      `child.on("close", (code) => process.exit(code ?? 0));`
+    );
+  }
+  fs.writeFileSync(scriptPath, lines.join("\n"), { mode: 0o755 });
+  return scriptPath;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("Docker Sandbox Launcher", () => {
+  it("builds hardened docker run args with cgroup limits, internal network, proxy envs, oauth volume, and workspace mounts", () => {
+    const args = buildDockerSandboxArgs(
+      {
+        image: "system-relay-sandbox:v1",
+        sandboxNetwork: "relay-internal",
+        proxyUrl: "http://relay-proxy:3128",
+        oauthVolume: "relay-gemini-oauth",
+        reposHostDir: "/srv/agent-workspace/repos",
+        contextHostDir: "/srv/agent-workspace/context",
+        uploadsHostDir: "/srv/agent-workspace/uploaded_documents",
+        uid: 1001,
+        gid: 1001,
+        memoryLimit: "2g",
+        cpus: "1.5",
+        pidsLimit: 256
+      },
+      "gomoku"
+    );
+
+    expect(args.slice(0, 4)).toEqual(["run", "--rm", "-i", "--init"]);
+
+    const userIndex = args.indexOf("--user");
+    expect(userIndex).toBeGreaterThan(-1);
+    expect(args[userIndex + 1]).toBe("1001:1001");
+
+    expect(args).toContain("--read-only");
+    const tmpfsIndex = args.indexOf("--tmpfs");
+    expect(tmpfsIndex).toBeGreaterThan(-1);
+    expect(args[tmpfsIndex + 1]).toBe("/tmp:rw,noexec,nosuid,size=256m");
+
+    expect(args).toContain("--cap-drop=ALL");
+    expect(args).toContain("--security-opt=no-new-privileges:true");
+    expect(args).toContain("--memory=2g");
+    expect(args).toContain("--memory-swap=2g");
+    expect(args).toContain("--cpus=1.5");
+    expect(args).toContain("--pids-limit=256");
+    expect(args).toContain("--network=relay-internal");
+
+    const envValues: string[] = [];
+    for (let i = 0; i < args.length; i += 1) {
+      if (args[i] === "-e" && args[i + 1] !== undefined) {
+        envValues.push(args[i + 1]!);
+      }
+    }
+    expect(envValues).toEqual(
+      expect.arrayContaining([
+        "HTTP_PROXY=http://relay-proxy:3128",
+        "HTTPS_PROXY=http://relay-proxy:3128",
+        "http_proxy=http://relay-proxy:3128",
+        "https_proxy=http://relay-proxy:3128",
+        "NO_PROXY=",
+        "HOME=/home/relay-agent"
+      ])
+    );
+
+    const mountValues: string[] = [];
+    for (let i = 0; i < args.length; i += 1) {
+      if (args[i] === "-v" && args[i + 1] !== undefined) {
+        mountValues.push(args[i + 1]!);
+      }
+    }
+    expect(mountValues).toEqual([
+      "relay-gemini-oauth:/home/relay-agent/.gemini:rw",
+      "/srv/agent-workspace/repos:/workspace/repos:rw",
+      "/srv/agent-workspace/context:/workspace/context:ro",
+      "/srv/agent-workspace/uploaded_documents:/workspace/uploaded_documents:ro"
+    ]);
+
+    const workdirIndex = args.indexOf("-w");
+    expect(workdirIndex).toBeGreaterThan(-1);
+    expect(args[workdirIndex + 1]).toBe("/workspace/repos/gomoku");
+
+    expect(args.slice(-3)).toEqual(["system-relay-sandbox:v1", "gemini", "--acp"]);
+  });
+
+  it("rejects empty, relative, dot-prefixed, and path-traversal repoName values", () => {
+    const baseOptions = {
+      reposHostDir: "/srv/agent-workspace/repos",
+      contextHostDir: "/srv/agent-workspace/context",
+      uploadsHostDir: "/srv/agent-workspace/uploaded_documents"
+    };
+
+    for (const invalidRepo of [
+      "",
+      "   ",
+      " gomoku",
+      ".",
+      "..",
+      ".git",
+      ".hidden",
+      "a/b",
+      "a\\b",
+      "../escape",
+      "repo\0name"
+    ]) {
+      expect(() => buildDockerSandboxArgs(baseOptions, invalidRepo)).toThrow();
+    }
+  });
+
+  it("spawns dockerBin via createDockerAcpRuntime and passes container-internal /workspace/repos/<repo> as session/new cwd", async () => {
+    const baseDir = makeTempDir("relay-docker-acp-");
+    const reposHostDir = path.join(baseDir, "repos");
+    const hostRepoPath = path.join(reposHostDir, "gomoku");
+    const contextHostDir = path.join(baseDir, "context");
+    const uploadsHostDir = path.join(baseDir, "uploaded_documents");
+    fs.mkdirSync(path.join(hostRepoPath, ".git"), { recursive: true });
+    fs.mkdirSync(contextHostDir, { recursive: true });
+    fs.mkdirSync(uploadsHostDir, { recursive: true });
+
+    const argsLogPath = path.join(baseDir, "docker-args.json");
+    const fakeDockerBin = createFakeDockerBinary(baseDir, argsLogPath);
+
+    const runtime = createDockerAcpRuntime({
+      dockerBin: fakeDockerBin,
+      image: "system-relay-sandbox:test",
+      sandboxNetwork: "relay-net-test",
+      proxyUrl: "http://relay-proxy:3128",
+      oauthVolume: "relay-oauth-test",
+      reposHostDir,
+      contextHostDir,
+      uploadsHostDir,
+      uid: 1001,
+      gid: 1001,
+      memoryLimit: "2g",
+      cpus: "1.5",
+      pidsLimit: 256
+    });
+
+    const deltas: string[] = [];
+    const result = await runtime.runTurn({
+      sessionId: "sess-docker-1",
+      repoName: "gomoku",
+      repoPath: hostRepoPath,
+      prompt: "Inspect board logic",
+      onDelta(delta) {
+        deltas.push(delta);
+      }
+    });
+
+    const recordedArgs = JSON.parse(fs.readFileSync(argsLogPath, "utf8")) as string[];
+    expect(recordedArgs).toContain("run");
+    expect(recordedArgs).toContain("--network=relay-net-test");
+    expect(recordedArgs).toContain(`${reposHostDir}:/workspace/repos:rw`);
+    expect(recordedArgs.slice(-3)).toEqual(["system-relay-sandbox:test", "gemini", "--acp"]);
+
+    expect(deltas.length).toBeGreaterThan(1);
+    expect(result.fullText).toBe(deltas.join(""));
+    // ACP session/new must receive the container-internal path, NOT the host repoPath
+    expect(result.fullText).toContain("Analyzed workspace (/workspace/repos/gomoku).");
+    expect(result.fullText).not.toContain(hostRepoPath);
+    expect(result.fullText).toContain("Inspect board logic");
+  });
+
+  it("rejects invalid repoName and surfaces docker stderr failures in createDockerAcpRuntime", async () => {
+    const baseDir = makeTempDir("relay-docker-err-");
+    const argsLogPath = path.join(baseDir, "docker-args.json");
+    const fakeDockerBin = createFakeDockerBinary(baseDir, argsLogPath, {
+      failStderr: "docker daemon error: simulated failure\n",
+      exitCode: 125
+    });
+
+    const runtime = createDockerAcpRuntime({
+      dockerBin: fakeDockerBin,
+      image: "system-relay-sandbox:test",
+      reposHostDir: path.join(baseDir, "repos"),
+      contextHostDir: path.join(baseDir, "context"),
+      uploadsHostDir: path.join(baseDir, "uploaded_documents")
+    });
+
+    await expect(
+      runtime.runTurn({
+        sessionId: "sess-bad-repo",
+        repoName: "../outside",
+        repoPath: "/outside",
+        prompt: "hi",
+        onDelta() {}
+      })
+    ).rejects.toThrow();
+
+    await expect(
+      runtime.runTurn({
+        sessionId: "sess-docker-fail",
+        repoName: "valid-repo",
+        repoPath: path.join(baseDir, "repos", "valid-repo"),
+        prompt: "hi",
+        onDelta() {}
+      })
+    ).rejects.toThrow(/simulated failure/);
+  });
+
+  it("loads sandbox config env vars with clean defaults and validates invalid overrides", () => {
+    const defaults = loadServerConfig({});
+    expect(defaults.sandbox).toEqual({
+      dockerBin: "docker",
+      image: "system-relay-sandbox:latest",
+      network: "system-relay-internal",
+      proxyUrl: "http://relay-proxy:3128",
+      oauthVolume: "system-relay-gemini-oauth",
+      contextRoot: "./workspace/context",
+      uploadedDocsRoot: "./workspace/uploaded_documents",
+      uid: 1001,
+      gid: 1001,
+      memoryLimit: "2g",
+      cpus: "1.5",
+      pidsLimit: 256
+    });
+
+    const custom = loadServerConfig({
+      RUNTIME_MODE: "docker-acp",
+      DOCKER_BIN: "/usr/local/bin/docker",
+      SANDBOX_IMAGE: "ghcr.io/owner/relay-sandbox:1.2.3",
+      SANDBOX_NETWORK: "custom-internal-net",
+      SANDBOX_PROXY_URL: "http://172.30.0.2:3128",
+      SANDBOX_OAUTH_VOLUME: "/var/lib/relay/gemini-oauth",
+      CONTEXT_ROOT: "/srv/agent-workspace/context",
+      UPLOADED_DOCS_ROOT: "/srv/agent-workspace/uploaded_documents",
+      SANDBOX_UID: "1002",
+      SANDBOX_GID: "1003",
+      SANDBOX_MEMORY: "4g",
+      SANDBOX_CPUS: "2",
+      SANDBOX_PIDS_LIMIT: "512"
+    });
+
+    expect(custom.runtimeMode).toBe("docker-acp");
+    expect(custom.sandbox).toEqual({
+      dockerBin: "/usr/local/bin/docker",
+      image: "ghcr.io/owner/relay-sandbox:1.2.3",
+      network: "custom-internal-net",
+      proxyUrl: "http://172.30.0.2:3128",
+      oauthVolume: "/var/lib/relay/gemini-oauth",
+      contextRoot: "/srv/agent-workspace/context",
+      uploadedDocsRoot: "/srv/agent-workspace/uploaded_documents",
+      uid: 1002,
+      gid: 1003,
+      memoryLimit: "4g",
+      cpus: "2",
+      pidsLimit: 512
+    });
+
+    expect(() => loadServerConfig({ SANDBOX_UID: "0" })).toThrow(/SANDBOX_UID/);
+    expect(() => loadServerConfig({ SANDBOX_GID: "abc" })).toThrow(/SANDBOX_GID/);
+    expect(() => loadServerConfig({ SANDBOX_PIDS_LIMIT: "-5" })).toThrow(/SANDBOX_PIDS_LIMIT/);
+    expect(() => loadServerConfig({ SANDBOX_CPUS: "0" })).toThrow(/SANDBOX_CPUS/);
+    expect(() => loadServerConfig({ SANDBOX_MEMORY: "unlimited" })).toThrow(/SANDBOX_MEMORY/);
+    expect(() => loadServerConfig({ SANDBOX_PROXY_URL: "not-a-url" })).toThrow(/SANDBOX_PROXY_URL/);
+  });
+
+  it("wires createRelayApp to select docker-acp vs fake-acp while validating host repos and passing container cwd", async () => {
+    const baseDir = makeTempDir("relay-app-docker-mode-");
+    const reposRoot = path.join(baseDir, "repos");
+    const contextRoot = path.join(baseDir, "context");
+    const uploadsRoot = path.join(baseDir, "uploaded_documents");
+    const hostRepoDir = path.join(reposRoot, "english-app");
+    fs.mkdirSync(path.join(hostRepoDir, ".git"), { recursive: true });
+    fs.mkdirSync(contextRoot, { recursive: true });
+    fs.mkdirSync(uploadsRoot, { recursive: true });
+
+    const argsLogPath = path.join(baseDir, "app-docker-args.json");
+    const fakeDockerBin = createFakeDockerBinary(baseDir, argsLogPath);
+
+    const authHeaders = { "Tailscale-User-Login": "owner@example.com" };
+
+    // 1. docker-acp mode via createRelayApp
+    const dockerConfig = loadServerConfig({
+      RUNTIME_MODE: "docker-acp",
+      ALLOWED_TAILSCALE_USER: "owner@example.com",
+      REPOS_ROOT: reposRoot,
+      CONTEXT_ROOT: contextRoot,
+      UPLOADED_DOCS_ROOT: uploadsRoot,
+      DOCKER_BIN: fakeDockerBin,
+      SANDBOX_IMAGE: "relay-sandbox:ci",
+      SANDBOX_NETWORK: "relay-internal-ci",
+      SANDBOX_PROXY_URL: "http://relay-proxy:3128"
+    });
+    const dockerDb = createDatabase(":memory:");
+    try {
+      const dockerApp = createRelayApp({ config: dockerConfig, db: dockerDb });
+
+      const healthRes = await dockerApp.request("/api/health", { headers: authHeaders });
+      expect(healthRes.status).toBe(200);
+      await expect(healthRes.json()).resolves.toMatchObject({
+        status: "ok",
+        runtimeMode: "docker-acp"
+      });
+
+      const sessionRes = await dockerApp.request("/api/sessions", {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "english-app" })
+      });
+      expect(sessionRes.status).toBe(201);
+      const { session } = (await sessionRes.json()) as { session: { id: string } };
+
+      const sseRes = await dockerApp.request(`/api/sessions/${session.id}/events`, {
+        headers: authHeaders
+      });
+      expect(sseRes.status).toBe(200);
+      const sseReader = sseRes.body!.getReader();
+
+      const msgRes = await dockerApp.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Check sandbox wiring" })
+      });
+      expect(msgRes.status).toBe(201);
+      const msgPayload = (await msgRes.json()) as {
+        status: string;
+        assistantMessage: { content: string };
+      };
+      expect(msgPayload.status).toBe("completed");
+      expect(msgPayload.assistantMessage.content).toContain(
+        "Analyzed workspace (/workspace/repos/english-app)."
+      );
+      expect(msgPayload.assistantMessage.content).not.toContain(reposRoot);
+
+      // Drain SSE until turn_done frame appears
+      const decoder = new TextDecoder();
+      let sseText = "";
+      while (!sseText.includes('"type":"turn_done"')) {
+        const { done, value } = await sseReader.read();
+        if (done) break;
+        sseText += decoder.decode(value, { stream: true });
+      }
+      await sseReader.cancel();
+      expect(sseText).toContain("/workspace/repos/english-app");
+
+      const recordedArgs = JSON.parse(fs.readFileSync(argsLogPath, "utf8")) as string[];
+      expect(recordedArgs).toContain("--cap-drop=ALL");
+      expect(recordedArgs).toContain("--read-only");
+      expect(recordedArgs).toContain(`${reposRoot}:/workspace/repos:rw`);
+      expect(recordedArgs).toContain(`${contextRoot}:/workspace/context:ro`);
+      expect(recordedArgs).toContain(`${uploadsRoot}:/workspace/uploaded_documents:ro`);
+      expect(recordedArgs.slice(-3)).toEqual(["relay-sandbox:ci", "gemini", "--acp"]);
+
+      // Host resolveRepoPath still gates turns if the host repo disappears
+      fs.rmSync(hostRepoDir, { recursive: true, force: true });
+      const missingRepoMsg = await dockerApp.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Should fail host validation" })
+      });
+      expect(missingRepoMsg.status).toBe(400);
+    } finally {
+      dockerDb.close();
+    }
+
+    // 2. fake-acp mode via createRelayApp still uses host repo path and skips dockerBin
+    fs.mkdirSync(path.join(hostRepoDir, ".git"), { recursive: true });
+    const fakeArgsLogPath = path.join(baseDir, "should-not-exist-docker-args.json");
+    const unusedDockerBin = createFakeDockerBinary(baseDir, fakeArgsLogPath);
+    const fakeConfig = loadServerConfig({
+      RUNTIME_MODE: "fake-acp",
+      ALLOWED_TAILSCALE_USER: "owner@example.com",
+      REPOS_ROOT: reposRoot,
+      DOCKER_BIN: unusedDockerBin
+    });
+    const fakeDb = createDatabase(":memory:");
+    try {
+      const fakeApp = createRelayApp({ config: fakeConfig, db: fakeDb });
+      const sessionRes = await fakeApp.request("/api/sessions", {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "english-app" })
+      });
+      const { session } = (await sessionRes.json()) as { session: { id: string } };
+
+      const msgRes = await fakeApp.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Check fake mode" })
+      });
+      expect(msgRes.status).toBe(201);
+      const msgPayload = (await msgRes.json()) as { assistantMessage: { content: string } };
+      expect(msgPayload.assistantMessage.content).toContain(fs.realpathSync(hostRepoDir));
+      expect(fs.existsSync(fakeArgsLogPath)).toBe(false);
+    } finally {
+      fakeDb.close();
+    }
+  });
+});

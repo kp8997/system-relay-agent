@@ -282,6 +282,9 @@ export class StdioAcpRuntime implements AgentRuntime {
       });
 
       child.on("close", (code, signal) => {
+        if (termTimer) {
+          clearTimeout(termTimer);
+        }
         if (killTimer) {
           clearTimeout(killTimer);
         }

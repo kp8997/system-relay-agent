@@ -9,7 +9,7 @@ export class RepoPathError extends Error {
   }
 }
 
-function assertValidRepoName(repoName: string): void {
+export function assertValidRepoName(repoName: string): void {
   if (!repoName || repoName.trim() !== repoName || repoName.trim().length === 0) {
     throw new RepoPathError("Repository name must not be empty");
   }

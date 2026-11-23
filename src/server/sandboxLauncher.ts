@@ -1,0 +1,187 @@
+import path from "node:path";
+import { StdioAcpRuntime, type AgentRuntime } from "./acpRuntime.js";
+import { assertValidRepoName } from "./repos.js";
+
+export const DEFAULT_SANDBOX_IMAGE = "system-relay-sandbox:latest";
+export const DEFAULT_SANDBOX_NETWORK = "system-relay-internal";
+export const DEFAULT_SANDBOX_PROXY_URL = "http://relay-proxy:3128";
+export const DEFAULT_SANDBOX_OAUTH_VOLUME = "system-relay-gemini-oauth";
+export const DEFAULT_SANDBOX_UID = 1001;
+export const DEFAULT_SANDBOX_GID = 1001;
+export const DEFAULT_SANDBOX_MEMORY = "2g";
+export const DEFAULT_SANDBOX_CPUS = "1.5";
+export const DEFAULT_SANDBOX_PIDS_LIMIT = 256;
+export const DEFAULT_DOCKER_BIN = "docker";
+export const CONTAINER_WORKSPACE_ROOT = "/workspace";
+export const CONTAINER_HOME_DIR = "/home/relay-agent";
+
+export interface DockerSandboxOptions {
+  dockerBin?: string;
+  image?: string;
+  sandboxNetwork?: string;
+  proxyUrl?: string;
+  oauthVolume?: string;
+  reposHostDir: string;
+  contextHostDir: string;
+  uploadsHostDir: string;
+  uid?: number;
+  gid?: number;
+  memoryLimit?: string;
+  cpus?: string | number;
+  pidsLimit?: number;
+  timeoutMs?: number;
+}
+
+export function assertNonEmptyOption(value: string | undefined, name: string): string {
+  const trimmed = value?.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.includes("\n") || trimmed.includes("\r")) {
+    throw new Error(`Invalid ${name} sandbox option`);
+  }
+  return trimmed;
+}
+
+function assertNonFlagOption(value: string | undefined, name: string): string {
+  const trimmed = assertNonEmptyOption(value, name);
+  if (trimmed.startsWith("-")) {
+    throw new Error(`Invalid ${name} sandbox option: must not start with "-"`);
+  }
+  return trimmed;
+}
+
+export function assertPositiveInt(value: number, name: string): number {
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`Invalid ${name} value: ${value}`);
+  }
+  return value;
+}
+
+export function assertValidCpus(value: string | number, name = "cpus"): string {
+  const raw = String(value).trim();
+  const parsed = Number(raw);
+  if (!raw || !Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`Invalid ${name} value: "${value}"`);
+  }
+  return raw;
+}
+
+export function assertValidMemoryLimit(value: string, name = "memoryLimit"): string {
+  const trimmed = value.trim();
+  if (!/^\d+(?:\.\d+)?[bkmgBKMG]?$/.test(trimmed)) {
+    throw new Error(`Invalid ${name} value: "${value}"`);
+  }
+  return trimmed;
+}
+
+export function assertValidProxyUrl(value: string, name = "proxyUrl"): string {
+  const trimmed = assertNonEmptyOption(value, name);
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid ${name}: "${value}"`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Invalid ${name} protocol: "${parsed.protocol}"`);
+  }
+  return trimmed;
+}
+
+/**
+ * Builds the hardened `docker run` argument array for launching `gemini --acp`
+ * inside an isolated, read-only, non-root, proxy-egress-only container.
+ */
+export function buildDockerSandboxArgs(
+  options: DockerSandboxOptions,
+  repoName: string
+): string[] {
+  assertValidRepoName(repoName);
+
+  const image = assertNonFlagOption(options.image ?? DEFAULT_SANDBOX_IMAGE, "image");
+  const sandboxNetwork = assertNonFlagOption(
+    options.sandboxNetwork ?? DEFAULT_SANDBOX_NETWORK,
+    "sandboxNetwork"
+  );
+  const proxyUrl = assertValidProxyUrl(options.proxyUrl ?? DEFAULT_SANDBOX_PROXY_URL);
+  const oauthVolume = assertNonFlagOption(
+    options.oauthVolume ?? DEFAULT_SANDBOX_OAUTH_VOLUME,
+    "oauthVolume"
+  );
+  const reposHostDir = path.resolve(assertNonEmptyOption(options.reposHostDir, "reposHostDir"));
+  const contextHostDir = path.resolve(
+    assertNonEmptyOption(options.contextHostDir, "contextHostDir")
+  );
+  const uploadsHostDir = path.resolve(
+    assertNonEmptyOption(options.uploadsHostDir, "uploadsHostDir")
+  );
+
+  const uid = assertPositiveInt(options.uid ?? DEFAULT_SANDBOX_UID, "uid");
+  const gid = assertPositiveInt(options.gid ?? DEFAULT_SANDBOX_GID, "gid");
+  const memoryLimit = assertValidMemoryLimit(options.memoryLimit ?? DEFAULT_SANDBOX_MEMORY);
+  const cpus = assertValidCpus(options.cpus ?? DEFAULT_SANDBOX_CPUS);
+  const pidsLimit = assertPositiveInt(options.pidsLimit ?? DEFAULT_SANDBOX_PIDS_LIMIT, "pidsLimit");
+
+  const containerRepoDir = `${CONTAINER_WORKSPACE_ROOT}/repos/${repoName}`;
+
+  return [
+    "run",
+    "--rm",
+    "-i",
+    "--init",
+    "--user",
+    `${uid}:${gid}`,
+    "--read-only",
+    "--tmpfs",
+    "/tmp:rw,noexec,nosuid,size=256m",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges:true",
+    `--memory=${memoryLimit}`,
+    `--memory-swap=${memoryLimit}`,
+    `--cpus=${cpus}`,
+    `--pids-limit=${pidsLimit}`,
+    `--network=${sandboxNetwork}`,
+    "-e",
+    `HTTP_PROXY=${proxyUrl}`,
+    "-e",
+    `HTTPS_PROXY=${proxyUrl}`,
+    "-e",
+    `http_proxy=${proxyUrl}`,
+    "-e",
+    `https_proxy=${proxyUrl}`,
+    "-e",
+    "NO_PROXY=",
+    "-e",
+    `HOME=${CONTAINER_HOME_DIR}`,
+    "-v",
+    `${oauthVolume}:${CONTAINER_HOME_DIR}/.gemini:rw`,
+    "-v",
+    `${reposHostDir}:${CONTAINER_WORKSPACE_ROOT}/repos:rw`,
+    "-v",
+    `${contextHostDir}:${CONTAINER_WORKSPACE_ROOT}/context:ro`,
+    "-v",
+    `${uploadsHostDir}:${CONTAINER_WORKSPACE_ROOT}/uploaded_documents:ro`,
+    "-w",
+    containerRepoDir,
+    image,
+    "gemini",
+    "--acp"
+  ];
+}
+
+/**
+ * Creates an AgentRuntime that launches `gemini --acp` inside the hardened Docker
+ * sandbox and maps ACP `session/new` `cwd` to `/workspace/repos/<repoName>`.
+ */
+export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRuntime {
+  const dockerBin = assertNonEmptyOption(options.dockerBin ?? DEFAULT_DOCKER_BIN, "dockerBin");
+  return new StdioAcpRuntime({
+    timeoutMs: options.timeoutMs,
+    buildProcessSpec(input) {
+      const args = buildDockerSandboxArgs(options, input.repoName);
+      return {
+        command: dockerBin,
+        args,
+        sessionCwd: `${CONTAINER_WORKSPACE_ROOT}/repos/${input.repoName}`
+      };
+    }
+  });
+}

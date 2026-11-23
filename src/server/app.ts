@@ -18,10 +18,11 @@ import type {
 import type { HealthResponse } from "../shared/health.js";
 import { createFakeAcpRuntime, type AgentRuntime } from "./acpRuntime.js";
 import { createTailscaleAuthMiddleware, type AuthVariables } from "./auth.js";
-import type { ServerConfig } from "./config.js";
+import { loadSandboxConfig, type ServerConfig } from "./config.js";
 import type { RelayDatabase } from "./db.js";
 import { createSessionEventBus, type SessionEventBus } from "./eventBus.js";
 import { discoverRepos, RepoPathError, resolveRepoPath } from "./repos.js";
+import { createDockerAcpRuntime } from "./sandboxLauncher.js";
 
 export interface RelayAppDependencies {
   config: ServerConfig;
@@ -52,6 +53,37 @@ function errorBody(error: string, message: string): ChatApiErrorResponse {
   return { error, message };
 }
 
+function resolveActiveRuntime(
+  config: ServerConfig,
+  providedRuntime?: AgentRuntime
+): AgentRuntime | undefined {
+  if (providedRuntime) {
+    return providedRuntime;
+  }
+  if (config.runtimeMode === "fake-acp") {
+    return createFakeAcpRuntime();
+  }
+  if (config.runtimeMode === "docker-acp") {
+    const sandbox = config.sandbox ?? loadSandboxConfig({});
+    return createDockerAcpRuntime({
+      dockerBin: sandbox.dockerBin,
+      image: sandbox.image,
+      sandboxNetwork: sandbox.network,
+      proxyUrl: sandbox.proxyUrl,
+      oauthVolume: sandbox.oauthVolume,
+      reposHostDir: config.reposRoot,
+      contextHostDir: sandbox.contextRoot,
+      uploadsHostDir: sandbox.uploadedDocsRoot,
+      uid: sandbox.uid,
+      gid: sandbox.gid,
+      memoryLimit: sandbox.memoryLimit,
+      cpus: sandbox.cpus,
+      pidsLimit: sandbox.pidsLimit
+    });
+  }
+  return undefined;
+}
+
 export function createRelayApp({
   config,
   db,
@@ -62,8 +94,7 @@ export function createRelayApp({
 }> {
   const app = new Hono<{ Variables: AuthVariables }>();
   const eventBus = providedEventBus ?? createSessionEventBus();
-  const activeRuntime =
-    runtime ?? (config.runtimeMode === "fake-acp" ? createFakeAcpRuntime() : undefined);
+  const activeRuntime = resolveActiveRuntime(config, runtime);
   const activeTurnSessions = new Set<string>();
 
   app.use("/api/*", createTailscaleAuthMiddleware(config.auth));
