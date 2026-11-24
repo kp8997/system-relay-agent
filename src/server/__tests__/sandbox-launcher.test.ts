@@ -112,7 +112,8 @@ describe("Docker Sandbox Launcher", () => {
         "XDG_CONFIG_HOME=/tmp/.config",
         "XDG_CACHE_HOME=/tmp/.cache",
         "XDG_STATE_HOME=/tmp/.local/state",
-        "npm_config_cache=/tmp/.npm"
+        "npm_config_cache=/tmp/.npm",
+        "AGY_CLI_DISABLE_AUTO_UPDATE=true"
       ])
     );
 
@@ -133,10 +134,16 @@ describe("Docker Sandbox Launcher", () => {
     expect(workdirIndex).toBeGreaterThan(-1);
     expect(args[workdirIndex + 1]).toBe("/workspace/repos/gomoku");
 
-    expect(args.slice(-3)).toEqual(["system-relay-sandbox:v1", "gemini", "--acp"]);
+    expect(args.slice(-5)).toEqual([
+      "system-relay-sandbox:v1",
+      "agy",
+      "acp",
+      "--stdio",
+      "--disable-telemetry"
+    ]);
   });
 
-  it("supports plan mode, --include-directories, and read-only context-only sessions without :rw repo mounts", () => {
+  it("supports --add-dir and read-only context-only sessions without :rw repo mounts", () => {
     const baseOptions = {
       image: "system-relay-sandbox:v1",
       reposRoot: "/srv/agent-workspace/repos",
@@ -152,8 +159,13 @@ describe("Docker Sandbox Launcher", () => {
         { zone: "uploaded_documents", path: "specs/prd.md", kind: "file" }
       ]
     });
-    expect(planRepoArgs).toContain("--approval-mode=plan");
-    expect(planRepoArgs).toContain("--include-directories");
+    expect(planRepoArgs).not.toContain("--approval-mode=plan");
+    expect(planRepoArgs).not.toContain("--include-directories");
+    expect(planRepoArgs).toContain("agy");
+    expect(planRepoArgs).toContain("acp");
+    expect(planRepoArgs).toContain("--stdio");
+    expect(planRepoArgs).toContain("--disable-telemetry");
+    expect(planRepoArgs).toContain("--add-dir");
     expect(planRepoArgs).toContain("/workspace/context/legacy/src/auth");
     expect(planRepoArgs).toContain("/workspace/uploaded_documents/specs");
 
@@ -167,10 +179,11 @@ describe("Docker Sandbox Launcher", () => {
     });
     expect(contextOnlyArgs).not.toContain("/srv/agent-workspace/repos:/workspace/repos:rw");
     expect(contextOnlyArgs).not.toContain("/srv/agent-workspace/repos:/workspace/repos:ro");
+    expect(contextOnlyArgs).not.toContain("--approval-mode=plan");
     expect(contextOnlyArgs[contextOnlyArgs.indexOf("-w") + 1]).toBe(
       "/workspace/context/legacy/src/payments"
     );
-    expect(contextOnlyArgs).toContain("--approval-mode=plan");
+    expect(contextOnlyArgs).toContain("--add-dir");
     expect(contextOnlyArgs).toContain("/workspace/uploaded_documents/notes");
     expect(contextOnlyArgs).not.toContain("../outside");
 
@@ -256,7 +269,13 @@ describe("Docker Sandbox Launcher", () => {
     expect(recordedArgs).toContain("run");
     expect(recordedArgs).toContain("--network=relay-net-test");
     expect(recordedArgs).toContain(`${reposHostDir}:/workspace/repos:rw`);
-    expect(recordedArgs.slice(-3)).toEqual(["system-relay-sandbox:test", "gemini", "--acp"]);
+    expect(recordedArgs.slice(-5)).toEqual([
+      "system-relay-sandbox:test",
+      "agy",
+      "acp",
+      "--stdio",
+      "--disable-telemetry"
+    ]);
 
     expect(deltas.length).toBeGreaterThan(1);
     expect(result.fullText).toBe(deltas.join(""));
@@ -448,9 +467,17 @@ describe("Docker Sandbox Launcher", () => {
       expect(recordedArgs).toContain(`${reposRoot}:/workspace/repos:rw`);
       expect(recordedArgs).toContain(`${contextRoot}:/workspace/context:ro`);
       expect(recordedArgs).toContain(`${uploadsRoot}:/workspace/uploaded_documents:ro`);
-      expect(recordedArgs).toContain("--approval-mode=plan");
-      expect(recordedArgs).toContain("--include-directories");
-      expect(recordedArgs).toContain("/workspace/context/legacy");
+      expect(recordedArgs).not.toContain("--approval-mode=plan");
+      expect(recordedArgs).not.toContain("--include-directories");
+      expect(recordedArgs.slice(-7)).toEqual([
+        "relay-sandbox:ci",
+        "agy",
+        "acp",
+        "--stdio",
+        "--disable-telemetry",
+        "--add-dir",
+        "/workspace/context/legacy"
+      ]);
 
       // Host resolveRepoPath still gates turns if the host repo disappears
       fs.rmSync(hostRepoDir, { recursive: true, force: true });

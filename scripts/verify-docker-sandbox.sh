@@ -141,7 +141,7 @@ if [ -e /var/run/docker.sock ]; then
 fi
 
 # 8. Verify required tools exist inside sandbox
-command -v gemini >/dev/null
+command -v agy >/dev/null
 command -v git >/dev/null
 
 # 9. Verify direct egress stays blocked AND allowlist proxy rejects 127.0.0.1 and example.com with HTTP 403

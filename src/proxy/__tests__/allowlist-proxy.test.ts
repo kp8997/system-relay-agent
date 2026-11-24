@@ -134,7 +134,13 @@ describe("OutboundAllowlistProxy allowlist and IP guard", () => {
       "oauth2.googleapis.com",
       "accounts.google.com",
       "cloudcode-pa.googleapis.com",
-      "www.googleapis.com"
+      "daily-cloudcode-pa.googleapis.com",
+      "www.googleapis.com",
+      "cloudaicompanion.googleapis.com",
+      "aiplatform.googleapis.com",
+      "serviceusage.googleapis.com",
+      "cloudresourcemanager.googleapis.com",
+      "people.googleapis.com"
     ];
 
     expect([...DEFAULT_ALLOWED_PROXY_HOSTS]).toEqual(expectedHosts);

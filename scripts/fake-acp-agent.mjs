@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 let activeSessionId = "fake-acp-session-1";
 let sessionCwd = process.cwd();
+let sessionMode = "execute";
 let turnCancelled = false;
 
 function send(message) {
@@ -78,11 +79,26 @@ async function handleMessage(msg) {
     if (typeof msg.params?.cwd === "string" && msg.params.cwd.length > 0) {
       sessionCwd = msg.params.cwd;
     }
+    sessionMode = "execute";
     send({
       jsonrpc: "2.0",
       id: msg.id,
       result: {
         sessionId: activeSessionId
+      }
+    });
+    return;
+  }
+
+  if (msg.method === "session/set_mode") {
+    if (typeof msg.params?.modeId === "string" && msg.params.modeId.length > 0) {
+      sessionMode = msg.params.modeId;
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        modeId: sessionMode
       }
     });
     return;

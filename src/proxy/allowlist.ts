@@ -6,7 +6,13 @@ export const DEFAULT_ALLOWED_PROXY_HOSTS: readonly string[] = [
   "oauth2.googleapis.com",
   "accounts.google.com",
   "cloudcode-pa.googleapis.com",
-  "www.googleapis.com"
+  "daily-cloudcode-pa.googleapis.com",
+  "www.googleapis.com",
+  "cloudaicompanion.googleapis.com",
+  "aiplatform.googleapis.com",
+  "serviceusage.googleapis.com",
+  "cloudresourcemanager.googleapis.com",
+  "people.googleapis.com"
 ];
 
 export const DEFAULT_ALLOWED_PROXY_PORTS: readonly number[] = [80, 443];

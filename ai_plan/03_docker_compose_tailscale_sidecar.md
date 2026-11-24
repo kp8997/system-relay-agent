@@ -27,7 +27,7 @@ flowchart TB
   end
 
   subgraph Ephemeral["Container 4: Ephemeral Per-Turn Sandbox (NO docker.sock)"]
-    Sandbox["system-relay-sandbox:latest (gemini --acp, --user 1001:1001, --read-only, --cap-drop=ALL)"]
+    Sandbox["system-relay-sandbox:latest (agy acp, --user 1001:1001, --read-only, --cap-drop=ALL)"]
   end
 
   Workspace["Host Workspace (/srv/agent-workspace)"]
@@ -62,7 +62,7 @@ sequenceDiagram
   participant PWA as "iPadOS PWA (Tailscale ON)"
   participant TS as "Tailscale Sidecar (:443)"
   participant Relay as "Relay Container (127.0.0.1:8787)"
-  participant Sandbox as "Sandbox Container (gemini --acp)"
+  participant Sandbox as "Sandbox Container (agy acp)"
   participant Proxy as "relay-proxy (:3128)"
   participant Google as "Google Gemini / OAuth"
 
@@ -77,7 +77,7 @@ sequenceDiagram
   PWA->>TS: "POST /api/sessions/:id/messages"
   TS->>Relay: "Persist user prompt & event in SQLite"
   Relay->>Sandbox: "docker run --rm -i (JSON-RPC initialize -> session/new -> session/prompt)"
-  Sandbox->>Proxy: "HTTPS CONNECT generativelanguage.googleapis.com:443"
+  Sandbox->>Proxy: "HTTPS CONNECT daily-cloudcode-pa.googleapis.com:443"
   Proxy->>Google: "Allowlisted tunnel (non-Google / private IPs blocked 403)"
   Google-->>Sandbox: "Stream Gemini Pro response"
   Sandbox-->>Relay: "ACP session/update text chunks"
@@ -93,7 +93,7 @@ sequenceDiagram
 | **`tailscale`** (`tailscale/tailscale`) | Always running | `system-relay-egress` (outbound WireGuard/HTTPS); owns shared `127.0.0.1` namespace | `system-relay-tailscale-state:/var/lib/tailscale`, `./tailscale-serve.json` (`:ro`), `/dev/net/tun` | Terminates TLS on `:443`; strips client-supplied identity headers and injects authenticated `Tailscale-User-Login`. |
 | **`relay`** (`docker/relay.Dockerfile`) | Always running | `network_mode: service:tailscale` | `system-relay-data:/var/lib/system-relay-agent`, `/srv/agent-workspace:/srv/agent-workspace:rw`, `/var/run/docker.sock` | Binds strictly to `127.0.0.1:8787`; verifies `Tailscale-User-Login`; **only trusted control plane** can access `docker.sock`. |
 | **`relay-proxy`** (`docker/proxy.Dockerfile`) | Always running | `system-relay-internal` (`internal: true`) + `system-relay-egress` | None (`--read-only`) | Bridges sandbox to Google Gemini/OAuth domains only; drops all caps; 256 MB RAM / 0.5 CPU / 64 PIDs. |
-| **`system-relay-sandbox`** (`docker/sandbox.Dockerfile`) | Ephemeral per turn (`--rm`) | `system-relay-internal` **only** (`internal: true`) | `/srv/agent-workspace/{repos:rw, context:ro, uploaded_documents:ro}`, `system-relay-gemini-oauth:/home/relay-agent/.gemini:rw` | **No `docker.sock`**, non-root `1001:1001`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, `tmpfs /tmp`, cgroup CPU/RAM/PID caps. |
+| **`system-relay-sandbox`** (`docker/sandbox.Dockerfile`) | Ephemeral per turn (`--rm`) | `system-relay-internal` **only** (`internal: true`) | `/srv/agent-workspace/{repos:rw, context:ro, uploaded_documents:ro}`, `system-relay-gemini-oauth:/home/relay-agent/.gemini:rw` | **No `docker.sock`**, non-root `1001:1001`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, `tmpfs /tmp`, cgroup CPU/RAM/PID caps (`agy acp --stdio --disable-telemetry`). |
 
 ---
 

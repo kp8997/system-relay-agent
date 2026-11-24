@@ -289,4 +289,63 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
     await expect(slowTurn).rejects.toBeInstanceOf(TurnCancelledError);
     expect(deltas.join("")).toContain("Working...");
   });
+
+  it("sends session/set_mode with modeId=plan when mode is plan, and skips it for execute mode", async () => {
+    const repoDir = makeTempDir("relay-acp-mode-");
+    const observedMethods: string[] = [];
+
+    const runtime = new StdioAcpRuntime({
+      buildProcessSpec(input) {
+        const script = [
+          "const readline = require('node:readline');",
+          "const rl = readline.createInterface({ input: process.stdin });",
+          "const seen = [];",
+          "rl.on('line', (line) => {",
+          "  const msg = JSON.parse(line);",
+          "  seen.push(msg.method + (msg.params?.modeId ? ':' + msg.params.modeId : ''));",
+          "  if (msg.method === 'initialize') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');",
+          "  } else if (msg.method === 'session/new') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-mode' } }) + '\\n');",
+          "  } else if (msg.method === 'session/set_mode') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');",
+          "  } else if (msg.method === 'session/prompt') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: seen.join('->') } } } }) + '\\n');",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');",
+          "  }",
+          "});"
+        ].join("\n");
+        return {
+          command: process.execPath,
+          args: ["-e", script],
+          cwd: input.repoPath
+        };
+      }
+    });
+
+    const planResult = await runtime.runTurn({
+      sessionId: "sess-plan",
+      repoName: "demo",
+      repoPath: repoDir,
+      mode: "plan",
+      prompt: "Analyze only",
+      onDelta(d) {
+        observedMethods.push(d);
+      }
+    });
+    expect(planResult.fullText).toBe(
+      "initialize->session/new->session/set_mode:plan->session/prompt"
+    );
+
+    const execResult = await runtime.runTurn({
+      sessionId: "sess-exec",
+      repoName: "demo",
+      repoPath: repoDir,
+      mode: "execute",
+      prompt: "Execute normally",
+      onDelta() {}
+    });
+    expect(execResult.fullText).toBe("initialize->session/new->session/prompt");
+    expect(observedMethods).toHaveLength(1);
+  });
 });

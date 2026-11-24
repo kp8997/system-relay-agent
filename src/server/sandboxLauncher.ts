@@ -111,7 +111,6 @@ export function assertValidProxyUrl(value: string, name = "proxyUrl"): string {
 
 function normalizeSandboxTarget(targetOrRepoName: string | SandboxTarget): {
   repoName: string | null;
-  effectiveMode: SessionMode;
   attachments: NormalizedSandboxAttachment[];
   workdir: string;
 } {
@@ -147,7 +146,6 @@ function normalizeSandboxTarget(targetOrRepoName: string | SandboxTarget): {
     throw new Error("Context-only sandbox requires at least one attached resource");
   }
 
-  const effectiveMode: SessionMode = raw.repoName === null ? "plan" : (raw.mode ?? "execute");
   const workdir =
     raw.repoName !== null
       ? `${CONTAINER_WORKSPACE_ROOT}/repos/${raw.repoName}`
@@ -155,7 +153,6 @@ function normalizeSandboxTarget(targetOrRepoName: string | SandboxTarget): {
 
   return {
     repoName: raw.repoName,
-    effectiveMode,
     attachments,
     workdir
   };
@@ -166,15 +163,14 @@ export function resolveSandboxWorkdir(targetOrRepoName: string | SandboxTarget):
 }
 
 /**
- * Builds the hardened `docker run` argument array for launching `gemini --acp`
+ * Builds the hardened `docker run` argument array for launching `agy acp`
  * inside an isolated, read-only, non-root, proxy-egress-only container.
  */
 export function buildDockerSandboxArgs(
   options: DockerSandboxOptions,
   targetOrRepoName: string | SandboxTarget
 ): string[] {
-  const { repoName, effectiveMode, attachments, workdir } =
-    normalizeSandboxTarget(targetOrRepoName);
+  const { repoName, attachments, workdir } = normalizeSandboxTarget(targetOrRepoName);
 
   const image = assertNonFlagOption(options.image ?? DEFAULT_SANDBOX_IMAGE, "image");
   const network = assertNonFlagOption(options.network ?? DEFAULT_SANDBOX_NETWORK, "network");
@@ -216,16 +212,13 @@ export function buildDockerSandboxArgs(
     `${uploadedDocsRoot}:${CONTAINER_WORKSPACE_ROOT}/uploaded_documents:ro`
   );
 
-  const geminiArgs: string[] = ["gemini", "--acp"];
-  if (effectiveMode === "plan") {
-    geminiArgs.push("--approval-mode=plan");
-  }
+  const agyArgs: string[] = ["agy", "acp", "--stdio", "--disable-telemetry"];
 
-  const seenIncludeDirs = new Set<string>();
+  const seenAddDirs = new Set<string>();
   for (const attachment of attachments) {
-    if (attachment.containerDir !== workdir && !seenIncludeDirs.has(attachment.containerDir)) {
-      seenIncludeDirs.add(attachment.containerDir);
-      geminiArgs.push("--include-directories", attachment.containerDir);
+    if (attachment.containerDir !== workdir && !seenAddDirs.has(attachment.containerDir)) {
+      seenAddDirs.add(attachment.containerDir);
+      agyArgs.push("--add-dir", attachment.containerDir);
     }
   }
 
@@ -266,16 +259,18 @@ export function buildDockerSandboxArgs(
     "XDG_STATE_HOME=/tmp/.local/state",
     "-e",
     "npm_config_cache=/tmp/.npm",
+    "-e",
+    "AGY_CLI_DISABLE_AUTO_UPDATE=true",
     ...volumeArgs,
     "-w",
     workdir,
     image,
-    ...geminiArgs
+    ...agyArgs
   ];
 }
 
 /**
- * Creates an AgentRuntime that launches `gemini --acp` inside the hardened Docker
+ * Creates an AgentRuntime that launches `agy acp` inside the hardened Docker
  * sandbox and maps ACP `session/new` `cwd` to `/workspace/...`.
  */
 export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRuntime {

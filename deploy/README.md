@@ -6,7 +6,7 @@ System Relay Agent runs as a self-contained Docker Compose stack (**zero host No
 - **`tailscale`** (`tailscale/tailscale:stable`) — Joins your private Tailnet as `relay-agent` (or `TS_HOSTNAME`), serves HTTPS `:443` via [tailscale-serve.json](./tailscale-serve.json), and forwards authenticated requests with `Tailscale-User-Login` to `127.0.0.1:8787`.
 - **`relay`** (`../docker/relay.Dockerfile`) — Shares the Tailscale container's loopback (`network_mode: service:tailscale`), serves both the React PWA and `/api/*`, persists SQLite in the `system-relay-data` volume, and launches ephemeral `system-relay-sandbox` turns.
 - **`relay-proxy`** (`../docker/proxy.Dockerfile`) — Google-only outbound allowlist proxy bridging `system-relay-internal` (`internal: true`) to `system-relay-egress`.
-- **`system-relay-sandbox`** (`../docker/sandbox.Dockerfile`) — Ephemeral `--rm` container running `gemini --acp` trapped inside `/workspace`.
+- **`system-relay-sandbox`** (`../docker/sandbox.Dockerfile`) — Ephemeral `--rm` container running `agy acp` trapped inside `/workspace`.
 
 ---
 
@@ -39,8 +39,8 @@ Merging PR #7 into `master` triggers **Deploy to Cloud Server**, which verifies 
    - `TS_AUTHKEY=tskey-auth-...`
    - `ALLOWED_TAILSCALE_USER=<your-tailscale-email>`
 
-## Step 4: Start Stack & Run One-Time Gemini Pro OAuth Login
-Start the stack by running `cd ~/system-relay-agent-deploy && bash ./deploy/deploy-compose.sh` on the server (or by triggering **Actions → Deploy to Cloud Server → Run workflow**). Then authenticate Gemini CLI once into the persistent `system-relay-gemini-oauth` volume:
+## Step 4: Start Stack & Run One-Time Antigravity CLI OAuth Login
+Start the stack by running `cd ~/system-relay-agent-deploy && bash ./deploy/deploy-compose.sh` on the server (or by triggering **Actions → Deploy to Cloud Server → Run workflow**). Then authenticate Antigravity CLI (`agy acp --login`) once into the persistent `system-relay-gemini-oauth` volume (`AGY_CLI_DISABLE_AUTO_UPDATE=true` is baked in, and credentials persist at `/home/relay-agent/.gemini/antigravity-cli/antigravity-oauth-token`):
 ```bash
 docker run --rm -it \
   --user 1001:1001 \
@@ -48,7 +48,7 @@ docker run --rm -it \
   -e HTTP_PROXY=http://relay-proxy:3128 \
   -e HTTPS_PROXY=http://relay-proxy:3128 \
   -v system-relay-gemini-oauth:/home/relay-agent/.gemini \
-  system-relay-sandbox:latest gemini
+  system-relay-sandbox:latest agy acp --login
 ```
 
 ## Step 5: Verify on iPadOS / iOS
