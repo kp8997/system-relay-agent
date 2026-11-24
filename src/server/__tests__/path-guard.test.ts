@@ -1,0 +1,357 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  assertPathWithinScope,
+  classifyPermissionRequest,
+  mapWorkspacePathToHost,
+  PathGuardError,
+  resolveDeepestRealPath,
+  type SessionPathScope
+} from "../pathGuard.js";
+import type { WorkspaceRoots } from "../resources.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createWorkspaceFixtures(): {
+  baseDir: string;
+  roots: WorkspaceRoots;
+  outsideDir: string;
+} {
+  const baseDir = makeTempDir("relay-path-guard-");
+  const reposRoot = path.join(baseDir, "repos");
+  const contextRoot = path.join(baseDir, "context");
+  const uploadedDocsRoot = path.join(baseDir, "uploaded_documents");
+  const outsideDir = path.join(baseDir, "outside_secret");
+
+  fs.mkdirSync(path.join(reposRoot, "app-a", ".git"), { recursive: true });
+  fs.mkdirSync(path.join(reposRoot, "app-a", "src"), { recursive: true });
+  fs.writeFileSync(path.join(reposRoot, "app-a", "README.md"), "# app-a\n");
+  fs.writeFileSync(path.join(reposRoot, "app-a", ".env"), "SECRET=123\n");
+
+  fs.mkdirSync(path.join(reposRoot, "app-b", ".git"), { recursive: true });
+  fs.writeFileSync(path.join(reposRoot, "app-b", "secret.txt"), "sibling\n");
+
+  fs.mkdirSync(path.join(contextRoot, "team-a", "patterns"), { recursive: true });
+  fs.writeFileSync(path.join(contextRoot, "team-a", "patterns", "guide.md"), "guide\n");
+  fs.writeFileSync(path.join(contextRoot, "team-a", ".env.local"), "CTX_SECRET=1\n");
+
+  fs.mkdirSync(path.join(contextRoot, "team-b"), { recursive: true });
+  fs.writeFileSync(path.join(contextRoot, "team-b", "private.md"), "private\n");
+
+  fs.mkdirSync(path.join(uploadedDocsRoot, "specs"), { recursive: true });
+  fs.writeFileSync(path.join(uploadedDocsRoot, "specs", "arch.md"), "arch\n");
+  fs.writeFileSync(path.join(uploadedDocsRoot, "specs", "other.md"), "other\n");
+
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(path.join(outsideDir, "host-secret.txt"), "host\n");
+
+  return {
+    baseDir,
+    roots: { reposRoot, contextRoot, uploadedDocsRoot },
+    outsideDir
+  };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("Layer 2 canonical realpath Path Guard", () => {
+  it("resolves existing and non-existent leaf paths while rejecting symlinks that escape", () => {
+    const { roots, outsideDir } = createWorkspaceFixtures();
+    const repoA = path.join(roots.reposRoot, "app-a");
+
+    const newNestedFile = path.join(repoA, "src", "future-dir", "new-file.ts");
+    const resolvedNew = resolveDeepestRealPath(newNestedFile);
+    expect(resolvedNew).toBe(path.join(fs.realpathSync(repoA), "src", "future-dir", "new-file.ts"));
+
+    const symlinkDir = path.join(repoA, "escape-link");
+    fs.symlinkSync(outsideDir, symlinkDir);
+    const scope: SessionPathScope = { roots, repoName: "app-a", attachedResources: [] };
+
+    expect(() =>
+      assertPathWithinScope(path.join(symlinkDir, "host-secret.txt"), "read", scope)
+    ).toThrow(PathGuardError);
+    expect(() =>
+      assertPathWithinScope(path.join(symlinkDir, "new-nested", "file.txt"), "write", scope)
+    ).toThrow(PathGuardError);
+
+    const danglingLink = path.join(repoA, "dangling-link");
+    fs.symlinkSync(path.join(outsideDir, "nonexistent-target"), danglingLink);
+    expect(() => resolveDeepestRealPath(path.join(danglingLink, "child.txt"))).toThrow(
+      PathGuardError
+    );
+  });
+
+  it("maps container workspace paths and relative paths cleanly while rejecting unknown zones", () => {
+    const { roots } = createWorkspaceFixtures();
+    const scope: SessionPathScope = {
+      roots,
+      repoName: "app-a",
+      attachedResources: [{ zone: "context", path: "team-a/patterns" }]
+    };
+
+    expect(mapWorkspacePathToHost("/workspace/repos/app-a/src/index.ts", scope)).toBe(
+      path.resolve(roots.reposRoot, "app-a", "src", "index.ts")
+    );
+    expect(mapWorkspacePathToHost("/workspace/context/team-a/patterns/guide.md", scope)).toBe(
+      path.resolve(roots.contextRoot, "team-a", "patterns", "guide.md")
+    );
+    expect(mapWorkspacePathToHost("file:///workspace/uploaded_documents/specs/arch.md", scope)).toBe(
+      path.resolve(roots.uploadedDocsRoot, "specs", "arch.md")
+    );
+    expect(mapWorkspacePathToHost("src/index.ts", scope)).toBe(
+      path.resolve(roots.reposRoot, "app-a", "src", "index.ts")
+    );
+
+    expect(() => mapWorkspacePathToHost("/workspace/unknown/file.txt", scope)).toThrow(
+      PathGuardError
+    );
+    expect(() => mapWorkspacePathToHost("../app-b/secret.txt", scope)).toThrow(PathGuardError);
+    expect(() => mapWorkspacePathToHost("/workspace/repos/app-a/../app-b/secret.txt", scope)).toThrow(
+      PathGuardError
+    );
+  });
+
+  it("enforces active-repo writes and attached-only reads including nested inner subfolders and single files", () => {
+    const { roots } = createWorkspaceFixtures();
+    const scope: SessionPathScope = {
+      roots,
+      repoName: "app-a",
+      attachedResources: [
+        { zone: "context", path: "team-a/patterns", kind: "directory" },
+        { zone: "uploaded_documents", path: "specs/arch.md", kind: "file" }
+      ]
+    };
+
+    // Allowed reads
+    expect(assertPathWithinScope("README.md", "read", scope)).toBe(
+      fs.realpathSync(path.join(roots.reposRoot, "app-a", "README.md"))
+    );
+    expect(
+      assertPathWithinScope("/workspace/context/team-a/patterns/guide.md", "read", scope)
+    ).toBe(fs.realpathSync(path.join(roots.contextRoot, "team-a", "patterns", "guide.md")));
+    expect(
+      assertPathWithinScope("/workspace/uploaded_documents/specs/arch.md", "read", scope)
+    ).toBe(fs.realpathSync(path.join(roots.uploadedDocsRoot, "specs", "arch.md")));
+
+    // Denied reads: sibling repo, unattached context folders, sibling file next to attached file, dotfiles
+    expect(() =>
+      assertPathWithinScope("/workspace/repos/app-b/secret.txt", "read", scope)
+    ).toThrow(PathGuardError);
+    expect(() =>
+      assertPathWithinScope("/workspace/context/team-b/private.md", "read", scope)
+    ).toThrow(PathGuardError);
+    expect(() =>
+      assertPathWithinScope("/workspace/uploaded_documents/specs/other.md", "read", scope)
+    ).toThrow(PathGuardError);
+    expect(() => assertPathWithinScope(".env", "read", scope)).toThrow(PathGuardError);
+    expect(() => assertPathWithinScope(".git/HEAD", "read", scope)).toThrow(PathGuardError);
+    expect(() =>
+      assertPathWithinScope("/workspace/context/team-a/.env.local", "read", scope)
+    ).toThrow(PathGuardError);
+
+    // Allowed writes strictly inside active repo
+    expect(assertPathWithinScope("src/new-feature/index.ts", "write", scope)).toBe(
+      path.join(fs.realpathSync(path.join(roots.reposRoot, "app-a")), "src", "new-feature", "index.ts")
+    );
+
+    // Denied writes: sibling repo, attached context/docs, dotfile secrets
+    expect(() =>
+      assertPathWithinScope("/workspace/repos/app-b/hack.ts", "write", scope)
+    ).toThrow(PathGuardError);
+    expect(() =>
+      assertPathWithinScope("/workspace/context/team-a/patterns/guide.md", "write", scope)
+    ).toThrow(PathGuardError);
+    expect(() =>
+      assertPathWithinScope("/workspace/uploaded_documents/specs/arch.md", "write", scope)
+    ).toThrow(PathGuardError);
+    expect(() => assertPathWithinScope(".git/hooks/pre-commit", "write", scope)).toThrow(
+      PathGuardError
+    );
+    expect(() => assertPathWithinScope(".env", "write", scope)).toThrow(PathGuardError);
+  });
+
+  it("denies all writes in context-only sessions (repoName = null) and permits attached reads", () => {
+    const { roots } = createWorkspaceFixtures();
+    const readOnlyScope: SessionPathScope = {
+      roots,
+      repoName: null,
+      attachedResources: [{ zone: "context", path: "team-a/patterns", kind: "directory" }]
+    };
+
+    expect(assertPathWithinScope("guide.md", "read", readOnlyScope)).toBe(
+      fs.realpathSync(path.join(roots.contextRoot, "team-a", "patterns", "guide.md"))
+    );
+    expect(() => assertPathWithinScope("guide.md", "write", readOnlyScope)).toThrow(PathGuardError);
+    expect(() =>
+      assertPathWithinScope("/workspace/repos/app-a/src/new.ts", "read", readOnlyScope)
+    ).toThrow(PathGuardError);
+  });
+
+  it("classifies ACP permission requests with Path Guard running first before Tier 0/1/2 policy", () => {
+    const { roots } = createWorkspaceFixtures();
+    const scope: SessionPathScope = {
+      roots,
+      repoName: "app-a",
+      attachedResources: [{ zone: "context", path: "team-a/patterns", kind: "directory" }]
+    };
+
+    // Escapes auto-deny before tier prompting
+    const escapeRead = classifyPermissionRequest(
+      {
+        toolCall: {
+          toolName: "read_file",
+          kind: "read",
+          locations: [{ path: "../app-b/secret.txt" }]
+        }
+      },
+      scope
+    );
+    expect(escapeRead.action).toBe("auto_deny");
+
+    const unattachedRead = classifyPermissionRequest(
+      {
+        toolCall: {
+          toolName: "read_file",
+          kind: "read",
+          rawInput: { path: "/workspace/context/team-b/private.md" }
+        }
+      },
+      scope
+    );
+    expect(unattachedRead.action).toBe("auto_deny");
+
+    const writeContextAttempt = classifyPermissionRequest(
+      {
+        toolCall: {
+          toolName: "write_file",
+          kind: "edit",
+          locations: [{ path: "/workspace/context/team-a/patterns/guide.md" }]
+        }
+      },
+      scope
+    );
+    expect(writeContextAttempt.action).toBe("auto_deny");
+
+    // Tier 0 auto-allow inside scope
+    const validRead = classifyPermissionRequest(
+      {
+        toolCall: {
+          toolName: "read_file",
+          kind: "read",
+          locations: [{ path: "/workspace/context/team-a/patterns/guide.md" }]
+        }
+      },
+      scope
+    );
+    expect(validRead.action).toBe("allow");
+    expect(validRead.tier).toBe(0);
+
+    const gitStatus = classifyPermissionRequest(
+      {
+        toolCall: {
+          toolName: "run_command",
+          kind: "execute",
+          rawInput: { command: "git status --short" }
+        }
+      },
+      scope
+    );
+    expect(gitStatus.action).toBe("allow");
+    expect(gitStatus.tier).toBe(0);
+
+    // Tier 1 edits and test commands prompt
+    const repoEdit = classifyPermissionRequest(
+      {
+        toolCall: {
+          toolName: "edit_file",
+          kind: "edit",
+          locations: [{ path: "src/index.ts" }]
+        }
+      },
+      scope
+    );
+    expect(repoEdit.action).toBe("prompt");
+    expect(repoEdit.tier).toBe(1);
+
+    const testCmd = classifyPermissionRequest(
+      {
+        toolCall: {
+          toolName: "run_command",
+          kind: "execute",
+          rawInput: { command: "pnpm test" }
+        }
+      },
+      scope
+    );
+    expect(testCmd.action).toBe("prompt");
+    expect(testCmd.tier).toBe(1);
+
+    // Tier 2 deletes, git commit/push, installs always prompt tier 2
+    for (const command of [
+      "rm src/old.ts",
+      'git commit -m "feat"',
+      "git push origin main",
+      "pnpm install zod",
+      "gh pr create --fill"
+    ]) {
+      const result = classifyPermissionRequest(
+        {
+          toolCall: {
+            toolName: "run_command",
+            kind: "execute",
+            rawInput: { command }
+          }
+        },
+        scope
+      );
+      expect(result.action).toBe("prompt");
+      expect(result.tier).toBe(2);
+    }
+
+    const deleteTool = classifyPermissionRequest(
+      {
+        toolCall: {
+          toolName: "delete_file",
+          kind: "delete",
+          locations: [{ path: "src/old.ts" }]
+        }
+      },
+      scope
+    );
+    expect(deleteTool.action).toBe("prompt");
+    expect(deleteTool.tier).toBe(2);
+
+    // Mutating shell command in context-only session is auto-denied
+    const contextScope: SessionPathScope = {
+      roots,
+      repoName: null,
+      attachedResources: [{ zone: "context", path: "team-a/patterns", kind: "directory" }]
+    };
+    const contextMutateCmd = classifyPermissionRequest(
+      {
+        toolCall: {
+          toolName: "run_command",
+          kind: "execute",
+          rawInput: { command: "touch evil.txt" }
+        }
+      },
+      contextScope
+    );
+    expect(contextMutateCmd.action).toBe("auto_deny");
+  });
+});

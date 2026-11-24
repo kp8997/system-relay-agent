@@ -348,4 +348,46 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
     expect(execResult.fullText).toBe("initialize->session/new->session/prompt");
     expect(observedMethods).toHaveLength(1);
   });
+
+  it("parses agent_thought_chunk and tool_call updates and pauses turn timeout during human callbacks", async () => {
+    const repoDir = path.join(makeTempDir("relay-acp-interactive-"), "demo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const runtime = createFakeAcpRuntime({ timeoutMs: 120 });
+
+    const thoughts: string[] = [];
+    const toolCalls: Array<{ callId: string; title: string; status: string; detail?: string }> = [];
+    const deltas: string[] = [];
+
+    const result = await runtime.runTurn({
+      sessionId: "sess-interactive",
+      repoName: "demo",
+      repoPath: repoDir,
+      prompt: "[THOUGHT] [TOOL_CALL] [NEED_APPROVAL_TIER1] [ASK_QUESTION]",
+      onDelta(delta) {
+        deltas.push(delta);
+      },
+      onThoughtDelta(delta) {
+        thoughts.push(delta);
+      },
+      onToolCall(update) {
+        toolCalls.push(update);
+      },
+      async onPermissionRequest() {
+        await new Promise((resolve) => setTimeout(resolve, 260));
+        return { outcome: { outcome: "selected", optionId: "allow_once" } };
+      },
+      async onQuestionRequest() {
+        await new Promise((resolve) => setTimeout(resolve, 260));
+        return { selectedOptionIds: ["opt_fast"] };
+      }
+    });
+
+    expect(thoughts.join("")).toContain("Reviewing files");
+    expect(result.fullText).not.toContain("Reviewing files");
+    expect(toolCalls).toHaveLength(2);
+    expect(toolCalls[0]).toMatchObject({ callId: "tc-1", status: "in_progress" });
+    expect(toolCalls[1]).toMatchObject({ callId: "tc-1", status: "completed" });
+    expect(deltas.join("")).toContain("Tier1=selected:allow_once");
+    expect(deltas.join("")).toContain('Answer={"selectedOptionIds":["opt_fast"]}');
+  });
 });

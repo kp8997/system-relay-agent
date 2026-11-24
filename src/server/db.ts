@@ -94,6 +94,7 @@ export interface RelayDatabase {
   isToolApprovedForSession(sessionId: string, toolName: string): boolean;
   approveToolForSession(sessionId: string, toolName: string): void;
   createQuestion(input: CreateQuestionInput): QuestionRecord;
+  getQuestion(sessionId: string, questionId: string): QuestionRecord | null;
   answerQuestion(
     sessionId: string,
     questionId: string,
@@ -844,6 +845,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
         createdAt: now,
         resolvedAt: null
       };
+    },
+    getQuestion(sessionId: string, questionId: string): QuestionRecord | null {
+      const row = getQuestionStmt.get(questionId, sessionId) as QuestionRow | undefined;
+      return row ? mapQuestionRow(row) : null;
     },
     answerQuestion(
       sessionId: string,

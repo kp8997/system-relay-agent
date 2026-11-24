@@ -178,9 +178,17 @@ export interface ResolveApprovalRequest {
   decision: ApprovalDecision;
 }
 
+export interface ResolveApprovalResponse {
+  approval: ApprovalRecord;
+}
+
 export interface AnswerQuestionRequest {
   selectedOptionIds?: string[];
   text?: string;
+}
+
+export interface AnswerQuestionResponse {
+  question: QuestionRecord;
 }
 
 export interface ChatApiErrorResponse {

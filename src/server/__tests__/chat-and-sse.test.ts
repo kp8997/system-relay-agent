@@ -2,9 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { SessionEvent } from "../../shared/chat.js";
+import type { GetSessionResponse, SessionEvent } from "../../shared/chat.js";
 import { createRelayApp } from "../app.js";
-import { loadServerConfig, type ServerConfig } from "../config.js";
+import { loadSandboxConfig, loadServerConfig, type ServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
 import { createSessionEventBus } from "../eventBus.js";
 
@@ -685,6 +685,344 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
+      db.close();
+    }
+  });
+
+  it("handles Tier 0/1/2 interactive approvals, session approval reuse, questions, thoughts, and tool calls over SSE", async () => {
+    const workspaceBase = makeTempDir("relay-interactive-ws-");
+    const reposRoot = path.join(workspaceBase, "repos");
+    const contextRoot = path.join(workspaceBase, "context");
+    const uploadedDocsRoot = path.join(workspaceBase, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.writeFileSync(path.join(reposRoot, "alpha", "README.md"), "# Alpha\n");
+    fs.mkdirSync(path.join(reposRoot, "alpha", "src"), { recursive: true });
+    fs.writeFileSync(path.join(reposRoot, "alpha", "src", "index.ts"), "export const a = 1;\n");
+    fs.writeFileSync(path.join(reposRoot, "alpha", "src", "helper.ts"), "export const b = 2;\n");
+    fs.mkdirSync(path.join(contextRoot, "attached-ctx"), { recursive: true });
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+
+    const db = createDatabase(":memory:");
+    try {
+      const app = createRelayApp({
+        config: createTestConfig(reposRoot, {
+          sandbox: {
+            ...loadSandboxConfig({}),
+            contextRoot,
+            uploadedDocsRoot
+          }
+        }),
+        db
+      });
+
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repoName: "alpha",
+          attachedResources: [{ zone: "context", path: "attached-ctx" }]
+        })
+      });
+      expect(createRes.status).toBe(201);
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const sseRes = await app.request(`/api/sessions/${session.id}/events`, {
+        headers: AUTH_HEADERS
+      });
+      const eventsPromise = readSseEventsUntil(sseRes, (_all, latest) => latest.type === "turn_done");
+
+      // Trigger full interactive flow in one turn: Tier 0 read, Tier 1 x2, Tier 2 push, strict question
+      const sendRes = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content:
+            "[THOUGHT] [TOOL_CALL] [NEED_READ_TIER0] [NEED_APPROVAL_TIER1_REPEAT] [NEED_APPROVAL_TIER2] [ASK_QUESTION_STRICT]"
+        })
+      });
+      expect(sendRes.status).toBe(202);
+
+      // Wait for Tier 1 approval_required
+      let tier1ApprovalId = "";
+      for (let i = 0; i < 60; i += 1) {
+        const snapshot = (await (
+          await app.request(`/api/sessions/${session.id}`, { headers: AUTH_HEADERS })
+        ).json()) as GetSessionResponse;
+        if (snapshot.pendingApprovals.length > 0) {
+          expect(snapshot.activeTurn).toBe(true);
+          expect(snapshot.pendingApprovals[0]?.tier).toBe(1);
+          tier1ApprovalId = snapshot.pendingApprovals[0]!.id;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(tier1ApprovalId).not.toBe("");
+
+      // Reject unauthenticated and invalid decision first
+      const unauthApprove = await app.request(
+        `/api/sessions/${session.id}/approvals/${tier1ApprovalId}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "approve_session" })
+        }
+      );
+      expect(unauthApprove.status).toBe(401);
+
+      const badDecision = await app.request(
+        `/api/sessions/${session.id}/approvals/${tier1ApprovalId}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "invalid" })
+        }
+      );
+      expect(badDecision.status).toBe(400);
+
+      // Approve Tier 1 for session -> perm-edit-2 should auto-allow without prompting!
+      const approveTier1Res = await app.request(
+        `/api/sessions/${session.id}/approvals/${tier1ApprovalId}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "approve_session" })
+        }
+      );
+      expect(approveTier1Res.status).toBe(200);
+      expect(db.isToolApprovedForSession(session.id, "edit_file")).toBe(true);
+
+      // Duplicate resolution returns 409; unknown approval returns 404
+      const dupApprove = await app.request(
+        `/api/sessions/${session.id}/approvals/${tier1ApprovalId}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "approve" })
+        }
+      );
+      expect(dupApprove.status).toBe(409);
+
+      const missingApprove = await app.request(`/api/sessions/${session.id}/approvals/missing-id`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ decision: "approve" })
+      });
+      expect(missingApprove.status).toBe(404);
+
+      // Wait for Tier 2 approval_required
+      let tier2ApprovalId = "";
+      for (let i = 0; i < 60; i += 1) {
+        const snapshot = (await (
+          await app.request(`/api/sessions/${session.id}`, { headers: AUTH_HEADERS })
+        ).json()) as GetSessionResponse;
+        if (snapshot.pendingApprovals.length > 0) {
+          expect(snapshot.pendingApprovals[0]?.tier).toBe(2);
+          tier2ApprovalId = snapshot.pendingApprovals[0]!.id;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(tier2ApprovalId).not.toBe("");
+
+      const approveTier2Res = await app.request(
+        `/api/sessions/${session.id}/approvals/${tier2ApprovalId}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "approve" })
+        }
+      );
+      expect(approveTier2Res.status).toBe(200);
+
+      // Wait for strict question_required
+      let questionId = "";
+      for (let i = 0; i < 60; i += 1) {
+        const snapshot = (await (
+          await app.request(`/api/sessions/${session.id}`, { headers: AUTH_HEADERS })
+        ).json()) as GetSessionResponse;
+        if (snapshot.pendingQuestions.length > 0) {
+          questionId = snapshot.pendingQuestions[0]!.id;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(questionId).not.toBe("");
+
+      // Validate strict question rejections (free-text disallowed, unknown option, empty)
+      const freeTextRejected = await app.request(
+        `/api/sessions/${session.id}/questions/${questionId}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({ text: "Custom free text" })
+        }
+      );
+      expect(freeTextRejected.status).toBe(400);
+
+      const unknownOptionRejected = await app.request(
+        `/api/sessions/${session.id}/questions/${questionId}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({ selectedOptionIds: ["nope"] })
+        }
+      );
+      expect(unknownOptionRejected.status).toBe(400);
+
+      const emptyQuestionRejected = await app.request(
+        `/api/sessions/${session.id}/questions/${questionId}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        }
+      );
+      expect(emptyQuestionRejected.status).toBe(400);
+
+      // Answer validly
+      const answerRes = await app.request(`/api/sessions/${session.id}/questions/${questionId}`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ selectedOptionIds: ["opt_thorough"] })
+      });
+      expect(answerRes.status).toBe(200);
+
+      // Duplicate answer returns 409
+      const dupAnswer = await app.request(`/api/sessions/${session.id}/questions/${questionId}`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ selectedOptionIds: ["opt_fast"] })
+      });
+      expect(dupAnswer.status).toBe(409);
+
+      const events = await eventsPromise;
+      const eventTypes = events.map((ev) => ev.type);
+      expect(eventTypes).toContain("thought_delta");
+      expect(eventTypes).toContain("tool_call");
+      expect(eventTypes).toContain("approval_required");
+      expect(eventTypes).toContain("approval_resolved");
+      expect(eventTypes).toContain("question_required");
+      expect(eventTypes).toContain("question_answered");
+
+      // Only 2 approval cards created (Tier 1 once, Tier 2 once); Tier 0 + second Tier 1 auto-allowed
+      expect(events.filter((ev) => ev.type === "approval_required")).toHaveLength(2);
+
+      const doneEvent = events.at(-1);
+      expect(doneEvent?.type).toBe("turn_done");
+      if (doneEvent?.type === "turn_done") {
+        expect(doneEvent.payload.message.content).toContain("Tier0=selected:allow_once");
+        expect(doneEvent.payload.message.content).toContain(
+          "Tier1Repeat=selected:allow_always,selected:allow_always"
+        );
+        expect(doneEvent.payload.message.content).toContain("Tier2=selected:allow_once");
+        expect(doneEvent.payload.message.content).toContain(
+          'Answer={"selectedOptionIds":["opt_thorough"]}'
+        );
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("auto-denies sibling/unattached path escapes without emitting approval_required and expires pending approvals on cancel", async () => {
+    const workspaceBase = makeTempDir("relay-escape-ws-");
+    const reposRoot = path.join(workspaceBase, "repos");
+    const contextRoot = path.join(workspaceBase, "context");
+    const uploadedDocsRoot = path.join(workspaceBase, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(reposRoot, "other-repo", ".git"), { recursive: true });
+    fs.writeFileSync(path.join(reposRoot, "other-repo", ".env"), "OTHER=1\n");
+    fs.mkdirSync(path.join(contextRoot, "attached-ok"), { recursive: true });
+    fs.mkdirSync(path.join(contextRoot, "private-unattached"), { recursive: true });
+    fs.writeFileSync(path.join(contextRoot, "private-unattached", "secret.txt"), "hidden\n");
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+
+    const db = createDatabase(":memory:");
+    try {
+      const app = createRelayApp({
+        config: createTestConfig(reposRoot, {
+          sandbox: {
+            ...loadSandboxConfig({}),
+            contextRoot,
+            uploadedDocsRoot
+          }
+        }),
+        db
+      });
+
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repoName: "alpha",
+          attachedResources: [{ zone: "context", path: "attached-ok" }]
+        })
+      });
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const sse1 = await app.request(`/api/sessions/${session.id}/events`, {
+        headers: AUTH_HEADERS
+      });
+      const sse1Promise = readSseEventsUntil(sse1, (_all, latest) => latest.type === "turn_done");
+
+      const escapeMsg = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "[NEED_PATH_ESCAPE] [NEED_READ_UNATTACHED]" })
+      });
+      expect(escapeMsg.status).toBe(202);
+
+      const events1 = await sse1Promise;
+      expect(events1.filter((ev) => ev.type === "approval_required")).toHaveLength(0);
+      const done1 = events1.at(-1);
+      expect(done1?.type).toBe("turn_done");
+      if (done1?.type === "turn_done") {
+        expect(done1.payload.message.content).toContain("Escape=selected:reject_once");
+        expect(done1.payload.message.content).toContain("Unattached=selected:reject_once");
+      }
+
+      // Now verify cancelling while awaiting Tier 1 approval expires it cleanly
+      const latestBeforeCancel = events1.at(-1)!.id;
+      const sse2 = await app.request(
+        `/api/sessions/${session.id}/events?after=${latestBeforeCancel}`,
+        { headers: AUTH_HEADERS }
+      );
+      const sse2Promise = readSseEventsUntil(
+        sse2,
+        (_all, latest) => latest.type === "turn_cancelled"
+      );
+
+      const tier1Msg = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "[NEED_APPROVAL_TIER1]" })
+      });
+      expect(tier1Msg.status).toBe(202);
+
+      for (let i = 0; i < 60; i += 1) {
+        const snapshot = (await (
+          await app.request(`/api/sessions/${session.id}`, { headers: AUTH_HEADERS })
+        ).json()) as GetSessionResponse;
+        if (snapshot.pendingApprovals.length > 0) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const cancelRes = await app.request(`/api/sessions/${session.id}/cancel`, {
+        method: "POST",
+        headers: AUTH_HEADERS
+      });
+      expect(cancelRes.status).toBe(200);
+
+      const events2 = await sse2Promise;
+      const resolvedEv = events2.find((ev) => ev.type === "approval_resolved");
+      expect(resolvedEv).toBeDefined();
+      if (resolvedEv?.type === "approval_resolved") {
+        expect(resolvedEv.payload.approval.status).toBe("expired");
+      }
+      expect(events2.at(-1)?.type).toBe("turn_cancelled");
+    } finally {
       db.close();
     }
   });

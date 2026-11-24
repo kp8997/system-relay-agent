@@ -1,13 +1,36 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, URL as NodeURL } from "node:url";
-import type { AttachedResource, ChatMessage, SessionMode } from "../shared/chat.js";
+import type {
+  AttachedResource,
+  ChatMessage,
+  QuestionAnswer,
+  SessionMode
+} from "../shared/chat.js";
 
 export class TurnCancelledError extends Error {
   constructor(message = "Turn cancelled") {
     super(message);
     this.name = "TurnCancelledError";
   }
+}
+
+export interface ToolCallUpdate {
+  callId: string;
+  title: string;
+  status: string;
+  detail?: string;
+}
+
+export interface PermissionRequestOutcome {
+  outcome:
+    | {
+        outcome: "selected";
+        optionId: string;
+      }
+    | {
+        outcome: "cancelled";
+      };
 }
 
 export interface RunTurnInput {
@@ -21,6 +44,14 @@ export interface RunTurnInput {
   priorMessages?: ChatMessage[];
   signal?: AbortSignal;
   onDelta: (delta: string) => void | Promise<void>;
+  onThoughtDelta?: (delta: string) => void | Promise<void>;
+  onToolCall?: (update: ToolCallUpdate) => void | Promise<void>;
+  onPermissionRequest?: (
+    params: Record<string, unknown> | undefined
+  ) => Promise<PermissionRequestOutcome>;
+  onQuestionRequest?: (
+    params: Record<string, unknown> | undefined
+  ) => Promise<QuestionAnswer>;
 }
 
 export interface RunTurnResult {
@@ -29,6 +60,8 @@ export interface RunTurnResult {
 
 export interface AgentRuntime {
   runTurn(input: RunTurnInput): Promise<RunTurnResult>;
+  invalidateSession?(sessionId: string): Promise<void> | void;
+  close?(): Promise<void> | void;
 }
 
 export interface AcpProcessSpec {
@@ -39,7 +72,17 @@ export interface AcpProcessSpec {
   sessionCwd?: string;
 }
 
-export type BuildAcpProcessSpec = (input: Omit<RunTurnInput, "onDelta" | "signal">) => AcpProcessSpec;
+export type AcpTurnProcessInput = Omit<
+  RunTurnInput,
+  | "onDelta"
+  | "onThoughtDelta"
+  | "onToolCall"
+  | "onPermissionRequest"
+  | "onQuestionRequest"
+  | "signal"
+>;
+
+export type BuildAcpProcessSpec = (input: AcpTurnProcessInput) => AcpProcessSpec;
 
 export interface StdioAcpRuntimeOptions {
   buildProcessSpec: BuildAcpProcessSpec;
@@ -138,7 +181,60 @@ function resolveFakeAcpScriptPath(): string {
   return path.resolve(process.cwd(), "scripts/fake-acp-agent.mjs");
 }
 
-function extractUpdateDelta(params: Record<string, unknown> | undefined): string | null {
+type ParsedSessionUpdate =
+  | { kind: "message"; delta: string }
+  | { kind: "thought"; delta: string }
+  | { kind: "tool_call"; update: ToolCallUpdate };
+
+function extractTextFromUpdateObj(updateObj: Record<string, unknown>): string | null {
+  const content = updateObj.content;
+  if (content && typeof content === "object") {
+    const contentObj = content as Record<string, unknown>;
+    if (
+      (contentObj.type === undefined || contentObj.type === "text") &&
+      typeof contentObj.text === "string"
+    ) {
+      return contentObj.text;
+    }
+  }
+  if (typeof updateObj.delta === "string") {
+    return updateObj.delta;
+  }
+  if (typeof updateObj.text === "string") {
+    return updateObj.text;
+  }
+  return null;
+}
+
+function extractToolCallDetail(updateObj: Record<string, unknown>): string | undefined {
+  if (typeof updateObj.detail === "string" && updateObj.detail.length > 0) {
+    return updateObj.detail;
+  }
+  if (Array.isArray(updateObj.locations)) {
+    for (const loc of updateObj.locations) {
+      if (loc && typeof loc === "object") {
+        const locObj = loc as Record<string, unknown>;
+        if (typeof locObj.path === "string" && locObj.path.length > 0) {
+          return locObj.path;
+        }
+        if (typeof locObj.uri === "string" && locObj.uri.length > 0) {
+          return locObj.uri;
+        }
+      }
+    }
+  }
+  if (updateObj.rawInput && typeof updateObj.rawInput === "object") {
+    const raw = updateObj.rawInput as Record<string, unknown>;
+    for (const key of ["command", "path", "file_path", "filePath"]) {
+      if (typeof raw[key] === "string" && (raw[key] as string).length > 0) {
+        return raw[key] as string;
+      }
+    }
+  }
+  return undefined;
+}
+
+function extractSessionUpdate(params: Record<string, unknown> | undefined): ParsedSessionUpdate | null {
   if (!params) {
     return null;
   }
@@ -146,24 +242,48 @@ function extractUpdateDelta(params: Record<string, unknown> | undefined): string
   if (update && typeof update === "object") {
     const updateObj = update as Record<string, unknown>;
     const sessionUpdate = updateObj.sessionUpdate;
-    if (sessionUpdate === undefined || sessionUpdate === "agent_message_chunk") {
-      const content = updateObj.content;
-      if (content && typeof content === "object") {
-        const contentObj = content as Record<string, unknown>;
-        if (
-          (contentObj.type === undefined || contentObj.type === "text") &&
-          typeof contentObj.text === "string"
-        ) {
-          return contentObj.text;
+    if (sessionUpdate === "agent_thought_chunk") {
+      const text = extractTextFromUpdateObj(updateObj);
+      return text !== null ? { kind: "thought", delta: text } : null;
+    }
+    if (sessionUpdate === "tool_call" || sessionUpdate === "tool_call_update") {
+      const callId =
+        typeof updateObj.toolCallId === "string" && updateObj.toolCallId.length > 0
+          ? updateObj.toolCallId
+          : typeof updateObj.callId === "string" && updateObj.callId.length > 0
+            ? updateObj.callId
+            : "tool-call";
+      const title =
+        typeof updateObj.title === "string" && updateObj.title.length > 0
+          ? updateObj.title
+          : typeof updateObj.toolName === "string" && updateObj.toolName.length > 0
+            ? updateObj.toolName
+            : typeof updateObj.kind === "string" && updateObj.kind.length > 0
+              ? updateObj.kind
+              : "Tool call";
+      const status =
+        typeof updateObj.status === "string" && updateObj.status.length > 0
+          ? updateObj.status
+          : sessionUpdate === "tool_call"
+            ? "in_progress"
+            : "updated";
+      return {
+        kind: "tool_call",
+        update: {
+          callId,
+          title,
+          status,
+          detail: extractToolCallDetail(updateObj)
         }
-      }
-      if (typeof updateObj.delta === "string") {
-        return updateObj.delta;
-      }
+      };
+    }
+    if (sessionUpdate === undefined || sessionUpdate === "agent_message_chunk") {
+      const text = extractTextFromUpdateObj(updateObj);
+      return text !== null ? { kind: "message", delta: text } : null;
     }
   }
   if (typeof params.delta === "string") {
-    return params.delta;
+    return { kind: "message", delta: params.delta };
   }
   return null;
 }
@@ -214,6 +334,15 @@ export class StdioAcpRuntime implements AgentRuntime {
 
       let termTimer: NodeJS.Timeout | undefined;
       let killTimer: NodeJS.Timeout | undefined;
+      let timeoutHandle: NodeJS.Timeout | undefined;
+      let waitingForHumanCount = 0;
+
+      const clearInactivityTimer = () => {
+        if (timeoutHandle) {
+          clearTimeout(timeoutHandle);
+          timeoutHandle = undefined;
+        }
+      };
 
       const terminateChild = (immediate: boolean) => {
         if (!child.stdin.destroyed) {
@@ -261,7 +390,7 @@ export class StdioAcpRuntime implements AgentRuntime {
       };
 
       const cleanupTimersAndListeners = () => {
-        clearTimeout(timeoutHandle);
+        clearInactivityTimer();
         if (termTimer) {
           clearTimeout(termTimer);
         }
@@ -294,12 +423,36 @@ export class StdioAcpRuntime implements AgentRuntime {
         resolve(result);
       };
 
-      const timeoutHandle = setTimeout(() => {
-        fail(new Error(`ACP turn timed out after ${this.timeoutMs}ms`));
-      }, this.timeoutMs);
-      timeoutHandle.unref();
+      const scheduleInactivityTimer = () => {
+        clearInactivityTimer();
+        if (settled || waitingForHumanCount > 0) {
+          return;
+        }
+        timeoutHandle = setTimeout(() => {
+          fail(new Error(`ACP turn timed out after ${this.timeoutMs}ms`));
+        }, this.timeoutMs);
+        timeoutHandle.unref();
+      };
+
+      const pauseTimeoutForHumanWait = () => {
+        waitingForHumanCount += 1;
+        clearInactivityTimer();
+      };
+
+      const resumeTimeoutAfterHumanWait = () => {
+        waitingForHumanCount = Math.max(0, waitingForHumanCount - 1);
+        scheduleInactivityTimer();
+      };
+
+      scheduleInactivityTimer();
 
       input.signal?.addEventListener("abort", onAbort, { once: true });
+
+      const writeJsonRpcPayload = (payload: Record<string, unknown>) => {
+        if (!settled && !child.stdin.destroyed && child.stdin.writable) {
+          child.stdin.write(`${JSON.stringify(payload)}\n`, () => {});
+        }
+      };
 
       const sendRequest = (
         method: string,
@@ -333,28 +486,105 @@ export class StdioAcpRuntime implements AgentRuntime {
         }
 
         if (message.id !== undefined && message.id !== null && typeof message.method === "string") {
-          if (!settled && !child.stdin.destroyed && child.stdin.writable) {
-            const errorResponse = {
-              jsonrpc: "2.0",
-              id: message.id,
-              error: {
-                code: -32601,
-                message: "Interactive client capabilities are disabled in Phase 1"
-              }
-            };
-            child.stdin.write(`${JSON.stringify(errorResponse)}\n`, () => {});
+          const requestId = message.id;
+          if (message.method === "session/request_permission" && input.onPermissionRequest) {
+            pauseTimeoutForHumanWait();
+            void Promise.resolve()
+              .then(() => input.onPermissionRequest!(message.params))
+              .then(
+                (result) => {
+                  resumeTimeoutAfterHumanWait();
+                  writeJsonRpcPayload({ jsonrpc: "2.0", id: requestId, result });
+                },
+                (err) => {
+                  resumeTimeoutAfterHumanWait();
+                  if (err instanceof TurnCancelledError || input.signal?.aborted) {
+                    writeJsonRpcPayload({
+                      jsonrpc: "2.0",
+                      id: requestId,
+                      result: { outcome: { outcome: "cancelled" } }
+                    });
+                    return;
+                  }
+                  writeJsonRpcPayload({
+                    jsonrpc: "2.0",
+                    id: requestId,
+                    error: {
+                      code: -32000,
+                      message: err instanceof Error ? err.message : String(err)
+                    }
+                  });
+                }
+              );
+            return;
           }
+
+          if (
+            (message.method === "relay/ask_question" ||
+              message.method === "session/ask_question" ||
+              message.method === "session/request_user_input") &&
+            input.onQuestionRequest
+          ) {
+            pauseTimeoutForHumanWait();
+            void Promise.resolve()
+              .then(() => input.onQuestionRequest!(message.params))
+              .then(
+                (result) => {
+                  resumeTimeoutAfterHumanWait();
+                  writeJsonRpcPayload({ jsonrpc: "2.0", id: requestId, result });
+                },
+                (err) => {
+                  resumeTimeoutAfterHumanWait();
+                  writeJsonRpcPayload({
+                    jsonrpc: "2.0",
+                    id: requestId,
+                    error: {
+                      code: -32000,
+                      message: err instanceof Error ? err.message : String(err)
+                    }
+                  });
+                }
+              );
+            return;
+          }
+
+          writeJsonRpcPayload({
+            jsonrpc: "2.0",
+            id: requestId,
+            error: {
+              code: -32601,
+              message: "Interactive client capabilities are disabled in Phase 1"
+            }
+          });
           return;
         }
 
         if (message.method === "session/update") {
-          const delta = extractUpdateDelta(message.params);
-          if (delta && delta.length > 0 && !settled) {
-            fullTextParts.push(delta);
-            deltaChain = deltaChain.then(() => input.onDelta(delta));
+          scheduleInactivityTimer();
+          const parsedUpdate = extractSessionUpdate(message.params);
+          if (!parsedUpdate || settled) {
+            return;
+          }
+          if (parsedUpdate.kind === "message" && parsedUpdate.delta.length > 0) {
+            fullTextParts.push(parsedUpdate.delta);
+            deltaChain = deltaChain.then(() => input.onDelta(parsedUpdate.delta));
             deltaChain.catch((err) => {
               fail(err instanceof Error ? err : new Error(String(err)));
             });
+          } else if (parsedUpdate.kind === "thought" && parsedUpdate.delta.length > 0) {
+            if (input.onThoughtDelta) {
+              deltaChain = deltaChain.then(() => input.onThoughtDelta!(parsedUpdate.delta));
+              deltaChain.catch((err) => {
+                fail(err instanceof Error ? err : new Error(String(err)));
+              });
+            }
+          } else if (parsedUpdate.kind === "tool_call") {
+            if (input.onToolCall) {
+              deltaChain = deltaChain.then(() => input.onToolCall!(parsedUpdate.update));
+              deltaChain.catch((err) => {
+                fail(err instanceof Error ? err : new Error(String(err)));
+              });
+            }
           }
           return;
         }
