@@ -46,7 +46,7 @@ interface JsonRpcResponseMessage {
   };
 }
 
-const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_TIMEOUT_MS = 180_000;
 const MAX_STDERR_BYTES = 16_384;
 const MAX_PRIOR_MESSAGES = 20;
 const MAX_PRIOR_MESSAGE_CHARS = 2_000;

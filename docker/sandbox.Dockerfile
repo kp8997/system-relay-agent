@@ -4,11 +4,13 @@ ARG AGENT_UID=1001
 ARG AGENT_GID=1001
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends git ca-certificates \
+  && apt-get install -y --no-install-recommends git ca-certificates curl \
   && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g @google/gemini-cli \
-  && npm cache clean --force
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash \
+  && mv /root/.local/bin/agy /usr/local/bin/agy \
+  && chmod 0755 /usr/local/bin/agy \
+  && rm -rf /root/.cache /root/.local
 
 RUN groupadd --gid "${AGENT_GID}" relay-agent \
   && useradd --uid "${AGENT_UID}" --gid "${AGENT_GID}" --create-home --home-dir /home/relay-agent --shell /bin/bash relay-agent \
@@ -16,7 +18,8 @@ RUN groupadd --gid "${AGENT_GID}" relay-agent \
   && chown -R "${AGENT_UID}:${AGENT_GID}" /home/relay-agent /workspace
 
 ENV HOME=/home/relay-agent
+ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
 WORKDIR /workspace
 USER relay-agent
 
-CMD ["gemini", "--acp"]
+CMD ["agy", "acp", "--stdio", "--disable-telemetry"]

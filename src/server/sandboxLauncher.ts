@@ -92,7 +92,7 @@ export function assertValidProxyUrl(value: string, name = "proxyUrl"): string {
 }
 
 /**
- * Builds the hardened `docker run` argument array for launching `gemini --acp`
+ * Builds the hardened `docker run` argument array for launching `agy acp`
  * inside an isolated, read-only, non-root, proxy-egress-only container.
  */
 export function buildDockerSandboxArgs(
@@ -161,6 +161,8 @@ export function buildDockerSandboxArgs(
     "XDG_STATE_HOME=/tmp/.local/state",
     "-e",
     "npm_config_cache=/tmp/.npm",
+    "-e",
+    "AGY_CLI_DISABLE_AUTO_UPDATE=true",
     "-v",
     `${oauthVolume}:${CONTAINER_HOME_DIR}/.gemini:rw`,
     "-v",
@@ -172,13 +174,15 @@ export function buildDockerSandboxArgs(
     "-w",
     containerRepoDir,
     image,
-    "gemini",
-    "--acp"
+    "agy",
+    "acp",
+    "--stdio",
+    "--disable-telemetry"
   ];
 }
 
 /**
- * Creates an AgentRuntime that launches `gemini --acp` inside the hardened Docker
+ * Creates an AgentRuntime that launches `agy acp` inside the hardened Docker
  * sandbox and maps ACP `session/new` `cwd` to `/workspace/repos/<repoName>`.
  */
 export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRuntime {

@@ -66,9 +66,9 @@ Host bootstrap complete! Next steps:
    - SERVER_IP
    - SSH_PRIVATE_KEY
    - (optional) SERVER_USER (default: ubuntu), SERVER_PORT (default: 22)
-3. Deploy the stack (either merge PR #7 or run ./deploy/deploy-compose.sh) and run one-time Gemini OAuth login:
+3. Deploy the stack (push/merge to master or run ./deploy/deploy-compose.sh) and run one-time Antigravity CLI OAuth login (credentials persist at /home/relay-agent/.gemini/antigravity-cli/antigravity-oauth-token inside system-relay-gemini-oauth; AGY_CLI_DISABLE_AUTO_UPDATE=true is baked into the image):
    docker run --rm -it --user ${SANDBOX_UID}:${SANDBOX_GID} --network system-relay-internal \\
      -e HTTP_PROXY=http://relay-proxy:3128 -e HTTPS_PROXY=http://relay-proxy:3128 \\
      -v system-relay-gemini-oauth:/home/relay-agent/.gemini \\
-     system-relay-sandbox:latest gemini
+     system-relay-sandbox:latest agy acp --login
 EOF

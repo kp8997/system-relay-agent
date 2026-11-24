@@ -7,7 +7,7 @@
 Rather than squeezing a desktop IDE or fragile SSH terminal onto a touch screen, the app acts as an **Antigravity-style control surface** tailored for mobile ergonomics:
 
 - **Zero public attack surface & zero host ports**: Exposed exclusively over your private **Tailscale** tailnet via a dedicated **Tailscale Sidecar container** (`https://relay-agent.<tailnet>.ts.net:443`), with zero host ports published and zero interference with existing Nginx routes.
-- **Gemini Pro subscription powered**: Uses **Gemini CLI in ACP mode (`gemini --acp`)** so you leverage your existing Gemini Pro plan quota while gaining native structured streaming, read-only Plan Mode, and interactive permission prompts.
+- **Gemini Pro & Gemini 4 Neon powered**: Uses **Antigravity CLI in ACP mode (`agy acp --stdio --disable-telemetry`)** so you leverage your existing Google AI Pro subscription and newest Gemini models (e.g., Gemini 4 Neon) while gaining native structured streaming, ACP `session/set_mode` Plan Mode, and interactive permission prompts.
 - **Three-zone workspace confinement**: The AI agent can access only your designated workspace root—split into editable Git repositories (`/workspace/repos`), read-only local context (`/workspace/context`), and your PWA-uploaded personal knowledge library (`/workspace/uploaded_documents`, split into immutable `originals/` and Git-tracked Markdown `notes/`)—enforced at the OS/container level.
 - **Resilient mobile streaming**: Real-time token streaming, tool progress, diffs, permission prompts, and structured questions survive iOS tab suspension and Wi-Fi/5G network switches via an append-only SQLite event log, client cursor persistence, and SSE replay.
 - **Portable Docker Compose & CI/CD**: Runs identically on Oracle Cloud or any new Docker host via `deploy/docker-compose.prod.yml`, keeps the deployed stack strictly separated from your editable workspace, and deploys via **GitHub Actions** SSH (`SERVER_IP` / `SSH_PRIVATE_KEY`) with automatic image-tag rollback.
@@ -32,7 +32,7 @@ flowchart TB
   DocMgr["Document Library Manager (Upload Validation, Extraction, Git Snapshots)"]
   Proxy["relay-proxy Container (Google Gemini/OAuth Domains Only)"]
   Sandbox["Ephemeral Sandbox Container (system-relay-sandbox, NO docker.sock)"]
-  Runtime["Gemini CLI in ACP Mode (gemini --acp via JSON-RPC stdio)"]
+  Runtime["Antigravity CLI in ACP Mode (agy acp --stdio --disable-telemetry)"]
   GeminiAuth["Docker Volume: system-relay-gemini-oauth (~/.gemini)"]
   Repos["/srv/agent-workspace/repos/* (Bind Mount :rw — gomoku, english-app, wogi-ruby, system-relay-agent)"]
   Context["/srv/agent-workspace/context/* (Bind Mount :ro)"]
@@ -66,14 +66,14 @@ flowchart TB
 | :--- | :--- | :--- |
 | **Installable PWA** | iPad / iPhone Safari | Responsive chat timeline, streaming markdown & reasoning blocks, diff viewer, permission/question cards, repo/context selector, Document Library UI, and local `lastEventId` cursor storage. |
 | **`tailscale` Sidecar** | Docker (`system-relay-tailscale`) | Owns the shared loopback namespace (`:443` Tailnet HTTPS → `127.0.0.1:8787`), manages Let's Encrypt certs in `system-relay-tailscale-state`, strips spoofed headers, and injects `Tailscale-User-Login`. |
-| **`relay` Container** | Docker (`system-relay-app`) | Shares `service:tailscale` loopback; serves the React PWA (`dist/web/`) and `/api/*`, bridges HTTP/SSE ↔ `gemini --acp` over `docker run --rm -i`, sends `web-push`, keeps GitHub PAT off sandbox, and persists SQLite. |
+| **`relay` Container** | Docker (`system-relay-app`) | Shares `service:tailscale` loopback; serves the React PWA (`dist/web/`) and `/api/*`, bridges HTTP/SSE ↔ `agy acp` over `docker run --rm -i`, sends `web-push`, keeps GitHub PAT off sandbox, and persists SQLite. |
 | **SQLite + FTS5 Store** | Docker Volume (`system-relay-data`) | Persists sessions, monotonic event log (`id = 1, 2, 3...`), pending approvals, push subscriptions, and full-text search indexes for `uploaded_documents` across redeploys. |
 | **Document Library Manager** | Inside `relay` Container | Validates uploads, stores immutable files in `originals/`, applies host-brokered `.md` diffs with automatic local Git commits in `notes/`, and updates FTS5 indexes. |
 | **Git Inspector** | Inside `relay` Container | Reads live `git status`, branches, and diffs across any active Git repo in `repos/` and `uploaded_documents/notes/` for zero-latency mobile rendering and 1-tap revert. |
 | **GitHub Action Broker** | Inside `relay` Container | Executes approval-gated `git commit`, `git push`, and PR/issue actions using a **Fine-Grained GitHub PAT** kept out of the sandbox. |
 | **`relay-proxy` Container** | Docker (`system-relay-proxy`) | Bridges `system-relay-internal` (`internal: true`) to `system-relay-egress`, granting outbound HTTPS **only** to Google Gemini/OAuth domains while blocking loopback, private IPs, and arbitrary hosts. |
 | **`system-relay-sandbox`** | Ephemeral Docker (`--rm`) | Isolates `gemini --acp` and shell commands (`--user 1001:1001`, `--read-only`, `--cap-drop=ALL`, NO `docker.sock`) from host files, `relay` secrets, and existing Nginx apps. |
-| **Gemini CLI (`gemini --acp`)** | Inside Sandbox | Runs your Gemini Pro quota-backed agent loop via JSON-RPC 2.0 over `stdio`, with dedicated `system-relay-gemini-oauth` state and native `session/request_permission` / `--approval-mode=plan` support. |
+| **Antigravity CLI (`agy acp`)** | Inside Sandbox | Runs your Google AI Pro / Gemini 4 Neon agent loop via JSON-RPC 2.0 over `stdio`, with dedicated `system-relay-gemini-oauth` state (`antigravity-cli/antigravity-oauth-token`) and native `session/request_permission` / ACP `session/set_mode` support. |
 
 ---
 
@@ -83,14 +83,14 @@ flowchart TB
 > Never rely on system prompts alone to keep an agent inside a folder. If an agent can invoke shell commands (`bash`, `git`, test runners) or read symlinks, prompt rules can be bypassed accidentally or via prompt injection in a repository or uploaded file.
 
 ### Layer 1: OS / Container Mount Boundary (Hard Enforcement)
-Run `gemini --acp` inside a hardened **Docker container** (`system-relay-sandbox`) configured with:
+Run `agy acp` inside a hardened **Docker container** (`system-relay-sandbox`) configured with:
 - **Explicit bind mounts only**:
   - Host `/srv/agent-workspace/repos` → Container `/workspace/repos` (`:rw`) for active Git repositories (`gomoku`, `english-app`, `wogi-ruby`, `system-relay-agent`, etc.).
   - Host `/srv/agent-workspace/context` → Container `/workspace/context` (`:ro`) for local docs, architecture notes, and reference codebases.
   - Host `/srv/agent-workspace/uploaded_documents` → Container `/workspace/uploaded_documents` (`:ro`) for your PWA-uploaded library (`originals/` and `notes/`).
 - **Host invisibility & identical path mirroring**: Everything outside `/workspace` (`/etc`, `/home`, `~/.ssh`, `/var/run/docker.sock`, `system-relay-data` SQLite, `~/system-relay-agent-deploy`, Nginx configs, databases of existing apps) does not exist inside the sandbox container. *(The trusted `relay` container mounts `/srv/agent-workspace` at the identical path `/srv/agent-workspace` so Docker-out-of-Docker bind mounts resolve cleanly on the host Docker daemon.)*
 - **Dedicated non-root UID/GID**: Host workspace files and container user run as `1001:1001` (`relay-agent`), `--read-only` root filesystem (with bounded `tmpfs` `/tmp` and XDG cache env vars), `--cap-drop=ALL`, `no-new-privileges`, and `--pids-limit` / CPU / memory caps.
-- **Internal Docker Network + Allowlist Proxy**: Attach the sandbox **only** to `system-relay-internal` (`internal: true`) whose sole egress is `relay-proxy` permitting Google Gemini/OAuth endpoints (`generativelanguage.googleapis.com`, `oauth2.googleapis.com`, `accounts.google.com`, `cloudcode-pa.googleapis.com`). All connections to host loopback, RFC1918/Tailscale/NAT64/6to4 IPs, and non-Google domains are denied.
+- **Internal Docker Network + Allowlist Proxy**: Attach the sandbox **only** to `system-relay-internal` (`internal: true`) whose sole egress is `relay-proxy` permitting Google Antigravity/Gemini/OAuth endpoints (`generativelanguage.googleapis.com`, `oauth2.googleapis.com`, `accounts.google.com`, `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, `www.googleapis.com`, `cloudaicompanion.googleapis.com`, `aiplatform.googleapis.com`, `serviceusage.googleapis.com`, `cloudresourcemanager.googleapis.com`, `people.googleapis.com`). All connections to host loopback, RFC1918/Tailscale/NAT64/6to4 IPs, and non-Google domains are denied.
 
 ### Layer 2: Application Path Guard (Canonical Absolute Paths)
 Even inside `/workspace`, multiple repositories (`gomoku`, `english-app`, `wogi-ruby`, `system-relay-agent`), `/workspace/context`, and `/workspace/uploaded_documents` coexist. Layer 2 locks the agent into **only** the directories selected for the active session:
@@ -99,7 +99,7 @@ Even inside `/workspace`, multiple repositories (`gomoku`, `english-app`, `wogi-
 - **Per-session scoping**: Writes are restricted strictly to `/workspace/repos/<active-repo>/...`, while `/workspace/context` and `/workspace/uploaded_documents` remain read-only.
 
 ### Layer 3: Human-in-the-Loop Permission Tiers & Lightweight Auth
-Inspired by Antigravity's approval workflow, `gemini --acp` maps actions into explicit tiers using `--approval-mode=plan` (read-only exploration) and `session/request_permission` callbacks:
+Inspired by Antigravity's approval workflow, `agy acp` maps actions into explicit tiers using ACP `session/set_mode` (`plan` read-only exploration) and `session/request_permission` callbacks:
 
 | Tier | Policy | Actions Covered |
 | :--- | :--- | :--- |
@@ -110,7 +110,7 @@ Inspired by Antigravity's approval workflow, `gemini --acp` maps actions into ex
 **Lightweight Solo-Owner Auth (Decided)**:
 - **PWA → Relay Auth**: Zero-password **Tailscale identity header** (`Tailscale-User-Login`) injected automatically by the `tailscale` sidecar and verified by `relay` against `ALLOWED_TAILSCALE_USER`.
 - **Relay → GitHub Auth**: Single **Fine-Grained GitHub PAT** stored in `relay`'s deploy `.env` (`chmod 600`), scoped strictly to your selected repositories (`Contents: Read & Write`, `Pull requests: Read & Write`, `Issues: Read & Write`). Never passed into `system-relay-sandbox`.
-- **Gemini CLI Auth**: Stored in a dedicated Docker volume (`system-relay-gemini-oauth`) outside `/workspace`, isolated from repos and blocked by outbound proxy rules from reaching non-Google hosts.
+- **Antigravity CLI Auth**: Stored in a dedicated Docker volume (`system-relay-gemini-oauth` → `~/.gemini/antigravity-cli/antigravity-oauth-token`) outside `/workspace`, isolated from repos and blocked by outbound proxy rules from reaching non-Google hosts.
 
 ---
 
@@ -163,7 +163,7 @@ sequenceDiagram
   participant APNs as "Apple Web Push (External APNs Cloud)"
   participant TS as "Tailscale Sidecar (:443)"
   participant Relay as "Relay Container + SQLite"
-  participant Agent as "Sandboxed gemini --acp (Docker --rm)"
+  participant Agent as "Sandboxed agy acp (Docker --rm)"
 
   PWA->>TS: "POST /sessions/:id/messages (HTTPS)"
   TS->>Relay: "Forward with Tailscale-User-Login"
@@ -187,7 +187,7 @@ sequenceDiagram
 - **Where events and cursors live**:
   - **Server (SQLite)**: Stores the full append-only stream of events per session with monotonic integer IDs (`1, 2, 3...`).
   - **Client (iPad/iPhone PWA)**: Stores only the lightweight cursor (`lastEventId` per session) in **`IndexedDB` (or `localStorage`)** in addition to `EventSource`'s in-memory `Last-Event-ID`. Even if iOS completely kills the PWA process in the background, reopening reads the persisted `lastEventId` and reconnects with `?after=<lastEventId>` / `Last-Event-ID` so the Relay replays only missed events from SQLite with zero gaps or duplicates.
-- **How Web Push fits in**: Web Push never communicates with `gemini --acp`. It is simply the `web-push` npm library inside the `relay` container sending an HTTPS request to **Apple's external APNs servers** whenever the agent pauses for permission or finishes a run while your iPad/iPhone stream is inactive.
+- **How Web Push fits in**: Web Push never communicates with `agy acp`. It is simply the `web-push` npm library inside the `relay` container sending an HTTPS request to **Apple's external APNs servers** whenever the agent pauses for permission or finishes a run while your iPad/iPhone stream is inactive.
 
 ---
 
@@ -206,7 +206,7 @@ sequenceDiagram
 1. **Streaming Timeline**: Collapsible reasoning/thought blocks, compact tool-call pills (`Read auth.ts`, `Ran pnpm test`), and streaming Markdown with code copy buttons.
 2. **Permission Prompt Cards**: Clear inline cards showing the exact file path, diff preview (including proposed `.md` diffs in `notes/`), or shell command, with thumb-friendly **Approve**, **Approve for Session**, and **Deny** buttons.
 3. **Structured Question Cards**: Lets the agent present multiple-choice questions (and optional free-text fallback) so you can guide design decisions with one tap instead of typing paragraphs on mobile.
-4. **Plan vs. Execute Mode**: Run in read-only **Plan Mode** (`--approval-mode=plan`) while reviewing architecture or debugging on your phone; tap **Approve Plan** to transition into **Execute Mode**.
+4. **Plan vs. Execute Mode**: Run in read-only **Plan Mode** (`session/set_mode` `plan`) while reviewing architecture or debugging on your phone; tap **Approve Plan** to transition into **Execute Mode**.
 5. **First-Class Code & Note Diffs**: Unified diff layout on iPhone (easy vertical scrolling) and optional side-by-side split view on iPad, plus 1-tap per-file revert and an approval-gated **Commit & Push / Open PR** sheet.
 6. **Document Library & Multi-Repo Scoping**: Upload PRDs/notes from iPad/iPhone Files, search via SQLite FTS5, edit living `.md` notes with Git history, and attach only the relevant repos/docs to each session.
 7. **iOS 16.4+ Web Push + Self-Update Banner**: Lock-screen notifications when review is needed, plus a 1-tap **"New version ready — Refresh"** banner when CI deploys a new PWA build.
@@ -217,7 +217,7 @@ sequenceDiagram
 
 | Area | Recommendation | Rationale |
 | :--- | :--- | :--- |
-| **Agent Engine** | **Primary: Gemini CLI (`gemini --acp`)** behind `AgentRuntime` adapter | Uses your existing **Gemini Pro plan** quota, speaks structured JSON-RPC 2.0 over `stdio`, and supports native `--approval-mode=plan` + `session/request_permission`. |
+| **Agent Engine** | **Primary: Antigravity CLI (`agy acp`)** behind `AgentRuntime` adapter | Uses your existing **Google AI Pro** plan (and newest models like Gemini 4 Neon), speaks structured JSON-RPC 2.0 over `stdio`, and supports native `--add-dir` + ACP `session/set_mode` + `session/request_permission`. |
 | **Auth** | **Tailscale Identity Header + Host-Only Fine-Grained GitHub PAT** | Zero-password auth for a solo owner (`Tailscale-User-Login`), with GitHub push/PR credentials kept strictly inside `relay`. |
 | **Transport & Replay** | **SSE (`Last-Event-ID` + `IndexedDB` cursor) + REST `POST`** | Survives iOS background kills, tab freezes, and Wi-Fi/5G handoffs with gapless replay from SQLite. |
 | **Networking & Deployment** | **Docker Compose + Tailscale Sidecar (`:443`)** | Portable to any Docker host with zero host Node/pnpm/`systemd`/ports, untouched Nginx, and automatic Let's Encrypt HTTPS. |
@@ -259,10 +259,10 @@ Because `system-relay-agent` itself will live in `/srv/agent-workspace/repos/` s
 - Build Relay backend + PWA shell + SQLite session/event log + ACP `stdio` runtime + Google-only Outbound Allowlist Proxy + hardened multi-arch `system-relay-sandbox`.
 - Package the control plane in `docker/relay.Dockerfile` + `deploy/docker-compose.prod.yml` with a **Tailscale Sidecar** (`deploy/tailscale-serve.json`) serving HTTPS `:443` with zero host ports and `network_mode: service:tailscale`.
 - Set up GitHub Actions CI (`ci.yml`) and `ruby-wogi`-style SSH Compose CD (`deploy.yml` + `deploy/bootstrap-host.sh` + `deploy/deploy-compose.sh`) with `system-relay-app:previous` health-check rollback.
-- **Done looks like**: Merging to `master` deploys cleanly via SSH to Oracle Cloud (or any new Docker host), and opening `https://relay-agent.<tailnet>.ts.net` on iPad/iPhone streams a `gemini --acp` response powered by your Gemini Pro plan, while existing Nginx apps and host files stay isolated.
+- **Done looks like**: Merging to `master` deploys cleanly via SSH to Oracle Cloud (or any new Docker host), and opening `https://relay-agent.<tailnet>.ts.net` on iPad/iPhone streams an `agy acp` response powered by your Google AI Pro plan, while existing Nginx apps and host files stay isolated.
 
 ### Phase 2 — Interactive ACP Approvals, Warm Session Optimization & Mobile Resilience
-- Bridge ACP `session/request_permission` and `--approval-mode=plan` to PWA **Plan vs. Execute Mode** and inline **Permission Cards**.
+- Bridge ACP `session/request_permission` and `session/set_mode` (`plan` mode) to PWA **Plan vs. Execute Mode** and inline **Permission Cards**.
 - Add **Structured Question Cards**, Layer 2 canonical `realpath` scope enforcement per session, and optional warm session container pooling (keeping `stdio` open for active chats with idle auto-cleanup so Turn 2+ boot overhead drops from ~3s to <200ms).
 - Wire up SQLite monotonic event IDs + client `IndexedDB` `lastEventId` persistence + SSE replay so iOS app kills/locks resume gaplessly.
 - **Done looks like**: Agent proposes a plan, pauses on file edits or commands for one-tap approval, asks structured questions, and survives iOS backgrounding/restarts without losing state.
@@ -285,7 +285,7 @@ Because `system-relay-agent` itself will live in `/srv/agent-workspace/repos/` s
 ## 8. Decisions & Remaining Pre-Flight Setup
 
 ### Decided
-- **Agent Runtime**: **Gemini CLI (`gemini --acp`)** inside ephemeral `system-relay-sandbox` Docker containers, backed by your Gemini Pro subscription + Google-only `relay-proxy`.
+- **Agent Runtime**: **Antigravity CLI (`agy acp --stdio --disable-telemetry`)** inside ephemeral `system-relay-sandbox` Docker containers, backed by your Google AI Pro subscription + Google-only `relay-proxy`.
 - **Portable Host Stack (Phase 1.6)**: **Docker Compose + Tailscale Sidecar** (`deploy/docker-compose.prod.yml`), exposing zero host ports alongside existing **Nginx** on `:80`/`:443`, running Relay on shared `127.0.0.1:8787` via `network_mode: service:tailscale`, serving clean `:443` HTTPS on Tailnet.
 - **Auth**: Zero-password **Tailscale identity header** (`Tailscale-User-Login`) for PWA → Relay, plus **Fine-Grained GitHub PAT** kept strictly inside `relay` for solo multi-repo Git push/PRs.
 - **Document Library (`uploaded_documents`)**: Split into immutable `originals/` (`:ro` forever for PRDs/PDFs/docs) and Markdown-only `notes/` (brokered diff approval + local Git commits reusing the repo diff/revert UI).
@@ -293,4 +293,4 @@ Because `system-relay-agent` itself will live in `/srv/agent-workspace/repos/` s
 - **CI/CD & Two-Copy Isolation**: Working source in `/srv/agent-workspace/repos/system-relay-agent`, live deployed stack in `~/system-relay-agent-deploy`, persistent Docker volumes (`system-relay-data`, `system-relay-tailscale-state`, `system-relay-gemini-oauth`), deployed via `ruby-wogi`-style SSH (`SERVER_IP` / `SSH_PRIVATE_KEY` / `ubuntu`) with `system-relay-app:previous` health-check rollback.
 
 ### Remaining Pre-Flight Setup (One-Time on Target Cloud Host)
-1. **Bootstrap & Secrets**: Run `bash deploy/bootstrap-host.sh`, configure `TS_AUTHKEY` & `ALLOWED_TAILSCALE_USER` in `.env`, add `SERVER_IP` & `SSH_PRIVATE_KEY` GitHub secrets, and complete one-time Gemini OAuth login into `system-relay-gemini-oauth`.
+1. **Bootstrap & Secrets**: Run `bash deploy/bootstrap-host.sh`, configure `TS_AUTHKEY` & `ALLOWED_TAILSCALE_USER` in `.env`, add `SERVER_IP` & `SSH_PRIVATE_KEY` GitHub secrets, and complete one-time `agy acp --login` OAuth login into `system-relay-gemini-oauth`.

@@ -112,7 +112,8 @@ describe("Docker Sandbox Launcher", () => {
         "XDG_CONFIG_HOME=/tmp/.config",
         "XDG_CACHE_HOME=/tmp/.cache",
         "XDG_STATE_HOME=/tmp/.local/state",
-        "npm_config_cache=/tmp/.npm"
+        "npm_config_cache=/tmp/.npm",
+        "AGY_CLI_DISABLE_AUTO_UPDATE=true"
       ])
     );
 
@@ -133,7 +134,13 @@ describe("Docker Sandbox Launcher", () => {
     expect(workdirIndex).toBeGreaterThan(-1);
     expect(args[workdirIndex + 1]).toBe("/workspace/repos/gomoku");
 
-    expect(args.slice(-3)).toEqual(["system-relay-sandbox:v1", "gemini", "--acp"]);
+    expect(args.slice(-5)).toEqual([
+      "system-relay-sandbox:v1",
+      "agy",
+      "acp",
+      "--stdio",
+      "--disable-telemetry"
+    ]);
   });
 
   it("rejects empty, relative, dot-prefixed, and path-traversal repoName values", () => {
@@ -204,7 +211,13 @@ describe("Docker Sandbox Launcher", () => {
     expect(recordedArgs).toContain("run");
     expect(recordedArgs).toContain("--network=relay-net-test");
     expect(recordedArgs).toContain(`${reposHostDir}:/workspace/repos:rw`);
-    expect(recordedArgs.slice(-3)).toEqual(["system-relay-sandbox:test", "gemini", "--acp"]);
+    expect(recordedArgs.slice(-5)).toEqual([
+      "system-relay-sandbox:test",
+      "agy",
+      "acp",
+      "--stdio",
+      "--disable-telemetry"
+    ]);
 
     expect(deltas.length).toBeGreaterThan(1);
     expect(result.fullText).toBe(deltas.join(""));
@@ -393,7 +406,13 @@ describe("Docker Sandbox Launcher", () => {
       expect(recordedArgs).toContain(`${reposRoot}:/workspace/repos:rw`);
       expect(recordedArgs).toContain(`${contextRoot}:/workspace/context:ro`);
       expect(recordedArgs).toContain(`${uploadsRoot}:/workspace/uploaded_documents:ro`);
-      expect(recordedArgs.slice(-3)).toEqual(["relay-sandbox:ci", "gemini", "--acp"]);
+      expect(recordedArgs.slice(-5)).toEqual([
+        "relay-sandbox:ci",
+        "agy",
+        "acp",
+        "--stdio",
+        "--disable-telemetry"
+      ]);
 
       // Host resolveRepoPath still gates turns if the host repo disappears
       fs.rmSync(hostRepoDir, { recursive: true, force: true });
