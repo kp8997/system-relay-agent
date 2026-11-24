@@ -139,7 +139,7 @@ afterEach(() => {
   }
 });
 
-describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
+describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
   it("loads REPOS_ROOT into ServerConfig with ./workspace/repos default", () => {
     const defaults = loadServerConfig({});
     expect(defaults.reposRoot).toBe("./workspace/repos");
@@ -148,18 +148,21 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
     expect(custom.reposRoot).toBe("/srv/workspace/repos");
   });
 
-  it("enforces Tailscale authentication across all chat/repo/SSE routes", async () => {
+  it("enforces Tailscale authentication across all chat/repo/resource/SSE routes", async () => {
     const reposRoot = createWorkspaceWithRepos(["demo"]);
     const db = createDatabase(":memory:");
     try {
       const app = createRelayApp({ config: createTestConfig(reposRoot), db });
       const routes: Array<[string, RequestInit?]> = [
         ["/api/repos"],
+        ["/api/resources?zone=context"],
         ["/api/sessions"],
         ["/api/sessions", { method: "POST", body: JSON.stringify({ repoName: "demo" }) }],
+        ["/api/sessions/abc", { method: "PATCH", body: JSON.stringify({ mode: "plan" }) }],
         ["/api/sessions/abc"],
         ["/api/sessions/abc/events"],
-        ["/api/sessions/abc/messages", { method: "POST", body: JSON.stringify({ content: "hi" }) }]
+        ["/api/sessions/abc/messages", { method: "POST", body: JSON.stringify({ content: "hi" }) }],
+        ["/api/sessions/abc/cancel", { method: "POST" }]
       ];
 
       for (const [url, init] of routes) {
@@ -177,19 +180,49 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
     }
   });
 
-  it("discovers repos, validates repoName on session creation, and returns 404 for unknown sessions", async () => {
-    const reposRoot = createWorkspaceWithRepos(["alpha", "beta"]);
+  it("discovers repos, browses nested zone resources, validates session creation, and returns 404 for unknown sessions", async () => {
+    const baseDir = makeTempDir("relay-workspace-browse-");
+    const reposRoot = path.join(baseDir, "repos");
+    const contextRoot = path.join(baseDir, "context");
+    const uploadedDocsRoot = path.join(baseDir, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(reposRoot, "beta", ".git"), { recursive: true });
     fs.mkdirSync(path.join(reposRoot, "not-a-repo"), { recursive: true });
-    const db = createDatabase(":memory:");
+    fs.mkdirSync(path.join(contextRoot, "legacy", "src"), { recursive: true });
+    fs.writeFileSync(path.join(contextRoot, "legacy", "src", "billing.ts"), "export {};");
+    fs.writeFileSync(path.join(contextRoot, ".secret.env"), "NO");
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
 
+    const db = createDatabase(":memory:");
     try {
-      const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+      const config = loadServerConfig({
+        ALLOWED_TAILSCALE_USER: "owner@example.com",
+        REPOS_ROOT: reposRoot,
+        CONTEXT_ROOT: contextRoot,
+        UPLOADED_DOCS_ROOT: uploadedDocsRoot
+      });
+      const app = createRelayApp({ config, db });
 
       const reposRes = await app.request("/api/repos", { headers: AUTH_HEADERS });
       expect(reposRes.status).toBe(200);
       await expect(reposRes.json()).resolves.toEqual({
         repos: [{ name: "alpha" }, { name: "beta" }]
       });
+
+      const ctxRes = await app.request("/api/resources?zone=context&path=legacy/src", {
+        headers: AUTH_HEADERS
+      });
+      expect(ctxRes.status).toBe(200);
+      await expect(ctxRes.json()).resolves.toEqual({
+        zone: "context",
+        currentPath: "legacy/src",
+        entries: [{ zone: "context", name: "billing.ts", path: "legacy/src/billing.ts", kind: "file" }]
+      });
+
+      const escapeRes = await app.request("/api/resources?zone=context&path=../repos", {
+        headers: AUTH_HEADERS
+      });
+      expect(escapeRes.status).toBe(400);
 
       const badRes = await app.request("/api/sessions", {
         method: "POST",
@@ -198,14 +231,48 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
       });
       expect(badRes.status).toBe(400);
 
+      const emptyTargetRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "No target" })
+      });
+      expect(emptyTargetRes.status).toBe(400);
+
+      const contextExecuteReject = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repoName: null,
+          attachedResources: [{ zone: "context", path: "legacy/src" }],
+          mode: "execute"
+        })
+      });
+      expect(contextExecuteReject.status).toBe(400);
+
       const createRes = await app.request("/api/sessions", {
         method: "POST",
         headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
-        body: JSON.stringify({ repoName: "alpha", title: "Inspect Alpha" })
+        body: JSON.stringify({
+          repoName: "alpha",
+          attachedResources: [{ zone: "context", path: "legacy/src" }],
+          title: "Inspect Alpha"
+        })
       });
       expect(createRes.status).toBe(201);
-      const created = (await createRes.json()) as { session: { id: string; repoName: string; title: string } };
+      const created = (await createRes.json()) as {
+        session: {
+          id: string;
+          repoName: string | null;
+          mode: string;
+          attachedResources: Array<{ zone: string; path: string }>;
+          title: string;
+        };
+      };
       expect(created.session.repoName).toBe("alpha");
+      expect(created.session.mode).toBe("execute");
+      expect(created.session.attachedResources).toEqual([
+        { zone: "context", path: "legacy/src", kind: "directory" }
+      ]);
       expect(created.session.title).toBe("Inspect Alpha");
 
       const listRes = await app.request("/api/sessions", { headers: AUTH_HEADERS });
@@ -222,7 +289,7 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
     }
   });
 
-  it("streams live ACP events over SSE, persists messages, supports replay, and cleans up on abort", async () => {
+  it("streams async 202 ACP events over SSE, persists messages, supports replay, and cleans up on abort", async () => {
     const reposRoot = createWorkspaceWithRepos(["gomoku"]);
     const db = createDatabase(":memory:");
     const eventBus = createSessionEventBus();
@@ -251,15 +318,13 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
         headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
         body: JSON.stringify({ content: "Explain board state" })
       });
-      expect(postRes.status).toBe(201);
+      expect(postRes.status).toBe(202);
       const postBody = (await postRes.json()) as {
         status: string;
         userMessage: { role: string; content: string };
-        assistantMessage: { role: string; content: string };
       };
-      expect(postBody.status).toBe("completed");
-      expect(postBody.assistantMessage.content).toContain("[gomoku]");
-      expect(postBody.assistantMessage.content).toContain("Explain board state");
+      expect(postBody.status).toBe("accepted");
+      expect(postBody.userMessage.content).toBe("Explain board state");
 
       const liveEvents = await ssePromise;
       expect(eventBus.listenerCount(session.id)).toBe(0);
@@ -267,7 +332,12 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
       expect(liveEvents[0]?.type).toBe("user_message");
       const deltaEvents = liveEvents.filter((e) => e.type === "assistant_delta");
       expect(deltaEvents.length).toBeGreaterThan(1);
-      expect(liveEvents.at(-1)?.type).toBe("turn_done");
+      const doneEvent = liveEvents.at(-1);
+      expect(doneEvent?.type).toBe("turn_done");
+      const assistantText =
+        doneEvent?.type === "turn_done" ? doneEvent.payload.message.content : "";
+      expect(assistantText).toContain("[gomoku]");
+      expect(assistantText).toContain("Explain board state");
 
       // Monotonic ascending integer IDs
       for (let i = 1; i < liveEvents.length; i += 1) {
@@ -280,10 +350,12 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
       });
       expect(detailRes.status).toBe(200);
       const detail = (await detailRes.json()) as {
+        activeTurn: boolean;
         messages: Array<{ role: string; content: string }>;
       };
+      expect(detail.activeTurn).toBe(false);
       expect(detail.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
-      expect(detail.messages[1]?.content).toBe(postBody.assistantMessage.content);
+      expect(detail.messages[1]?.content).toBe(assistantText);
 
       // Replay via ?after=<firstId>
       const firstId = liveEvents[0]!.id;
@@ -312,7 +384,7 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
     }
   });
 
-  it("emits turn_error over SSE and returns error JSON without hanging on [FORCE_ERROR]", async () => {
+  it("emits turn_error over SSE on [FORCE_ERROR] without hanging", async () => {
     const reposRoot = createWorkspaceWithRepos(["english-app"]);
     const db = createDatabase(":memory:");
 
@@ -338,16 +410,154 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
         headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
         body: JSON.stringify({ content: "Trigger [FORCE_ERROR]" })
       });
-      expect(postRes.status).toBe(502);
-      const postErr = (await postRes.json()) as { status: string; message: string };
-      expect(postErr.status).toBe("error");
-      expect(postErr.message).toMatch(/FORCE_ERROR|Forced error/i);
+      expect(postRes.status).toBe(202);
 
       const events = await ssePromise;
       expect(events.map((e) => e.type)).toEqual(["user_message", "turn_error"]);
       const errorEvent = events[1];
       if (errorEvent?.type === "turn_error") {
         expect(errorEvent.payload.error).toMatch(/FORCE_ERROR|Forced error/i);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("supports context-only sessions, PATCH updates, and active-turn cancellation + unlock", async () => {
+    const baseDir = makeTempDir("relay-cancel-and-patch-");
+    const reposRoot = path.join(baseDir, "repos");
+    const contextRoot = path.join(baseDir, "context");
+    const uploadsRoot = path.join(baseDir, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(contextRoot, "legacy", "payments"), { recursive: true });
+    fs.mkdirSync(uploadsRoot, { recursive: true });
+
+    const db = createDatabase(":memory:");
+    try {
+      const config = loadServerConfig({
+        ALLOWED_TAILSCALE_USER: "owner@example.com",
+        REPOS_ROOT: reposRoot,
+        CONTEXT_ROOT: contextRoot,
+        UPLOADED_DOCS_ROOT: uploadsRoot
+      });
+      const app = createRelayApp({ config, db });
+
+      // Context-only session defaults to plan mode and denies switching to execute
+      const ctxSessionRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repoName: null,
+          attachedResources: [{ zone: "context", path: "legacy/payments" }]
+        })
+      });
+      expect(ctxSessionRes.status).toBe(201);
+      const { session: ctxSession } = (await ctxSessionRes.json()) as {
+        session: { id: string; mode: string; repoName: string | null };
+      };
+      expect(ctxSession.repoName).toBeNull();
+      expect(ctxSession.mode).toBe("plan");
+
+      const patchInvalidExec = await app.request(`/api/sessions/${ctxSession.id}`, {
+        method: "PATCH",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "execute" })
+      });
+      expect(patchInvalidExec.status).toBe(400);
+
+      // Repo session supports mode updates, rejects updates mid-turn, and supports cancellation
+      const repoSessionRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "alpha" })
+      });
+      const { session: repoSession } = (await repoSessionRes.json()) as {
+        session: { id: string };
+      };
+
+      const patchIdle = await app.request(`/api/sessions/${repoSession.id}`, {
+        method: "PATCH",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "plan",
+          attachedResources: [{ zone: "context", path: "legacy/payments" }]
+        })
+      });
+      expect(patchIdle.status).toBe(200);
+
+      const sseRes = await app.request(`/api/sessions/${repoSession.id}/events`, {
+        headers: AUTH_HEADERS
+      });
+      const sseRunningPromise = readSseEventsUntil(
+        sseRes,
+        (_all, latest) => latest.type === "assistant_delta"
+      );
+
+      const slowPost = await app.request(`/api/sessions/${repoSession.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Run [SLOW_CANCEL]" })
+      });
+      expect(slowPost.status).toBe(202);
+      const firstBatch = await sseRunningPromise;
+      const lastRunningEventId = firstBatch.at(-1)!.id;
+
+      const activeDetailRes = await app.request(`/api/sessions/${repoSession.id}`, {
+        headers: AUTH_HEADERS
+      });
+      const activeDetail = (await activeDetailRes.json()) as { activeTurn: boolean };
+      expect(activeDetail.activeTurn).toBe(true);
+
+      const patchBusy = await app.request(`/api/sessions/${repoSession.id}`, {
+        method: "PATCH",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "execute" })
+      });
+      expect(patchBusy.status).toBe(409);
+
+      const cancelSseRes = await app.request(
+        `/api/sessions/${repoSession.id}/events?after=${lastRunningEventId}`,
+        { headers: AUTH_HEADERS }
+      );
+      const cancelSsePromise = readSseEventsUntil(
+        cancelSseRes,
+        (_all, latest) => latest.type === "turn_cancelled"
+      );
+
+      const cancelRes = await app.request(`/api/sessions/${repoSession.id}/cancel`, {
+        method: "POST",
+        headers: AUTH_HEADERS
+      });
+      expect(cancelRes.status).toBe(200);
+      await expect(cancelRes.json()).resolves.toEqual({ status: "cancelled" });
+      await cancelSsePromise;
+
+      const cancelAgain = await app.request(`/api/sessions/${repoSession.id}/cancel`, {
+        method: "POST",
+        headers: AUTH_HEADERS
+      });
+      expect(cancelAgain.status).toBe(409);
+
+      // Subsequent turn succeeds after cancellation unlocked the session
+      const nextSseRes = await app.request(`/api/sessions/${repoSession.id}/events`, {
+        headers: AUTH_HEADERS
+      });
+      const nextSsePromise = readSseEventsUntil(
+        nextSseRes,
+        (_all, latest) => latest.type === "turn_done"
+      );
+      const followUpRes = await app.request(`/api/sessions/${repoSession.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Follow up after cancel" })
+      });
+      expect(followUpRes.status).toBe(202);
+      const followUpEvents = await nextSsePromise;
+      const followUpDone = followUpEvents.at(-1);
+      expect(followUpDone?.type).toBe("turn_done");
+      if (followUpDone?.type === "turn_done") {
+        expect(followUpDone.payload.message.content).toContain("Follow up after cancel");
+        expect(followUpDone.payload.message.content).toContain("payments");
       }
     } finally {
       db.close();
@@ -371,20 +581,34 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
       const created = (await createRes.json()) as { session: { id: string } };
       sessionId = created.session.id;
 
+      const sse1 = await app1.request(`/api/sessions/${sessionId}/events`, { headers: AUTH_HEADERS });
+      const sse1Promise = readSseEventsUntil(sse1, (_all, latest) => latest.type === "turn_done");
       const turn1Res = await app1.request(`/api/sessions/${sessionId}/messages`, {
         method: "POST",
         headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
         body: JSON.stringify({ content: "Remember keyword BANANA" })
       });
-      expect(turn1Res.status).toBe(201);
+      expect(turn1Res.status).toBe(202);
+      const turn1Events = await sse1Promise;
+      const afterTurn1Id = turn1Events.at(-1)!.id;
 
       // Failed turn should not prevent subsequent turns from succeeding
+      const sseErr = await app1.request(`/api/sessions/${sessionId}/events?after=${afterTurn1Id}`, {
+        headers: AUTH_HEADERS
+      });
+      const sseErrPromise = readSseEventsUntil(
+        sseErr,
+        (_all, latest) => latest.type === "turn_error"
+      );
       const errTurnRes = await app1.request(`/api/sessions/${sessionId}/messages`, {
         method: "POST",
         headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
         body: JSON.stringify({ content: "Ignore [FORCE_ERROR]" })
       });
-      expect(errTurnRes.status).toBe(502);
+      expect(errTurnRes.status).toBe(202);
+      const errEvents = await sseErrPromise;
+      const afterErrId = errEvents.at(-1)!.id;
+      expect(afterErrId).toBeGreaterThan(afterTurn1Id);
     } finally {
       db1.close();
     }
@@ -393,17 +617,29 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
     const db2 = createDatabase(dbPath);
     try {
       const app2 = createRelayApp({ config: createTestConfig(reposRoot, { dbPath }), db: db2 });
+      const detailBeforeTurn2 = (await (
+        await app2.request(`/api/sessions/${sessionId}`, { headers: AUTH_HEADERS })
+      ).json()) as { latestEventId: number };
+      const sse2 = await app2.request(
+        `/api/sessions/${sessionId}/events?after=${detailBeforeTurn2.latestEventId}`,
+        { headers: AUTH_HEADERS }
+      );
+      const sse2Promise = readSseEventsUntil(sse2, (_all, latest) => latest.type === "turn_done");
+
       const turn2Res = await app2.request(`/api/sessions/${sessionId}/messages`, {
         method: "POST",
         headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
         body: JSON.stringify({ content: "What keyword did I mention?" })
       });
-      expect(turn2Res.status).toBe(201);
-      const turn2Body = (await turn2Res.json()) as {
-        assistantMessage: { content: string };
-      };
-      expect(turn2Body.assistantMessage.content).toContain("Remember keyword BANANA");
-      expect(turn2Body.assistantMessage.content).toContain("What keyword did I mention?");
+      expect(turn2Res.status).toBe(202);
+
+      const turn2Events = await sse2Promise;
+      const doneEvent = turn2Events.at(-1);
+      expect(doneEvent?.type).toBe("turn_done");
+      if (doneEvent?.type === "turn_done") {
+        expect(doneEvent.payload.message.content).toContain("Remember keyword BANANA");
+        expect(doneEvent.payload.message.content).toContain("What keyword did I mention?");
+      }
     } finally {
       db2.close();
     }

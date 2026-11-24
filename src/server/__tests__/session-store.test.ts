@@ -36,6 +36,8 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       secondId = second.id;
 
       expect(first.repoName).toBe("alpha");
+      expect(first.mode).toBe("execute");
+      expect(first.attachedResources).toEqual([]);
       expect(first.title).toBe("First chat");
       expect(second.title).toBe("beta session");
 
@@ -141,6 +143,181 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       expect(indexes.some((idx) => idx.name === "idx_events_session_id")).toBe(true);
     } finally {
       inspectDb.close();
+    }
+  });
+
+  it("migrates a populated Phase 1 (v2) SQLite database losslessly to schema v3", () => {
+    const dbPath = makeTempDbPath();
+    const legacy = new Database(dbPath);
+    try {
+      legacy.pragma("journal_mode = WAL");
+      legacy.pragma("foreign_keys = ON");
+      legacy.exec(`
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta (key, value) VALUES ('schema_version', '2');
+
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          repo_name TEXT NOT NULL,
+          title TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          activity_seq INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE messages (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+          content TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          type TEXT NOT NULL CHECK (type IN ('user_message', 'assistant_delta', 'turn_done', 'turn_error')),
+          payload_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+      `);
+      legacy
+        .prepare(
+          "INSERT INTO sessions (id, repo_name, title, created_at, updated_at, activity_seq) VALUES (?, ?, ?, ?, ?, ?)"
+        )
+        .run("legacy-s1", "gomoku", "Legacy Chat", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:01.000Z", 5);
+      legacy
+        .prepare(
+          "INSERT INTO messages (id, session_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)"
+        )
+        .run("legacy-m1", "legacy-s1", "user", "Explain legacy", "2026-01-01T00:00:00.000Z");
+      legacy
+        .prepare(
+          "INSERT INTO events (id, session_id, type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)"
+        )
+        .run(
+          42,
+          "legacy-s1",
+          "user_message",
+          JSON.stringify({
+            message: {
+              id: "legacy-m1",
+              sessionId: "legacy-s1",
+              role: "user",
+              content: "Explain legacy",
+              createdAt: "2026-01-01T00:00:00.000Z"
+            }
+          }),
+          "2026-01-01T00:00:00.000Z"
+        );
+    } finally {
+      legacy.close();
+    }
+
+    const upgraded = createDatabase(dbPath);
+    try {
+      const detail = upgraded.getSession("legacy-s1");
+      expect(detail).not.toBeNull();
+      expect(detail?.session.repoName).toBe("gomoku");
+      expect(detail?.session.mode).toBe("execute");
+      expect(detail?.session.attachedResources).toEqual([]);
+      expect(detail?.messages).toHaveLength(1);
+      expect(detail?.latestEventId).toBe(42);
+
+      // New Phase 2 event types work and preserve monotonic ID ordering after existing v2 events.
+      const cancelEvt = upgraded.appendEvent({
+        sessionId: "legacy-s1",
+        type: "turn_cancelled",
+        payload: { reason: "test" }
+      });
+      expect(cancelEvt.id).toBeGreaterThan(42);
+    } finally {
+      upgraded.close();
+    }
+
+    const inspectDb = new Database(dbPath, { readonly: true });
+    try {
+      const versionRow = inspectDb
+        .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+        .get() as { value: string };
+      expect(versionRow.value).toBe("3");
+      expect(inspectDb.pragma("foreign_key_check")).toEqual([]);
+    } finally {
+      inspectDb.close();
+    }
+  });
+
+  it("supports context-only sessions, updates, approvals, session-approved tools, and questions", () => {
+    const db = createDatabase(":memory:");
+    try {
+      const contextSession = db.createSession({
+        repoName: null,
+        attachedResources: [{ zone: "context", path: "legacy/auth", kind: "directory" }]
+      });
+      expect(contextSession.repoName).toBeNull();
+      expect(contextSession.mode).toBe("plan");
+      expect(contextSession.title).toBe("context/legacy/auth session");
+      expect(contextSession.attachedResources).toEqual([
+        { zone: "context", path: "legacy/auth", kind: "directory" }
+      ]);
+
+      const repoSession = db.createSession({ repoName: "alpha" });
+      const updated = db.updateSession(repoSession.id, {
+        mode: "plan",
+        attachedResources: [{ zone: "uploaded_documents", path: "prd.md", kind: "file" }]
+      });
+      expect(updated?.mode).toBe("plan");
+      expect(updated?.attachedResources).toEqual([
+        { zone: "uploaded_documents", path: "prd.md", kind: "file" }
+      ]);
+
+      const a1 = db.createApproval({
+        sessionId: repoSession.id,
+        toolName: "write_file",
+        tier: 1,
+        title: "Write src/index.ts",
+        detail: { path: "src/index.ts" }
+      });
+      const a2 = db.createApproval({
+        sessionId: repoSession.id,
+        toolName: "run_command",
+        tier: 2,
+        title: "Run git commit",
+        detail: { command: "git commit" }
+      });
+      expect(db.listPendingApprovals(repoSession.id)).toHaveLength(2);
+      expect(db.isToolApprovedForSession(repoSession.id, "write_file")).toBe(false);
+
+      const resolved = db.resolveApproval(repoSession.id, a1.id, "approve_session");
+      expect(resolved.outcome).toBe("resolved");
+      if (resolved.outcome === "resolved") {
+        expect(resolved.approval.status).toBe("approved_session");
+      }
+      expect(db.isToolApprovedForSession(repoSession.id, "write_file")).toBe(true);
+      expect(db.resolveApproval(repoSession.id, a1.id, "deny").outcome).toBe("already_resolved");
+
+      const expiredApprovals = db.expirePendingApprovals(repoSession.id);
+      expect(expiredApprovals.map((a) => a.id)).toEqual([a2.id]);
+      expect(expiredApprovals[0]?.status).toBe("expired");
+      expect(db.listPendingApprovals(repoSession.id)).toEqual([]);
+
+      const q1 = db.createQuestion({
+        sessionId: repoSession.id,
+        prompt: "Which storage adapter?",
+        options: [{ id: "sqlite", label: "SQLite" }],
+        allowFreeText: true
+      });
+      const q2 = db.createQuestion({
+        sessionId: repoSession.id,
+        prompt: "Unused question",
+        options: []
+      });
+      const answered = db.answerQuestion(repoSession.id, q1.id, { selectedOptionIds: ["sqlite"] });
+      expect(answered.outcome).toBe("resolved");
+      expect(db.expirePendingQuestions(repoSession.id).map((q) => q.id)).toEqual([q2.id]);
+      expect(db.listPendingQuestions(repoSession.id)).toEqual([]);
+    } finally {
+      db.close();
     }
   });
 });

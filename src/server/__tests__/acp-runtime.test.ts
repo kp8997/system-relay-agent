@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createFakeAcpRuntime, StdioAcpRuntime } from "../acpRuntime.js";
+import { createFakeAcpRuntime, StdioAcpRuntime, TurnCancelledError } from "../acpRuntime.js";
 
 const tempDirs: string[] = [];
 
@@ -252,5 +252,41 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
     expect(secondTurn.fullText).toContain("User: What language is this repo?");
     expect(secondTurn.fullText).toContain("Assistant: It is TypeScript.");
     expect(secondTurn.fullText).toContain("Now list the entry points");
+  });
+
+  it("includes Workspace scope header for attached resources/context-only turns and cancels via AbortSignal + session/cancel", async () => {
+    const contextDir = path.join(makeTempDir("relay-acp-scope-"), "payments");
+    fs.mkdirSync(contextDir, { recursive: true });
+    const runtime = createFakeAcpRuntime();
+
+    const scopedTurn = await runtime.runTurn({
+      sessionId: "sess-scoped",
+      repoName: null,
+      repoPath: contextDir,
+      attachedScopePaths: ["/workspace/context/payments"],
+      prompt: "Explain fee calculation",
+      onDelta() {}
+    });
+    expect(scopedTurn.fullText).toContain("Workspace scope:");
+    expect(scopedTurn.fullText).toContain("Target repository: none (read-only session)");
+    expect(scopedTurn.fullText).toContain("/workspace/context/payments");
+    expect(scopedTurn.fullText).toContain("Explain fee calculation");
+
+    const controller = new AbortController();
+    const deltas: string[] = [];
+    const slowTurn = runtime.runTurn({
+      sessionId: "sess-cancel",
+      repoName: "demo",
+      repoPath: contextDir,
+      prompt: "Please wait [SLOW_CANCEL]",
+      signal: controller.signal,
+      onDelta(delta) {
+        deltas.push(delta);
+        controller.abort();
+      }
+    });
+
+    await expect(slowTurn).rejects.toBeInstanceOf(TurnCancelledError);
+    expect(deltas.join("")).toContain("Working...");
   });
 });

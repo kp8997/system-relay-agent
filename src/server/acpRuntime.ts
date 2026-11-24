@@ -1,14 +1,25 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, URL as NodeURL } from "node:url";
-import type { ChatMessage } from "../shared/chat.js";
+import type { AttachedResource, ChatMessage, SessionMode } from "../shared/chat.js";
+
+export class TurnCancelledError extends Error {
+  constructor(message = "Turn cancelled") {
+    super(message);
+    this.name = "TurnCancelledError";
+  }
+}
 
 export interface RunTurnInput {
   sessionId: string;
-  repoName: string;
+  repoName: string | null;
   repoPath: string;
+  attachedResources?: AttachedResource[];
+  attachedScopePaths?: string[];
+  mode?: SessionMode;
   prompt: string;
   priorMessages?: ChatMessage[];
+  signal?: AbortSignal;
   onDelta: (delta: string) => void | Promise<void>;
 }
 
@@ -28,7 +39,7 @@ export interface AcpProcessSpec {
   sessionCwd?: string;
 }
 
-export type BuildAcpProcessSpec = (input: Omit<RunTurnInput, "onDelta">) => AcpProcessSpec;
+export type BuildAcpProcessSpec = (input: Omit<RunTurnInput, "onDelta" | "signal">) => AcpProcessSpec;
 
 export interface StdioAcpRuntimeOptions {
   buildProcessSpec: BuildAcpProcessSpec;
@@ -52,12 +63,9 @@ const MAX_PRIOR_MESSAGES = 20;
 const MAX_PRIOR_MESSAGE_CHARS = 2_000;
 const MAX_PRIOR_CONTEXT_CHARS = 12_000;
 
-function formatPromptWithHistory(
-  prompt: string,
-  priorMessages?: readonly ChatMessage[]
-): string {
+function formatHistoryLines(priorMessages?: readonly ChatMessage[]): string[] {
   if (!priorMessages || priorMessages.length === 0) {
-    return prompt;
+    return [];
   }
 
   const selectedLines: string[] = [];
@@ -83,17 +91,44 @@ function formatPromptWithHistory(
   }
 
   selectedLines.reverse();
-  if (selectedLines.length === 0) {
-    return prompt;
+  return selectedLines;
+}
+
+function formatPromptWithContext(input: {
+  prompt: string;
+  repoName: string | null;
+  attachedScopePaths?: readonly string[];
+  priorMessages?: readonly ChatMessage[];
+}): string {
+  const sections: string[] = [];
+  const includeScope =
+    input.repoName === null || (input.attachedScopePaths?.length ?? 0) > 0;
+
+  if (includeScope) {
+    const scopeLines = [
+      "Workspace scope:",
+      input.repoName !== null
+        ? `- Writable target repository: ${input.repoName}`
+        : "- Target repository: none (read-only session)"
+    ];
+    if (input.attachedScopePaths && input.attachedScopePaths.length > 0) {
+      scopeLines.push(`- Attached read-only resources: ${input.attachedScopePaths.join(", ")}`);
+    }
+    sections.push(scopeLines.join("\n"));
   }
 
-  return [
-    "Previous conversation context (most recent turns):",
-    ...selectedLines,
-    "",
-    "Current user request:",
-    prompt
-  ].join("\n");
+  const historyLines = formatHistoryLines(input.priorMessages);
+  if (historyLines.length > 0) {
+    sections.push(
+      ["Previous conversation context (most recent turns):", ...historyLines].join("\n")
+    );
+  }
+
+  if (sections.length === 0) {
+    return input.prompt;
+  }
+
+  return [...sections, "", "Current user request:", input.prompt].join("\n");
 }
 
 function resolveFakeAcpScriptPath(): string {
@@ -143,10 +178,17 @@ export class StdioAcpRuntime implements AgentRuntime {
   }
 
   async runTurn(input: RunTurnInput): Promise<RunTurnResult> {
+    if (input.signal?.aborted) {
+      throw new TurnCancelledError();
+    }
+
     const spec = this.buildProcessSpec({
       sessionId: input.sessionId,
       repoName: input.repoName,
       repoPath: input.repoPath,
+      attachedResources: input.attachedResources,
+      attachedScopePaths: input.attachedScopePaths,
+      mode: input.mode,
       prompt: input.prompt,
       priorMessages: input.priorMessages
     });
@@ -159,6 +201,7 @@ export class StdioAcpRuntime implements AgentRuntime {
       });
 
       let settled = false;
+      let activeAcpSessionId: string | undefined;
       let stdoutBuffer = "";
       let stderrText = "";
       let nextRequestId = 1;
@@ -198,14 +241,34 @@ export class StdioAcpRuntime implements AgentRuntime {
         }
       };
 
+      const onAbort = () => {
+        if (settled) {
+          return;
+        }
+        if (activeAcpSessionId && !child.stdin.destroyed && child.stdin.writable) {
+          const cancelNotification = {
+            jsonrpc: "2.0",
+            method: "session/cancel",
+            params: { sessionId: activeAcpSessionId }
+          };
+          child.stdin.write(`${JSON.stringify(cancelNotification)}\n`, () => {
+            terminateChild(false);
+          });
+          fail(new TurnCancelledError(), false);
+          return;
+        }
+        fail(new TurnCancelledError(), true);
+      };
+
       const cleanupTimersAndListeners = () => {
         clearTimeout(timeoutHandle);
         if (termTimer) {
           clearTimeout(termTimer);
         }
+        input.signal?.removeEventListener("abort", onAbort);
       };
 
-      const fail = (error: Error) => {
+      const fail = (error: Error, immediateTerminate = true) => {
         if (settled) {
           return;
         }
@@ -215,7 +278,9 @@ export class StdioAcpRuntime implements AgentRuntime {
           pending.reject(error);
         }
         pendingRequests.clear();
-        terminateChild(true);
+        if (immediateTerminate) {
+          terminateChild(true);
+        }
         reject(error);
       };
 
@@ -233,6 +298,8 @@ export class StdioAcpRuntime implements AgentRuntime {
         fail(new Error(`ACP turn timed out after ${this.timeoutMs}ms`));
       }, this.timeoutMs);
       timeoutHandle.unref();
+
+      input.signal?.addEventListener("abort", onAbort, { once: true });
 
       const sendRequest = (
         method: string,
@@ -282,7 +349,7 @@ export class StdioAcpRuntime implements AgentRuntime {
 
         if (message.method === "session/update") {
           const delta = extractUpdateDelta(message.params);
-          if (delta && delta.length > 0) {
+          if (delta && delta.length > 0 && !settled) {
             fullTextParts.push(delta);
             deltaChain = deltaChain.then(() => input.onDelta(delta));
             deltaChain.catch((err) => {
@@ -373,8 +440,14 @@ export class StdioAcpRuntime implements AgentRuntime {
             typeof newSessionResult?.sessionId === "string"
               ? newSessionResult.sessionId
               : input.sessionId;
+          activeAcpSessionId = acpSessionId;
 
-          const promptText = formatPromptWithHistory(input.prompt, input.priorMessages);
+          const promptText = formatPromptWithContext({
+            prompt: input.prompt,
+            repoName: input.repoName,
+            attachedScopePaths: input.attachedScopePaths,
+            priorMessages: input.priorMessages
+          });
           await sendRequest("session/prompt", {
             sessionId: acpSessionId,
             prompt: [{ type: "text", text: promptText }]
@@ -383,6 +456,10 @@ export class StdioAcpRuntime implements AgentRuntime {
           await deltaChain;
           succeed({ fullText: fullTextParts.join("") });
         } catch (error) {
+          if (error instanceof TurnCancelledError) {
+            fail(error, false);
+            return;
+          }
           const err = error instanceof Error ? error : new Error(String(error));
           const stderrDetail = stderrText.trim();
           fail(

@@ -1,10 +1,35 @@
+export type ResourceZone = "repos" | "context" | "uploaded_documents";
+
+export interface AttachedResource {
+  zone: ResourceZone;
+  path: string;
+  kind?: "directory" | "file";
+}
+
+export interface ResourceEntry {
+  zone: ResourceZone;
+  name: string;
+  path: string;
+  kind: "directory" | "file";
+}
+
+export interface ListResourcesResponse {
+  zone: ResourceZone;
+  currentPath: string;
+  entries: ResourceEntry[];
+}
+
+export type SessionMode = "plan" | "execute";
+
 export interface RepoSummary {
   name: string;
 }
 
 export interface SessionRecord {
   id: string;
-  repoName: string;
+  repoName: string | null;
+  attachedResources: AttachedResource[];
+  mode: SessionMode;
   title: string;
   createdAt: string;
   updatedAt: string;
@@ -20,13 +45,73 @@ export interface ChatMessage {
   createdAt: string;
 }
 
-export type SessionEventType = "user_message" | "assistant_delta" | "turn_done" | "turn_error";
+export type ApprovalTier = 0 | 1 | 2;
+export type ApprovalStatus = "pending" | "approved" | "approved_session" | "denied" | "expired";
+export type ApprovalDecision = "approve" | "approve_session" | "deny";
+
+export interface ApprovalRecord {
+  id: string;
+  sessionId: string;
+  toolName: string;
+  tier: ApprovalTier;
+  title: string;
+  detail: Record<string, unknown>;
+  status: ApprovalStatus;
+  decision: ApprovalDecision | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export type QuestionStatus = "pending" | "answered" | "expired";
+
+export interface QuestionOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface QuestionAnswer {
+  selectedOptionIds?: string[];
+  text?: string;
+}
+
+export interface QuestionRecord {
+  id: string;
+  sessionId: string;
+  prompt: string;
+  options: QuestionOption[];
+  allowFreeText: boolean;
+  status: QuestionStatus;
+  answer: QuestionAnswer | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export type SessionEventType =
+  | "user_message"
+  | "assistant_delta"
+  | "thought_delta"
+  | "tool_call"
+  | "approval_required"
+  | "approval_resolved"
+  | "question_required"
+  | "question_answered"
+  | "turn_done"
+  | "turn_error"
+  | "turn_cancelled";
 
 export interface SessionEventPayloadMap {
   user_message: { message: ChatMessage };
   assistant_delta: { delta: string };
+  thought_delta: { delta: string };
+  tool_call: { callId: string; title: string; status: string; detail?: string };
+  approval_required: { approval: ApprovalRecord };
+  approval_resolved: { approval: ApprovalRecord };
+  question_required: { question: QuestionRecord };
+  question_answered: { question: QuestionRecord };
   turn_done: { message: ChatMessage };
   turn_error: { error: string };
+  turn_cancelled: { reason: string };
 }
 
 export type SessionEvent<T extends SessionEventType = SessionEventType> = {
@@ -48,7 +133,9 @@ export interface ListSessionsResponse {
 }
 
 export interface CreateSessionRequest {
-  repoName: string;
+  repoName?: string | null;
+  attachedResources?: AttachedResource[];
+  mode?: SessionMode;
   title?: string;
 }
 
@@ -56,10 +143,22 @@ export interface CreateSessionResponse {
   session: SessionRecord;
 }
 
+export interface UpdateSessionRequest {
+  mode?: SessionMode;
+  attachedResources?: AttachedResource[];
+}
+
+export interface UpdateSessionResponse {
+  session: SessionRecord;
+}
+
 export interface GetSessionResponse {
   session: SessionRecord;
   messages: ChatMessage[];
   latestEventId?: number;
+  activeTurn: boolean;
+  pendingApprovals: ApprovalRecord[];
+  pendingQuestions: QuestionRecord[];
 }
 
 export interface SendMessageRequest {
@@ -67,9 +166,21 @@ export interface SendMessageRequest {
 }
 
 export interface SendMessageResponse {
-  status: "completed";
+  status: "accepted";
   userMessage: ChatMessage;
-  assistantMessage: ChatMessage;
+}
+
+export interface CancelTurnResponse {
+  status: "cancelled";
+}
+
+export interface ResolveApprovalRequest {
+  decision: ApprovalDecision;
+}
+
+export interface AnswerQuestionRequest {
+  selectedOptionIds?: string[];
+  text?: string;
 }
 
 export interface ChatApiErrorResponse {

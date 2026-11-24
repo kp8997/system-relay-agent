@@ -136,7 +136,55 @@ describe("Docker Sandbox Launcher", () => {
     expect(args.slice(-3)).toEqual(["system-relay-sandbox:v1", "gemini", "--acp"]);
   });
 
-  it("rejects empty, relative, dot-prefixed, and path-traversal repoName values", () => {
+  it("supports plan mode, --include-directories, and read-only context-only sessions without :rw repo mounts", () => {
+    const baseOptions = {
+      image: "system-relay-sandbox:v1",
+      reposRoot: "/srv/agent-workspace/repos",
+      contextRoot: "/srv/agent-workspace/context",
+      uploadedDocsRoot: "/srv/agent-workspace/uploaded_documents"
+    };
+
+    const planRepoArgs = buildDockerSandboxArgs(baseOptions, {
+      repoName: "new-app",
+      mode: "plan",
+      attachedResources: [
+        { zone: "context", path: "legacy/src/auth", kind: "directory" },
+        { zone: "uploaded_documents", path: "specs/prd.md", kind: "file" }
+      ]
+    });
+    expect(planRepoArgs).toContain("--approval-mode=plan");
+    expect(planRepoArgs).toContain("--include-directories");
+    expect(planRepoArgs).toContain("/workspace/context/legacy/src/auth");
+    expect(planRepoArgs).toContain("/workspace/uploaded_documents/specs");
+
+    const contextOnlyArgs = buildDockerSandboxArgs(baseOptions, {
+      repoName: null,
+      mode: "execute",
+      attachedResources: [
+        { zone: "context", path: "legacy/src/payments", kind: "directory" },
+        { zone: "uploaded_documents", path: "notes/api.md", kind: "file" }
+      ]
+    });
+    expect(contextOnlyArgs).not.toContain("/srv/agent-workspace/repos:/workspace/repos:rw");
+    expect(contextOnlyArgs).not.toContain("/srv/agent-workspace/repos:/workspace/repos:ro");
+    expect(contextOnlyArgs[contextOnlyArgs.indexOf("-w") + 1]).toBe(
+      "/workspace/context/legacy/src/payments"
+    );
+    expect(contextOnlyArgs).toContain("--approval-mode=plan");
+    expect(contextOnlyArgs).toContain("/workspace/uploaded_documents/notes");
+    expect(contextOnlyArgs).not.toContain("../outside");
+
+    const contextWithReadonlyRepoArgs = buildDockerSandboxArgs(baseOptions, {
+      repoName: null,
+      attachedResources: [{ zone: "repos", path: "wogi-ruby/app", kind: "directory" }]
+    });
+    expect(contextWithReadonlyRepoArgs).toContain("/srv/agent-workspace/repos:/workspace/repos:ro");
+    expect(contextWithReadonlyRepoArgs[contextWithReadonlyRepoArgs.indexOf("-w") + 1]).toBe(
+      "/workspace/repos/wogi-ruby/app"
+    );
+  });
+
+  it("rejects empty, relative, dot-prefixed, and path-traversal repoName or invalid context-only targets", () => {
     const baseOptions = {
       reposRoot: "/srv/agent-workspace/repos",
       contextRoot: "/srv/agent-workspace/context",
@@ -158,6 +206,10 @@ describe("Docker Sandbox Launcher", () => {
     ]) {
       expect(() => buildDockerSandboxArgs(baseOptions, invalidRepo)).toThrow();
     }
+
+    expect(() =>
+      buildDockerSandboxArgs(baseOptions, { repoName: null, attachedResources: [] })
+    ).toThrow(/at least one attached resource/i);
   });
 
   it("spawns dockerBin via createDockerAcpRuntime and passes container-internal /workspace/repos/<repo> as session/new cwd", async () => {
@@ -315,7 +367,7 @@ describe("Docker Sandbox Launcher", () => {
     const uploadsRoot = path.join(baseDir, "uploaded_documents");
     const hostRepoDir = path.join(reposRoot, "english-app");
     fs.mkdirSync(path.join(hostRepoDir, ".git"), { recursive: true });
-    fs.mkdirSync(contextRoot, { recursive: true });
+    fs.mkdirSync(path.join(contextRoot, "legacy"), { recursive: true });
     fs.mkdirSync(uploadsRoot, { recursive: true });
 
     const argsLogPath = path.join(baseDir, "app-docker-args.json");
@@ -349,7 +401,11 @@ describe("Docker Sandbox Launcher", () => {
       const sessionRes = await dockerApp.request("/api/sessions", {
         method: "POST",
         headers: { ...authHeaders, "Content-Type": "application/json" },
-        body: JSON.stringify({ repoName: "english-app" })
+        body: JSON.stringify({
+          repoName: "english-app",
+          mode: "plan",
+          attachedResources: [{ zone: "context", path: "legacy" }]
+        })
       });
       expect(sessionRes.status).toBe(201);
       const { session } = (await sessionRes.json()) as { session: { id: string } };
@@ -365,16 +421,13 @@ describe("Docker Sandbox Launcher", () => {
         headers: { ...authHeaders, "Content-Type": "application/json" },
         body: JSON.stringify({ content: "Check sandbox wiring" })
       });
-      expect(msgRes.status).toBe(201);
+      expect(msgRes.status).toBe(202);
       const msgPayload = (await msgRes.json()) as {
         status: string;
-        assistantMessage: { content: string };
+        userMessage: { content: string };
       };
-      expect(msgPayload.status).toBe("completed");
-      expect(msgPayload.assistantMessage.content).toContain(
-        "Analyzed workspace (/workspace/repos/english-app)."
-      );
-      expect(msgPayload.assistantMessage.content).not.toContain(reposRoot);
+      expect(msgPayload.status).toBe("accepted");
+      expect(msgPayload.userMessage.content).toBe("Check sandbox wiring");
 
       // Drain SSE until turn_done frame appears
       const decoder = new TextDecoder();
@@ -386,6 +439,8 @@ describe("Docker Sandbox Launcher", () => {
       }
       await sseReader.cancel();
       expect(sseText).toContain("/workspace/repos/english-app");
+      expect(sseText).toContain("/workspace/context/legacy");
+      expect(sseText).not.toContain(reposRoot);
 
       const recordedArgs = JSON.parse(fs.readFileSync(argsLogPath, "utf8")) as string[];
       expect(recordedArgs).toContain("--cap-drop=ALL");
@@ -393,7 +448,9 @@ describe("Docker Sandbox Launcher", () => {
       expect(recordedArgs).toContain(`${reposRoot}:/workspace/repos:rw`);
       expect(recordedArgs).toContain(`${contextRoot}:/workspace/context:ro`);
       expect(recordedArgs).toContain(`${uploadsRoot}:/workspace/uploaded_documents:ro`);
-      expect(recordedArgs.slice(-3)).toEqual(["relay-sandbox:ci", "gemini", "--acp"]);
+      expect(recordedArgs).toContain("--approval-mode=plan");
+      expect(recordedArgs).toContain("--include-directories");
+      expect(recordedArgs).toContain("/workspace/context/legacy");
 
       // Host resolveRepoPath still gates turns if the host repo disappears
       fs.rmSync(hostRepoDir, { recursive: true, force: true });
@@ -427,14 +484,27 @@ describe("Docker Sandbox Launcher", () => {
       });
       const { session } = (await sessionRes.json()) as { session: { id: string } };
 
+      const sseRes = await fakeApp.request(`/api/sessions/${session.id}/events`, {
+        headers: authHeaders
+      });
+      const sseReader = sseRes.body!.getReader();
+
       const msgRes = await fakeApp.request(`/api/sessions/${session.id}/messages`, {
         method: "POST",
         headers: { ...authHeaders, "Content-Type": "application/json" },
         body: JSON.stringify({ content: "Check fake mode" })
       });
-      expect(msgRes.status).toBe(201);
-      const msgPayload = (await msgRes.json()) as { assistantMessage: { content: string } };
-      expect(msgPayload.assistantMessage.content).toContain(fs.realpathSync(hostRepoDir));
+      expect(msgRes.status).toBe(202);
+
+      const decoder = new TextDecoder();
+      let sseText = "";
+      while (!sseText.includes('"type":"turn_done"')) {
+        const { done, value } = await sseReader.read();
+        if (done) break;
+        sseText += decoder.decode(value, { stream: true });
+      }
+      await sseReader.cancel();
+      expect(sseText).toContain(fs.realpathSync(hostRepoDir));
       expect(fs.existsSync(fakeArgsLogPath)).toBe(false);
     } finally {
       fakeDb.close();

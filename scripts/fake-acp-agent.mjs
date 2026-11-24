@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 let activeSessionId = "fake-acp-session-1";
 let sessionCwd = process.cwd();
+let turnCancelled = false;
 
 function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -29,6 +30,31 @@ function extractPromptText(params) {
       .join("");
   }
   return "";
+}
+
+function extractCurrentPrompt(promptText) {
+  const currentMarker = "\n\nCurrent user request:\n";
+  const markerIndex = promptText.lastIndexOf(currentMarker);
+  return markerIndex === -1
+    ? promptText
+    : promptText.slice(markerIndex + currentMarker.length);
+}
+
+function emitTextChunk(sessionId, text) {
+  send({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text
+        }
+      }
+    }
+  });
 }
 
 async function handleMessage(msg) {
@@ -63,17 +89,11 @@ async function handleMessage(msg) {
   }
 
   if (msg.method === "session/prompt") {
+    turnCancelled = false;
     const promptText = extractPromptText(msg.params);
+    const currentPromptText = extractCurrentPrompt(promptText);
     const targetSessionId =
       typeof msg.params?.sessionId === "string" ? msg.params.sessionId : activeSessionId;
-
-    const historyHeader = "Previous conversation context (most recent turns):\n";
-    const currentMarker = "\n\nCurrent user request:\n";
-    const markerIndex = promptText.startsWith(historyHeader)
-      ? promptText.lastIndexOf(currentMarker)
-      : -1;
-    const currentPromptText =
-      markerIndex === -1 ? promptText : promptText.slice(markerIndex + currentMarker.length);
 
     if (currentPromptText.includes("[FORCE_ERROR]")) {
       process.stderr.write("fake-acp-agent: forced error requested via [FORCE_ERROR]\n");
@@ -90,6 +110,33 @@ async function handleMessage(msg) {
     }
 
     const repoLabel = path.basename(sessionCwd) || sessionCwd;
+
+    if (currentPromptText.includes("[SLOW_CANCEL]")) {
+      emitTextChunk(targetSessionId, `[${repoLabel}] Working... `);
+      for (let step = 0; step < 150; step += 1) {
+        if (turnCancelled) {
+          send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              stopReason: "cancelled"
+            }
+          });
+          return;
+        }
+        await delay(20);
+      }
+      emitTextChunk(targetSessionId, "Completed slow task.");
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn"
+        }
+      });
+      return;
+    }
+
     const chunks = [
       `[${repoLabel}] `,
       `Analyzed workspace (${sessionCwd}). `,
@@ -97,21 +144,18 @@ async function handleMessage(msg) {
     ];
 
     for (const chunk of chunks) {
-      await delay(10);
-      send({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          sessionId: targetSessionId,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            content: {
-              type: "text",
-              text: chunk
-            }
+      if (turnCancelled) {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            stopReason: "cancelled"
           }
-        }
-      });
+        });
+        return;
+      }
+      await delay(10);
+      emitTextChunk(targetSessionId, chunk);
     }
 
     send({
@@ -136,8 +180,13 @@ rl.on("line", (line) => {
   if (!trimmed) {
     return;
   }
+  const parsed = JSON.parse(trimmed);
+  // Process session/cancel out-of-band so an active session/prompt loop yields immediately.
+  if (parsed && parsed.method === "session/cancel") {
+    turnCancelled = true;
+    return;
+  }
   queue = queue.then(async () => {
-    const parsed = JSON.parse(trimmed);
     await handleMessage(parsed);
   });
 });

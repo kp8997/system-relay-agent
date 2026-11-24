@@ -148,6 +148,9 @@ export function ChatWorkspace() {
           setTurnError(event.payload.error);
         }
         setIsSending(false);
+      } else if (event.type === "turn_cancelled") {
+        setStreamingText("");
+        setIsSending(false);
       }
     };
 
@@ -260,20 +263,14 @@ export function ChatWorkspace() {
       if (activeSessionIdRef.current !== targetSessionId) {
         return;
       }
-      setMessages((prev) =>
-        upsertMessage(upsertMessage(prev, result.userMessage), result.assistantMessage)
-      );
-      setStreamingText("");
+      setMessages((prev) => upsertMessage(prev, result.userMessage));
     } catch (error) {
       if (activeSessionIdRef.current !== targetSessionId) {
         return;
       }
       const message = error instanceof Error ? error.message : "Failed to run turn";
       setTurnError((current) => current ?? message);
-    } finally {
-      if (activeSessionIdRef.current === targetSessionId) {
-        setIsSending(false);
-      }
+      setIsSending(false);
     }
   };
 
@@ -364,7 +361,7 @@ export function ChatWorkspace() {
                 >
                   <span className="font-medium">{session.title}</span>
                   <span className="ml-2 font-mono text-[11px] text-slate-400">
-                    {session.repoName}
+                    {session.repoName ?? "read-only"}
                   </span>
                 </button>
               );
@@ -378,7 +375,7 @@ export function ChatWorkspace() {
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-medium text-slate-100">{activeSession.title}</h3>
             <span className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-0.5 font-mono text-xs text-slate-300">
-              {activeSession.repoName}
+              {activeSession.repoName ?? "read-only"}
             </span>
           </div>
 
@@ -434,7 +431,7 @@ export function ChatWorkspace() {
               rows={3}
               value={promptInput}
               onChange={(e) => setPromptInput(e.target.value)}
-              placeholder={`Ask about ${activeSession.repoName}…`}
+              placeholder={`Ask about ${activeSession.repoName ?? "this workspace"}…`}
               disabled={isSending}
               className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none disabled:opacity-60"
             />
