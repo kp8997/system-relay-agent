@@ -1,16 +1,41 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
-import type { ChatMessage, RepoSummary, SessionEvent, SessionRecord } from "../shared/chat.js";
+import type {
+  AnswerQuestionRequest,
+  ApprovalDecision,
+  ApprovalRecord,
+  AttachedResource,
+  ChatMessage,
+  QuestionRecord,
+  RepoSummary,
+  SessionEvent,
+  SessionMode,
+  SessionRecord
+} from "../shared/chat.js";
 import {
+  answerSessionQuestion,
+  cancelSessionTurn,
   createSession,
   fetchRepos,
   fetchSessionDetail,
   fetchSessions,
+  resolveSessionApproval,
   sendSessionMessage,
-  subscribeToSessionEvents
+  subscribeToSessionEvents,
+  updateSession
 } from "./chatClient.js";
+import { getCursorStore } from "./cursorStore.js";
+import {
+  PermissionCard,
+  QuestionCard,
+  ThoughtBlock,
+  ToolCallPills,
+  type ToolCallItem
+} from "./InteractiveCards.js";
+import { isSameResource, ResourceChips, ResourcePicker } from "./ResourcePicker.js";
 
 const INITIAL_SSE_RECONNECT_DELAY_MS = 250;
 const MAX_SSE_RECONNECT_DELAY_MS = 10_000;
+const APPROVE_PLAN_PROMPT = "Approved. Please proceed with executing the plan.";
 
 function upsertMessage(existing: ChatMessage[], incoming: ChatMessage): ChatMessage[] {
   if (existing.some((msg) => msg.id === incoming.id)) {
@@ -32,45 +57,117 @@ function mergeMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMe
   return Array.from(byId.values());
 }
 
-function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+function upsertToolCall(existing: ToolCallItem[], incoming: ToolCallItem): ToolCallItem[] {
+  const idx = existing.findIndex((item) => item.callId === incoming.callId);
+  if (idx === -1) {
+    return [...existing, incoming];
+  }
+  const updated = [...existing];
+  updated[idx] = {
+    ...updated[idx]!,
+    ...incoming,
+    detail: incoming.detail ?? updated[idx]!.detail
+  };
+  return updated;
+}
+
+function upsertPendingApproval(
+  existing: ApprovalRecord[],
+  incoming: ApprovalRecord
+): ApprovalRecord[] {
+  if (incoming.status !== "pending") {
+    return existing.filter((item) => item.id !== incoming.id);
+  }
+  if (existing.some((item) => item.id === incoming.id)) {
+    return existing;
+  }
+  return [...existing, incoming];
+}
+
+function upsertPendingQuestion(
+  existing: QuestionRecord[],
+  incoming: QuestionRecord
+): QuestionRecord[] {
+  if (incoming.status !== "pending") {
+    return existing.filter((item) => item.id !== incoming.id);
+  }
+  if (existing.some((item) => item.id === incoming.id)) {
+    return existing;
+  }
+  return [...existing, incoming];
+}
+
+function waitWithAbortAndWake(
+  ms: number,
+  signal: AbortSignal,
+  registerWake: (wake: (() => void) | null) => void
+): Promise<void> {
   if (signal.aborted) {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
+    let settled = false;
+    const finish = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
       clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      registerWake(null);
       resolve();
     };
-    signal.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(finish, ms);
+    registerWake(finish);
+    signal.addEventListener("abort", finish, { once: true });
   });
 }
 
 export function ChatWorkspace() {
   const [repos, setRepos] = useState<RepoSummary[]>([]);
   const [selectedRepo, setSelectedRepo] = useState<string>("");
+  const [draftMode, setDraftMode] = useState<SessionMode>("execute");
+  const [draftAttachments, setDraftAttachments] = useState<AttachedResource[]>([]);
+  const [showDraftPicker, setShowDraftPicker] = useState<boolean>(false);
+
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [sessionTitleInput, setSessionTitleInput] = useState<string>("");
+  const [showActivePicker, setShowActivePicker] = useState<boolean>(false);
+  const [isUpdatingSession, setIsUpdatingSession] = useState<boolean>(false);
+
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [thoughtText, setThoughtText] = useState<string>("");
+  const [toolCalls, setToolCalls] = useState<ToolCallItem[]>([]);
   const [streamingText, setStreamingText] = useState<string>("");
+  const [pendingApprovals, setPendingApprovals] = useState<ApprovalRecord[]>([]);
+  const [pendingQuestions, setPendingQuestions] = useState<QuestionRecord[]>([]);
+  const [resolvingPromptIds, setResolvingPromptIds] = useState<Record<string, boolean>>({});
+
   const [promptInput, setPromptInput] = useState<string>("");
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [turnError, setTurnError] = useState<string | null>(null);
   const [isCreatingSession, setIsCreatingSession] = useState<boolean>(false);
   const [isSending, setIsSending] = useState<boolean>(false);
+  const [isCancelling, setIsCancelling] = useState<boolean>(false);
+
   const lastEventIdRef = useRef<number>(0);
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
 
+  const selectSession = useCallback((nextId: string | null) => {
+    setActiveSessionId(nextId);
+    setShowActivePicker(false);
+    void getCursorStore().setActiveSessionId(nextId);
+  }, []);
+
   const loadWorkspaceLists = useCallback(async (signal?: AbortSignal) => {
     try {
-      const [repoList, sessionList] = await Promise.all([
+      const cursorStore = getCursorStore();
+      const [repoList, sessionList, savedActiveId] = await Promise.all([
         fetchRepos(signal),
-        fetchSessions(signal)
+        fetchSessions(signal),
+        cursorStore.getActiveSessionId()
       ]);
       if (signal?.aborted) {
         return;
@@ -83,6 +180,13 @@ export function ChatWorkspace() {
         }
         return repoList[0]?.name ?? "";
       });
+      if (
+        savedActiveId &&
+        activeSessionIdRef.current === null &&
+        sessionList.some((s) => s.id === savedActiveId)
+      ) {
+        setActiveSessionId(savedActiveId);
+      }
     } catch (error) {
       if (signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) {
         return;
@@ -102,70 +206,167 @@ export function ChatWorkspace() {
   useEffect(() => {
     if (!activeSessionId) {
       setMessages([]);
+      setThoughtText("");
+      setToolCalls([]);
       setStreamingText("");
+      setPendingApprovals([]);
+      setPendingQuestions([]);
       setTurnError(null);
       setIsSending(false);
+      setIsCancelling(false);
       lastEventIdRef.current = 0;
       return;
     }
 
+    const sessionId = activeSessionId;
+    const cursorStore = getCursorStore();
     const controller = new AbortController();
     const seenEventIds = new Set<number>();
+    const resolvedApprovalIds = new Set<string>();
+    const resolvedQuestionIds = new Set<string>();
+
     let detailLatestEventId = 0;
     let detailCompletedAssistantTurn = false;
     let highestAppliedLiveEventId = 0;
+    let attemptController: AbortController | null = null;
+    let wakeBackoff: (() => void) | null = null;
+    let wakeRequested = false;
 
     lastEventIdRef.current = 0;
     setMessages([]);
+    setThoughtText("");
+    setToolCalls([]);
+    setPendingApprovals([]);
+    setPendingQuestions([]);
+    setResolvingPromptIds({});
     setTurnError(null);
     setStreamingText("");
     setIsSending(false);
+    setIsCancelling(false);
+
+    const recordCursor = (eventId: number) => {
+      lastEventIdRef.current = Math.max(lastEventIdRef.current, eventId);
+      void cursorStore.setLastEventId(sessionId, eventId);
+    };
 
     const handleSessionEvent = (event: SessionEvent) => {
       if (seenEventIds.has(event.id)) {
         return;
       }
       seenEventIds.add(event.id);
-      lastEventIdRef.current = Math.max(lastEventIdRef.current, event.id);
+      recordCursor(event.id);
       highestAppliedLiveEventId = Math.max(highestAppliedLiveEventId, event.id);
       const isHistoricalAlreadyLoaded =
         detailCompletedAssistantTurn && event.id <= detailLatestEventId;
 
       if (event.type === "user_message") {
         setMessages((prev) => upsertMessage(prev, event.payload.message));
+        if (!isHistoricalAlreadyLoaded) {
+          setStreamingText("");
+          setThoughtText("");
+          setToolCalls([]);
+          setTurnError(null);
+          setIsSending(true);
+        }
+      } else if (event.type === "thought_delta") {
+        if (!isHistoricalAlreadyLoaded) {
+          setThoughtText((prev) => prev + event.payload.delta);
+        }
+      } else if (event.type === "tool_call") {
+        if (!isHistoricalAlreadyLoaded) {
+          setToolCalls((prev) => upsertToolCall(prev, event.payload));
+        }
       } else if (event.type === "assistant_delta") {
         if (!isHistoricalAlreadyLoaded) {
           setStreamingText((prev) => prev + event.payload.delta);
         }
+      } else if (event.type === "approval_required") {
+        const approval = event.payload.approval;
+        if (!isHistoricalAlreadyLoaded && !resolvedApprovalIds.has(approval.id)) {
+          setPendingApprovals((prev) => upsertPendingApproval(prev, approval));
+        }
+      } else if (event.type === "approval_resolved") {
+        const approval = event.payload.approval;
+        resolvedApprovalIds.add(approval.id);
+        setPendingApprovals((prev) => prev.filter((item) => item.id !== approval.id));
+      } else if (event.type === "question_required") {
+        const question = event.payload.question;
+        if (!isHistoricalAlreadyLoaded && !resolvedQuestionIds.has(question.id)) {
+          setPendingQuestions((prev) => upsertPendingQuestion(prev, question));
+        }
+      } else if (event.type === "question_answered") {
+        const question = event.payload.question;
+        resolvedQuestionIds.add(question.id);
+        setPendingQuestions((prev) => prev.filter((item) => item.id !== question.id));
       } else if (event.type === "turn_done") {
         setStreamingText("");
         setTurnError(null);
+        setPendingApprovals([]);
+        setPendingQuestions([]);
         setMessages((prev) => upsertMessage(prev, event.payload.message));
         setIsSending(false);
+        setIsCancelling(false);
       } else if (event.type === "turn_error") {
         setStreamingText("");
+        setPendingApprovals([]);
+        setPendingQuestions([]);
         if (!isHistoricalAlreadyLoaded) {
           setTurnError(event.payload.error);
         }
         setIsSending(false);
+        setIsCancelling(false);
       } else if (event.type === "turn_cancelled") {
         setStreamingText("");
+        setPendingApprovals([]);
+        setPendingQuestions([]);
         setIsSending(false);
+        setIsCancelling(false);
       }
     };
 
     void (async () => {
       try {
-        const detail = await fetchSessionDetail(activeSessionId, controller.signal);
+        const detail = await fetchSessionDetail(sessionId, controller.signal);
         if (controller.signal.aborted) {
           return;
         }
         detailLatestEventId = detail.latestEventId ?? 0;
-        detailCompletedAssistantTurn = detail.messages.at(-1)?.role === "assistant";
-        lastEventIdRef.current = Math.max(lastEventIdRef.current, detailLatestEventId);
+        detailCompletedAssistantTurn =
+          !detail.activeTurn && detail.messages.at(-1)?.role === "assistant";
+        recordCursor(detailLatestEventId);
+
+        setSessions((prev) => {
+          const exists = prev.some((item) => item.id === detail.session.id);
+          if (!exists) {
+            return [detail.session, ...prev];
+          }
+          return prev.map((item) => (item.id === detail.session.id ? detail.session : item));
+        });
         setMessages((prev) => mergeMessages(prev, detail.messages));
-        if (detailCompletedAssistantTurn && highestAppliedLiveEventId <= detailLatestEventId) {
-          setStreamingText("");
+        setPendingApprovals((prev) => {
+          let merged = [...prev];
+          for (const approval of detail.pendingApprovals) {
+            if (!resolvedApprovalIds.has(approval.id)) {
+              merged = upsertPendingApproval(merged, approval);
+            }
+          }
+          return merged;
+        });
+        setPendingQuestions((prev) => {
+          let merged = [...prev];
+          for (const question of detail.pendingQuestions) {
+            if (!resolvedQuestionIds.has(question.id)) {
+              merged = upsertPendingQuestion(merged, question);
+            }
+          }
+          return merged;
+        });
+
+        if (highestAppliedLiveEventId <= detailLatestEventId) {
+          setIsSending(detail.activeTurn);
+          if (!detail.activeTurn) {
+            setStreamingText("");
+          }
         }
       } catch (error) {
         if (
@@ -178,16 +379,58 @@ export function ChatWorkspace() {
       }
     })();
 
+    let reconnectAttempt = 0;
+
+    const triggerImmediateReconnect = () => {
+      if (controller.signal.aborted) {
+        return;
+      }
+      reconnectAttempt = 0;
+      wakeRequested = true;
+      if (wakeBackoff) {
+        const wake = wakeBackoff;
+        wakeBackoff = null;
+        wake();
+      } else if (attemptController) {
+        attemptController.abort();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        triggerImmediateReconnect();
+      }
+    };
+    const onOnline = () => {
+      triggerImmediateReconnect();
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("online", onOnline);
+
     void (async () => {
-      let reconnectAttempt = 0;
+      const persistedCursor = await cursorStore.getLastEventId(sessionId);
+      if (controller.signal.aborted) {
+        return;
+      }
+      lastEventIdRef.current = Math.max(lastEventIdRef.current, persistedCursor);
+
       let hadStreamConnectionError = false;
 
       while (!controller.signal.aborted) {
+        wakeRequested = false;
+        const perAttemptController = new AbortController();
+        attemptController = perAttemptController;
+        const onOuterAbort = () => {
+          perAttemptController.abort();
+        };
+        controller.signal.addEventListener("abort", onOuterAbort, { once: true });
+
         let streamError: Error | null = null;
         await subscribeToSessionEvents({
-          sessionId: activeSessionId,
+          sessionId,
           afterEventId: lastEventIdRef.current,
-          signal: controller.signal,
+          signal: perAttemptController.signal,
           onEvent: (event) => {
             reconnectAttempt = 0;
             if (hadStreamConnectionError) {
@@ -201,13 +444,22 @@ export function ChatWorkspace() {
           }
         });
 
+        controller.signal.removeEventListener("abort", onOuterAbort);
+        if (attemptController === perAttemptController) {
+          attemptController = null;
+        }
+
         if (controller.signal.aborted) {
           break;
         }
 
-        if (streamError) {
+        if (streamError && !perAttemptController.signal.aborted) {
           hadStreamConnectionError = true;
           setTurnError((current) => current ?? streamError!.message);
+        }
+
+        if (wakeRequested) {
+          continue;
         }
 
         const delayMs = Math.min(
@@ -215,29 +467,51 @@ export function ChatWorkspace() {
           MAX_SSE_RECONNECT_DELAY_MS
         );
         reconnectAttempt = Math.min(reconnectAttempt + 1, 10);
-        await waitWithAbort(delayMs, controller.signal);
+        await waitWithAbortAndWake(delayMs, controller.signal, (wake) => {
+          wakeBackoff = wake;
+        });
       }
     })();
 
     return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("online", onOnline);
       controller.abort();
     };
   }, [activeSessionId]);
 
+  const effectiveDraftMode: SessionMode = selectedRepo === "" ? "plan" : draftMode;
+  const canCreateSession =
+    (selectedRepo !== "" || draftAttachments.length > 0) && !isCreatingSession;
+
+  const handleAttachDraft = (resource: AttachedResource) => {
+    setDraftAttachments((prev) =>
+      prev.some((item) => isSameResource(item, resource)) ? prev : [...prev, resource]
+    );
+  };
+
+  const handleRemoveDraft = (resource: AttachedResource) => {
+    setDraftAttachments((prev) => prev.filter((item) => !isSameResource(item, resource)));
+  };
+
   const handleCreateSession = async () => {
-    if (!selectedRepo || isCreatingSession) {
+    if (!canCreateSession) {
       return;
     }
     setWorkspaceError(null);
     setIsCreatingSession(true);
     try {
       const created = await createSession({
-        repoName: selectedRepo,
+        repoName: selectedRepo || null,
+        mode: effectiveDraftMode,
+        attachedResources: draftAttachments,
         title: sessionTitleInput.trim() || undefined
       });
       setSessionTitleInput("");
+      setDraftAttachments([]);
+      setShowDraftPicker(false);
       setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
-      setActiveSessionId(created.id);
+      selectSession(created.id);
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : "Failed to create session");
     } finally {
@@ -255,6 +529,8 @@ export function ChatWorkspace() {
     const targetSessionId = activeSessionId;
     setTurnError(null);
     setStreamingText("");
+    setThoughtText("");
+    setToolCalls([]);
     setIsSending(true);
     setPromptInput("");
 
@@ -276,54 +552,229 @@ export function ChatWorkspace() {
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
 
+  const handleUpdateActiveSession = async (patch: {
+    mode?: SessionMode;
+    attachedResources?: AttachedResource[];
+  }): Promise<SessionRecord | null> => {
+    if (!activeSession || isSending || isUpdatingSession) {
+      return null;
+    }
+    setWorkspaceError(null);
+    setIsUpdatingSession(true);
+    try {
+      const updated = await updateSession(activeSession.id, patch);
+      setSessions((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      return updated;
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : "Failed to update session");
+      return null;
+    } finally {
+      setIsUpdatingSession(false);
+    }
+  };
+
+  const handleAttachActive = (resource: AttachedResource) => {
+    if (!activeSession) {
+      return;
+    }
+    if (activeSession.attachedResources.some((item) => isSameResource(item, resource))) {
+      return;
+    }
+    void handleUpdateActiveSession({
+      attachedResources: [...activeSession.attachedResources, resource]
+    });
+  };
+
+  const handleRemoveActiveAttachment = (resource: AttachedResource) => {
+    if (!activeSession) {
+      return;
+    }
+    void handleUpdateActiveSession({
+      attachedResources: activeSession.attachedResources.filter(
+        (item) => !isSameResource(item, resource)
+      )
+    });
+  };
+
+  const handleApprovePlanAndExecute = async () => {
+    if (!activeSession || activeSession.repoName === null || isSending || isUpdatingSession) {
+      return;
+    }
+    const updated = await handleUpdateActiveSession({ mode: "execute" });
+    if (!updated) {
+      return;
+    }
+    setTurnError(null);
+    setStreamingText("");
+    setThoughtText("");
+    setToolCalls([]);
+    setIsSending(true);
+    try {
+      const result = await sendSessionMessage(updated.id, APPROVE_PLAN_PROMPT);
+      if (activeSessionIdRef.current === updated.id) {
+        setMessages((prev) => upsertMessage(prev, result.userMessage));
+      }
+    } catch (error) {
+      setTurnError(error instanceof Error ? error.message : "Failed to start execution turn");
+      setIsSending(false);
+    }
+  };
+
+  const handleCancelTurn = async () => {
+    if (!activeSession || !isSending || isCancelling) {
+      return;
+    }
+    setIsCancelling(true);
+    try {
+      await cancelSessionTurn(activeSession.id);
+    } catch (error) {
+      setTurnError(error instanceof Error ? error.message : "Failed to cancel turn");
+      setIsCancelling(false);
+    }
+  };
+
+  const handleResolveApproval = async (approvalId: string, decision: ApprovalDecision) => {
+    if (!activeSession) {
+      return;
+    }
+    setResolvingPromptIds((prev) => ({ ...prev, [approvalId]: true }));
+    try {
+      const updated = await resolveSessionApproval(activeSession.id, approvalId, decision);
+      setPendingApprovals((prev) => prev.filter((item) => item.id !== updated.id));
+    } catch (error) {
+      setTurnError(error instanceof Error ? error.message : "Failed to submit approval");
+    } finally {
+      setResolvingPromptIds((prev) => ({ ...prev, [approvalId]: false }));
+    }
+  };
+
+  const handleAnswerQuestion = async (questionId: string, answer: AnswerQuestionRequest) => {
+    if (!activeSession) {
+      return;
+    }
+    setResolvingPromptIds((prev) => ({ ...prev, [questionId]: true }));
+    try {
+      const updated = await answerSessionQuestion(activeSession.id, questionId, answer);
+      setPendingQuestions((prev) => prev.filter((item) => item.id !== updated.id));
+    } catch (error) {
+      setTurnError(error instanceof Error ? error.message : "Failed to submit answer");
+    } finally {
+      setResolvingPromptIds((prev) => ({ ...prev, [questionId]: false }));
+    }
+  };
+
+  const showApprovePlanCta = Boolean(
+    activeSession &&
+      activeSession.repoName !== null &&
+      activeSession.mode === "plan" &&
+      !isSending &&
+      !isUpdatingSession &&
+      messages.at(-1)?.role === "assistant" &&
+      pendingApprovals.length === 0 &&
+      pendingQuestions.length === 0
+  );
+
   return (
     <section className="flex flex-col gap-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-      <div className="flex flex-wrap items-end gap-3">
-        <div className="flex min-w-44 flex-1 flex-col gap-1.5">
-          <label htmlFor="repo-select" className="text-xs font-medium text-slate-300">
-            Repository
-          </label>
-          <select
-            id="repo-select"
-            value={selectedRepo}
-            onChange={(e) => setSelectedRepo(e.target.value)}
-            disabled={repos.length === 0}
-            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-emerald-500 focus:outline-none"
-          >
-            {repos.length === 0 ? (
-              <option value="">No Git repositories found</option>
-            ) : (
-              repos.map((repo) => (
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="flex min-w-44 flex-1 flex-col gap-1.5">
+            <label htmlFor="repo-select" className="text-xs font-medium text-slate-300">
+              Target Repository
+            </label>
+            <select
+              id="repo-select"
+              value={selectedRepo}
+              onChange={(e) => {
+                const next = e.target.value;
+                setSelectedRepo(next);
+                if (next === "") {
+                  setDraftMode("plan");
+                }
+              }}
+              className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-emerald-500 focus:outline-none"
+            >
+              <option value="">None (Read-Only Context/Docs)</option>
+              {repos.map((repo) => (
                 <option key={repo.name} value={repo.name}>
                   {repo.name}
                 </option>
-              ))
-            )}
-          </select>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex min-w-44 flex-1 flex-col gap-1.5">
+            <label htmlFor="session-title" className="text-xs font-medium text-slate-300">
+              Session Title
+            </label>
+            <input
+              id="session-title"
+              type="text"
+              value={sessionTitleInput}
+              onChange={(e) => setSessionTitleInput(e.target.value)}
+              placeholder="Optional session title"
+              className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <span className="text-xs font-medium text-slate-300">Mode</span>
+            <div className="inline-flex rounded-xl border border-slate-700 bg-slate-950 p-1" role="group" aria-label="New session mode">
+              <button
+                type="button"
+                aria-pressed={effectiveDraftMode === "plan"}
+                onClick={() => setDraftMode("plan")}
+                className={`min-h-9 rounded-lg px-3 py-1 text-xs font-medium transition ${
+                  effectiveDraftMode === "plan"
+                    ? "bg-sky-500/25 text-sky-200"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Plan
+              </button>
+              <button
+                type="button"
+                aria-pressed={effectiveDraftMode === "execute"}
+                disabled={selectedRepo === ""}
+                onClick={() => setDraftMode("execute")}
+                className={`min-h-9 rounded-lg px-3 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                  effectiveDraftMode === "execute"
+                    ? "bg-emerald-500/25 text-emerald-200"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Execute
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowDraftPicker((prev) => !prev)}
+            className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500"
+          >
+            + Attach Folder / File
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleCreateSession()}
+            disabled={!canCreateSession}
+            className="min-h-11 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {isCreatingSession ? "Creating…" : "New Session"}
+          </button>
         </div>
 
-        <div className="flex min-w-44 flex-1 flex-col gap-1.5">
-          <label htmlFor="session-title" className="text-xs font-medium text-slate-300">
-            Session Title
-          </label>
-          <input
-            id="session-title"
-            type="text"
-            value={sessionTitleInput}
-            onChange={(e) => setSessionTitleInput(e.target.value)}
-            placeholder="Optional session title"
-            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+        <ResourceChips resources={draftAttachments} onRemove={handleRemoveDraft} />
+
+        {showDraftPicker && (
+          <ResourcePicker
+            attachedResources={draftAttachments}
+            onAttach={handleAttachDraft}
+            onClose={() => setShowDraftPicker(false)}
           />
-        </div>
-
-        <button
-          type="button"
-          onClick={() => void handleCreateSession()}
-          disabled={!selectedRepo || isCreatingSession}
-          className="rounded-xl bg-emerald-500 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {isCreatingSession ? "Creating…" : "New Session"}
-        </button>
+        )}
       </div>
 
       {workspaceError && (
@@ -341,7 +792,7 @@ export function ChatWorkspace() {
         </h2>
         {sessions.length === 0 ? (
           <p className="text-sm text-slate-400">
-            No sessions yet. Select a repository and create a session to begin.
+            No sessions yet. Select a repository or attach a workspace folder and create a session.
           </p>
         ) : (
           <div className="flex flex-wrap gap-2">
@@ -352,8 +803,8 @@ export function ChatWorkspace() {
                   key={session.id}
                   type="button"
                   aria-pressed={isSelected}
-                  onClick={() => setActiveSessionId(session.id)}
-                  className={`rounded-xl border px-3 py-2 text-left text-xs transition ${
+                  onClick={() => selectSession(session.id)}
+                  className={`min-h-10 rounded-xl border px-3 py-2 text-left text-xs transition ${
                     isSelected
                       ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-200"
                       : "border-slate-700 bg-slate-950/60 text-slate-300 hover:border-slate-600 hover:bg-slate-800/80"
@@ -361,7 +812,7 @@ export function ChatWorkspace() {
                 >
                   <span className="font-medium">{session.title}</span>
                   <span className="ml-2 font-mono text-[11px] text-slate-400">
-                    {session.repoName ?? "read-only"}
+                    {session.repoName ?? "read-only"} · {session.mode}
                   </span>
                 </button>
               );
@@ -372,15 +823,90 @@ export function ChatWorkspace() {
 
       {activeSession && (
         <div className="flex flex-col gap-4 border-t border-slate-800 pt-4">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-medium text-slate-100">{activeSession.title}</h3>
-            <span className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-0.5 font-mono text-xs text-slate-300">
-              {activeSession.repoName ?? "read-only"}
-            </span>
+          <div className="flex flex-col gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-medium text-slate-100">{activeSession.title}</h3>
+                <span className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-0.5 font-mono text-xs text-slate-300">
+                  {activeSession.repoName ?? "read-only"}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  className="inline-flex rounded-xl border border-slate-700 bg-slate-950 p-1"
+                  role="group"
+                  aria-label="Session mode"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={activeSession.mode === "plan"}
+                    disabled={isSending || isUpdatingSession}
+                    onClick={() => {
+                      if (activeSession.mode !== "plan") {
+                        void handleUpdateActiveSession({ mode: "plan" });
+                      }
+                    }}
+                    className={`min-h-9 rounded-lg px-2.5 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                      activeSession.mode === "plan"
+                        ? "bg-sky-500/25 text-sky-200"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    Plan
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={activeSession.mode === "execute"}
+                    disabled={isSending || isUpdatingSession || activeSession.repoName === null}
+                    onClick={() => {
+                      if (activeSession.mode !== "execute") {
+                        void handleUpdateActiveSession({ mode: "execute" });
+                      }
+                    }}
+                    className={`min-h-9 rounded-lg px-2.5 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                      activeSession.mode === "execute"
+                        ? "bg-emerald-500/25 text-emerald-200"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    Execute
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isSending || isUpdatingSession}
+                  onClick={() => setShowActivePicker((prev) => !prev)}
+                  className="min-h-10 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  + Attach
+                </button>
+              </div>
+            </div>
+
+            <ResourceChips
+              resources={activeSession.attachedResources}
+              disabled={
+                isSending ||
+                isUpdatingSession ||
+                (activeSession.repoName === null && activeSession.attachedResources.length <= 1)
+              }
+              onRemove={handleRemoveActiveAttachment}
+            />
+
+            {showActivePicker && (
+              <ResourcePicker
+                attachedResources={activeSession.attachedResources}
+                disabled={isSending || isUpdatingSession}
+                onAttach={handleAttachActive}
+                onClose={() => setShowActivePicker(false)}
+              />
+            )}
           </div>
 
-          <div className="flex max-h-96 flex-col gap-3 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/60 p-4">
-            {messages.length === 0 && !streamingText ? (
+          <div className="flex max-h-[30rem] flex-col gap-3 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+            {messages.length === 0 && !thoughtText && toolCalls.length === 0 && !streamingText ? (
               <p className="text-sm text-slate-500">Send a prompt to start this session.</p>
             ) : (
               messages.map((msg) => (
@@ -400,6 +926,27 @@ export function ChatWorkspace() {
               ))
             )}
 
+            <ThoughtBlock thoughtText={thoughtText} isStreaming={isSending} />
+            <ToolCallPills toolCalls={toolCalls} />
+
+            {pendingApprovals.map((approval) => (
+              <PermissionCard
+                key={approval.id}
+                approval={approval}
+                busy={Boolean(resolvingPromptIds[approval.id])}
+                onResolve={(id, decision) => void handleResolveApproval(id, decision)}
+              />
+            ))}
+
+            {pendingQuestions.map((question) => (
+              <QuestionCard
+                key={question.id}
+                question={question}
+                busy={Boolean(resolvingPromptIds[question.id])}
+                onSubmit={(id, answer) => void handleAnswerQuestion(id, answer)}
+              />
+            ))}
+
             {streamingText && (
               <article
                 aria-live="polite"
@@ -412,6 +959,21 @@ export function ChatWorkspace() {
               </article>
             )}
           </div>
+
+          {showApprovePlanCta && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-950/20 px-4 py-3">
+              <span className="text-xs text-emerald-200">
+                Plan ready. Switch to Execute mode and carry out the plan?
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleApprovePlanAndExecute()}
+                className="min-h-11 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400"
+              >
+                Approve Plan & Execute
+              </button>
+            </div>
+          )}
 
           {turnError && (
             <div
@@ -435,11 +997,21 @@ export function ChatWorkspace() {
               disabled={isSending}
               className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none disabled:opacity-60"
             />
-            <div className="flex justify-end">
+            <div className="flex flex-wrap justify-end gap-2">
+              {isSending && (
+                <button
+                  type="button"
+                  disabled={isCancelling}
+                  onClick={() => void handleCancelTurn()}
+                  className="min-h-11 rounded-xl border border-rose-500/50 bg-rose-500/15 px-4 py-2 text-sm font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {isCancelling ? "Cancelling…" : "Cancel"}
+                </button>
+              )}
               <button
                 type="submit"
                 disabled={isSending || promptInput.trim().length === 0}
-                className="rounded-xl bg-emerald-500 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+                className="min-h-11 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {isSending ? "Running…" : "Send"}
               </button>
