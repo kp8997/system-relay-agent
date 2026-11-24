@@ -3,18 +3,35 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import type {
+  ApprovalDecision,
+  ApprovalRecord,
+  ApprovalStatus,
+  ApprovalTier,
+  AttachedResource,
   ChatMessage,
   ChatRole,
   GetSessionResponse,
+  QuestionAnswer,
+  QuestionOption,
+  QuestionRecord,
+  QuestionStatus,
   SessionEvent,
   SessionEventPayloadMap,
   SessionEventType,
+  SessionMode,
   SessionRecord
 } from "../shared/chat.js";
 
 export interface CreateSessionInput {
-  repoName: string;
+  repoName?: string | null;
+  attachedResources?: AttachedResource[];
+  mode?: SessionMode;
   title?: string;
+}
+
+export interface UpdateSessionInput {
+  mode?: SessionMode;
+  attachedResources?: AttachedResource[];
 }
 
 export interface AddMessageInput {
@@ -29,20 +46,69 @@ export interface AppendEventInput<T extends SessionEventType = SessionEventType>
   payload: SessionEventPayloadMap[T];
 }
 
+export interface CreateApprovalInput {
+  id?: string;
+  sessionId: string;
+  toolName: string;
+  tier: ApprovalTier;
+  title: string;
+  detail: Record<string, unknown>;
+}
+
+export type ResolveApprovalOutcome =
+  | { outcome: "not_found" }
+  | { outcome: "already_resolved"; approval: ApprovalRecord }
+  | { outcome: "resolved"; approval: ApprovalRecord };
+
+export interface CreateQuestionInput {
+  id?: string;
+  sessionId: string;
+  prompt: string;
+  options: QuestionOption[];
+  allowFreeText?: boolean;
+}
+
+export type AnswerQuestionOutcome =
+  | { outcome: "not_found" }
+  | { outcome: "already_resolved"; question: QuestionRecord }
+  | { outcome: "resolved"; question: QuestionRecord };
+
 export interface RelayDatabase {
   isHealthy(): boolean;
   close(): void;
   createSession(input: CreateSessionInput): SessionRecord;
+  updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null;
   listSessions(): SessionRecord[];
   getSession(sessionId: string): GetSessionResponse | null;
   addMessage(input: AddMessageInput): ChatMessage;
   appendEvent<T extends SessionEventType>(input: AppendEventInput<T>): SessionEvent<T>;
   listEventsAfter(sessionId: string, afterEventId?: number): SessionEvent[];
+  createApproval(input: CreateApprovalInput): ApprovalRecord;
+  resolveApproval(
+    sessionId: string,
+    approvalId: string,
+    decision: ApprovalDecision
+  ): ResolveApprovalOutcome;
+  listPendingApprovals(sessionId: string): ApprovalRecord[];
+  expirePendingApprovals(sessionId: string): ApprovalRecord[];
+  isToolApprovedForSession(sessionId: string, toolName: string): boolean;
+  approveToolForSession(sessionId: string, toolName: string): void;
+  createQuestion(input: CreateQuestionInput): QuestionRecord;
+  getQuestion(sessionId: string, questionId: string): QuestionRecord | null;
+  answerQuestion(
+    sessionId: string,
+    questionId: string,
+    answer: QuestionAnswer
+  ): AnswerQuestionOutcome;
+  listPendingQuestions(sessionId: string): QuestionRecord[];
+  expirePendingQuestions(sessionId: string): QuestionRecord[];
 }
 
 interface SessionRow {
   id: string;
-  repo_name: string;
+  repo_name: string | null;
+  attached_resources_json: string;
+  mode: SessionMode;
   title: string;
   created_at: string;
   updated_at: string;
@@ -64,10 +130,133 @@ interface EventRow {
   created_at: string;
 }
 
+interface ApprovalRow {
+  id: string;
+  session_id: string;
+  tool_name: string;
+  tier: ApprovalTier;
+  title: string;
+  detail_json: string;
+  status: ApprovalStatus;
+  decision: ApprovalDecision | null;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+interface QuestionRow {
+  id: string;
+  session_id: string;
+  prompt: string;
+  options_json: string;
+  allow_free_text: number;
+  status: QuestionStatus;
+  answer_json: string | null;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+const SESSIONS_TABLE_SQL = `
+  id TEXT PRIMARY KEY,
+  repo_name TEXT,
+  attached_resources_json TEXT NOT NULL DEFAULT '[]',
+  mode TEXT NOT NULL DEFAULT 'execute' CHECK (mode IN ('plan', 'execute')),
+  title TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  activity_seq INTEGER NOT NULL DEFAULT 0
+`;
+
+const EVENTS_TABLE_SQL = `
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  type TEXT NOT NULL CHECK (
+    type IN (
+      'user_message',
+      'assistant_delta',
+      'thought_delta',
+      'tool_call',
+      'approval_required',
+      'approval_resolved',
+      'question_required',
+      'question_answered',
+      'turn_done',
+      'turn_error',
+      'turn_cancelled'
+    )
+  ),
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+`;
+
+const AUXILIARY_TABLES_SQL = `
+  CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_messages_session_created
+    ON messages(session_id, created_at, id);
+
+  CREATE INDEX IF NOT EXISTS idx_events_session_id
+    ON events(session_id, id);
+
+  CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    tool_name TEXT NOT NULL,
+    tier INTEGER NOT NULL CHECK (tier IN (0, 1, 2)),
+    title TEXT NOT NULL,
+    detail_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'approved_session', 'denied', 'expired')),
+    decision TEXT CHECK (decision IS NULL OR decision IN ('approve', 'approve_session', 'deny')),
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_approvals_session_status
+    ON approvals(session_id, status, created_at);
+
+  CREATE TABLE IF NOT EXISTS session_approved_tools (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    tool_name TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, tool_name)
+  );
+
+  CREATE TABLE IF NOT EXISTS questions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    prompt TEXT NOT NULL,
+    options_json TEXT NOT NULL,
+    allow_free_text INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'answered', 'expired')),
+    answer_json TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_questions_session_status
+    ON questions(session_id, status, created_at);
+`;
+
+function parseAttachedResourcesJson(raw: string): AttachedResource[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as AttachedResource[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 function mapSessionRow(row: SessionRow): SessionRecord {
   return {
     id: row.id,
-    repoName: row.repo_name,
+    repoName: row.repo_name ?? null,
+    attachedResources: parseAttachedResourcesJson(row.attached_resources_json),
+    mode: row.mode === "plan" ? "plan" : "execute",
     title: row.title,
     createdAt: row.created_at,
     updatedAt: row.updated_at
@@ -94,6 +283,161 @@ function mapEventRow(row: EventRow): SessionEvent {
   } as SessionEvent;
 }
 
+function mapApprovalRow(row: ApprovalRow): ApprovalRecord {
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    toolName: row.tool_name,
+    tier: row.tier,
+    title: row.title,
+    detail: JSON.parse(row.detail_json) as Record<string, unknown>,
+    status: row.status,
+    decision: row.decision,
+    createdAt: row.created_at,
+    resolvedAt: row.resolved_at
+  };
+}
+
+function mapQuestionRow(row: QuestionRow): QuestionRecord {
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    prompt: row.prompt,
+    options: JSON.parse(row.options_json) as QuestionOption[],
+    allowFreeText: row.allow_free_text !== 0,
+    status: row.status,
+    answer: row.answer_json ? (JSON.parse(row.answer_json) as QuestionAnswer) : null,
+    createdAt: row.created_at,
+    resolvedAt: row.resolved_at
+  };
+}
+
+function deriveDefaultSessionTitle(
+  repoName: string | null,
+  attachedResources: readonly AttachedResource[]
+): string {
+  if (repoName) {
+    return `${repoName} session`;
+  }
+  const first = attachedResources[0];
+  if (first) {
+    return first.path ? `${first.zone}/${first.path} session` : `${first.zone} session`;
+  }
+  return "workspace session";
+}
+
+function tableExists(db: Database.Database, tableName: string): boolean {
+  const row = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(tableName) as { name: string } | undefined;
+  return Boolean(row);
+}
+
+function getColumnNames(db: Database.Database, tableName: string): Set<string> {
+  const rows = db.prepare(`PRAGMA table_info('${tableName}')`).all() as Array<{ name: string }>;
+  return new Set(rows.map((row) => row.name));
+}
+
+function getSchemaVersion(db: Database.Database): string | null {
+  if (!tableExists(db, "schema_meta")) {
+    return null;
+  }
+  const row = db
+    .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+    .get() as { value: string } | undefined;
+  return row?.value ?? null;
+}
+
+function initializeOrMigrateSchema(db: Database.Database): void {
+  const hasSessions = tableExists(db, "sessions");
+  const version = getSchemaVersion(db);
+
+  if (!hasSessions) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE sessions (${SESSIONS_TABLE_SQL});
+      CREATE TABLE events (${EVENTS_TABLE_SQL});
+      ${AUXILIARY_TABLES_SQL}
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3')
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+    `);
+    db.pragma("foreign_keys = ON");
+    return;
+  }
+
+  const sessionColumns = getColumnNames(db, "sessions");
+  const alreadyV3 =
+    version === "3" &&
+    sessionColumns.has("mode") &&
+    sessionColumns.has("attached_resources_json");
+
+  if (alreadyV3) {
+    db.exec(AUXILIARY_TABLES_SQL);
+    db.pragma("foreign_keys = ON");
+    return;
+  }
+
+  // PRAGMA foreign_keys cannot be toggled inside a transaction; disable around lossless table rebuilds.
+  db.pragma("foreign_keys = OFF");
+  const migrateTx = db.transaction(() => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE sessions_v3 (${SESSIONS_TABLE_SQL});
+    `);
+
+    const modeExpr = sessionColumns.has("mode") ? "mode" : "'execute'";
+    const attachedExpr = sessionColumns.has("attached_resources_json")
+      ? "attached_resources_json"
+      : "'[]'";
+    const activityExpr = sessionColumns.has("activity_seq") ? "activity_seq" : "0";
+
+    db.exec(`
+      INSERT INTO sessions_v3 (
+        id, repo_name, attached_resources_json, mode, title, created_at, updated_at, activity_seq
+      )
+      SELECT
+        id, repo_name, ${attachedExpr}, ${modeExpr}, title, created_at, updated_at, ${activityExpr}
+      FROM sessions;
+      DROP TABLE sessions;
+      ALTER TABLE sessions_v3 RENAME TO sessions;
+    `);
+
+    if (tableExists(db, "events")) {
+      db.exec(`
+        CREATE TABLE events_v3 (${EVENTS_TABLE_SQL});
+        INSERT INTO events_v3 (id, session_id, type, payload_json, created_at)
+        SELECT id, session_id, type, payload_json, created_at
+        FROM events
+        ORDER BY id ASC;
+        DROP TABLE events;
+        ALTER TABLE events_v3 RENAME TO events;
+      `);
+    } else {
+      db.exec(`CREATE TABLE events (${EVENTS_TABLE_SQL});`);
+    }
+
+    db.exec(`
+      ${AUXILIARY_TABLES_SQL}
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3')
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+    `);
+  });
+
+  migrateTx();
+  db.pragma("foreign_keys = ON");
+
+  const fkViolations = db.pragma("foreign_key_check") as unknown[];
+  if (fkViolations.length > 0) {
+    throw new Error(`SQLite v3 migration foreign key integrity failure: ${JSON.stringify(fkViolations)}`);
+  }
+}
+
 export function createDatabase(dbPath: string): RelayDatabase {
   if (dbPath !== ":memory:") {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -101,59 +445,30 @@ export function createDatabase(dbPath: string): RelayDatabase {
 
   const db = new Database(dbPath);
   db.pragma("journal_mode = WAL");
-  db.pragma("foreign_keys = ON");
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS schema_meta (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-    INSERT INTO schema_meta (key, value) VALUES ('schema_version', '2')
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value;
-
-    CREATE TABLE IF NOT EXISTS sessions (
-      id TEXT PRIMARY KEY,
-      repo_name TEXT NOT NULL,
-      title TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      activity_seq INTEGER NOT NULL DEFAULT 0
-    );
-
-    CREATE TABLE IF NOT EXISTS messages (
-      id TEXT PRIMARY KEY,
-      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-      role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
-      content TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_messages_session_created
-      ON messages(session_id, created_at, id);
-
-    CREATE TABLE IF NOT EXISTS events (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-      type TEXT NOT NULL CHECK (type IN ('user_message', 'assistant_delta', 'turn_done', 'turn_error')),
-      payload_json TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_events_session_id
-      ON events(session_id, id);
-  `);
+  initializeOrMigrateSchema(db);
 
   const insertSessionStmt = db.prepare(`
-    INSERT INTO sessions (id, repo_name, title, created_at, updated_at, activity_seq)
-    VALUES (?, ?, ?, ?, ?, COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1)
+    INSERT INTO sessions (
+      id, repo_name, attached_resources_json, mode, title, created_at, updated_at, activity_seq
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1)
   `);
   const listSessionsStmt = db.prepare(`
-    SELECT id, repo_name, title, created_at, updated_at
+    SELECT id, repo_name, attached_resources_json, mode, title, created_at, updated_at
     FROM sessions
     ORDER BY updated_at DESC, activity_seq DESC
   `);
   const getSessionStmt = db.prepare(`
-    SELECT id, repo_name, title, created_at, updated_at
+    SELECT id, repo_name, attached_resources_json, mode, title, created_at, updated_at
     FROM sessions
+    WHERE id = ?
+  `);
+  const updateSessionStmt = db.prepare(`
+    UPDATE sessions
+    SET mode = ?,
+        attached_resources_json = ?,
+        updated_at = ?,
+        activity_seq = COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1
     WHERE id = ?
   `);
   const listMessagesStmt = db.prepare(`
@@ -188,6 +503,91 @@ export function createDatabase(dbPath: string): RelayDatabase {
     WHERE session_id = ?
   `);
 
+  const insertApprovalStmt = db.prepare(`
+    INSERT INTO approvals (
+      id, session_id, tool_name, tier, title, detail_json, status, decision, created_at, resolved_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)
+  `);
+  const getApprovalStmt = db.prepare(`
+    SELECT id, session_id, tool_name, tier, title, detail_json, status, decision, created_at, resolved_at
+    FROM approvals
+    WHERE id = ? AND session_id = ?
+  `);
+  const updateApprovalStmt = db.prepare(`
+    UPDATE approvals
+    SET status = ?, decision = ?, resolved_at = ?
+    WHERE id = ? AND session_id = ? AND status = 'pending'
+  `);
+  const listPendingApprovalsStmt = db.prepare(`
+    SELECT id, session_id, tool_name, tier, title, detail_json, status, decision, created_at, resolved_at
+    FROM approvals
+    WHERE session_id = ? AND status = 'pending'
+    ORDER BY rowid ASC
+  `);
+  const expirePendingApprovalsStmt = db.prepare(`
+    UPDATE approvals
+    SET status = 'expired', resolved_at = ?
+    WHERE session_id = ? AND status = 'pending'
+  `);
+
+  const getApprovedToolStmt = db.prepare(`
+    SELECT 1 AS present
+    FROM session_approved_tools
+    WHERE session_id = ? AND tool_name = ?
+  `);
+  const upsertApprovedToolStmt = db.prepare(`
+    INSERT INTO session_approved_tools (session_id, tool_name, approved_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(session_id, tool_name) DO NOTHING
+  `);
+
+  const insertQuestionStmt = db.prepare(`
+    INSERT INTO questions (
+      id, session_id, prompt, options_json, allow_free_text, status, answer_json, created_at, resolved_at
+    )
+    VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)
+  `);
+  const getQuestionStmt = db.prepare(`
+    SELECT id, session_id, prompt, options_json, allow_free_text, status, answer_json, created_at, resolved_at
+    FROM questions
+    WHERE id = ? AND session_id = ?
+  `);
+  const updateQuestionStmt = db.prepare(`
+    UPDATE questions
+    SET status = 'answered', answer_json = ?, resolved_at = ?
+    WHERE id = ? AND session_id = ? AND status = 'pending'
+  `);
+  const listPendingQuestionsStmt = db.prepare(`
+    SELECT id, session_id, prompt, options_json, allow_free_text, status, answer_json, created_at, resolved_at
+    FROM questions
+    WHERE session_id = ? AND status = 'pending'
+    ORDER BY rowid ASC
+  `);
+  const expirePendingQuestionsStmt = db.prepare(`
+    UPDATE questions
+    SET status = 'expired', resolved_at = ?
+    WHERE session_id = ? AND status = 'pending'
+  `);
+
+  const updateSessionTx = db.transaction(
+    (sessionId: string, input: UpdateSessionInput): SessionRecord | null => {
+      const existing = getSessionStmt.get(sessionId) as SessionRow | undefined;
+      if (!existing) {
+        return null;
+      }
+      const nextMode: SessionMode = input.mode ?? (existing.mode === "plan" ? "plan" : "execute");
+      const nextAttached =
+        input.attachedResources !== undefined
+          ? input.attachedResources
+          : parseAttachedResourcesJson(existing.attached_resources_json);
+      const now = new Date().toISOString();
+      updateSessionStmt.run(nextMode, JSON.stringify(nextAttached), now, sessionId);
+      const updated = getSessionStmt.get(sessionId) as SessionRow;
+      return mapSessionRow(updated);
+    }
+  );
+
   const addMessageTx = db.transaction((input: AddMessageInput): ChatMessage => {
     const id = randomUUID();
     const now = new Date().toISOString();
@@ -200,6 +600,82 @@ export function createDatabase(dbPath: string): RelayDatabase {
       content: input.content,
       createdAt: now
     };
+  });
+
+  const resolveApprovalTx = db.transaction(
+    (sessionId: string, approvalId: string, decision: ApprovalDecision): ResolveApprovalOutcome => {
+      const existing = getApprovalStmt.get(approvalId, sessionId) as ApprovalRow | undefined;
+      if (!existing) {
+        return { outcome: "not_found" };
+      }
+      if (existing.status !== "pending") {
+        return { outcome: "already_resolved", approval: mapApprovalRow(existing) };
+      }
+
+      const now = new Date().toISOString();
+      const nextStatus: ApprovalStatus =
+        decision === "approve"
+          ? "approved"
+          : decision === "approve_session"
+            ? "approved_session"
+            : "denied";
+
+      updateApprovalStmt.run(nextStatus, decision, now, approvalId, sessionId);
+      if (decision === "approve_session") {
+        upsertApprovedToolStmt.run(sessionId, existing.tool_name, now);
+      }
+
+      const updated = getApprovalStmt.get(approvalId, sessionId) as ApprovalRow;
+      return { outcome: "resolved", approval: mapApprovalRow(updated) };
+    }
+  );
+
+  const expirePendingApprovalsTx = db.transaction((sessionId: string): ApprovalRecord[] => {
+    const pending = listPendingApprovalsStmt.all(sessionId) as ApprovalRow[];
+    if (pending.length === 0) {
+      return [];
+    }
+    const now = new Date().toISOString();
+    expirePendingApprovalsStmt.run(now, sessionId);
+    return pending.map((row) =>
+      mapApprovalRow({
+        ...row,
+        status: "expired",
+        resolved_at: now
+      })
+    );
+  });
+
+  const answerQuestionTx = db.transaction(
+    (sessionId: string, questionId: string, answer: QuestionAnswer): AnswerQuestionOutcome => {
+      const existing = getQuestionStmt.get(questionId, sessionId) as QuestionRow | undefined;
+      if (!existing) {
+        return { outcome: "not_found" };
+      }
+      if (existing.status !== "pending") {
+        return { outcome: "already_resolved", question: mapQuestionRow(existing) };
+      }
+      const now = new Date().toISOString();
+      updateQuestionStmt.run(JSON.stringify(answer), now, questionId, sessionId);
+      const updated = getQuestionStmt.get(questionId, sessionId) as QuestionRow;
+      return { outcome: "resolved", question: mapQuestionRow(updated) };
+    }
+  );
+
+  const expirePendingQuestionsTx = db.transaction((sessionId: string): QuestionRecord[] => {
+    const pending = listPendingQuestionsStmt.all(sessionId) as QuestionRow[];
+    if (pending.length === 0) {
+      return [];
+    }
+    const now = new Date().toISOString();
+    expirePendingQuestionsStmt.run(now, sessionId);
+    return pending.map((row) =>
+      mapQuestionRow({
+        ...row,
+        status: "expired",
+        resolved_at: now
+      })
+    );
   });
 
   return {
@@ -219,16 +695,37 @@ export function createDatabase(dbPath: string): RelayDatabase {
     createSession(input: CreateSessionInput): SessionRecord {
       const id = randomUUID();
       const now = new Date().toISOString();
+      const repoName = input.repoName ?? null;
+      const attachedResources = input.attachedResources ?? [];
+      const mode: SessionMode = input.mode ?? (repoName === null ? "plan" : "execute");
       const trimmedTitle = input.title?.trim();
-      const title = trimmedTitle && trimmedTitle.length > 0 ? trimmedTitle : `${input.repoName} session`;
-      insertSessionStmt.run(id, input.repoName, title, now, now);
+      const title =
+        trimmedTitle && trimmedTitle.length > 0
+          ? trimmedTitle
+          : deriveDefaultSessionTitle(repoName, attachedResources);
+
+      insertSessionStmt.run(
+        id,
+        repoName,
+        JSON.stringify(attachedResources),
+        mode,
+        title,
+        now,
+        now
+      );
+
       return {
         id,
-        repoName: input.repoName,
+        repoName,
+        attachedResources,
+        mode,
         title,
         createdAt: now,
         updatedAt: now
       };
+    },
+    updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null {
+      return updateSessionTx(sessionId, input);
     },
     listSessions(): SessionRecord[] {
       const rows = listSessionsStmt.all() as SessionRow[];
@@ -241,10 +738,20 @@ export function createDatabase(dbPath: string): RelayDatabase {
       }
       const messageRows = listMessagesStmt.all(sessionId) as MessageRow[];
       const latestRow = getLatestEventIdStmt.get(sessionId) as { latest_id: number } | undefined;
+      const pendingApprovals = (listPendingApprovalsStmt.all(sessionId) as ApprovalRow[]).map(
+        mapApprovalRow
+      );
+      const pendingQuestions = (listPendingQuestionsStmt.all(sessionId) as QuestionRow[]).map(
+        mapQuestionRow
+      );
+
       return {
         session: mapSessionRow(row),
         messages: messageRows.map(mapMessageRow),
-        latestEventId: latestRow?.latest_id ?? 0
+        latestEventId: latestRow?.latest_id ?? 0,
+        activeTurn: false,
+        pendingApprovals,
+        pendingQuestions
       };
     },
     addMessage(input: AddMessageInput): ChatMessage {
@@ -269,6 +776,92 @@ export function createDatabase(dbPath: string): RelayDatabase {
     listEventsAfter(sessionId: string, afterEventId = 0): SessionEvent[] {
       const rows = listEventsAfterStmt.all(sessionId, afterEventId) as EventRow[];
       return rows.map(mapEventRow);
+    },
+    createApproval(input: CreateApprovalInput): ApprovalRecord {
+      const id = input.id ?? randomUUID();
+      const now = new Date().toISOString();
+      insertApprovalStmt.run(
+        id,
+        input.sessionId,
+        input.toolName,
+        input.tier,
+        input.title,
+        JSON.stringify(input.detail),
+        now
+      );
+      return {
+        id,
+        sessionId: input.sessionId,
+        toolName: input.toolName,
+        tier: input.tier,
+        title: input.title,
+        detail: input.detail,
+        status: "pending",
+        decision: null,
+        createdAt: now,
+        resolvedAt: null
+      };
+    },
+    resolveApproval(
+      sessionId: string,
+      approvalId: string,
+      decision: ApprovalDecision
+    ): ResolveApprovalOutcome {
+      return resolveApprovalTx(sessionId, approvalId, decision);
+    },
+    listPendingApprovals(sessionId: string): ApprovalRecord[] {
+      return (listPendingApprovalsStmt.all(sessionId) as ApprovalRow[]).map(mapApprovalRow);
+    },
+    expirePendingApprovals(sessionId: string): ApprovalRecord[] {
+      return expirePendingApprovalsTx(sessionId);
+    },
+    isToolApprovedForSession(sessionId: string, toolName: string): boolean {
+      const row = getApprovedToolStmt.get(sessionId, toolName) as { present: number } | undefined;
+      return Boolean(row);
+    },
+    approveToolForSession(sessionId: string, toolName: string): void {
+      upsertApprovedToolStmt.run(sessionId, toolName, new Date().toISOString());
+    },
+    createQuestion(input: CreateQuestionInput): QuestionRecord {
+      const id = input.id ?? randomUUID();
+      const now = new Date().toISOString();
+      const allowFreeText = input.allowFreeText ?? true;
+      insertQuestionStmt.run(
+        id,
+        input.sessionId,
+        input.prompt,
+        JSON.stringify(input.options),
+        allowFreeText ? 1 : 0,
+        now
+      );
+      return {
+        id,
+        sessionId: input.sessionId,
+        prompt: input.prompt,
+        options: input.options,
+        allowFreeText,
+        status: "pending",
+        answer: null,
+        createdAt: now,
+        resolvedAt: null
+      };
+    },
+    getQuestion(sessionId: string, questionId: string): QuestionRecord | null {
+      const row = getQuestionStmt.get(questionId, sessionId) as QuestionRow | undefined;
+      return row ? mapQuestionRow(row) : null;
+    },
+    answerQuestion(
+      sessionId: string,
+      questionId: string,
+      answer: QuestionAnswer
+    ): AnswerQuestionOutcome {
+      return answerQuestionTx(sessionId, questionId, answer);
+    },
+    listPendingQuestions(sessionId: string): QuestionRecord[] {
+      return (listPendingQuestionsStmt.all(sessionId) as QuestionRow[]).map(mapQuestionRow);
+    },
+    expirePendingQuestions(sessionId: string): QuestionRecord[] {
+      return expirePendingQuestionsTx(sessionId);
     }
   };
 }

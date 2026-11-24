@@ -1,0 +1,246 @@
+import {
+  LiveAcpConnection,
+  TurnCancelledError,
+  type AgentRuntime,
+  type BuildAcpProcessSpec,
+  type RunTurnInput,
+  type RunTurnResult
+} from "./acpRuntime.js";
+
+const DEFAULT_WARM_IDLE_MS = 600_000;
+const DEFAULT_MAX_WARM_SESSIONS = 4;
+
+export interface WarmAcpSessionPoolOptions {
+  buildProcessSpec: BuildAcpProcessSpec;
+  timeoutMs?: number;
+  warmIdleMs?: number;
+  maxWarmSessions?: number;
+}
+
+interface PoolEntry {
+  sessionId: string;
+  fingerprint: string;
+  connection: LiveAcpConnection;
+  busy: boolean;
+  turnCount: number;
+  lastUsedSeq: number;
+  idleTimer: NodeJS.Timeout | null;
+}
+
+function computeSessionFingerprint(input: RunTurnInput): string {
+  const mode = input.mode ?? (input.repoName === null ? "plan" : "execute");
+  const normalizedResources = (input.attachedResources ?? [])
+    .map((item) => ({
+      zone: item.zone,
+      path: item.path,
+      kind: item.kind ?? ""
+    }))
+    .sort((a, b) => {
+      if (a.zone !== b.zone) {
+        return a.zone.localeCompare(b.zone);
+      }
+      if (a.path !== b.path) {
+        return a.path.localeCompare(b.path);
+      }
+      return a.kind.localeCompare(b.kind);
+    });
+
+  return JSON.stringify({
+    repoName: input.repoName,
+    repoPath: input.repoPath,
+    mode,
+    attachedResources: normalizedResources
+  });
+}
+
+/**
+ * Maintains warm long-lived ACP connections keyed by session ID across consecutive turns,
+ * enforcing idle eviction, LRU capacity limits (without disturbing active turns),
+ * fingerprint recycling on mode/resource switches, and clean shutdown disposal.
+ */
+export class WarmAcpSessionPool implements AgentRuntime {
+  private readonly buildProcessSpec: BuildAcpProcessSpec;
+  private readonly timeoutMs: number | undefined;
+  private readonly warmIdleMs: number;
+  private readonly maxWarmSessions: number;
+  private readonly entries = new Map<string, PoolEntry>();
+  private accessSeq = 0;
+  private closing = false;
+
+  constructor(options: WarmAcpSessionPoolOptions) {
+    this.buildProcessSpec = options.buildProcessSpec;
+    this.timeoutMs = options.timeoutMs;
+    this.warmIdleMs = Math.max(0, options.warmIdleMs ?? DEFAULT_WARM_IDLE_MS);
+    this.maxWarmSessions = Math.max(1, options.maxWarmSessions ?? DEFAULT_MAX_WARM_SESSIONS);
+  }
+
+  getPoolSize(): number {
+    return this.entries.size;
+  }
+
+  getSessionIds(): string[] {
+    return [...this.entries.keys()];
+  }
+
+  private clearIdleTimer(entry: PoolEntry): void {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+  }
+
+  private async disposeEntry(entry: PoolEntry): Promise<void> {
+    this.clearIdleTimer(entry);
+    if (this.entries.get(entry.sessionId) === entry) {
+      this.entries.delete(entry.sessionId);
+    }
+    entry.busy = false;
+    await entry.connection.close();
+  }
+
+  private async evictIdleToCapacity(maxAllowedEntries: number): Promise<void> {
+    while (this.entries.size > maxAllowedEntries) {
+      let oldestIdle: PoolEntry | null = null;
+      for (const candidate of this.entries.values()) {
+        if (candidate.busy) {
+          continue;
+        }
+        if (!oldestIdle || candidate.lastUsedSeq < oldestIdle.lastUsedSeq) {
+          oldestIdle = candidate;
+        }
+      }
+      if (!oldestIdle) {
+        // Never terminate sessions actively executing a turn.
+        break;
+      }
+      await this.disposeEntry(oldestIdle);
+    }
+  }
+
+  private armIdleTimer(entry: PoolEntry): void {
+    this.clearIdleTimer(entry);
+    if (this.closing || this.warmIdleMs <= 0) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (this.entries.get(entry.sessionId) === entry && !entry.busy) {
+        void this.disposeEntry(entry);
+      }
+    }, this.warmIdleMs);
+    timer.unref();
+    entry.idleTimer = timer;
+  }
+
+  async runTurn(input: RunTurnInput): Promise<RunTurnResult> {
+    if (this.closing) {
+      throw new Error("Warm ACP session pool is closed");
+    }
+    if (input.signal?.aborted) {
+      throw new TurnCancelledError();
+    }
+
+    const fingerprint = computeSessionFingerprint(input);
+    let entry = this.entries.get(input.sessionId);
+
+    if (entry) {
+      if (entry.busy) {
+        throw new Error(`Session "${input.sessionId}" already has an active turn in the pool`);
+      }
+      this.clearIdleTimer(entry);
+      if (!entry.connection.isAlive() || entry.fingerprint !== fingerprint) {
+        await this.disposeEntry(entry);
+        entry = undefined;
+      }
+    }
+
+    const includePriorHistory = !entry;
+
+    if (!entry) {
+      if (this.warmIdleMs > 0) {
+        await this.evictIdleToCapacity(this.maxWarmSessions - 1);
+      }
+
+      const spec = this.buildProcessSpec({
+        sessionId: input.sessionId,
+        repoName: input.repoName,
+        repoPath: input.repoPath,
+        attachedResources: input.attachedResources,
+        attachedScopePaths: input.attachedScopePaths,
+        mode: input.mode,
+        prompt: input.prompt,
+        priorMessages: input.priorMessages
+      });
+
+      const connection = new LiveAcpConnection({
+        spec,
+        defaultSessionId: input.sessionId,
+        defaultRepoPath: input.repoPath,
+        initialMode: input.mode,
+        initialRepoName: input.repoName,
+        timeoutMs: this.timeoutMs
+      });
+
+      const createdEntry: PoolEntry = {
+        sessionId: input.sessionId,
+        fingerprint,
+        connection,
+        busy: true,
+        turnCount: 0,
+        lastUsedSeq: ++this.accessSeq,
+        idleTimer: null
+      };
+
+      connection.onUnexpectedClose(() => {
+        if (this.entries.get(input.sessionId) === createdEntry && !createdEntry.busy) {
+          this.clearIdleTimer(createdEntry);
+          this.entries.delete(input.sessionId);
+        }
+      });
+
+      this.entries.set(input.sessionId, createdEntry);
+      entry = createdEntry;
+    } else {
+      entry.busy = true;
+      entry.lastUsedSeq = ++this.accessSeq;
+    }
+
+    try {
+      const result = await entry.connection.executeTurn(input, { includePriorHistory });
+      entry.turnCount += 1;
+      entry.busy = false;
+      entry.lastUsedSeq = ++this.accessSeq;
+
+      if (this.closing || this.warmIdleMs === 0 || !entry.connection.isAlive()) {
+        await this.disposeEntry(entry);
+      } else {
+        if (this.entries.size > this.maxWarmSessions) {
+          await this.evictIdleToCapacity(this.maxWarmSessions);
+        }
+        if (this.entries.get(input.sessionId) === entry && entry.connection.isAlive()) {
+          this.armIdleTimer(entry);
+        }
+      }
+      return result;
+    } catch (error) {
+      await this.disposeEntry(entry);
+      throw error;
+    }
+  }
+
+  async invalidateSession(sessionId: string): Promise<void> {
+    const entry = this.entries.get(sessionId);
+    if (!entry || entry.busy) {
+      return;
+    }
+    await this.disposeEntry(entry);
+  }
+
+  async close(): Promise<void> {
+    this.closing = true;
+    const snapshot = [...this.entries.values()];
+    for (const entry of snapshot) {
+      this.clearIdleTimer(entry);
+    }
+    await Promise.all(snapshot.map((entry) => this.disposeEntry(entry)));
+  }
+}

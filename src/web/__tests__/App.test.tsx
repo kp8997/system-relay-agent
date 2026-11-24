@@ -6,11 +6,114 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRelayApp } from "../../server/app.js";
-import type { ServerConfig } from "../../server/config.js";
+import { loadSandboxConfig, type ServerConfig } from "../../server/config.js";
 import { createDatabase, type RelayDatabase } from "../../server/db.js";
 import { App } from "../App";
+import { resetCursorStoreForTests } from "../cursorStore";
 
 const tempDirs: string[] = [];
+const originalIndexedDb = globalThis.indexedDB;
+
+function createPersistentFakeIndexedDb(): IDBFactory {
+  const databases = new Map<
+    string,
+    {
+      stores: Map<string, { keyPath: string; rows: Map<string, unknown> }>;
+    }
+  >();
+
+  const makeRequest = <T,>() => {
+    const req: {
+      result?: T;
+      error?: DOMException | null;
+      onsuccess: ((ev: Event) => void) | null;
+      onerror: ((ev: Event) => void) | null;
+      onupgradeneeded: ((ev: IDBVersionChangeEvent) => void) | null;
+      onblocked: ((ev: Event) => void) | null;
+    } = {
+      onsuccess: null,
+      onerror: null,
+      onupgradeneeded: null,
+      onblocked: null
+    };
+    return req;
+  };
+
+  return {
+    open(name: string) {
+      const req = makeRequest<IDBDatabase>();
+      queueMicrotask(() => {
+        let entry = databases.get(name);
+        const isNew = !entry;
+        if (!entry) {
+          entry = { stores: new Map() };
+          databases.set(name, entry);
+        }
+        const stores = entry.stores;
+        const dbMock = {
+          onclose: null as ((ev: Event) => void) | null,
+          objectStoreNames: {
+            contains: (storeName: string) => stores.has(storeName)
+          },
+          createObjectStore(storeName: string, options?: IDBObjectStoreParameters) {
+            const keyPath = typeof options?.keyPath === "string" ? options.keyPath : "key";
+            stores.set(storeName, { keyPath, rows: new Map() });
+            return {} as IDBObjectStore;
+          },
+          transaction(storeNames: string | string[]) {
+            const targetName = Array.isArray(storeNames) ? storeNames[0]! : storeNames;
+            const storeData = stores.get(targetName);
+            return {
+              objectStore() {
+                return {
+                  get(key: IDBValidKey) {
+                    const r = makeRequest<unknown>();
+                    queueMicrotask(() => {
+                      r.result = storeData?.rows.get(String(key));
+                      r.onsuccess?.(new Event("success"));
+                    });
+                    return r as unknown as IDBRequest;
+                  },
+                  put(value: Record<string, unknown>) {
+                    const r = makeRequest<IDBValidKey>();
+                    queueMicrotask(() => {
+                      if (storeData) {
+                        const k = String(value[storeData.keyPath]);
+                        storeData.rows.set(k, structuredClone(value));
+                      }
+                      r.result = "" as IDBValidKey;
+                      r.onsuccess?.(new Event("success"));
+                    });
+                    return r as unknown as IDBRequest<IDBValidKey>;
+                  },
+                  delete(key: IDBValidKey) {
+                    const r = makeRequest<undefined>();
+                    queueMicrotask(() => {
+                      storeData?.rows.delete(String(key));
+                      r.result = undefined;
+                      r.onsuccess?.(new Event("success"));
+                    });
+                    return r as unknown as IDBRequest<undefined>;
+                  }
+                };
+              }
+            } as unknown as IDBTransaction;
+          },
+          close(this: { onclose: ((ev: Event) => void) | null }) {
+            this.onclose?.(new Event("close"));
+          }
+        } as unknown as IDBDatabase;
+
+        req.result = dbMock;
+        if (isNew) {
+          req.onupgradeneeded?.(new Event("upgradeneeded") as IDBVersionChangeEvent);
+        }
+        req.onsuccess?.(new Event("success"));
+      });
+      return req as unknown as IDBOpenDBRequest;
+    }
+  } as unknown as IDBFactory;
+}
 
 function createWorkspaceRepos(repoNames: string[]): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-test-"));
@@ -21,7 +124,10 @@ function createWorkspaceRepos(repoNames: string[]): string {
   return root;
 }
 
-function createTestConfig(reposRoot: string): ServerConfig {
+function createTestConfig(
+  reposRoot: string,
+  overrides: { contextRoot?: string; uploadedDocsRoot?: string } = {}
+): ServerConfig {
   return {
     host: "127.0.0.1",
     port: 8787,
@@ -33,8 +139,38 @@ function createTestConfig(reposRoot: string): ServerConfig {
       devAuthBypass: false,
       devAuthUser: "dev@local.tailnet"
     },
-    runtimeMode: "fake-acp"
+    runtimeMode: "fake-acp",
+    ...(overrides.contextRoot || overrides.uploadedDocsRoot
+      ? {
+          sandbox: {
+            ...loadSandboxConfig({}),
+            contextRoot: overrides.contextRoot ?? path.join(path.dirname(reposRoot), "context"),
+            uploadedDocsRoot:
+              overrides.uploadedDocsRoot ?? path.join(path.dirname(reposRoot), "uploaded_documents")
+          }
+        }
+      : {})
   };
+}
+
+function attachAppFetch(
+  app: ReturnType<typeof createRelayApp>,
+  tailscaleUser = "owner@example.com"
+) {
+  return vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = new Headers(init?.headers);
+    if (tailscaleUser) {
+      headers.set("Tailscale-User-Login", tailscaleUser);
+    }
+    return app.request(url, {
+      method: init?.method ?? "GET",
+      headers,
+      body: init?.body,
+      signal: init?.signal
+    });
+  });
 }
 
 function wireAppFetch(
@@ -60,11 +196,17 @@ function wireAppFetch(
     });
   });
 
-  return { db, spy, reposRoot };
+  return { db, spy, reposRoot, app };
 }
 
 afterEach(() => {
   cleanup();
+  resetCursorStoreForTests();
+  if (originalIndexedDb === undefined) {
+    delete (globalThis as { indexedDB?: IDBFactory }).indexedDB;
+  } else {
+    globalThis.indexedDB = originalIndexedDb;
+  }
   vi.restoreAllMocks();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
@@ -455,6 +597,378 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       unmount();
       await new Promise((r) => setTimeout(r, 350));
       expect(eventUrls.length).toBe(countBeforeUnmount);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("creates read-only context/inner-folder sessions, browses nested zones, and updates attachments mid-session", async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-ctx-"));
+    tempDirs.push(baseDir);
+    const reposRoot = path.join(baseDir, "repos");
+    const contextRoot = path.join(baseDir, "context");
+    const uploadedDocsRoot = path.join(baseDir, "uploaded_documents");
+    fs.mkdirSync(reposRoot, { recursive: true });
+    fs.mkdirSync(path.join(contextRoot, "team-a", "patterns"), { recursive: true });
+    fs.writeFileSync(path.join(contextRoot, "team-a", "patterns", "guide.md"), "# Guide\n");
+    fs.mkdirSync(path.join(contextRoot, "team-b"), { recursive: true });
+    fs.mkdirSync(path.join(uploadedDocsRoot, "specs"), { recursive: true });
+    fs.writeFileSync(path.join(uploadedDocsRoot, "specs", "prd.md"), "# PRD\n");
+
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({
+      config: createTestConfig(reposRoot, { contextRoot, uploadedDocsRoot }),
+      db
+    });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      const repoSelect = await screen.findByLabelText(/repository/i);
+      expect(repoSelect).toHaveValue("");
+      const newSessionBtn = screen.getByRole("button", { name: /new session/i });
+      expect(newSessionBtn).toBeDisabled();
+
+      // Context-only mode locks Execute button
+      const newModeGroup = screen.getByRole("group", { name: "New session mode" });
+      expect(newModeGroup.querySelector("button:nth-of-type(2)")).toBeDisabled();
+
+      // Open resource browser and drill down into context/team-a/patterns
+      await user.click(screen.getByRole("button", { name: /\+ attach folder \/ file/i }));
+      await user.click(await screen.findByRole("button", { name: "team-a/" }));
+      await user.click(await screen.findByRole("button", { name: "patterns/" }));
+      await user.click(await screen.findByRole("button", { name: "Attach Current Folder" }));
+
+      // Switch to uploaded_documents zone and attach specs/prd.md
+      await user.click(screen.getByRole("button", { name: "Uploaded Docs" }));
+      await user.click(await screen.findByRole("button", { name: "specs/" }));
+      expect(await screen.findByText("prd.md")).toBeInTheDocument();
+      const attachButtons = screen.getAllByRole("button", { name: /^Attach$/ });
+      await user.click(attachButtons[0]!);
+      await user.click(screen.getByRole("button", { name: "Close" }));
+
+      expect(screen.getByText("context/team-a/patterns")).toBeInTheDocument();
+      expect(screen.getByText("uploaded_documents/specs/prd.md")).toBeInTheDocument();
+
+      await user.type(screen.getByLabelText(/session title/i), "Read-Only Audit");
+      await user.click(newSessionBtn);
+
+      expect(await screen.findByRole("button", { name: /Read-Only Audit/i })).toBeInTheDocument();
+
+      // Mid-session attach context/team-b via PATCH /api/sessions/:id
+      await user.click(screen.getByRole("button", { name: /^\+ Attach$/ }));
+      await user.click(await screen.findByRole("button", { name: "team-b/" }));
+      await user.click(await screen.findByRole("button", { name: "Attach Current Folder" }));
+      await user.click(screen.getByRole("button", { name: "Close" }));
+
+      expect(await screen.findByText("context/team-b")).toBeInTheDocument();
+
+      // Remove context/team-b mid-session
+      await user.click(screen.getByRole("button", { name: "Remove context/team-b" }));
+      await waitFor(() => {
+        expect(screen.queryByText("context/team-b")).not.toBeInTheDocument();
+      });
+
+      const promptInput = screen.getByLabelText(/prompt/i);
+      await user.type(promptInput, "Summarize patterns");
+      await user.click(screen.getByRole("button", { name: /send/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/Workspace scope:/)).toBeInTheDocument();
+        expect(screen.getByText(/Response:[\s\S]*Summarize patterns/)).toBeInTheDocument();
+      });
+      expect(screen.getAllByText("Summarize patterns")).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("persists activeSessionId and lastEventId in IndexedDB across full reload and replays ?after= without duplicates", async () => {
+    globalThis.indexedDB = createPersistentFakeIndexedDb();
+    const db = createDatabase(":memory:");
+    const reposRoot = createWorkspaceRepos(["alpha"]);
+    const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      const firstMount = render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
+      });
+
+      await user.type(screen.getByLabelText(/session title/i), "Persist Session");
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+
+      const promptInput = await screen.findByLabelText(/prompt/i);
+      await user.type(promptInput, "First persisted question");
+      await user.click(screen.getByRole("button", { name: /send/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/First persisted question/)).toBeInTheDocument();
+        expect(screen.getByText(/Analyzed workspace/)).toBeInTheDocument();
+      });
+
+      // Wait briefly for async IndexedDB writes to flush
+      await new Promise((r) => setTimeout(r, 30));
+
+      firstMount.unmount();
+      resetCursorStoreForTests();
+      vi.restoreAllMocks();
+
+      // Reload app against same DB & persisted IndexedDB
+      const reloadFetchSpy = attachAppFetch(app);
+      render(<App />);
+
+      // Automatically restores active session without user clicking session list
+      await waitFor(() => {
+        const eventsCalls = reloadFetchSpy.mock.calls
+          .map(([arg]) => String(arg))
+          .filter((u) => u.includes("/events?after="));
+        expect(eventsCalls.length).toBeGreaterThanOrEqual(1);
+      });
+
+      const replayUrl = reloadFetchSpy.mock.calls
+        .map(([arg]) => String(arg))
+        .find((u) => u.includes("/events?after="))!;
+      const afterMatch = replayUrl.match(/\?after=(\d+)/);
+      expect(Number(afterMatch?.[1])).toBeGreaterThan(0);
+
+      expect(await screen.findByText("First persisted question")).toBeInTheDocument();
+      expect(screen.getAllByText("First persisted question")).toHaveLength(1);
+      expect(screen.getByText(/\[alpha\].*First persisted question/)).toBeInTheDocument();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("triggers immediate SSE reconnect on visibilitychange and online events with latest cursor", async () => {
+    const reposRoot = createWorkspaceRepos(["alpha"]);
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+    const encoder = new TextEncoder();
+
+    const eventUrls: string[] = [];
+    let attempt = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      headers.set("Tailscale-User-Login", "owner@example.com");
+
+      if (url.includes("/events")) {
+        eventUrls.push(url);
+        attempt += 1;
+        if (attempt === 1) {
+          const ev = {
+            id: 25,
+            sessionId: "sess-wake",
+            type: "assistant_delta",
+            payload: { delta: "Partial " },
+            createdAt: "2026-01-01T00:00:00.000Z"
+          };
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode(`id: 25\nevent: assistant_delta\ndata: ${JSON.stringify(ev)}\n\n`)
+                );
+                controller.close();
+              }
+            }),
+            { status: 200, headers: { "Content-Type": "text/event-stream" } }
+          );
+        }
+        // Keep subsequent streams open until aborted (wake/unmount)
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              init?.signal?.addEventListener("abort", () => {
+                try {
+                  controller.close();
+                } catch {
+                  // Already closed
+                }
+              });
+            }
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } }
+        );
+      }
+
+      return app.request(url, {
+        method: init?.method ?? "GET",
+        headers,
+        body: init?.body,
+        signal: init?.signal
+      });
+    });
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
+      });
+
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+
+      await waitFor(() => {
+        expect(eventUrls.length).toBeGreaterThanOrEqual(2);
+      });
+
+      const countBeforeWake = eventUrls.length;
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "visible"
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+
+      await waitFor(() => {
+        expect(eventUrls.length).toBeGreaterThan(countBeforeWake);
+      });
+      expect(eventUrls.at(-1)).toContain("?after=25");
+
+      const countBeforeOnline = eventUrls.length;
+      window.dispatchEvent(new Event("online"));
+
+      await waitFor(() => {
+        expect(eventUrls.length).toBeGreaterThan(countBeforeOnline);
+      });
+      expect(eventUrls.at(-1)).toContain("?after=25");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("supports Plan/Execute toggle, Approve Plan & Execute CTA, and Cancel button on slow turns", async () => {
+    const { db } = wireAppFetch("owner@example.com", { repos: ["alpha"] });
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
+      });
+
+      // Start directly in Plan mode
+      const newModeGroup = screen.getByRole("group", { name: "New session mode" });
+      await user.click(newModeGroup.querySelector("button:first-of-type")!);
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+
+      const promptInput = await screen.findByLabelText(/prompt/i);
+      await user.type(promptInput, "Draft architecture plan");
+      await user.click(screen.getByRole("button", { name: /send/i }));
+
+      // Wait for plan response and Approve Plan & Execute button
+      const approvePlanBtn = await screen.findByRole("button", { name: /approve plan & execute/i });
+      await user.click(approvePlanBtn);
+
+      await waitFor(() => {
+        expect(
+          screen.getByText(/Approved\. Please proceed with executing the plan\./)
+        ).toBeInTheDocument();
+      });
+      await waitFor(() => {
+        expect(screen.queryByRole("button", { name: /approve plan & execute/i })).not.toBeInTheDocument();
+      });
+
+      const modeGroup = screen.getByRole("group", { name: "Session mode" });
+      expect(modeGroup.querySelector("button:nth-of-type(2)")).toHaveAttribute(
+        "aria-pressed",
+        "true"
+      );
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: /^send$/i })).toBeInTheDocument();
+      });
+
+      // Verify Cancel stops a slow turn cleanly
+      await user.type(screen.getByLabelText(/prompt/i), "[[SLOW_CANCEL]");
+      await user.click(screen.getByRole("button", { name: /^send$/i }));
+
+      const cancelBtn = await screen.findByRole("button", { name: /^cancel$/i });
+      await user.click(cancelBtn);
+
+      await waitFor(() => {
+        expect(screen.queryByRole("button", { name: /cancell/i })).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: /^send$/i })).toBeInTheDocument();
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("renders thoughts, tool pills, Tier 1/2 permission cards, question cards, and hydrates pending prompts across reload", async () => {
+    globalThis.indexedDB = createPersistentFakeIndexedDb();
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-interactive-"));
+    tempDirs.push(baseDir);
+    const reposRoot = path.join(baseDir, "repos");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(reposRoot, "alpha", "src"), { recursive: true });
+    fs.writeFileSync(path.join(reposRoot, "alpha", "src", "index.ts"), "export const x = 1;\n");
+
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      const firstMount = render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
+      });
+
+      await user.type(screen.getByLabelText(/session title/i), "Interactive Turn");
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+
+      const promptInput = await screen.findByLabelText(/prompt/i);
+      await user.type(
+        promptInput,
+        "[[THOUGHT] [[TOOL_CALL] [[NEED_APPROVAL_TIER1] [[NEED_APPROVAL_TIER2] [[ASK_QUESTION]"
+      );
+      await user.click(screen.getByRole("button", { name: /send/i }));
+
+      // Thought collapsible + Tool call pill + Tier 1 permission card
+      expect(await screen.findByText(/Reasoning/)).toBeInTheDocument();
+      expect(await screen.findByText("Read package.json")).toBeInTheDocument();
+      expect(await screen.findByText("Tier 1 Approval")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Approve for Session" })).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Approve for Session" }));
+
+      // Tier 2 arrives without "Approve for Session"
+      expect(await screen.findByText("Tier 2 Approval")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Approve for Session" })).not.toBeInTheDocument();
+
+      // Simulate browser reload while Tier 2 approval is pending -> hydrates from GET /api/sessions/:id
+      firstMount.unmount();
+      resetCursorStoreForTests();
+      vi.restoreAllMocks();
+      attachAppFetch(app);
+
+      render(<App />);
+      expect(await screen.findByText("Tier 2 Approval")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Cancel$/i })).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: /^Approve$/i }));
+
+      // Structured question card arrives
+      expect(await screen.findByText("Which approach should we take?")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /Fast path/i }));
+      await user.type(screen.getByLabelText(/Custom answer/i), "Include tests");
+      await user.click(screen.getByRole("button", { name: "Submit Answer" }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/Tier1=selected:allow_always/)).toBeInTheDocument();
+        expect(screen.getByText(/Tier2=selected:allow_once/)).toBeInTheDocument();
+        expect(screen.getByText(/Include tests/)).toBeInTheDocument();
+      });
     } finally {
       db.close();
     }

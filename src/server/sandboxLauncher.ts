@@ -1,6 +1,13 @@
 import path from "node:path";
-import { StdioAcpRuntime, type AgentRuntime } from "./acpRuntime.js";
+import type { AttachedResource, SessionMode } from "../shared/chat.js";
+import { StdioAcpRuntime, type AgentRuntime, type BuildAcpProcessSpec } from "./acpRuntime.js";
 import { assertValidRepoName } from "./repos.js";
+import {
+  buildContainerResourcePath,
+  isValidResourceZone,
+  normalizeRelativeResourcePath
+} from "./resources.js";
+import { WarmAcpSessionPool } from "./sessionPool.js";
 
 export const DEFAULT_SANDBOX_IMAGE = "system-relay-sandbox:latest";
 export const DEFAULT_SANDBOX_NETWORK = "system-relay-internal";
@@ -11,6 +18,8 @@ export const DEFAULT_SANDBOX_GID = 1001;
 export const DEFAULT_SANDBOX_MEMORY = "2g";
 export const DEFAULT_SANDBOX_CPUS = "1.5";
 export const DEFAULT_SANDBOX_PIDS_LIMIT = 256;
+export const DEFAULT_SANDBOX_WARM_IDLE_MS = 600_000;
+export const DEFAULT_SANDBOX_MAX_WARM_SESSIONS = 4;
 export const DEFAULT_DOCKER_BIN = "docker";
 export const DEFAULT_CONTEXT_ROOT = "./workspace/context";
 export const DEFAULT_UPLOADED_DOCS_ROOT = "./workspace/uploaded_documents";
@@ -30,11 +39,25 @@ export interface SandboxConfig {
   memoryLimit: string;
   cpus: string;
   pidsLimit: number;
+  warmIdleMs: number;
+  maxWarmSessions: number;
 }
 
 export interface DockerSandboxOptions extends Partial<SandboxConfig> {
   reposRoot: string;
   timeoutMs?: number;
+}
+
+export interface SandboxTarget {
+  repoName: string | null;
+  attachedResources?: AttachedResource[];
+  mode?: SessionMode;
+}
+
+interface NormalizedSandboxAttachment {
+  zone: AttachedResource["zone"];
+  containerPath: string;
+  containerDir: string;
 }
 
 export function assertNonEmptyOption(value: string | undefined, name: string): string {
@@ -55,6 +78,13 @@ function assertNonFlagOption(value: string | undefined, name: string): string {
 
 export function assertPositiveInt(value: number, name: string): number {
   if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`Invalid ${name} value: ${value}`);
+  }
+  return value;
+}
+
+export function assertNonNegativeInt(value: number, name: string): number {
+  if (!Number.isInteger(value) || value < 0) {
     throw new Error(`Invalid ${name} value: ${value}`);
   }
   return value;
@@ -91,15 +121,68 @@ export function assertValidProxyUrl(value: string, name = "proxyUrl"): string {
   return trimmed;
 }
 
+function normalizeSandboxTarget(targetOrRepoName: string | SandboxTarget): {
+  repoName: string | null;
+  attachments: NormalizedSandboxAttachment[];
+  workdir: string;
+} {
+  const raw: SandboxTarget =
+    typeof targetOrRepoName === "string"
+      ? { repoName: targetOrRepoName, mode: "execute", attachedResources: [] }
+      : targetOrRepoName;
+
+  if (raw.repoName !== null) {
+    assertValidRepoName(raw.repoName);
+  }
+
+  const attachments: NormalizedSandboxAttachment[] = [];
+  for (const item of raw.attachedResources ?? []) {
+    if (!item || !isValidResourceZone(item.zone)) {
+      throw new Error("Invalid attached resource zone");
+    }
+    const normalizedPath = normalizeRelativeResourcePath(item.path);
+    if (item.zone === "repos" && !normalizedPath) {
+      throw new Error("Repository attachment must specify a repository or subpath");
+    }
+    const containerPath = buildContainerResourcePath(item.zone, normalizedPath);
+    const containerDir =
+      item.kind === "file" ? path.posix.dirname(containerPath) : containerPath;
+    attachments.push({
+      zone: item.zone,
+      containerPath,
+      containerDir
+    });
+  }
+
+  if (raw.repoName === null && attachments.length === 0) {
+    throw new Error("Context-only sandbox requires at least one attached resource");
+  }
+
+  const workdir =
+    raw.repoName !== null
+      ? `${CONTAINER_WORKSPACE_ROOT}/repos/${raw.repoName}`
+      : attachments[0]!.containerDir;
+
+  return {
+    repoName: raw.repoName,
+    attachments,
+    workdir
+  };
+}
+
+export function resolveSandboxWorkdir(targetOrRepoName: string | SandboxTarget): string {
+  return normalizeSandboxTarget(targetOrRepoName).workdir;
+}
+
 /**
  * Builds the hardened `docker run` argument array for launching `agy acp`
  * inside an isolated, read-only, non-root, proxy-egress-only container.
  */
 export function buildDockerSandboxArgs(
   options: DockerSandboxOptions,
-  repoName: string
+  targetOrRepoName: string | SandboxTarget
 ): string[] {
-  assertValidRepoName(repoName);
+  const { repoName, attachments, workdir } = normalizeSandboxTarget(targetOrRepoName);
 
   const image = assertNonFlagOption(options.image ?? DEFAULT_SANDBOX_IMAGE, "image");
   const network = assertNonFlagOption(options.network ?? DEFAULT_SANDBOX_NETWORK, "network");
@@ -122,7 +205,34 @@ export function buildDockerSandboxArgs(
   const cpus = assertValidCpus(options.cpus ?? DEFAULT_SANDBOX_CPUS);
   const pidsLimit = assertPositiveInt(options.pidsLimit ?? DEFAULT_SANDBOX_PIDS_LIMIT, "pidsLimit");
 
-  const containerRepoDir = `${CONTAINER_WORKSPACE_ROOT}/repos/${repoName}`;
+  const hasReposAttachment = attachments.some((item) => item.zone === "repos");
+  const volumeArgs: string[] = [
+    "-v",
+    `${oauthVolume}:${CONTAINER_HOME_DIR}/.gemini:rw`
+  ];
+
+  if (repoName !== null) {
+    volumeArgs.push("-v", `${reposRoot}:${CONTAINER_WORKSPACE_ROOT}/repos:rw`);
+  } else if (hasReposAttachment) {
+    volumeArgs.push("-v", `${reposRoot}:${CONTAINER_WORKSPACE_ROOT}/repos:ro`);
+  }
+
+  volumeArgs.push(
+    "-v",
+    `${contextRoot}:${CONTAINER_WORKSPACE_ROOT}/context:ro`,
+    "-v",
+    `${uploadedDocsRoot}:${CONTAINER_WORKSPACE_ROOT}/uploaded_documents:ro`
+  );
+
+  const agyArgs: string[] = ["agy", "acp", "--stdio", "--disable-telemetry"];
+
+  const seenAddDirs = new Set<string>();
+  for (const attachment of attachments) {
+    if (attachment.containerDir !== workdir && !seenAddDirs.has(attachment.containerDir)) {
+      seenAddDirs.add(attachment.containerDir);
+      agyArgs.push("--add-dir", attachment.containerDir);
+    }
+  }
 
   return [
     "run",
@@ -163,39 +273,54 @@ export function buildDockerSandboxArgs(
     "npm_config_cache=/tmp/.npm",
     "-e",
     "AGY_CLI_DISABLE_AUTO_UPDATE=true",
-    "-v",
-    `${oauthVolume}:${CONTAINER_HOME_DIR}/.gemini:rw`,
-    "-v",
-    `${reposRoot}:${CONTAINER_WORKSPACE_ROOT}/repos:rw`,
-    "-v",
-    `${contextRoot}:${CONTAINER_WORKSPACE_ROOT}/context:ro`,
-    "-v",
-    `${uploadedDocsRoot}:${CONTAINER_WORKSPACE_ROOT}/uploaded_documents:ro`,
+    ...volumeArgs,
     "-w",
-    containerRepoDir,
+    workdir,
     image,
-    "agy",
-    "acp",
-    "--stdio",
-    "--disable-telemetry"
+    ...agyArgs
   ];
 }
 
 /**
  * Creates an AgentRuntime that launches `agy acp` inside the hardened Docker
- * sandbox and maps ACP `session/new` `cwd` to `/workspace/repos/<repoName>`.
+ * sandbox and maps ACP `session/new` `cwd` to `/workspace/...`.
  */
 export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRuntime {
   const dockerBin = assertNonEmptyOption(options.dockerBin ?? DEFAULT_DOCKER_BIN, "dockerBin");
-  return new StdioAcpRuntime({
+  const warmIdleMs =
+    options.warmIdleMs !== undefined
+      ? assertNonNegativeInt(options.warmIdleMs, "warmIdleMs")
+      : DEFAULT_SANDBOX_WARM_IDLE_MS;
+  const maxWarmSessions =
+    options.maxWarmSessions !== undefined
+      ? assertPositiveInt(options.maxWarmSessions, "maxWarmSessions")
+      : DEFAULT_SANDBOX_MAX_WARM_SESSIONS;
+
+  const buildProcessSpec: BuildAcpProcessSpec = (input) => {
+    const target: SandboxTarget = {
+      repoName: input.repoName,
+      attachedResources: input.attachedResources,
+      mode: input.mode
+    };
+    const args = buildDockerSandboxArgs(options, target);
+    return {
+      command: dockerBin,
+      args,
+      sessionCwd: resolveSandboxWorkdir(target)
+    };
+  };
+
+  if (warmIdleMs === 0) {
+    return new StdioAcpRuntime({
+      timeoutMs: options.timeoutMs,
+      buildProcessSpec
+    });
+  }
+
+  return new WarmAcpSessionPool({
+    buildProcessSpec,
     timeoutMs: options.timeoutMs,
-    buildProcessSpec(input) {
-      const args = buildDockerSandboxArgs(options, input.repoName);
-      return {
-        command: dockerBin,
-        args,
-        sessionCwd: `${CONTAINER_WORKSPACE_ROOT}/repos/${input.repoName}`
-      };
-    }
+    warmIdleMs,
+    maxWarmSessions
   });
 }

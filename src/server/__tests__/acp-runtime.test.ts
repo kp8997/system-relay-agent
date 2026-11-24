@@ -2,7 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createFakeAcpRuntime, StdioAcpRuntime } from "../acpRuntime.js";
+import {
+  createFakeAcpRuntime,
+  LiveAcpConnection,
+  resolveFakeAcpScriptPath,
+  StdioAcpRuntime,
+  TurnCancelledError
+} from "../acpRuntime.js";
 
 const tempDirs: string[] = [];
 
@@ -252,5 +258,206 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
     expect(secondTurn.fullText).toContain("User: What language is this repo?");
     expect(secondTurn.fullText).toContain("Assistant: It is TypeScript.");
     expect(secondTurn.fullText).toContain("Now list the entry points");
+  });
+
+  it("includes Workspace scope header for attached resources/context-only turns and cancels via AbortSignal + session/cancel", async () => {
+    const contextDir = path.join(makeTempDir("relay-acp-scope-"), "payments");
+    fs.mkdirSync(contextDir, { recursive: true });
+    const runtime = createFakeAcpRuntime();
+
+    const scopedTurn = await runtime.runTurn({
+      sessionId: "sess-scoped",
+      repoName: null,
+      repoPath: contextDir,
+      attachedScopePaths: ["/workspace/context/payments"],
+      prompt: "Explain fee calculation",
+      onDelta() {}
+    });
+    expect(scopedTurn.fullText).toContain("Workspace scope:");
+    expect(scopedTurn.fullText).toContain("Target repository: none (read-only session)");
+    expect(scopedTurn.fullText).toContain("/workspace/context/payments");
+    expect(scopedTurn.fullText).toContain("Explain fee calculation");
+
+    const controller = new AbortController();
+    const deltas: string[] = [];
+    const slowTurn = runtime.runTurn({
+      sessionId: "sess-cancel",
+      repoName: "demo",
+      repoPath: contextDir,
+      prompt: "Please wait [SLOW_CANCEL]",
+      signal: controller.signal,
+      onDelta(delta) {
+        deltas.push(delta);
+        controller.abort();
+      }
+    });
+
+    await expect(slowTurn).rejects.toBeInstanceOf(TurnCancelledError);
+    expect(deltas.join("")).toContain("Working...");
+  });
+
+  it("sends session/set_mode with modeId=plan when mode is plan, and skips it for execute mode", async () => {
+    const repoDir = makeTempDir("relay-acp-mode-");
+    const observedMethods: string[] = [];
+
+    const runtime = new StdioAcpRuntime({
+      buildProcessSpec(input) {
+        const script = [
+          "const readline = require('node:readline');",
+          "const rl = readline.createInterface({ input: process.stdin });",
+          "const seen = [];",
+          "rl.on('line', (line) => {",
+          "  const msg = JSON.parse(line);",
+          "  seen.push(msg.method + (msg.params?.modeId ? ':' + msg.params.modeId : ''));",
+          "  if (msg.method === 'initialize') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');",
+          "  } else if (msg.method === 'session/new') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-mode' } }) + '\\n');",
+          "  } else if (msg.method === 'session/set_mode') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');",
+          "  } else if (msg.method === 'session/prompt') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: seen.join('->') } } } }) + '\\n');",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');",
+          "  }",
+          "});"
+        ].join("\n");
+        return {
+          command: process.execPath,
+          args: ["-e", script],
+          cwd: input.repoPath
+        };
+      }
+    });
+
+    const planResult = await runtime.runTurn({
+      sessionId: "sess-plan",
+      repoName: "demo",
+      repoPath: repoDir,
+      mode: "plan",
+      prompt: "Analyze only",
+      onDelta(d) {
+        observedMethods.push(d);
+      }
+    });
+    expect(planResult.fullText).toBe(
+      "initialize->session/new->session/set_mode:plan->session/prompt"
+    );
+
+    const execResult = await runtime.runTurn({
+      sessionId: "sess-exec",
+      repoName: "demo",
+      repoPath: repoDir,
+      mode: "execute",
+      prompt: "Execute normally",
+      onDelta() {}
+    });
+    expect(execResult.fullText).toBe("initialize->session/new->session/prompt");
+    expect(observedMethods).toHaveLength(1);
+  });
+
+  it("parses agent_thought_chunk and tool_call updates and pauses turn timeout during human callbacks", async () => {
+    const repoDir = path.join(makeTempDir("relay-acp-interactive-"), "demo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const runtime = createFakeAcpRuntime({ timeoutMs: 120 });
+
+    const thoughts: string[] = [];
+    const toolCalls: Array<{ callId: string; title: string; status: string; detail?: string }> = [];
+    const deltas: string[] = [];
+
+    const result = await runtime.runTurn({
+      sessionId: "sess-interactive",
+      repoName: "demo",
+      repoPath: repoDir,
+      prompt: "[THOUGHT] [TOOL_CALL] [NEED_APPROVAL_TIER1] [ASK_QUESTION]",
+      onDelta(delta) {
+        deltas.push(delta);
+      },
+      onThoughtDelta(delta) {
+        thoughts.push(delta);
+      },
+      onToolCall(update) {
+        toolCalls.push(update);
+      },
+      async onPermissionRequest() {
+        await new Promise((resolve) => setTimeout(resolve, 260));
+        return { outcome: { outcome: "selected", optionId: "allow_once" } };
+      },
+      async onQuestionRequest() {
+        await new Promise((resolve) => setTimeout(resolve, 260));
+        return { selectedOptionIds: ["opt_fast"] };
+      }
+    });
+
+    expect(thoughts.join("")).toContain("Reviewing files");
+    expect(result.fullText).not.toContain("Reviewing files");
+    expect(toolCalls).toHaveLength(2);
+    expect(toolCalls[0]).toMatchObject({ callId: "tc-1", status: "in_progress" });
+    expect(toolCalls[1]).toMatchObject({ callId: "tc-1", status: "completed" });
+    expect(deltas.join("")).toContain("Tier1=selected:allow_once");
+    expect(deltas.join("")).toContain('Answer={"selectedOptionIds":["opt_fast"]}');
+  });
+
+  it("reuses one LiveAcpConnection process across multiple sequential turns cleanly", async () => {
+    const repoDir = path.join(makeTempDir("relay-live-conn-"), "demo");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const conn = new LiveAcpConnection({
+      spec: {
+        command: process.execPath,
+        args: [resolveFakeAcpScriptPath()],
+        cwd: repoDir
+      },
+      defaultSessionId: "sess-direct-conn",
+      defaultRepoPath: repoDir,
+      initialRepoName: "demo"
+    });
+
+    try {
+      const turn1 = await conn.executeTurn(
+        {
+          sessionId: "sess-direct-conn",
+          repoName: "demo",
+          repoPath: repoDir,
+          prompt: "[POOL_INFO] Turn one",
+          priorMessages: [
+            {
+              id: "m0",
+              sessionId: "sess-direct-conn",
+              role: "user",
+              content: "Earlier seed",
+              createdAt: "2026-01-01T00:00:00.000Z"
+            }
+          ],
+          onDelta() {}
+        },
+        { includePriorHistory: true }
+      );
+      expect(turn1.fullText).toContain("Earlier seed");
+      expect(turn1.fullText).toContain("inits=1,news=1,turns=1");
+
+      const turn2 = await conn.executeTurn(
+        {
+          sessionId: "sess-direct-conn",
+          repoName: "demo",
+          repoPath: repoDir,
+          prompt: "[POOL_INFO] Turn two",
+          priorMessages: [
+            {
+              id: "m1",
+              sessionId: "sess-direct-conn",
+              role: "user",
+              content: "Turn one",
+              createdAt: "2026-01-01T00:00:01.000Z"
+            }
+          ],
+          onDelta() {}
+        },
+        { includePriorHistory: false }
+      );
+      expect(turn2.fullText).toContain("inits=1,news=1,turns=2");
+      expect(turn2.fullText).not.toContain("Previous conversation context");
+    } finally {
+      await conn.close();
+    }
   });
 });

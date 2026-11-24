@@ -6,23 +6,55 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import type {
+  AnswerQuestionRequest,
+  AnswerQuestionResponse,
+  ApprovalDecision,
+  AttachedResource,
+  CancelTurnResponse,
   ChatApiErrorResponse,
   ChatMessage,
   CreateSessionRequest,
   CreateSessionResponse,
   ListReposResponse,
   ListSessionsResponse,
+  QuestionAnswer,
+  QuestionOption,
+  ResolveApprovalRequest,
+  ResolveApprovalResponse,
   SendMessageRequest,
   SendMessageResponse,
-  SessionEvent
+  SessionEvent,
+  SessionEventPayloadMap,
+  SessionEventType,
+  SessionMode,
+  UpdateSessionRequest,
+  UpdateSessionResponse
 } from "../shared/chat.js";
 import type { HealthResponse } from "../shared/health.js";
-import { createFakeAcpRuntime, type AgentRuntime } from "./acpRuntime.js";
+import {
+  createFakeAcpRuntime,
+  TurnCancelledError,
+  type AgentRuntime,
+  type PermissionRequestOutcome
+} from "./acpRuntime.js";
 import { createTailscaleAuthMiddleware, type AuthVariables } from "./auth.js";
-import { loadSandboxConfig, type ServerConfig } from "./config.js";
+import {
+  DEFAULT_CONTEXT_ROOT,
+  DEFAULT_UPLOADED_DOCS_ROOT,
+  loadSandboxConfig,
+  type ServerConfig
+} from "./config.js";
 import type { RelayDatabase } from "./db.js";
 import { createSessionEventBus, type SessionEventBus } from "./eventBus.js";
+import { classifyPermissionRequest, type SessionPathScope } from "./pathGuard.js";
 import { discoverRepos, RepoPathError, resolveRepoPath } from "./repos.js";
+import {
+  listWorkspaceResources,
+  ResourcePathError,
+  validateAttachedResources,
+  type ResolvedAttachedResource,
+  type WorkspaceRoots
+} from "./resources.js";
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
 
 export interface RelayAppDependencies {
@@ -38,7 +70,147 @@ export interface RunningRelayServer {
   close(): Promise<void>;
 }
 
+interface ActiveTurnState {
+  abortController: AbortController;
+  done: Promise<void>;
+}
+
+interface PendingApprovalWaiter {
+  sessionId: string;
+  resolve: (decision: ApprovalDecision) => void;
+  reject: (error: Error) => void;
+}
+
+interface PendingQuestionWaiter {
+  sessionId: string;
+  resolve: (answer: QuestionAnswer) => void;
+  reject: (error: Error) => void;
+}
+
 const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function buildPermissionOutcome(
+  params: Record<string, unknown> | undefined,
+  decision: ApprovalDecision
+): PermissionRequestOutcome {
+  const rawOptions = Array.isArray(params?.options) ? params.options : [];
+  const options = rawOptions
+    .filter(isPlainRecord)
+    .map((entry) => ({
+      optionId:
+        typeof entry.optionId === "string"
+          ? entry.optionId
+          : typeof entry.id === "string"
+            ? entry.id
+            : "",
+      kind: typeof entry.kind === "string" ? entry.kind.toLowerCase() : ""
+    }))
+    .filter((entry) => entry.optionId.length > 0);
+
+  if (decision === "deny") {
+    const rejectOpt =
+      options.find((opt) => opt.kind === "reject_once" || opt.kind === "reject_always") ??
+      options.find((opt) => /reject|deny|cancel/i.test(opt.optionId));
+    if (rejectOpt) {
+      return { outcome: { outcome: "selected", optionId: rejectOpt.optionId } };
+    }
+    return { outcome: { outcome: "cancelled" } };
+  }
+
+  if (decision === "approve_session") {
+    const alwaysOpt =
+      options.find((opt) => opt.kind === "allow_always") ??
+      options.find((opt) => /always|session/i.test(opt.optionId)) ??
+      options.find((opt) => opt.kind === "allow_once" || opt.kind === "allow") ??
+      options.find((opt) => !/reject|deny/i.test(opt.kind || opt.optionId));
+    return {
+      outcome: {
+        outcome: "selected",
+        optionId: alwaysOpt?.optionId ?? "allow_always"
+      }
+    };
+  }
+
+  const onceOpt =
+    options.find((opt) => opt.kind === "allow_once" || opt.kind === "allow") ??
+    options.find((opt) => /once|allow|approve/i.test(opt.optionId) && !/always/i.test(opt.optionId)) ??
+    options.find((opt) => !/reject|deny/i.test(opt.kind || opt.optionId));
+  return {
+    outcome: {
+      outcome: "selected",
+      optionId: onceOpt?.optionId ?? "allow_once"
+    }
+  };
+}
+
+function formatApprovalTitle(
+  params: Record<string, unknown> | undefined,
+  toolName: string,
+  targetPaths: readonly string[],
+  command?: string
+): string {
+  const toolCall = isPlainRecord(params?.toolCall) ? params.toolCall : params;
+  if (typeof toolCall?.title === "string" && toolCall.title.trim().length > 0) {
+    return toolCall.title.trim();
+  }
+  if (command) {
+    return `${toolName}: ${command}`;
+  }
+  if (targetPaths.length > 0) {
+    return `${toolName}: ${targetPaths[0]}`;
+  }
+  return toolName;
+}
+
+function parseQuestionRequestParams(params: Record<string, unknown> | undefined): {
+  prompt: string;
+  options: QuestionOption[];
+  allowFreeText: boolean;
+} {
+  const promptCandidate =
+    typeof params?.prompt === "string" && params.prompt.trim().length > 0
+      ? params.prompt.trim()
+      : typeof params?.message === "string" && params.message.trim().length > 0
+        ? params.message.trim()
+        : "Agent clarification requested";
+
+  const rawOptions = Array.isArray(params?.options) ? params.options : [];
+  const options: QuestionOption[] = [];
+  for (let index = 0; index < rawOptions.length; index += 1) {
+    const item = rawOptions[index];
+    if (!isPlainRecord(item)) {
+      continue;
+    }
+    const id =
+      typeof item.id === "string" && item.id.trim().length > 0
+        ? item.id.trim()
+        : typeof item.optionId === "string" && item.optionId.trim().length > 0
+          ? item.optionId.trim()
+          : `opt_${index + 1}`;
+    const label =
+      typeof item.label === "string" && item.label.trim().length > 0
+        ? item.label.trim()
+        : typeof item.name === "string" && item.name.trim().length > 0
+          ? item.name.trim()
+          : id;
+    const description =
+      typeof item.description === "string" && item.description.trim().length > 0
+        ? item.description.trim()
+        : undefined;
+    options.push(description ? { id, label, description } : { id, label });
+  }
+
+  const allowFreeText = typeof params?.allowFreeText === "boolean" ? params.allowFreeText : true;
+  return {
+    prompt: promptCandidate,
+    options,
+    allowFreeText
+  };
+}
 
 function parseCursorValue(raw: string | undefined): number {
   if (!raw) {
@@ -54,6 +226,10 @@ function parseCursorValue(raw: string | undefined): number {
 
 function errorBody(error: string, message: string): ChatApiErrorResponse {
   return { error, message };
+}
+
+function isValidSessionMode(value: unknown): value is SessionMode {
+  return value === "plan" || value === "execute";
 }
 
 function resolveActiveRuntime(
@@ -76,18 +252,33 @@ function resolveActiveRuntime(
   return undefined;
 }
 
-export function createRelayApp({
-  config,
-  db,
-  runtime,
-  eventBus: providedEventBus
-}: RelayAppDependencies): Hono<{
+export function createRelayApp(dependencies: RelayAppDependencies): Hono<{
+  Variables: AuthVariables;
+}> {
+  const activeRuntime = resolveActiveRuntime(dependencies.config, dependencies.runtime);
+  return createRelayAppWithResolvedRuntime(dependencies, activeRuntime);
+}
+
+function createRelayAppWithResolvedRuntime(
+  {
+    config,
+    db,
+    eventBus: providedEventBus
+  }: RelayAppDependencies,
+  activeRuntime: AgentRuntime | undefined
+): Hono<{
   Variables: AuthVariables;
 }> {
   const app = new Hono<{ Variables: AuthVariables }>();
   const eventBus = providedEventBus ?? createSessionEventBus();
-  const activeRuntime = resolveActiveRuntime(config, runtime);
-  const activeTurnSessions = new Set<string>();
+  const activeTurns = new Map<string, ActiveTurnState>();
+  const pendingApprovalWaiters = new Map<string, PendingApprovalWaiter>();
+  const pendingQuestionWaiters = new Map<string, PendingQuestionWaiter>();
+  const workspaceRoots: WorkspaceRoots = {
+    reposRoot: config.reposRoot,
+    contextRoot: config.sandbox?.contextRoot ?? DEFAULT_CONTEXT_ROOT,
+    uploadedDocsRoot: config.sandbox?.uploadedDocsRoot ?? DEFAULT_UPLOADED_DOCS_ROOT
+  };
 
   app.use("/api/*", createTailscaleAuthMiddleware(config.auth));
 
@@ -110,6 +301,24 @@ export function createRelayApp({
     return c.json(payload);
   });
 
+  app.get("/api/resources", (c) => {
+    const zone = c.req.query("zone");
+    const subPath = c.req.query("path");
+    try {
+      const payload = listWorkspaceResources(workspaceRoots, zone, subPath);
+      return c.json(payload);
+    } catch (error) {
+      if (error instanceof ResourcePathError) {
+        return c.json(
+          errorBody(error.notFound ? "not_found" : "invalid_resource", error.message),
+          error.notFound ? 404 : 400
+        );
+      }
+      const message = error instanceof Error ? error.message : "Failed to list resources";
+      return c.json(errorBody("invalid_resource", message), 400);
+    }
+  });
+
   app.get("/api/sessions", (c) => {
     const payload: ListSessionsResponse = {
       sessions: db.listSessions()
@@ -119,24 +328,141 @@ export function createRelayApp({
 
   app.post("/api/sessions", async (c) => {
     const body = await c.req.json<Partial<CreateSessionRequest>>().catch(() => null);
-    if (!body || typeof body.repoName !== "string") {
-      return c.json(errorBody("bad_request", "repoName is required"), 400);
+    if (!body || typeof body !== "object") {
+      return c.json(errorBody("bad_request", "Invalid JSON payload"), 400);
     }
 
-    try {
-      resolveRepoPath(config.reposRoot, body.repoName);
-    } catch (error) {
-      const message =
-        error instanceof RepoPathError ? error.message : "Invalid repository selection";
-      return c.json(errorBody("invalid_repo", message), 400);
+    let repoName: string | null = null;
+    if (body.repoName !== undefined && body.repoName !== null) {
+      if (typeof body.repoName !== "string") {
+        return c.json(errorBody("bad_request", "repoName must be a string or null"), 400);
+      }
+      try {
+        resolveRepoPath(config.reposRoot, body.repoName);
+      } catch (error) {
+        const message =
+          error instanceof RepoPathError ? error.message : "Invalid repository selection";
+        return c.json(errorBody("invalid_repo", message), 400);
+      }
+      repoName = body.repoName;
+    }
+
+    let attachedResources: AttachedResource[] = [];
+    if (body.attachedResources !== undefined) {
+      if (!Array.isArray(body.attachedResources)) {
+        return c.json(errorBody("bad_request", "attachedResources must be an array"), 400);
+      }
+      try {
+        attachedResources = validateAttachedResources(
+          workspaceRoots,
+          body.attachedResources
+        ).map((item) => item.resource);
+      } catch (error) {
+        const message =
+          error instanceof ResourcePathError ? error.message : "Invalid attached resource";
+        return c.json(errorBody("invalid_resource", message), 400);
+      }
+    }
+
+    if (repoName === null && attachedResources.length === 0) {
+      return c.json(
+        errorBody("bad_request", "Provide repoName or at least one attached resource"),
+        400
+      );
+    }
+
+    let mode: SessionMode;
+    if (body.mode !== undefined) {
+      if (!isValidSessionMode(body.mode)) {
+        return c.json(errorBody("bad_request", "Invalid session mode"), 400);
+      }
+      if (repoName === null && body.mode === "execute") {
+        return c.json(
+          errorBody("bad_request", "Context-only sessions must run in plan mode"),
+          400
+        );
+      }
+      mode = body.mode;
+    } else {
+      mode = repoName === null ? "plan" : "execute";
     }
 
     const session = db.createSession({
-      repoName: body.repoName,
+      repoName,
+      attachedResources,
+      mode,
       title: typeof body.title === "string" ? body.title : undefined
     });
     const payload: CreateSessionResponse = { session };
     return c.json(payload, 201);
+  });
+
+  app.patch("/api/sessions/:id", async (c) => {
+    const sessionId = c.req.param("id");
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    if (activeTurns.has(sessionId)) {
+      return c.json(errorBody("conflict", "Cannot update session while a turn is active"), 409);
+    }
+
+    const body = await c.req.json<Partial<UpdateSessionRequest>>().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json(errorBody("bad_request", "Invalid JSON payload"), 400);
+    }
+
+    let nextMode: SessionMode | undefined;
+    if (body.mode !== undefined) {
+      if (!isValidSessionMode(body.mode)) {
+        return c.json(errorBody("bad_request", "Invalid session mode"), 400);
+      }
+      if (detail.session.repoName === null && body.mode === "execute") {
+        return c.json(
+          errorBody("bad_request", "Context-only sessions must run in plan mode"),
+          400
+        );
+      }
+      nextMode = body.mode;
+    }
+
+    let nextAttachedResources: AttachedResource[] | undefined;
+    if (body.attachedResources !== undefined) {
+      if (!Array.isArray(body.attachedResources)) {
+        return c.json(errorBody("bad_request", "attachedResources must be an array"), 400);
+      }
+      try {
+        nextAttachedResources = validateAttachedResources(
+          workspaceRoots,
+          body.attachedResources
+        ).map((item) => item.resource);
+      } catch (error) {
+        const message =
+          error instanceof ResourcePathError ? error.message : "Invalid attached resource";
+        return c.json(errorBody("invalid_resource", message), 400);
+      }
+      if (detail.session.repoName === null && nextAttachedResources.length === 0) {
+        return c.json(
+          errorBody("bad_request", "Context-only sessions require at least one attached resource"),
+          400
+        );
+      }
+    }
+
+    const updated = db.updateSession(sessionId, {
+      mode: nextMode,
+      attachedResources: nextAttachedResources
+    });
+    if (!updated) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+
+    if (nextMode !== undefined || nextAttachedResources !== undefined) {
+      await activeRuntime?.invalidateSession?.(sessionId);
+    }
+
+    const payload: UpdateSessionResponse = { session: updated };
+    return c.json(payload);
   });
 
   app.get("/api/sessions/:id", (c) => {
@@ -145,7 +471,10 @@ export function createRelayApp({
     if (!detail) {
       return c.json(errorBody("not_found", "Session not found"), 404);
     }
-    return c.json(detail);
+    return c.json({
+      ...detail,
+      activeTurn: activeTurns.has(sessionId)
+    });
   });
 
   app.get("/api/sessions/:id/events", (c) => {
@@ -273,23 +602,65 @@ export function createRelayApp({
     });
   });
 
-  const failTurn = (
+  const safeAppendAndPublish = <T extends SessionEventType>(
+    sessionId: string,
+    type: T,
+    payload: SessionEventPayloadMap[T]
+  ) => {
+    try {
+      const event = db.appendEvent({ sessionId, type, payload });
+      eventBus.publish(sessionId, event as SessionEvent);
+    } catch {
+      // Database may already be closed during shutdown.
+    }
+  };
+
+  const rejectSessionWaiters = (sessionId: string, error: Error) => {
+    for (const [approvalId, waiter] of pendingApprovalWaiters.entries()) {
+      if (waiter.sessionId === sessionId) {
+        pendingApprovalWaiters.delete(approvalId);
+        waiter.reject(error);
+      }
+    }
+    for (const [questionId, waiter] of pendingQuestionWaiters.entries()) {
+      if (waiter.sessionId === sessionId) {
+        pendingQuestionWaiters.delete(questionId);
+        waiter.reject(error);
+      }
+    }
+  };
+
+  const expirePendingPrompts = (sessionId: string) => {
+    try {
+      for (const approval of db.expirePendingApprovals(sessionId)) {
+        const event = db.appendEvent({
+          sessionId,
+          type: "approval_resolved",
+          payload: { approval }
+        });
+        eventBus.publish(sessionId, event);
+      }
+      for (const question of db.expirePendingQuestions(sessionId)) {
+        const event = db.appendEvent({
+          sessionId,
+          type: "question_answered",
+          payload: { question }
+        });
+        eventBus.publish(sessionId, event);
+      }
+    } catch {
+      // Database may already be closed during shutdown.
+    }
+  };
+
+  const failImmediate = (
     c: Context<{ Variables: AuthVariables }>,
     sessionId: string,
     userMessage: ChatMessage,
     errorCode: "runtime_unavailable" | "runtime_error",
     message: string
   ) => {
-    try {
-      const errEvent = db.appendEvent({
-        sessionId,
-        type: "turn_error",
-        payload: { error: message }
-      });
-      eventBus.publish(sessionId, errEvent);
-    } catch {
-      // Database may already be closed during shutdown.
-    }
+    safeAppendAndPublish(sessionId, "turn_error", { error: message });
     return c.json(
       {
         error: errorCode,
@@ -312,89 +683,366 @@ export function createRelayApp({
     if (!body || typeof body.content !== "string" || body.content.trim().length === 0) {
       return c.json(errorBody("bad_request", "Message content is required"), 400);
     }
+    const promptContent = body.content;
 
-    if (activeTurnSessions.has(sessionId)) {
+    if (activeTurns.has(sessionId)) {
       return c.json(errorBody("conflict", "A turn is already active for this session"), 409);
     }
 
-    let repoPath: string;
-    try {
-      repoPath = resolveRepoPath(config.reposRoot, detail.session.repoName);
-    } catch (error) {
-      const message =
-        error instanceof RepoPathError ? error.message : "Session repository is unavailable";
-      return c.json(errorBody("invalid_repo", message), 400);
+    let resolvedRepoPath: string | null = null;
+    if (detail.session.repoName !== null) {
+      try {
+        resolvedRepoPath = resolveRepoPath(config.reposRoot, detail.session.repoName);
+      } catch (error) {
+        const message =
+          error instanceof RepoPathError ? error.message : "Session repository is unavailable";
+        return c.json(errorBody("invalid_repo", message), 400);
+      }
     }
 
-    activeTurnSessions.add(sessionId);
+    let resolvedAttachments: ResolvedAttachedResource[] = [];
     try {
-      const userMessage = db.addMessage({
-        sessionId,
-        role: "user",
-        content: body.content
-      });
-      const userEvent = db.appendEvent({
-        sessionId,
-        type: "user_message",
-        payload: { message: userMessage }
-      });
-      eventBus.publish(sessionId, userEvent);
+      resolvedAttachments = validateAttachedResources(
+        workspaceRoots,
+        detail.session.attachedResources
+      );
+    } catch (error) {
+      const message =
+        error instanceof ResourcePathError ? error.message : "Session attached resource is unavailable";
+      return c.json(errorBody("invalid_resource", message), 400);
+    }
 
-      if (!activeRuntime) {
-        return failTurn(
-          c,
-          sessionId,
-          userMessage,
-          "runtime_unavailable",
-          `Runtime mode "${config.runtimeMode}" is not configured`
-        );
-      }
+    if (resolvedRepoPath === null && resolvedAttachments.length === 0) {
+      return c.json(errorBody("invalid_resource", "Session has no valid repo or attached resource"), 400);
+    }
 
+    const userMessage = db.addMessage({
+      sessionId,
+      role: "user",
+      content: promptContent
+    });
+    safeAppendAndPublish(sessionId, "user_message", { message: userMessage });
+
+    if (!activeRuntime) {
+      return failImmediate(
+        c,
+        sessionId,
+        userMessage,
+        "runtime_unavailable",
+        `Runtime mode "${config.runtimeMode}" is not configured`
+      );
+    }
+
+    const abortController = new AbortController();
+    const attachedScopePaths = resolvedAttachments.map((item) =>
+      config.runtimeMode === "docker-acp" ? item.containerPath : item.hostPath
+    );
+    const turnRepoPath = resolvedRepoPath ?? resolvedAttachments[0]!.hostPath;
+    const pathScope: SessionPathScope = {
+      roots: workspaceRoots,
+      repoName: detail.session.repoName,
+      attachedResources: detail.session.attachedResources
+    };
+
+    const done = (async () => {
       try {
         const { fullText } = await activeRuntime.runTurn({
           sessionId,
           repoName: detail.session.repoName,
-          repoPath,
-          prompt: body.content,
+          repoPath: turnRepoPath,
+          attachedResources: detail.session.attachedResources,
+          attachedScopePaths,
+          mode: detail.session.mode,
+          prompt: promptContent,
           priorMessages: detail.messages,
+          signal: abortController.signal,
           onDelta(delta) {
-            if (!delta) {
+            if (!delta || abortController.signal.aborted) {
               return;
             }
-            const deltaEvent = db.appendEvent({
+            safeAppendAndPublish(sessionId, "assistant_delta", { delta });
+          },
+          onThoughtDelta(delta) {
+            if (!delta || abortController.signal.aborted) {
+              return;
+            }
+            safeAppendAndPublish(sessionId, "thought_delta", { delta });
+          },
+          onToolCall(update) {
+            if (abortController.signal.aborted) {
+              return;
+            }
+            safeAppendAndPublish(sessionId, "tool_call", update);
+          },
+          async onPermissionRequest(params) {
+            if (abortController.signal.aborted) {
+              throw new TurnCancelledError();
+            }
+
+            const classification = classifyPermissionRequest(params, pathScope);
+            if (classification.action === "auto_deny") {
+              return buildPermissionOutcome(params, "deny");
+            }
+            if (classification.action === "allow") {
+              return buildPermissionOutcome(params, "approve");
+            }
+            if (
+              classification.tier === 1 &&
+              db.isToolApprovedForSession(sessionId, classification.toolName)
+            ) {
+              return buildPermissionOutcome(params, "approve_session");
+            }
+
+            const approval = db.createApproval({
               sessionId,
-              type: "assistant_delta",
-              payload: { delta }
+              toolName: classification.toolName,
+              tier: classification.tier,
+              title: formatApprovalTitle(
+                params,
+                classification.toolName,
+                classification.targetPaths,
+                classification.command
+              ),
+              detail: {
+                tier: classification.tier,
+                accessMode: classification.accessMode,
+                targetPaths: classification.targetPaths,
+                resolvedPaths: classification.resolvedPaths,
+                ...(classification.command ? { command: classification.command } : {})
+              }
             });
-            eventBus.publish(sessionId, deltaEvent);
+            safeAppendAndPublish(sessionId, "approval_required", { approval });
+
+            const decision = await new Promise<ApprovalDecision>((resolve, reject) => {
+              const onAbort = () => {
+                pendingApprovalWaiters.delete(approval.id);
+                reject(new TurnCancelledError());
+              };
+              pendingApprovalWaiters.set(approval.id, {
+                sessionId,
+                resolve(chosen) {
+                  abortController.signal.removeEventListener("abort", onAbort);
+                  pendingApprovalWaiters.delete(approval.id);
+                  resolve(chosen);
+                },
+                reject(err) {
+                  abortController.signal.removeEventListener("abort", onAbort);
+                  pendingApprovalWaiters.delete(approval.id);
+                  reject(err);
+                }
+              });
+              abortController.signal.addEventListener("abort", onAbort, { once: true });
+            });
+
+            return buildPermissionOutcome(params, decision);
+          },
+          async onQuestionRequest(params) {
+            if (abortController.signal.aborted) {
+              throw new TurnCancelledError();
+            }
+
+            const parsed = parseQuestionRequestParams(params);
+            const question = db.createQuestion({
+              sessionId,
+              prompt: parsed.prompt,
+              options: parsed.options,
+              allowFreeText: parsed.allowFreeText
+            });
+            safeAppendAndPublish(sessionId, "question_required", { question });
+
+            return await new Promise<QuestionAnswer>((resolve, reject) => {
+              const onAbort = () => {
+                pendingQuestionWaiters.delete(question.id);
+                reject(new TurnCancelledError());
+              };
+              pendingQuestionWaiters.set(question.id, {
+                sessionId,
+                resolve(answer) {
+                  abortController.signal.removeEventListener("abort", onAbort);
+                  pendingQuestionWaiters.delete(question.id);
+                  resolve(answer);
+                },
+                reject(err) {
+                  abortController.signal.removeEventListener("abort", onAbort);
+                  pendingQuestionWaiters.delete(question.id);
+                  reject(err);
+                }
+              });
+              abortController.signal.addEventListener("abort", onAbort, { once: true });
+            });
           }
         });
+
+        if (abortController.signal.aborted) {
+          rejectSessionWaiters(sessionId, new TurnCancelledError());
+          expirePendingPrompts(sessionId);
+          safeAppendAndPublish(sessionId, "turn_cancelled", { reason: "Cancelled by user" });
+          return;
+        }
 
         const assistantMessage = db.addMessage({
           sessionId,
           role: "assistant",
           content: fullText
         });
-        const doneEvent = db.appendEvent({
-          sessionId,
-          type: "turn_done",
-          payload: { message: assistantMessage }
-        });
-        eventBus.publish(sessionId, doneEvent);
-
-        const payload: SendMessageResponse = {
-          status: "completed",
-          userMessage,
-          assistantMessage
-        };
-        return c.json(payload, 201);
+        safeAppendAndPublish(sessionId, "turn_done", { message: assistantMessage });
       } catch (error) {
-        const errorMessage = error instanceof Error ? error.message : String(error);
-        return failTurn(c, sessionId, userMessage, "runtime_error", errorMessage);
+        const err = error instanceof Error ? error : new Error(String(error));
+        rejectSessionWaiters(sessionId, err);
+        expirePendingPrompts(sessionId);
+        if (error instanceof TurnCancelledError || abortController.signal.aborted) {
+          safeAppendAndPublish(sessionId, "turn_cancelled", { reason: "Cancelled by user" });
+          return;
+        }
+        safeAppendAndPublish(sessionId, "turn_error", { error: err.message });
+      } finally {
+        activeTurns.delete(sessionId);
       }
-    } finally {
-      activeTurnSessions.delete(sessionId);
+    })();
+
+    activeTurns.set(sessionId, { abortController, done });
+
+    const payload: SendMessageResponse = {
+      status: "accepted",
+      userMessage
+    };
+    return c.json(payload, 202);
+  });
+
+  app.post("/api/sessions/:id/approvals/:approvalId", async (c) => {
+    const sessionId = c.req.param("id");
+    const approvalId = c.req.param("approvalId");
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
     }
+
+    const body = await c.req.json<Partial<ResolveApprovalRequest>>().catch(() => null);
+    if (
+      !body ||
+      (body.decision !== "approve" &&
+        body.decision !== "approve_session" &&
+        body.decision !== "deny")
+    ) {
+      return c.json(
+        errorBody("bad_request", 'decision must be "approve", "approve_session", or "deny"'),
+        400
+      );
+    }
+
+    const outcome = db.resolveApproval(sessionId, approvalId, body.decision);
+    if (outcome.outcome === "not_found") {
+      return c.json(errorBody("not_found", "Approval not found"), 404);
+    }
+    if (outcome.outcome === "already_resolved") {
+      return c.json(errorBody("conflict", "Approval has already been resolved"), 409);
+    }
+
+    safeAppendAndPublish(sessionId, "approval_resolved", { approval: outcome.approval });
+    pendingApprovalWaiters.get(approvalId)?.resolve(body.decision);
+
+    const payload: ResolveApprovalResponse = { approval: outcome.approval };
+    return c.json(payload, 200);
+  });
+
+  app.post("/api/sessions/:id/questions/:questionId", async (c) => {
+    const sessionId = c.req.param("id");
+    const questionId = c.req.param("questionId");
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+
+    const body = await c.req.json<Partial<AnswerQuestionRequest>>().catch(() => null);
+    if (!body || !isPlainRecord(body)) {
+      return c.json(errorBody("bad_request", "Invalid JSON payload"), 400);
+    }
+
+    const existing = db.getQuestion(sessionId, questionId);
+    if (!existing) {
+      return c.json(errorBody("not_found", "Question not found"), 404);
+    }
+    if (existing.status !== "pending") {
+      return c.json(errorBody("conflict", "Question has already been resolved"), 409);
+    }
+
+    let selectedOptionIds: string[] = [];
+    if (body.selectedOptionIds !== undefined) {
+      if (!Array.isArray(body.selectedOptionIds)) {
+        return c.json(errorBody("bad_request", "selectedOptionIds must be an array"), 400);
+      }
+      const validIds = new Set(existing.options.map((option) => option.id));
+      const deduped = new Set<string>();
+      for (const rawId of body.selectedOptionIds) {
+        if (typeof rawId !== "string" || !validIds.has(rawId)) {
+          return c.json(errorBody("bad_request", `Invalid option selection: "${String(rawId)}"`), 400);
+        }
+        deduped.add(rawId);
+      }
+      selectedOptionIds = [...deduped];
+    }
+
+    let normalizedText: string | undefined;
+    if (body.text !== undefined) {
+      if (typeof body.text !== "string") {
+        return c.json(errorBody("bad_request", "Answer text must be a string"), 400);
+      }
+      const trimmed = body.text.trim();
+      if (trimmed.length > 0) {
+        if (!existing.allowFreeText) {
+          return c.json(
+            errorBody("bad_request", "Free-text answers are not permitted for this question"),
+            400
+          );
+        }
+        normalizedText = trimmed;
+      }
+    }
+
+    if (selectedOptionIds.length === 0 && !normalizedText) {
+      return c.json(
+        errorBody("bad_request", "Provide at least one selected option or answer text"),
+        400
+      );
+    }
+
+    const answer: QuestionAnswer = {
+      ...(selectedOptionIds.length > 0 ? { selectedOptionIds } : {}),
+      ...(normalizedText ? { text: normalizedText } : {})
+    };
+
+    const outcome = db.answerQuestion(sessionId, questionId, answer);
+    if (outcome.outcome === "not_found") {
+      return c.json(errorBody("not_found", "Question not found"), 404);
+    }
+    if (outcome.outcome === "already_resolved") {
+      return c.json(errorBody("conflict", "Question has already been resolved"), 409);
+    }
+
+    safeAppendAndPublish(sessionId, "question_answered", { question: outcome.question });
+    pendingQuestionWaiters.get(questionId)?.resolve(answer);
+
+    const payload: AnswerQuestionResponse = { question: outcome.question };
+    return c.json(payload, 200);
+  });
+
+  app.post("/api/sessions/:id/cancel", async (c) => {
+    const sessionId = c.req.param("id");
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+
+    const activeTurn = activeTurns.get(sessionId);
+    if (!activeTurn) {
+      return c.json(errorBody("conflict", "No active turn to cancel"), 409);
+    }
+
+    activeTurn.abortController.abort();
+    await activeTurn.done;
+
+    const payload: CancelTurnResponse = { status: "cancelled" };
+    return c.json(payload, 200);
   });
 
   if (config.staticDir && fs.existsSync(path.join(config.staticDir, "index.html"))) {
@@ -423,7 +1071,11 @@ export async function startRelayServer({
   runtime,
   eventBus
 }: RelayAppDependencies): Promise<RunningRelayServer> {
-  const app = createRelayApp({ config, db, runtime, eventBus });
+  const activeRuntime = resolveActiveRuntime(config, runtime);
+  const app = createRelayAppWithResolvedRuntime(
+    { config, db, runtime: activeRuntime, eventBus },
+    activeRuntime
+  );
 
   return await new Promise<RunningRelayServer>((resolve, reject) => {
     const server = serve(
@@ -438,10 +1090,21 @@ export async function startRelayServer({
           port: info.port,
           close: () =>
             new Promise<void>((resolveClose) => {
+              const finishClose = () => {
+                void Promise.resolve(activeRuntime?.close?.()).finally(() => {
+                  db.close();
+                  resolveClose();
+                });
+              };
               server.close(() => {
-                db.close();
-                resolveClose();
+                finishClose();
               });
+              if (
+                "closeAllConnections" in server &&
+                typeof server.closeAllConnections === "function"
+              ) {
+                server.closeAllConnections();
+              }
             })
         });
       }

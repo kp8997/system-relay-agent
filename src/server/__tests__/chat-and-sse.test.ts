@@ -2,9 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { SessionEvent } from "../../shared/chat.js";
+import type { GetSessionResponse, SessionEvent } from "../../shared/chat.js";
 import { createRelayApp } from "../app.js";
-import { loadServerConfig, type ServerConfig } from "../config.js";
+import { loadSandboxConfig, loadServerConfig, type ServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
 import { createSessionEventBus } from "../eventBus.js";
 
@@ -139,7 +139,7 @@ afterEach(() => {
   }
 });
 
-describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
+describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
   it("loads REPOS_ROOT into ServerConfig with ./workspace/repos default", () => {
     const defaults = loadServerConfig({});
     expect(defaults.reposRoot).toBe("./workspace/repos");
@@ -148,18 +148,21 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
     expect(custom.reposRoot).toBe("/srv/workspace/repos");
   });
 
-  it("enforces Tailscale authentication across all chat/repo/SSE routes", async () => {
+  it("enforces Tailscale authentication across all chat/repo/resource/SSE routes", async () => {
     const reposRoot = createWorkspaceWithRepos(["demo"]);
     const db = createDatabase(":memory:");
     try {
       const app = createRelayApp({ config: createTestConfig(reposRoot), db });
       const routes: Array<[string, RequestInit?]> = [
         ["/api/repos"],
+        ["/api/resources?zone=context"],
         ["/api/sessions"],
         ["/api/sessions", { method: "POST", body: JSON.stringify({ repoName: "demo" }) }],
+        ["/api/sessions/abc", { method: "PATCH", body: JSON.stringify({ mode: "plan" }) }],
         ["/api/sessions/abc"],
         ["/api/sessions/abc/events"],
-        ["/api/sessions/abc/messages", { method: "POST", body: JSON.stringify({ content: "hi" }) }]
+        ["/api/sessions/abc/messages", { method: "POST", body: JSON.stringify({ content: "hi" }) }],
+        ["/api/sessions/abc/cancel", { method: "POST" }]
       ];
 
       for (const [url, init] of routes) {
@@ -177,19 +180,49 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
     }
   });
 
-  it("discovers repos, validates repoName on session creation, and returns 404 for unknown sessions", async () => {
-    const reposRoot = createWorkspaceWithRepos(["alpha", "beta"]);
+  it("discovers repos, browses nested zone resources, validates session creation, and returns 404 for unknown sessions", async () => {
+    const baseDir = makeTempDir("relay-workspace-browse-");
+    const reposRoot = path.join(baseDir, "repos");
+    const contextRoot = path.join(baseDir, "context");
+    const uploadedDocsRoot = path.join(baseDir, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(reposRoot, "beta", ".git"), { recursive: true });
     fs.mkdirSync(path.join(reposRoot, "not-a-repo"), { recursive: true });
-    const db = createDatabase(":memory:");
+    fs.mkdirSync(path.join(contextRoot, "legacy", "src"), { recursive: true });
+    fs.writeFileSync(path.join(contextRoot, "legacy", "src", "billing.ts"), "export {};");
+    fs.writeFileSync(path.join(contextRoot, ".secret.env"), "NO");
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
 
+    const db = createDatabase(":memory:");
     try {
-      const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+      const config = loadServerConfig({
+        ALLOWED_TAILSCALE_USER: "owner@example.com",
+        REPOS_ROOT: reposRoot,
+        CONTEXT_ROOT: contextRoot,
+        UPLOADED_DOCS_ROOT: uploadedDocsRoot
+      });
+      const app = createRelayApp({ config, db });
 
       const reposRes = await app.request("/api/repos", { headers: AUTH_HEADERS });
       expect(reposRes.status).toBe(200);
       await expect(reposRes.json()).resolves.toEqual({
         repos: [{ name: "alpha" }, { name: "beta" }]
       });
+
+      const ctxRes = await app.request("/api/resources?zone=context&path=legacy/src", {
+        headers: AUTH_HEADERS
+      });
+      expect(ctxRes.status).toBe(200);
+      await expect(ctxRes.json()).resolves.toEqual({
+        zone: "context",
+        currentPath: "legacy/src",
+        entries: [{ zone: "context", name: "billing.ts", path: "legacy/src/billing.ts", kind: "file" }]
+      });
+
+      const escapeRes = await app.request("/api/resources?zone=context&path=../repos", {
+        headers: AUTH_HEADERS
+      });
+      expect(escapeRes.status).toBe(400);
 
       const badRes = await app.request("/api/sessions", {
         method: "POST",
@@ -198,14 +231,48 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
       });
       expect(badRes.status).toBe(400);
 
+      const emptyTargetRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "No target" })
+      });
+      expect(emptyTargetRes.status).toBe(400);
+
+      const contextExecuteReject = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repoName: null,
+          attachedResources: [{ zone: "context", path: "legacy/src" }],
+          mode: "execute"
+        })
+      });
+      expect(contextExecuteReject.status).toBe(400);
+
       const createRes = await app.request("/api/sessions", {
         method: "POST",
         headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
-        body: JSON.stringify({ repoName: "alpha", title: "Inspect Alpha" })
+        body: JSON.stringify({
+          repoName: "alpha",
+          attachedResources: [{ zone: "context", path: "legacy/src" }],
+          title: "Inspect Alpha"
+        })
       });
       expect(createRes.status).toBe(201);
-      const created = (await createRes.json()) as { session: { id: string; repoName: string; title: string } };
+      const created = (await createRes.json()) as {
+        session: {
+          id: string;
+          repoName: string | null;
+          mode: string;
+          attachedResources: Array<{ zone: string; path: string }>;
+          title: string;
+        };
+      };
       expect(created.session.repoName).toBe("alpha");
+      expect(created.session.mode).toBe("execute");
+      expect(created.session.attachedResources).toEqual([
+        { zone: "context", path: "legacy/src", kind: "directory" }
+      ]);
       expect(created.session.title).toBe("Inspect Alpha");
 
       const listRes = await app.request("/api/sessions", { headers: AUTH_HEADERS });
@@ -222,7 +289,7 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
     }
   });
 
-  it("streams live ACP events over SSE, persists messages, supports replay, and cleans up on abort", async () => {
+  it("streams async 202 ACP events over SSE, persists messages, supports replay, and cleans up on abort", async () => {
     const reposRoot = createWorkspaceWithRepos(["gomoku"]);
     const db = createDatabase(":memory:");
     const eventBus = createSessionEventBus();
@@ -251,15 +318,13 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
         headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
         body: JSON.stringify({ content: "Explain board state" })
       });
-      expect(postRes.status).toBe(201);
+      expect(postRes.status).toBe(202);
       const postBody = (await postRes.json()) as {
         status: string;
         userMessage: { role: string; content: string };
-        assistantMessage: { role: string; content: string };
       };
-      expect(postBody.status).toBe("completed");
-      expect(postBody.assistantMessage.content).toContain("[gomoku]");
-      expect(postBody.assistantMessage.content).toContain("Explain board state");
+      expect(postBody.status).toBe("accepted");
+      expect(postBody.userMessage.content).toBe("Explain board state");
 
       const liveEvents = await ssePromise;
       expect(eventBus.listenerCount(session.id)).toBe(0);
@@ -267,7 +332,12 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
       expect(liveEvents[0]?.type).toBe("user_message");
       const deltaEvents = liveEvents.filter((e) => e.type === "assistant_delta");
       expect(deltaEvents.length).toBeGreaterThan(1);
-      expect(liveEvents.at(-1)?.type).toBe("turn_done");
+      const doneEvent = liveEvents.at(-1);
+      expect(doneEvent?.type).toBe("turn_done");
+      const assistantText =
+        doneEvent?.type === "turn_done" ? doneEvent.payload.message.content : "";
+      expect(assistantText).toContain("[gomoku]");
+      expect(assistantText).toContain("Explain board state");
 
       // Monotonic ascending integer IDs
       for (let i = 1; i < liveEvents.length; i += 1) {
@@ -280,10 +350,12 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
       });
       expect(detailRes.status).toBe(200);
       const detail = (await detailRes.json()) as {
+        activeTurn: boolean;
         messages: Array<{ role: string; content: string }>;
       };
+      expect(detail.activeTurn).toBe(false);
       expect(detail.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
-      expect(detail.messages[1]?.content).toBe(postBody.assistantMessage.content);
+      expect(detail.messages[1]?.content).toBe(assistantText);
 
       // Replay via ?after=<firstId>
       const firstId = liveEvents[0]!.id;
@@ -312,7 +384,7 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
     }
   });
 
-  it("emits turn_error over SSE and returns error JSON without hanging on [FORCE_ERROR]", async () => {
+  it("emits turn_error over SSE on [FORCE_ERROR] without hanging", async () => {
     const reposRoot = createWorkspaceWithRepos(["english-app"]);
     const db = createDatabase(":memory:");
 
@@ -338,16 +410,154 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
         headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
         body: JSON.stringify({ content: "Trigger [FORCE_ERROR]" })
       });
-      expect(postRes.status).toBe(502);
-      const postErr = (await postRes.json()) as { status: string; message: string };
-      expect(postErr.status).toBe("error");
-      expect(postErr.message).toMatch(/FORCE_ERROR|Forced error/i);
+      expect(postRes.status).toBe(202);
 
       const events = await ssePromise;
       expect(events.map((e) => e.type)).toEqual(["user_message", "turn_error"]);
       const errorEvent = events[1];
       if (errorEvent?.type === "turn_error") {
         expect(errorEvent.payload.error).toMatch(/FORCE_ERROR|Forced error/i);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("supports context-only sessions, PATCH updates, and active-turn cancellation + unlock", async () => {
+    const baseDir = makeTempDir("relay-cancel-and-patch-");
+    const reposRoot = path.join(baseDir, "repos");
+    const contextRoot = path.join(baseDir, "context");
+    const uploadsRoot = path.join(baseDir, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(contextRoot, "legacy", "payments"), { recursive: true });
+    fs.mkdirSync(uploadsRoot, { recursive: true });
+
+    const db = createDatabase(":memory:");
+    try {
+      const config = loadServerConfig({
+        ALLOWED_TAILSCALE_USER: "owner@example.com",
+        REPOS_ROOT: reposRoot,
+        CONTEXT_ROOT: contextRoot,
+        UPLOADED_DOCS_ROOT: uploadsRoot
+      });
+      const app = createRelayApp({ config, db });
+
+      // Context-only session defaults to plan mode and denies switching to execute
+      const ctxSessionRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repoName: null,
+          attachedResources: [{ zone: "context", path: "legacy/payments" }]
+        })
+      });
+      expect(ctxSessionRes.status).toBe(201);
+      const { session: ctxSession } = (await ctxSessionRes.json()) as {
+        session: { id: string; mode: string; repoName: string | null };
+      };
+      expect(ctxSession.repoName).toBeNull();
+      expect(ctxSession.mode).toBe("plan");
+
+      const patchInvalidExec = await app.request(`/api/sessions/${ctxSession.id}`, {
+        method: "PATCH",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "execute" })
+      });
+      expect(patchInvalidExec.status).toBe(400);
+
+      // Repo session supports mode updates, rejects updates mid-turn, and supports cancellation
+      const repoSessionRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "alpha" })
+      });
+      const { session: repoSession } = (await repoSessionRes.json()) as {
+        session: { id: string };
+      };
+
+      const patchIdle = await app.request(`/api/sessions/${repoSession.id}`, {
+        method: "PATCH",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "plan",
+          attachedResources: [{ zone: "context", path: "legacy/payments" }]
+        })
+      });
+      expect(patchIdle.status).toBe(200);
+
+      const sseRes = await app.request(`/api/sessions/${repoSession.id}/events`, {
+        headers: AUTH_HEADERS
+      });
+      const sseRunningPromise = readSseEventsUntil(
+        sseRes,
+        (_all, latest) => latest.type === "assistant_delta"
+      );
+
+      const slowPost = await app.request(`/api/sessions/${repoSession.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Run [SLOW_CANCEL]" })
+      });
+      expect(slowPost.status).toBe(202);
+      const firstBatch = await sseRunningPromise;
+      const lastRunningEventId = firstBatch.at(-1)!.id;
+
+      const activeDetailRes = await app.request(`/api/sessions/${repoSession.id}`, {
+        headers: AUTH_HEADERS
+      });
+      const activeDetail = (await activeDetailRes.json()) as { activeTurn: boolean };
+      expect(activeDetail.activeTurn).toBe(true);
+
+      const patchBusy = await app.request(`/api/sessions/${repoSession.id}`, {
+        method: "PATCH",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "execute" })
+      });
+      expect(patchBusy.status).toBe(409);
+
+      const cancelSseRes = await app.request(
+        `/api/sessions/${repoSession.id}/events?after=${lastRunningEventId}`,
+        { headers: AUTH_HEADERS }
+      );
+      const cancelSsePromise = readSseEventsUntil(
+        cancelSseRes,
+        (_all, latest) => latest.type === "turn_cancelled"
+      );
+
+      const cancelRes = await app.request(`/api/sessions/${repoSession.id}/cancel`, {
+        method: "POST",
+        headers: AUTH_HEADERS
+      });
+      expect(cancelRes.status).toBe(200);
+      await expect(cancelRes.json()).resolves.toEqual({ status: "cancelled" });
+      await cancelSsePromise;
+
+      const cancelAgain = await app.request(`/api/sessions/${repoSession.id}/cancel`, {
+        method: "POST",
+        headers: AUTH_HEADERS
+      });
+      expect(cancelAgain.status).toBe(409);
+
+      // Subsequent turn succeeds after cancellation unlocked the session
+      const nextSseRes = await app.request(`/api/sessions/${repoSession.id}/events`, {
+        headers: AUTH_HEADERS
+      });
+      const nextSsePromise = readSseEventsUntil(
+        nextSseRes,
+        (_all, latest) => latest.type === "turn_done"
+      );
+      const followUpRes = await app.request(`/api/sessions/${repoSession.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Follow up after cancel" })
+      });
+      expect(followUpRes.status).toBe(202);
+      const followUpEvents = await nextSsePromise;
+      const followUpDone = followUpEvents.at(-1);
+      expect(followUpDone?.type).toBe("turn_done");
+      if (followUpDone?.type === "turn_done") {
+        expect(followUpDone.payload.message.content).toContain("Follow up after cancel");
+        expect(followUpDone.payload.message.content).toContain("payments");
       }
     } finally {
       db.close();
@@ -371,20 +581,34 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
       const created = (await createRes.json()) as { session: { id: string } };
       sessionId = created.session.id;
 
+      const sse1 = await app1.request(`/api/sessions/${sessionId}/events`, { headers: AUTH_HEADERS });
+      const sse1Promise = readSseEventsUntil(sse1, (_all, latest) => latest.type === "turn_done");
       const turn1Res = await app1.request(`/api/sessions/${sessionId}/messages`, {
         method: "POST",
         headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
         body: JSON.stringify({ content: "Remember keyword BANANA" })
       });
-      expect(turn1Res.status).toBe(201);
+      expect(turn1Res.status).toBe(202);
+      const turn1Events = await sse1Promise;
+      const afterTurn1Id = turn1Events.at(-1)!.id;
 
       // Failed turn should not prevent subsequent turns from succeeding
+      const sseErr = await app1.request(`/api/sessions/${sessionId}/events?after=${afterTurn1Id}`, {
+        headers: AUTH_HEADERS
+      });
+      const sseErrPromise = readSseEventsUntil(
+        sseErr,
+        (_all, latest) => latest.type === "turn_error"
+      );
       const errTurnRes = await app1.request(`/api/sessions/${sessionId}/messages`, {
         method: "POST",
         headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
         body: JSON.stringify({ content: "Ignore [FORCE_ERROR]" })
       });
-      expect(errTurnRes.status).toBe(502);
+      expect(errTurnRes.status).toBe(202);
+      const errEvents = await sseErrPromise;
+      const afterErrId = errEvents.at(-1)!.id;
+      expect(afterErrId).toBeGreaterThan(afterTurn1Id);
     } finally {
       db1.close();
     }
@@ -393,17 +617,29 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
     const db2 = createDatabase(dbPath);
     try {
       const app2 = createRelayApp({ config: createTestConfig(reposRoot, { dbPath }), db: db2 });
+      const detailBeforeTurn2 = (await (
+        await app2.request(`/api/sessions/${sessionId}`, { headers: AUTH_HEADERS })
+      ).json()) as { latestEventId: number };
+      const sse2 = await app2.request(
+        `/api/sessions/${sessionId}/events?after=${detailBeforeTurn2.latestEventId}`,
+        { headers: AUTH_HEADERS }
+      );
+      const sse2Promise = readSseEventsUntil(sse2, (_all, latest) => latest.type === "turn_done");
+
       const turn2Res = await app2.request(`/api/sessions/${sessionId}/messages`, {
         method: "POST",
         headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
         body: JSON.stringify({ content: "What keyword did I mention?" })
       });
-      expect(turn2Res.status).toBe(201);
-      const turn2Body = (await turn2Res.json()) as {
-        assistantMessage: { content: string };
-      };
-      expect(turn2Body.assistantMessage.content).toContain("Remember keyword BANANA");
-      expect(turn2Body.assistantMessage.content).toContain("What keyword did I mention?");
+      expect(turn2Res.status).toBe(202);
+
+      const turn2Events = await sse2Promise;
+      const doneEvent = turn2Events.at(-1);
+      expect(doneEvent?.type).toBe("turn_done");
+      if (doneEvent?.type === "turn_done") {
+        expect(doneEvent.payload.message.content).toContain("Remember keyword BANANA");
+        expect(doneEvent.payload.message.content).toContain("What keyword did I mention?");
+      }
     } finally {
       db2.close();
     }
@@ -449,6 +685,344 @@ describe("Chat, Sessions, Repos, and SSE Relay Endpoints", () => {
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
+      db.close();
+    }
+  });
+
+  it("handles Tier 0/1/2 interactive approvals, session approval reuse, questions, thoughts, and tool calls over SSE", async () => {
+    const workspaceBase = makeTempDir("relay-interactive-ws-");
+    const reposRoot = path.join(workspaceBase, "repos");
+    const contextRoot = path.join(workspaceBase, "context");
+    const uploadedDocsRoot = path.join(workspaceBase, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.writeFileSync(path.join(reposRoot, "alpha", "README.md"), "# Alpha\n");
+    fs.mkdirSync(path.join(reposRoot, "alpha", "src"), { recursive: true });
+    fs.writeFileSync(path.join(reposRoot, "alpha", "src", "index.ts"), "export const a = 1;\n");
+    fs.writeFileSync(path.join(reposRoot, "alpha", "src", "helper.ts"), "export const b = 2;\n");
+    fs.mkdirSync(path.join(contextRoot, "attached-ctx"), { recursive: true });
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+
+    const db = createDatabase(":memory:");
+    try {
+      const app = createRelayApp({
+        config: createTestConfig(reposRoot, {
+          sandbox: {
+            ...loadSandboxConfig({}),
+            contextRoot,
+            uploadedDocsRoot
+          }
+        }),
+        db
+      });
+
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repoName: "alpha",
+          attachedResources: [{ zone: "context", path: "attached-ctx" }]
+        })
+      });
+      expect(createRes.status).toBe(201);
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const sseRes = await app.request(`/api/sessions/${session.id}/events`, {
+        headers: AUTH_HEADERS
+      });
+      const eventsPromise = readSseEventsUntil(sseRes, (_all, latest) => latest.type === "turn_done");
+
+      // Trigger full interactive flow in one turn: Tier 0 read, Tier 1 x2, Tier 2 push, strict question
+      const sendRes = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content:
+            "[THOUGHT] [TOOL_CALL] [NEED_READ_TIER0] [NEED_APPROVAL_TIER1_REPEAT] [NEED_APPROVAL_TIER2] [ASK_QUESTION_STRICT]"
+        })
+      });
+      expect(sendRes.status).toBe(202);
+
+      // Wait for Tier 1 approval_required
+      let tier1ApprovalId = "";
+      for (let i = 0; i < 60; i += 1) {
+        const snapshot = (await (
+          await app.request(`/api/sessions/${session.id}`, { headers: AUTH_HEADERS })
+        ).json()) as GetSessionResponse;
+        if (snapshot.pendingApprovals.length > 0) {
+          expect(snapshot.activeTurn).toBe(true);
+          expect(snapshot.pendingApprovals[0]?.tier).toBe(1);
+          tier1ApprovalId = snapshot.pendingApprovals[0]!.id;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(tier1ApprovalId).not.toBe("");
+
+      // Reject unauthenticated and invalid decision first
+      const unauthApprove = await app.request(
+        `/api/sessions/${session.id}/approvals/${tier1ApprovalId}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "approve_session" })
+        }
+      );
+      expect(unauthApprove.status).toBe(401);
+
+      const badDecision = await app.request(
+        `/api/sessions/${session.id}/approvals/${tier1ApprovalId}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "invalid" })
+        }
+      );
+      expect(badDecision.status).toBe(400);
+
+      // Approve Tier 1 for session -> perm-edit-2 should auto-allow without prompting!
+      const approveTier1Res = await app.request(
+        `/api/sessions/${session.id}/approvals/${tier1ApprovalId}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "approve_session" })
+        }
+      );
+      expect(approveTier1Res.status).toBe(200);
+      expect(db.isToolApprovedForSession(session.id, "edit_file")).toBe(true);
+
+      // Duplicate resolution returns 409; unknown approval returns 404
+      const dupApprove = await app.request(
+        `/api/sessions/${session.id}/approvals/${tier1ApprovalId}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "approve" })
+        }
+      );
+      expect(dupApprove.status).toBe(409);
+
+      const missingApprove = await app.request(`/api/sessions/${session.id}/approvals/missing-id`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ decision: "approve" })
+      });
+      expect(missingApprove.status).toBe(404);
+
+      // Wait for Tier 2 approval_required
+      let tier2ApprovalId = "";
+      for (let i = 0; i < 60; i += 1) {
+        const snapshot = (await (
+          await app.request(`/api/sessions/${session.id}`, { headers: AUTH_HEADERS })
+        ).json()) as GetSessionResponse;
+        if (snapshot.pendingApprovals.length > 0) {
+          expect(snapshot.pendingApprovals[0]?.tier).toBe(2);
+          tier2ApprovalId = snapshot.pendingApprovals[0]!.id;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(tier2ApprovalId).not.toBe("");
+
+      const approveTier2Res = await app.request(
+        `/api/sessions/${session.id}/approvals/${tier2ApprovalId}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "approve" })
+        }
+      );
+      expect(approveTier2Res.status).toBe(200);
+
+      // Wait for strict question_required
+      let questionId = "";
+      for (let i = 0; i < 60; i += 1) {
+        const snapshot = (await (
+          await app.request(`/api/sessions/${session.id}`, { headers: AUTH_HEADERS })
+        ).json()) as GetSessionResponse;
+        if (snapshot.pendingQuestions.length > 0) {
+          questionId = snapshot.pendingQuestions[0]!.id;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(questionId).not.toBe("");
+
+      // Validate strict question rejections (free-text disallowed, unknown option, empty)
+      const freeTextRejected = await app.request(
+        `/api/sessions/${session.id}/questions/${questionId}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({ text: "Custom free text" })
+        }
+      );
+      expect(freeTextRejected.status).toBe(400);
+
+      const unknownOptionRejected = await app.request(
+        `/api/sessions/${session.id}/questions/${questionId}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({ selectedOptionIds: ["nope"] })
+        }
+      );
+      expect(unknownOptionRejected.status).toBe(400);
+
+      const emptyQuestionRejected = await app.request(
+        `/api/sessions/${session.id}/questions/${questionId}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        }
+      );
+      expect(emptyQuestionRejected.status).toBe(400);
+
+      // Answer validly
+      const answerRes = await app.request(`/api/sessions/${session.id}/questions/${questionId}`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ selectedOptionIds: ["opt_thorough"] })
+      });
+      expect(answerRes.status).toBe(200);
+
+      // Duplicate answer returns 409
+      const dupAnswer = await app.request(`/api/sessions/${session.id}/questions/${questionId}`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ selectedOptionIds: ["opt_fast"] })
+      });
+      expect(dupAnswer.status).toBe(409);
+
+      const events = await eventsPromise;
+      const eventTypes = events.map((ev) => ev.type);
+      expect(eventTypes).toContain("thought_delta");
+      expect(eventTypes).toContain("tool_call");
+      expect(eventTypes).toContain("approval_required");
+      expect(eventTypes).toContain("approval_resolved");
+      expect(eventTypes).toContain("question_required");
+      expect(eventTypes).toContain("question_answered");
+
+      // Only 2 approval cards created (Tier 1 once, Tier 2 once); Tier 0 + second Tier 1 auto-allowed
+      expect(events.filter((ev) => ev.type === "approval_required")).toHaveLength(2);
+
+      const doneEvent = events.at(-1);
+      expect(doneEvent?.type).toBe("turn_done");
+      if (doneEvent?.type === "turn_done") {
+        expect(doneEvent.payload.message.content).toContain("Tier0=selected:allow_once");
+        expect(doneEvent.payload.message.content).toContain(
+          "Tier1Repeat=selected:allow_always,selected:allow_always"
+        );
+        expect(doneEvent.payload.message.content).toContain("Tier2=selected:allow_once");
+        expect(doneEvent.payload.message.content).toContain(
+          'Answer={"selectedOptionIds":["opt_thorough"]}'
+        );
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("auto-denies sibling/unattached path escapes without emitting approval_required and expires pending approvals on cancel", async () => {
+    const workspaceBase = makeTempDir("relay-escape-ws-");
+    const reposRoot = path.join(workspaceBase, "repos");
+    const contextRoot = path.join(workspaceBase, "context");
+    const uploadedDocsRoot = path.join(workspaceBase, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(reposRoot, "other-repo", ".git"), { recursive: true });
+    fs.writeFileSync(path.join(reposRoot, "other-repo", ".env"), "OTHER=1\n");
+    fs.mkdirSync(path.join(contextRoot, "attached-ok"), { recursive: true });
+    fs.mkdirSync(path.join(contextRoot, "private-unattached"), { recursive: true });
+    fs.writeFileSync(path.join(contextRoot, "private-unattached", "secret.txt"), "hidden\n");
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+
+    const db = createDatabase(":memory:");
+    try {
+      const app = createRelayApp({
+        config: createTestConfig(reposRoot, {
+          sandbox: {
+            ...loadSandboxConfig({}),
+            contextRoot,
+            uploadedDocsRoot
+          }
+        }),
+        db
+      });
+
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repoName: "alpha",
+          attachedResources: [{ zone: "context", path: "attached-ok" }]
+        })
+      });
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const sse1 = await app.request(`/api/sessions/${session.id}/events`, {
+        headers: AUTH_HEADERS
+      });
+      const sse1Promise = readSseEventsUntil(sse1, (_all, latest) => latest.type === "turn_done");
+
+      const escapeMsg = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "[NEED_PATH_ESCAPE] [NEED_READ_UNATTACHED]" })
+      });
+      expect(escapeMsg.status).toBe(202);
+
+      const events1 = await sse1Promise;
+      expect(events1.filter((ev) => ev.type === "approval_required")).toHaveLength(0);
+      const done1 = events1.at(-1);
+      expect(done1?.type).toBe("turn_done");
+      if (done1?.type === "turn_done") {
+        expect(done1.payload.message.content).toContain("Escape=selected:reject_once");
+        expect(done1.payload.message.content).toContain("Unattached=selected:reject_once");
+      }
+
+      // Now verify cancelling while awaiting Tier 1 approval expires it cleanly
+      const latestBeforeCancel = events1.at(-1)!.id;
+      const sse2 = await app.request(
+        `/api/sessions/${session.id}/events?after=${latestBeforeCancel}`,
+        { headers: AUTH_HEADERS }
+      );
+      const sse2Promise = readSseEventsUntil(
+        sse2,
+        (_all, latest) => latest.type === "turn_cancelled"
+      );
+
+      const tier1Msg = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "[NEED_APPROVAL_TIER1]" })
+      });
+      expect(tier1Msg.status).toBe(202);
+
+      for (let i = 0; i < 60; i += 1) {
+        const snapshot = (await (
+          await app.request(`/api/sessions/${session.id}`, { headers: AUTH_HEADERS })
+        ).json()) as GetSessionResponse;
+        if (snapshot.pendingApprovals.length > 0) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      const cancelRes = await app.request(`/api/sessions/${session.id}/cancel`, {
+        method: "POST",
+        headers: AUTH_HEADERS
+      });
+      expect(cancelRes.status).toBe(200);
+
+      const events2 = await sse2Promise;
+      const resolvedEv = events2.find((ev) => ev.type === "approval_resolved");
+      expect(resolvedEv).toBeDefined();
+      if (resolvedEv?.type === "approval_resolved") {
+        expect(resolvedEv.payload.approval.status).toBe("expired");
+      }
+      expect(events2.at(-1)?.type).toBe("turn_cancelled");
+    } finally {
       db.close();
     }
   });

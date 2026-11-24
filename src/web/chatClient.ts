@@ -1,14 +1,26 @@
 import type {
+  AnswerQuestionRequest,
+  AnswerQuestionResponse,
+  ApprovalDecision,
+  ApprovalRecord,
+  CancelTurnResponse,
   ChatApiErrorResponse,
   CreateSessionRequest,
   CreateSessionResponse,
   GetSessionResponse,
   ListReposResponse,
+  ListResourcesResponse,
   ListSessionsResponse,
+  QuestionRecord,
   RepoSummary,
+  ResolveApprovalRequest,
+  ResolveApprovalResponse,
+  ResourceZone,
   SendMessageResponse,
   SessionEvent,
-  SessionRecord
+  SessionRecord,
+  UpdateSessionRequest,
+  UpdateSessionResponse
 } from "../shared/chat.js";
 
 async function readErrorMessage(response: Response, fallback: string): Promise<string> {
@@ -95,6 +107,78 @@ export async function sendSessionMessage(
     },
     "Failed to send message"
   );
+}
+
+export async function fetchResources(
+  zone: ResourceZone,
+  subPath = "",
+  signal?: AbortSignal
+): Promise<ListResourcesResponse> {
+  const params = new URLSearchParams({ zone });
+  if (subPath) {
+    params.set("path", subPath);
+  }
+  return await requestJson<ListResourcesResponse>(
+    `/api/resources?${params.toString()}`,
+    { signal },
+    "Failed to load workspace resources"
+  );
+}
+
+export async function updateSession(
+  sessionId: string,
+  input: UpdateSessionRequest
+): Promise<SessionRecord> {
+  const data = await requestJson<UpdateSessionResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input)
+    },
+    "Failed to update session"
+  );
+  return data.session;
+}
+
+export async function cancelSessionTurn(sessionId: string): Promise<CancelTurnResponse> {
+  return await requestJson<CancelTurnResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/cancel`,
+    { method: "POST" },
+    "Failed to cancel turn"
+  );
+}
+
+export async function resolveSessionApproval(
+  sessionId: string,
+  approvalId: string,
+  decision: ApprovalDecision
+): Promise<ApprovalRecord> {
+  const body: ResolveApprovalRequest = { decision };
+  const data = await requestJson<ResolveApprovalResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(approvalId)}`,
+    {
+      method: "POST",
+      body: JSON.stringify(body)
+    },
+    "Failed to submit approval decision"
+  );
+  return data.approval;
+}
+
+export async function answerSessionQuestion(
+  sessionId: string,
+  questionId: string,
+  answer: AnswerQuestionRequest
+): Promise<QuestionRecord> {
+  const data = await requestJson<AnswerQuestionResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(questionId)}`,
+    {
+      method: "POST",
+      body: JSON.stringify(answer)
+    },
+    "Failed to submit question answer"
+  );
+  return data.question;
 }
 
 function parseSseDataBlock(block: string): SessionEvent | null {
