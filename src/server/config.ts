@@ -5,6 +5,7 @@ import {
   type TailscaleAuthOptions
 } from "./auth.js";
 import {
+  assertNonNegativeInt,
   assertPositiveInt,
   assertValidCpus,
   assertValidMemoryLimit,
@@ -14,12 +15,14 @@ import {
   DEFAULT_SANDBOX_CPUS,
   DEFAULT_SANDBOX_GID,
   DEFAULT_SANDBOX_IMAGE,
+  DEFAULT_SANDBOX_MAX_WARM_SESSIONS,
   DEFAULT_SANDBOX_MEMORY,
   DEFAULT_SANDBOX_NETWORK,
   DEFAULT_SANDBOX_OAUTH_VOLUME,
   DEFAULT_SANDBOX_PIDS_LIMIT,
   DEFAULT_SANDBOX_PROXY_URL,
   DEFAULT_SANDBOX_UID,
+  DEFAULT_SANDBOX_WARM_IDLE_MS,
   DEFAULT_UPLOADED_DOCS_ROOT,
   type SandboxConfig
 } from "./sandboxLauncher.js";
@@ -87,6 +90,21 @@ function parsePositiveIntEnv(
   return assertPositiveInt(Number(trimmed), envName);
 }
 
+function parseNonNegativeIntEnv(
+  rawValue: string | undefined,
+  defaultValue: number,
+  envName: string
+): number {
+  const trimmed = rawValue?.trim();
+  if (!trimmed) {
+    return defaultValue;
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${envName} value: "${rawValue}"`);
+  }
+  return assertNonNegativeInt(Number(trimmed), envName);
+}
+
 /** Builds default sandbox settings merged with any provided environment overrides. */
 export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): SandboxConfig {
   return {
@@ -111,6 +129,16 @@ export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): Sandbox
       env.SANDBOX_PIDS_LIMIT,
       DEFAULT_SANDBOX_PIDS_LIMIT,
       "SANDBOX_PIDS_LIMIT"
+    ),
+    warmIdleMs: parseNonNegativeIntEnv(
+      env.SANDBOX_WARM_IDLE_MS,
+      DEFAULT_SANDBOX_WARM_IDLE_MS,
+      "SANDBOX_WARM_IDLE_MS"
+    ),
+    maxWarmSessions: parsePositiveIntEnv(
+      env.SANDBOX_MAX_WARM_SESSIONS,
+      DEFAULT_SANDBOX_MAX_WARM_SESSIONS,
+      "SANDBOX_MAX_WARM_SESSIONS"
     )
   };
 }

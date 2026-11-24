@@ -254,35 +254,39 @@ describe("Docker Sandbox Launcher", () => {
       pidsLimit: 256
     });
 
-    const deltas: string[] = [];
-    const result = await runtime.runTurn({
-      sessionId: "sess-docker-1",
-      repoName: "gomoku",
-      repoPath: hostRepoPath,
-      prompt: "Inspect board logic",
-      onDelta(delta) {
-        deltas.push(delta);
-      }
-    });
+    try {
+      const deltas: string[] = [];
+      const result = await runtime.runTurn({
+        sessionId: "sess-docker-1",
+        repoName: "gomoku",
+        repoPath: hostRepoPath,
+        prompt: "Inspect board logic",
+        onDelta(delta) {
+          deltas.push(delta);
+        }
+      });
 
-    const recordedArgs = JSON.parse(fs.readFileSync(argsLogPath, "utf8")) as string[];
-    expect(recordedArgs).toContain("run");
-    expect(recordedArgs).toContain("--network=relay-net-test");
-    expect(recordedArgs).toContain(`${reposHostDir}:/workspace/repos:rw`);
-    expect(recordedArgs.slice(-5)).toEqual([
-      "system-relay-sandbox:test",
-      "agy",
-      "acp",
-      "--stdio",
-      "--disable-telemetry"
-    ]);
+      const recordedArgs = JSON.parse(fs.readFileSync(argsLogPath, "utf8")) as string[];
+      expect(recordedArgs).toContain("run");
+      expect(recordedArgs).toContain("--network=relay-net-test");
+      expect(recordedArgs).toContain(`${reposHostDir}:/workspace/repos:rw`);
+      expect(recordedArgs.slice(-5)).toEqual([
+        "system-relay-sandbox:test",
+        "agy",
+        "acp",
+        "--stdio",
+        "--disable-telemetry"
+      ]);
 
-    expect(deltas.length).toBeGreaterThan(1);
-    expect(result.fullText).toBe(deltas.join(""));
-    // ACP session/new must receive the container-internal path, NOT the host repoPath
-    expect(result.fullText).toContain("Analyzed workspace (/workspace/repos/gomoku).");
-    expect(result.fullText).not.toContain(hostRepoPath);
-    expect(result.fullText).toContain("Inspect board logic");
+      expect(deltas.length).toBeGreaterThan(1);
+      expect(result.fullText).toBe(deltas.join(""));
+      // ACP session/new must receive the container-internal path, NOT the host repoPath
+      expect(result.fullText).toContain("Analyzed workspace (/workspace/repos/gomoku).");
+      expect(result.fullText).not.toContain(hostRepoPath);
+      expect(result.fullText).toContain("Inspect board logic");
+    } finally {
+      await runtime.close?.();
+    }
   });
 
   it("rejects invalid repoName and surfaces docker stderr failures in createDockerAcpRuntime", async () => {
@@ -336,7 +340,9 @@ describe("Docker Sandbox Launcher", () => {
       gid: 1001,
       memoryLimit: "2g",
       cpus: "1.5",
-      pidsLimit: 256
+      pidsLimit: 256,
+      warmIdleMs: 600_000,
+      maxWarmSessions: 4
     });
 
     const custom = loadServerConfig({
@@ -352,7 +358,9 @@ describe("Docker Sandbox Launcher", () => {
       SANDBOX_GID: "1003",
       SANDBOX_MEMORY: "4g",
       SANDBOX_CPUS: "2",
-      SANDBOX_PIDS_LIMIT: "512"
+      SANDBOX_PIDS_LIMIT: "512",
+      SANDBOX_WARM_IDLE_MS: "0",
+      SANDBOX_MAX_WARM_SESSIONS: "6"
     });
 
     expect(custom.runtimeMode).toBe("docker-acp");
@@ -368,7 +376,9 @@ describe("Docker Sandbox Launcher", () => {
       gid: 1003,
       memoryLimit: "4g",
       cpus: "2",
-      pidsLimit: 512
+      pidsLimit: 512,
+      warmIdleMs: 0,
+      maxWarmSessions: 6
     });
 
     expect(() => loadServerConfig({ SANDBOX_UID: "0" })).toThrow(/SANDBOX_UID/);
@@ -377,6 +387,10 @@ describe("Docker Sandbox Launcher", () => {
     expect(() => loadServerConfig({ SANDBOX_CPUS: "0" })).toThrow(/SANDBOX_CPUS/);
     expect(() => loadServerConfig({ SANDBOX_MEMORY: "unlimited" })).toThrow(/SANDBOX_MEMORY/);
     expect(() => loadServerConfig({ SANDBOX_PROXY_URL: "not-a-url" })).toThrow(/SANDBOX_PROXY_URL/);
+    expect(() => loadServerConfig({ SANDBOX_WARM_IDLE_MS: "-1" })).toThrow(/SANDBOX_WARM_IDLE_MS/);
+    expect(() => loadServerConfig({ SANDBOX_MAX_WARM_SESSIONS: "0" })).toThrow(
+      /SANDBOX_MAX_WARM_SESSIONS/
+    );
   });
 
   it("wires createRelayApp to select docker-acp vs fake-acp while validating host repos and passing container cwd", async () => {

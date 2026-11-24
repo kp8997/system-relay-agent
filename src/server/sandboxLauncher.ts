@@ -1,12 +1,13 @@
 import path from "node:path";
 import type { AttachedResource, SessionMode } from "../shared/chat.js";
-import { StdioAcpRuntime, type AgentRuntime } from "./acpRuntime.js";
+import { StdioAcpRuntime, type AgentRuntime, type BuildAcpProcessSpec } from "./acpRuntime.js";
 import { assertValidRepoName } from "./repos.js";
 import {
   buildContainerResourcePath,
   isValidResourceZone,
   normalizeRelativeResourcePath
 } from "./resources.js";
+import { WarmAcpSessionPool } from "./sessionPool.js";
 
 export const DEFAULT_SANDBOX_IMAGE = "system-relay-sandbox:latest";
 export const DEFAULT_SANDBOX_NETWORK = "system-relay-internal";
@@ -17,6 +18,8 @@ export const DEFAULT_SANDBOX_GID = 1001;
 export const DEFAULT_SANDBOX_MEMORY = "2g";
 export const DEFAULT_SANDBOX_CPUS = "1.5";
 export const DEFAULT_SANDBOX_PIDS_LIMIT = 256;
+export const DEFAULT_SANDBOX_WARM_IDLE_MS = 600_000;
+export const DEFAULT_SANDBOX_MAX_WARM_SESSIONS = 4;
 export const DEFAULT_DOCKER_BIN = "docker";
 export const DEFAULT_CONTEXT_ROOT = "./workspace/context";
 export const DEFAULT_UPLOADED_DOCS_ROOT = "./workspace/uploaded_documents";
@@ -36,6 +39,8 @@ export interface SandboxConfig {
   memoryLimit: string;
   cpus: string;
   pidsLimit: number;
+  warmIdleMs: number;
+  maxWarmSessions: number;
 }
 
 export interface DockerSandboxOptions extends Partial<SandboxConfig> {
@@ -73,6 +78,13 @@ function assertNonFlagOption(value: string | undefined, name: string): string {
 
 export function assertPositiveInt(value: number, name: string): number {
   if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`Invalid ${name} value: ${value}`);
+  }
+  return value;
+}
+
+export function assertNonNegativeInt(value: number, name: string): number {
+  if (!Number.isInteger(value) || value < 0) {
     throw new Error(`Invalid ${name} value: ${value}`);
   }
   return value;
@@ -275,20 +287,40 @@ export function buildDockerSandboxArgs(
  */
 export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRuntime {
   const dockerBin = assertNonEmptyOption(options.dockerBin ?? DEFAULT_DOCKER_BIN, "dockerBin");
-  return new StdioAcpRuntime({
+  const warmIdleMs =
+    options.warmIdleMs !== undefined
+      ? assertNonNegativeInt(options.warmIdleMs, "warmIdleMs")
+      : DEFAULT_SANDBOX_WARM_IDLE_MS;
+  const maxWarmSessions =
+    options.maxWarmSessions !== undefined
+      ? assertPositiveInt(options.maxWarmSessions, "maxWarmSessions")
+      : DEFAULT_SANDBOX_MAX_WARM_SESSIONS;
+
+  const buildProcessSpec: BuildAcpProcessSpec = (input) => {
+    const target: SandboxTarget = {
+      repoName: input.repoName,
+      attachedResources: input.attachedResources,
+      mode: input.mode
+    };
+    const args = buildDockerSandboxArgs(options, target);
+    return {
+      command: dockerBin,
+      args,
+      sessionCwd: resolveSandboxWorkdir(target)
+    };
+  };
+
+  if (warmIdleMs === 0) {
+    return new StdioAcpRuntime({
+      timeoutMs: options.timeoutMs,
+      buildProcessSpec
+    });
+  }
+
+  return new WarmAcpSessionPool({
+    buildProcessSpec,
     timeoutMs: options.timeoutMs,
-    buildProcessSpec(input) {
-      const target: SandboxTarget = {
-        repoName: input.repoName,
-        attachedResources: input.attachedResources,
-        mode: input.mode
-      };
-      const args = buildDockerSandboxArgs(options, target);
-      return {
-        command: dockerBin,
-        args,
-        sessionCwd: resolveSandboxWorkdir(target)
-      };
-    }
+    warmIdleMs,
+    maxWarmSessions
   });
 }

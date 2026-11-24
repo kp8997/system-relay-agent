@@ -252,17 +252,25 @@ function resolveActiveRuntime(
   return undefined;
 }
 
-export function createRelayApp({
-  config,
-  db,
-  runtime,
-  eventBus: providedEventBus
-}: RelayAppDependencies): Hono<{
+export function createRelayApp(dependencies: RelayAppDependencies): Hono<{
+  Variables: AuthVariables;
+}> {
+  const activeRuntime = resolveActiveRuntime(dependencies.config, dependencies.runtime);
+  return createRelayAppWithResolvedRuntime(dependencies, activeRuntime);
+}
+
+function createRelayAppWithResolvedRuntime(
+  {
+    config,
+    db,
+    eventBus: providedEventBus
+  }: RelayAppDependencies,
+  activeRuntime: AgentRuntime | undefined
+): Hono<{
   Variables: AuthVariables;
 }> {
   const app = new Hono<{ Variables: AuthVariables }>();
   const eventBus = providedEventBus ?? createSessionEventBus();
-  const activeRuntime = resolveActiveRuntime(config, runtime);
   const activeTurns = new Map<string, ActiveTurnState>();
   const pendingApprovalWaiters = new Map<string, PendingApprovalWaiter>();
   const pendingQuestionWaiters = new Map<string, PendingQuestionWaiter>();
@@ -447,6 +455,10 @@ export function createRelayApp({
     });
     if (!updated) {
       return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+
+    if (nextMode !== undefined || nextAttachedResources !== undefined) {
+      await activeRuntime?.invalidateSession?.(sessionId);
     }
 
     const payload: UpdateSessionResponse = { session: updated };
@@ -1059,7 +1071,11 @@ export async function startRelayServer({
   runtime,
   eventBus
 }: RelayAppDependencies): Promise<RunningRelayServer> {
-  const app = createRelayApp({ config, db, runtime, eventBus });
+  const activeRuntime = resolveActiveRuntime(config, runtime);
+  const app = createRelayAppWithResolvedRuntime(
+    { config, db, runtime: activeRuntime, eventBus },
+    activeRuntime
+  );
 
   return await new Promise<RunningRelayServer>((resolve, reject) => {
     const server = serve(
@@ -1074,10 +1090,21 @@ export async function startRelayServer({
           port: info.port,
           close: () =>
             new Promise<void>((resolveClose) => {
+              const finishClose = () => {
+                void Promise.resolve(activeRuntime?.close?.()).finally(() => {
+                  db.close();
+                  resolveClose();
+                });
+              };
               server.close(() => {
-                db.close();
-                resolveClose();
+                finishClose();
               });
+              if (
+                "closeAllConnections" in server &&
+                typeof server.closeAllConnections === "function"
+              ) {
+                server.closeAllConnections();
+              }
             })
         });
       }

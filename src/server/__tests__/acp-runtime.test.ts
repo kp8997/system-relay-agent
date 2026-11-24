@@ -2,7 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createFakeAcpRuntime, StdioAcpRuntime, TurnCancelledError } from "../acpRuntime.js";
+import {
+  createFakeAcpRuntime,
+  LiveAcpConnection,
+  resolveFakeAcpScriptPath,
+  StdioAcpRuntime,
+  TurnCancelledError
+} from "../acpRuntime.js";
 
 const tempDirs: string[] = [];
 
@@ -389,5 +395,69 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
     expect(toolCalls[1]).toMatchObject({ callId: "tc-1", status: "completed" });
     expect(deltas.join("")).toContain("Tier1=selected:allow_once");
     expect(deltas.join("")).toContain('Answer={"selectedOptionIds":["opt_fast"]}');
+  });
+
+  it("reuses one LiveAcpConnection process across multiple sequential turns cleanly", async () => {
+    const repoDir = path.join(makeTempDir("relay-live-conn-"), "demo");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const conn = new LiveAcpConnection({
+      spec: {
+        command: process.execPath,
+        args: [resolveFakeAcpScriptPath()],
+        cwd: repoDir
+      },
+      defaultSessionId: "sess-direct-conn",
+      defaultRepoPath: repoDir,
+      initialRepoName: "demo"
+    });
+
+    try {
+      const turn1 = await conn.executeTurn(
+        {
+          sessionId: "sess-direct-conn",
+          repoName: "demo",
+          repoPath: repoDir,
+          prompt: "[POOL_INFO] Turn one",
+          priorMessages: [
+            {
+              id: "m0",
+              sessionId: "sess-direct-conn",
+              role: "user",
+              content: "Earlier seed",
+              createdAt: "2026-01-01T00:00:00.000Z"
+            }
+          ],
+          onDelta() {}
+        },
+        { includePriorHistory: true }
+      );
+      expect(turn1.fullText).toContain("Earlier seed");
+      expect(turn1.fullText).toContain("inits=1,news=1,turns=1");
+
+      const turn2 = await conn.executeTurn(
+        {
+          sessionId: "sess-direct-conn",
+          repoName: "demo",
+          repoPath: repoDir,
+          prompt: "[POOL_INFO] Turn two",
+          priorMessages: [
+            {
+              id: "m1",
+              sessionId: "sess-direct-conn",
+              role: "user",
+              content: "Turn one",
+              createdAt: "2026-01-01T00:00:01.000Z"
+            }
+          ],
+          onDelta() {}
+        },
+        { includePriorHistory: false }
+      );
+      expect(turn2.fullText).toContain("inits=1,news=1,turns=2");
+      expect(turn2.fullText).not.toContain("Previous conversation context");
+    } finally {
+      await conn.close();
+    }
   });
 });
