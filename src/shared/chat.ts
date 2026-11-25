@@ -291,3 +291,54 @@ export interface GitRevertResponse {
   reverted: true;
   status: GitRepoStatusResponse;
 }
+
+export type DocumentZone = "originals" | "notes";
+
+export type DocumentExtractionStatus = "indexed" | "empty" | "binary" | "failed";
+
+export interface DocumentRecord {
+  id: string;
+  zone: DocumentZone;
+  relativePath: string;
+  title: string;
+  filename: string;
+  mimeType: string;
+  extension: string;
+  sizeBytes: number;
+  sha256: string;
+  extractionStatus: DocumentExtractionStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DocumentSearchItem extends DocumentRecord {
+  snippet: string | null;
+  rank: number | null;
+}
+
+export interface ListDocumentsResponse {
+  documents: DocumentSearchItem[];
+  totalBytes: number;
+  maxFileBytes: number;
+  maxTotalBytes: number;
+}
+
+export interface UploadDocumentResponse {
+  document: DocumentRecord;
+  totalBytes: number;
+  maxFileBytes: number;
+  maxTotalBytes: number;
+}
+
+export interface GetDocumentContentResponse {
+  document: DocumentRecord;
+  previewText: string;
+  isBinary: boolean;
+  truncated: boolean;
+}
+
+export interface DeleteDocumentResponse {
+  deleted: true;
+  id: string;
+  totalBytes: number;
+}

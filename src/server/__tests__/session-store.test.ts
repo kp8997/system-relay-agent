@@ -240,7 +240,7 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       const versionRow = inspectDb
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(versionRow.value).toBe("4");
+      expect(versionRow.value).toBe("5");
       expect(inspectDb.pragma("foreign_key_check")).toEqual([]);
     } finally {
       inspectDb.close();
@@ -391,6 +391,75 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       const switched = db.updateSession(created.id, { repoName: "beta" });
       expect(switched?.repoName).toBe("beta");
       expect(db.isToolApprovedForSession(created.id, "edit_file")).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("upgrades v4 databases losslessly to v5 and supports transactional documents + FTS5 search", () => {
+    const dbPath = makeTempDbPath();
+    const v4Db = new Database(dbPath);
+    try {
+      v4Db.pragma("journal_mode = WAL");
+      v4Db.exec(`
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta (key, value) VALUES ('schema_version', '4');
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          repo_name TEXT,
+          attached_resources_json TEXT NOT NULL DEFAULT '[]',
+          mode TEXT NOT NULL DEFAULT 'execute' CHECK (mode IN ('plan', 'execute')),
+          model TEXT,
+          effort TEXT,
+          title TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          activity_seq INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE messages (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+          content TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          type TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+      `);
+      v4Db
+        .prepare(
+          "INSERT INTO sessions (id, repo_name, attached_resources_json, mode, model, effort, title, created_at, updated_at, activity_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        .run("s-v4", "alpha", "[]", "execute", "gemini-4-neon", "medium", "V4 Session", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z", 1);
+    } finally {
+      v4Db.close();
+    }
+
+    const db = createDatabase(dbPath);
+    try {
+      expect(db.getSession("s-v4")?.session.model).toBe("gemini-4-neon");
+      const doc = db.upsertDocument({
+        zone: "originals",
+        relativePath: "originals/guide.md",
+        title: "Deployment Guide",
+        filename: "guide.md",
+        mimeType: "text/markdown",
+        extension: ".md",
+        sizeBytes: 42,
+        sha256: "abc123",
+        extractedText: "Configure Tailscale serve proxy cleanly.",
+        extractionStatus: "indexed"
+      });
+      expect(db.getTotalDocumentBytes()).toBe(42);
+      expect(db.searchDocuments("Tailscale").map((item) => item.id)).toEqual([doc.id]);
+      db.deleteDocument(doc.id);
+      expect(db.searchDocuments("Tailscale")).toEqual([]);
+      expect(db.getTotalDocumentBytes()).toBe(0);
     } finally {
       db.close();
     }

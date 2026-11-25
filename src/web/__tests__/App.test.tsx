@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRelayApp } from "../../server/app.js";
@@ -154,6 +154,48 @@ function createTestConfig(
   };
 }
 
+async function serializeFormData(
+  form: FormData
+): Promise<{ body: ArrayBuffer; contentType: string }> {
+  const boundary = `----RelayTestBoundary${Math.random().toString(16).slice(2)}`;
+  const chunks: Buffer[] = [];
+  for (const [key, value] of form.entries()) {
+    if (typeof value === "string") {
+      chunks.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`,
+          "utf8"
+        )
+      );
+    } else {
+      const filename = typeof value.name === "string" && value.name ? value.name : "upload.bin";
+      const mime = value.type || "application/octet-stream";
+      const bytes = await new Promise<Buffer>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(Buffer.from(reader.result as ArrayBuffer));
+        reader.onerror = () => reject(reader.error ?? new Error("FileReader failed"));
+        reader.readAsArrayBuffer(value);
+      });
+      chunks.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${key}"; filename="${filename}"\r\nContent-Type: ${mime}\r\n\r\n`,
+          "utf8"
+        ),
+        bytes,
+        Buffer.from("\r\n", "utf8")
+      );
+    }
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`, "utf8"));
+  const merged = Buffer.concat(chunks);
+  const copy = new ArrayBuffer(merged.byteLength);
+  new Uint8Array(copy).set(merged);
+  return {
+    body: copy,
+    contentType: `multipart/form-data; boundary=${boundary}`
+  };
+}
+
 function attachAppFetch(
   app: ReturnType<typeof createRelayApp>,
   tailscaleUser = "owner@example.com"
@@ -165,10 +207,22 @@ function attachAppFetch(
     if (tailscaleUser) {
       headers.set("Tailscale-User-Login", tailscaleUser);
     }
+    let body = init?.body;
+    if (
+      body &&
+      typeof body === "object" &&
+      "entries" in body &&
+      typeof (body as FormData).entries === "function" &&
+      body.constructor?.name === "FormData"
+    ) {
+      const serialized = await serializeFormData(body as FormData);
+      headers.set("Content-Type", serialized.contentType);
+      body = serialized.body;
+    }
     return app.request(url, {
       method: init?.method ?? "GET",
-      headers,
-      body: init?.body,
+      headers: Object.fromEntries(headers.entries()),
+      body,
       signal: init?.signal
     });
   });
@@ -1110,6 +1164,84 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
         );
       });
       expect(fs.existsSync(path.join(repoDir, "extra.txt"))).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("uploads documents to originals/, searches via FTS5, previews text, attaches to chat, and deletes originals", async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-docs-"));
+    tempDirs.push(baseDir);
+    const reposRoot = path.join(baseDir, "repos");
+    const contextRoot = path.join(baseDir, "context");
+    const uploadedDocsRoot = path.join(baseDir, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(contextRoot, { recursive: true });
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({
+      config: createTestConfig(reposRoot, { contextRoot, uploadedDocsRoot }),
+      db
+    });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
+      });
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+      await screen.findByLabelText(/prompt/i);
+
+      // Open Document Library drawer
+      await user.click(screen.getByRole("button", { name: "Documents" }));
+      const libraryDialog = await screen.findByRole("dialog", { name: "Document Library" });
+      expect(libraryDialog).toBeInTheDocument();
+
+      const fileInput = screen.getByLabelText("Upload document") as HTMLInputElement;
+      const specFile = new File(["# API Spec\nSupports FTS5 full text lookup.\n"], "api-spec.md", {
+        type: "text/markdown"
+      });
+      await user.upload(fileInput, specFile);
+      await user.type(screen.getByLabelText("Document title"), "API Spec");
+      await user.click(screen.getByRole("button", { name: /^Upload$/i }));
+
+      expect(await screen.findByText(/originals\/api-spec\.md/)).toBeInTheDocument();
+
+      // FTS5 Search filter
+      await user.type(screen.getByLabelText("Search documents"), "FTS5");
+      await waitFor(() => {
+        expect(screen.getByText("API Spec")).toBeInTheDocument();
+      });
+
+      // Preview document
+      await user.click(screen.getByRole("button", { name: "Preview" }));
+      expect(
+        await screen.findByText(/Supports FTS5 full text lookup\./, { selector: "pre" })
+      ).toBeInTheDocument();
+
+      // Attach to Chat closes drawer and attaches originals/api-spec.md to active session
+      await user.click(screen.getByRole("button", { name: "Attach to Chat" }));
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog", { name: "Document Library" })).not.toBeInTheDocument();
+      });
+      expect(await screen.findByText("uploaded_documents/originals/api-spec.md")).toBeInTheDocument();
+
+      // Reopen library and delete original behind confirmation
+      await user.click(screen.getByRole("button", { name: "Documents" }));
+      const reopenedLibrary = await screen.findByRole("dialog", { name: "Document Library" });
+      await user.click(await within(reopenedLibrary).findByRole("button", { name: /^Delete$/i }));
+      await user.click(within(reopenedLibrary).getByRole("button", { name: "Confirm Delete" }));
+
+      await waitFor(() => {
+        expect(
+          within(reopenedLibrary).queryByText(/originals\/api-spec\.md/)
+        ).not.toBeInTheDocument();
+      });
+      expect(fs.existsSync(path.join(uploadedDocsRoot, "originals", "api-spec.md"))).toBe(false);
     } finally {
       db.close();
     }

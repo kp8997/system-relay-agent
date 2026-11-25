@@ -7,10 +7,14 @@ import type {
   ChatApiErrorResponse,
   CreateSessionRequest,
   CreateSessionResponse,
+  DeleteDocumentResponse,
+  DocumentZone,
+  GetDocumentContentResponse,
   GetSessionResponse,
   GitFileDiffResponse,
   GitRepoStatusResponse,
   GitRevertResponse,
+  ListDocumentsResponse,
   ListReposResponse,
   ListResourcesResponse,
   ListSessionsResponse,
@@ -25,7 +29,8 @@ import type {
   SessionRecord,
   SkillSummary,
   UpdateSessionRequest,
-  UpdateSessionResponse
+  UpdateSessionResponse,
+  UploadDocumentResponse
 } from "../shared/chat.js";
 
 async function readErrorMessage(response: Response, fallback: string): Promise<string> {
@@ -112,6 +117,71 @@ export async function revertGitFile(
       body: JSON.stringify({ path: filePath })
     },
     "Failed to revert file"
+  );
+}
+
+export async function fetchDocuments(
+  params: { query?: string; zone?: DocumentZone } = {},
+  signal?: AbortSignal
+): Promise<ListDocumentsResponse> {
+  const searchParams = new URLSearchParams();
+  if (params.query?.trim()) {
+    searchParams.set("q", params.query.trim());
+  }
+  if (params.zone) {
+    searchParams.set("zone", params.zone);
+  }
+  const suffix = searchParams.toString();
+  return requestJson<ListDocumentsResponse>(
+    `/api/documents${suffix ? `?${suffix}` : ""}`,
+    { signal },
+    "Failed to load documents"
+  );
+}
+
+export async function uploadOriginalDocumentFile(input: {
+  file: File;
+  folder?: string;
+  title?: string;
+}): Promise<UploadDocumentResponse> {
+  const form = new FormData();
+  form.set("file", input.file);
+  if (input.folder?.trim()) {
+    form.set("folder", input.folder.trim());
+  }
+  if (input.title?.trim()) {
+    form.set("title", input.title.trim());
+  }
+
+  const response = await fetch("/api/documents/originals", {
+    method: "POST",
+    headers: { Accept: "application/json" },
+    body: form
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "Failed to upload document"));
+  }
+  return (await response.json()) as UploadDocumentResponse;
+}
+
+export async function fetchDocumentContent(
+  documentId: string,
+  signal?: AbortSignal
+): Promise<GetDocumentContentResponse> {
+  return requestJson<GetDocumentContentResponse>(
+    `/api/documents/${encodeURIComponent(documentId)}/content`,
+    { signal },
+    "Failed to load document preview"
+  );
+}
+
+export async function deleteOriginalDocumentById(
+  documentId: string
+): Promise<DeleteDocumentResponse> {
+  return requestJson<DeleteDocumentResponse>(
+    `/api/documents/${encodeURIComponent(documentId)}`,
+    { method: "DELETE" },
+    "Failed to delete document"
   );
 }
 

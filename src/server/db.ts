@@ -10,6 +10,10 @@ import type {
   AttachedResource,
   ChatMessage,
   ChatRole,
+  DocumentExtractionStatus,
+  DocumentRecord,
+  DocumentSearchItem,
+  DocumentZone,
   GetSessionResponse,
   QuestionAnswer,
   QuestionOption,
@@ -79,6 +83,25 @@ export type AnswerQuestionOutcome =
   | { outcome: "already_resolved"; question: QuestionRecord }
   | { outcome: "resolved"; question: QuestionRecord };
 
+export interface UpsertDocumentInput {
+  id?: string;
+  zone: DocumentZone;
+  relativePath: string;
+  title: string;
+  filename: string;
+  mimeType: string;
+  extension: string;
+  sizeBytes: number;
+  sha256: string;
+  extractedText: string;
+  extractionStatus: DocumentExtractionStatus;
+}
+
+export interface StoredDocumentWithText {
+  document: DocumentRecord;
+  extractedText: string;
+}
+
 export interface RelayDatabase {
   isHealthy(): boolean;
   close(): void;
@@ -108,6 +131,16 @@ export interface RelayDatabase {
   ): AnswerQuestionOutcome;
   listPendingQuestions(sessionId: string): QuestionRecord[];
   expirePendingQuestions(sessionId: string): QuestionRecord[];
+  upsertDocument(input: UpsertDocumentInput): DocumentRecord;
+  getDocumentById(id: string): StoredDocumentWithText | null;
+  getDocumentByRelativePath(relativePath: string): StoredDocumentWithText | null;
+  listDocuments(options?: { zone?: DocumentZone; limit?: number }): DocumentSearchItem[];
+  searchDocuments(
+    query: string,
+    options?: { zone?: DocumentZone; limit?: number }
+  ): DocumentSearchItem[];
+  deleteDocument(id: string): DocumentRecord | null;
+  getTotalDocumentBytes(): number;
 }
 
 interface SessionRow {
@@ -161,6 +194,27 @@ interface QuestionRow {
   answer_json: string | null;
   created_at: string;
   resolved_at: string | null;
+}
+
+interface DocumentRow {
+  id: string;
+  zone: DocumentZone;
+  relative_path: string;
+  title: string;
+  filename: string;
+  mime_type: string;
+  extension: string;
+  size_bytes: number;
+  sha256: string;
+  extracted_text: string;
+  extraction_status: DocumentExtractionStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+interface DocumentSearchRow extends DocumentRow {
+  snippet: string | null;
+  rank: number | null;
 }
 
 const SESSIONS_TABLE_SQL = `
@@ -250,6 +304,34 @@ const AUXILIARY_TABLES_SQL = `
 
   CREATE INDEX IF NOT EXISTS idx_questions_session_status
     ON questions(session_id, status, created_at);
+
+  CREATE TABLE IF NOT EXISTS documents (
+    id TEXT PRIMARY KEY,
+    zone TEXT NOT NULL CHECK (zone IN ('originals', 'notes')),
+    relative_path TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    extension TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    extracted_text TEXT NOT NULL DEFAULT '',
+    extraction_status TEXT NOT NULL CHECK (extraction_status IN ('indexed', 'empty', 'binary', 'failed')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_documents_zone_updated
+    ON documents(zone, updated_at DESC);
+
+  CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
+    document_id UNINDEXED,
+    zone,
+    title,
+    relative_path,
+    extracted_text,
+    tokenize = 'unicode61'
+  );
 `;
 
 function parseAttachedResourcesJson(raw: string): AttachedResource[] {
@@ -324,6 +406,35 @@ function mapQuestionRow(row: QuestionRow): QuestionRecord {
   };
 }
 
+function mapDocumentRow(row: DocumentRow): DocumentRecord {
+  return {
+    id: row.id,
+    zone: row.zone,
+    relativePath: row.relative_path,
+    title: row.title,
+    filename: row.filename,
+    mimeType: row.mime_type,
+    extension: row.extension,
+    sizeBytes: row.size_bytes,
+    sha256: row.sha256,
+    extractionStatus: row.extraction_status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+function buildSafeFtsQuery(rawQuery: string): string | null {
+  const tokens = rawQuery
+    .trim()
+    .split(/\s+/)
+    .map((part) => part.replace(/["'()*^:[\]{}]+/g, "").trim())
+    .filter((part) => part.length > 0);
+  if (tokens.length === 0) {
+    return null;
+  }
+  return tokens.map((token) => `"${token}"*`).join(" ");
+}
+
 function deriveDefaultSessionTitle(
   repoName: string | null,
   attachedResources: readonly AttachedResource[]
@@ -373,7 +484,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
       CREATE TABLE sessions (${SESSIONS_TABLE_SQL});
       CREATE TABLE events (${EVENTS_TABLE_SQL});
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '4')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '5')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
     db.pragma("foreign_keys = ON");
@@ -381,15 +492,24 @@ function initializeOrMigrateSchema(db: Database.Database): void {
   }
 
   const sessionColumns = getColumnNames(db, "sessions");
-  const alreadyV4 =
-    version === "4" &&
+  const hasLatestColumns =
     sessionColumns.has("mode") &&
     sessionColumns.has("attached_resources_json") &&
     sessionColumns.has("model") &&
     sessionColumns.has("effort");
 
-  if (alreadyV4) {
+  if (version === "5" && hasLatestColumns && tableExists(db, "documents") && tableExists(db, "documents_fts")) {
     db.exec(AUXILIARY_TABLES_SQL);
+    db.pragma("foreign_keys = ON");
+    return;
+  }
+
+  if (version === "4" && hasLatestColumns) {
+    db.exec(`
+      ${AUXILIARY_TABLES_SQL}
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '5')
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+    `);
     db.pragma("foreign_keys = ON");
     return;
   }
@@ -440,7 +560,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
 
     db.exec(`
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '4')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '5')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
   });
@@ -450,7 +570,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
 
   const fkViolations = db.pragma("foreign_key_check") as unknown[];
   if (fkViolations.length > 0) {
-    throw new Error(`SQLite v4 migration foreign key integrity failure: ${JSON.stringify(fkViolations)}`);
+    throw new Error(`SQLite v5 migration foreign key integrity failure: ${JSON.stringify(fkViolations)}`);
   }
 }
 
@@ -592,6 +712,132 @@ export function createDatabase(dbPath: string): RelayDatabase {
     SET status = 'expired', resolved_at = ?
     WHERE session_id = ? AND status = 'pending'
   `);
+
+  const getDocumentByIdStmt = db.prepare(`
+    SELECT id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
+           extracted_text, extraction_status, created_at, updated_at
+    FROM documents
+    WHERE id = ?
+  `);
+  const getDocumentByPathStmt = db.prepare(`
+    SELECT id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
+           extracted_text, extraction_status, created_at, updated_at
+    FROM documents
+    WHERE relative_path = ?
+  `);
+  const insertDocumentStmt = db.prepare(`
+    INSERT INTO documents (
+      id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
+      extracted_text, extraction_status, created_at, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(relative_path) DO UPDATE SET
+      zone = excluded.zone,
+      title = excluded.title,
+      filename = excluded.filename,
+      mime_type = excluded.mime_type,
+      extension = excluded.extension,
+      size_bytes = excluded.size_bytes,
+      sha256 = excluded.sha256,
+      extracted_text = excluded.extracted_text,
+      extraction_status = excluded.extraction_status,
+      updated_at = excluded.updated_at
+  `);
+  const deleteDocumentFtsStmt = db.prepare(`
+    DELETE FROM documents_fts WHERE document_id = ?
+  `);
+  const insertDocumentFtsStmt = db.prepare(`
+    INSERT INTO documents_fts (document_id, zone, title, relative_path, extracted_text)
+    VALUES (?, ?, ?, ?, ?)
+  `);
+  const deleteDocumentStmt = db.prepare(`
+    DELETE FROM documents WHERE id = ?
+  `);
+  const listDocumentsStmt = db.prepare(`
+    SELECT id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
+           extracted_text, extraction_status, created_at, updated_at
+    FROM documents
+    ORDER BY updated_at DESC, rowid DESC
+    LIMIT ?
+  `);
+  const listDocumentsByZoneStmt = db.prepare(`
+    SELECT id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
+           extracted_text, extraction_status, created_at, updated_at
+    FROM documents
+    WHERE zone = ?
+    ORDER BY updated_at DESC, rowid DESC
+    LIMIT ?
+  `);
+  const searchDocumentsStmt = db.prepare(`
+    SELECT d.id, d.zone, d.relative_path, d.title, d.filename, d.mime_type, d.extension, d.size_bytes,
+           d.sha256, d.extracted_text, d.extraction_status, d.created_at, d.updated_at,
+           snippet(documents_fts, 4, '', '', '…', 24) AS snippet,
+           bm25(documents_fts, 0.0, 1.0, 2.0, 1.5, 1.0) AS rank
+    FROM documents_fts
+    JOIN documents d ON d.id = documents_fts.document_id
+    WHERE documents_fts MATCH ?
+    ORDER BY rank ASC, d.updated_at DESC
+    LIMIT ?
+  `);
+  const searchDocumentsByZoneStmt = db.prepare(`
+    SELECT d.id, d.zone, d.relative_path, d.title, d.filename, d.mime_type, d.extension, d.size_bytes,
+           d.sha256, d.extracted_text, d.extraction_status, d.created_at, d.updated_at,
+           snippet(documents_fts, 4, '', '', '…', 24) AS snippet,
+           bm25(documents_fts, 0.0, 1.0, 2.0, 1.5, 1.0) AS rank
+    FROM documents_fts
+    JOIN documents d ON d.id = documents_fts.document_id
+    WHERE documents_fts MATCH ? AND d.zone = ?
+    ORDER BY rank ASC, d.updated_at DESC
+    LIMIT ?
+  `);
+  const sumDocumentBytesStmt = db.prepare(`
+    SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM documents
+  `);
+
+  const upsertDocumentTx = db.transaction((input: UpsertDocumentInput): DocumentRecord => {
+    const existing = getDocumentByPathStmt.get(input.relativePath) as DocumentRow | undefined;
+    const id = existing?.id ?? input.id ?? randomUUID();
+    const now = new Date().toISOString();
+    const createdAt = existing?.created_at ?? now;
+
+    insertDocumentStmt.run(
+      id,
+      input.zone,
+      input.relativePath,
+      input.title,
+      input.filename,
+      input.mimeType,
+      input.extension,
+      input.sizeBytes,
+      input.sha256,
+      input.extractedText,
+      input.extractionStatus,
+      createdAt,
+      now
+    );
+
+    deleteDocumentFtsStmt.run(id);
+    insertDocumentFtsStmt.run(
+      id,
+      input.zone,
+      input.title,
+      input.relativePath,
+      input.extractedText
+    );
+
+    const saved = getDocumentByIdStmt.get(id) as DocumentRow;
+    return mapDocumentRow(saved);
+  });
+
+  const deleteDocumentTx = db.transaction((id: string): DocumentRecord | null => {
+    const existing = getDocumentByIdStmt.get(id) as DocumentRow | undefined;
+    if (!existing) {
+      return null;
+    }
+    deleteDocumentFtsStmt.run(id);
+    deleteDocumentStmt.run(id);
+    return mapDocumentRow(existing);
+  });
 
   const updateSessionTx = db.transaction(
     (sessionId: string, input: UpdateSessionInput): SessionRecord | null => {
@@ -906,6 +1152,61 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     expirePendingQuestions(sessionId: string): QuestionRecord[] {
       return expirePendingQuestionsTx(sessionId);
+    },
+    upsertDocument(input: UpsertDocumentInput): DocumentRecord {
+      return upsertDocumentTx(input);
+    },
+    getDocumentById(id: string): StoredDocumentWithText | null {
+      const row = getDocumentByIdStmt.get(id) as DocumentRow | undefined;
+      return row
+        ? { document: mapDocumentRow(row), extractedText: row.extracted_text }
+        : null;
+    },
+    getDocumentByRelativePath(relativePath: string): StoredDocumentWithText | null {
+      const row = getDocumentByPathStmt.get(relativePath) as DocumentRow | undefined;
+      return row
+        ? { document: mapDocumentRow(row), extractedText: row.extracted_text }
+        : null;
+    },
+    listDocuments(options: { zone?: DocumentZone; limit?: number } = {}): DocumentSearchItem[] {
+      const limit = options.limit ?? 100;
+      const rows = (
+        options.zone
+          ? listDocumentsByZoneStmt.all(options.zone, limit)
+          : listDocumentsStmt.all(limit)
+      ) as DocumentRow[];
+      return rows.map((row) => ({
+        ...mapDocumentRow(row),
+        snippet: row.extracted_text ? row.extracted_text.slice(0, 180) : null,
+        rank: null
+      }));
+    },
+    searchDocuments(
+      query: string,
+      options: { zone?: DocumentZone; limit?: number } = {}
+    ): DocumentSearchItem[] {
+      const limit = options.limit ?? 100;
+      const safeQuery = buildSafeFtsQuery(query);
+      if (!safeQuery) {
+        return this.listDocuments(options);
+      }
+      const rows = (
+        options.zone
+          ? searchDocumentsByZoneStmt.all(safeQuery, options.zone, limit)
+          : searchDocumentsStmt.all(safeQuery, limit)
+      ) as DocumentSearchRow[];
+      return rows.map((row) => ({
+        ...mapDocumentRow(row),
+        snippet: row.snippet ?? null,
+        rank: row.rank ?? null
+      }));
+    },
+    deleteDocument(id: string): DocumentRecord | null {
+      return deleteDocumentTx(id);
+    },
+    getTotalDocumentBytes(): number {
+      const row = sumDocumentBytesStmt.get() as { total_bytes: number } | undefined;
+      return row?.total_bytes ?? 0;
     }
   };
 }

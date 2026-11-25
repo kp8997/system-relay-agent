@@ -29,6 +29,14 @@ import {
 
 export { DEFAULT_CONTEXT_ROOT, DEFAULT_UPLOADED_DOCS_ROOT, type SandboxConfig };
 
+export const DEFAULT_DOC_MAX_FILE_BYTES = 25 * 1024 * 1024;
+export const DEFAULT_DOC_MAX_TOTAL_BYTES = 500 * 1024 * 1024;
+
+export interface DocumentStorageConfig {
+  maxFileBytes: number;
+  maxTotalBytes: number;
+}
+
 export interface ServerConfig {
   host: string;
   port: number;
@@ -38,10 +46,12 @@ export interface ServerConfig {
   runtimeMode: RuntimeMode;
   staticDir?: string;
   sandbox?: SandboxConfig;
+  documents?: DocumentStorageConfig;
 }
 
 export interface LoadedServerConfig extends ServerConfig {
   sandbox: SandboxConfig;
+  documents: DocumentStorageConfig;
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -174,6 +184,18 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): LoadedSe
     },
     runtimeMode: parseRuntimeMode(env.RUNTIME_MODE?.trim()),
     sandbox: loadSandboxConfig(env),
+    documents: {
+      maxFileBytes: parsePositiveIntEnv(
+        env.DOC_MAX_FILE_BYTES,
+        DEFAULT_DOC_MAX_FILE_BYTES,
+        "DOC_MAX_FILE_BYTES"
+      ),
+      maxTotalBytes: parsePositiveIntEnv(
+        env.DOC_MAX_TOTAL_BYTES,
+        DEFAULT_DOC_MAX_TOTAL_BYTES,
+        "DOC_MAX_TOTAL_BYTES"
+      )
+    },
     ...(staticDir ? { staticDir } : {})
   };
 }

@@ -15,7 +15,11 @@ import type {
   ChatMessage,
   CreateSessionRequest,
   CreateSessionResponse,
+  DeleteDocumentResponse,
+  DocumentZone,
+  GetDocumentContentResponse,
   GitRevertRequest,
+  ListDocumentsResponse,
   ListReposResponse,
   ListSessionsResponse,
   ListSkillsResponse,
@@ -43,11 +47,21 @@ import {
 import { createTailscaleAuthMiddleware, type AuthVariables } from "./auth.js";
 import {
   DEFAULT_CONTEXT_ROOT,
+  DEFAULT_DOC_MAX_FILE_BYTES,
+  DEFAULT_DOC_MAX_TOTAL_BYTES,
   DEFAULT_UPLOADED_DOCS_ROOT,
   loadSandboxConfig,
   type ServerConfig
 } from "./config.js";
 import type { RelayDatabase } from "./db.js";
+import {
+  buildDocumentPreview,
+  deleteOriginalDocument,
+  DocumentLibraryError,
+  parseMultipartBuffer,
+  resolveStoredDocumentHostPath,
+  uploadOriginalDocument
+} from "./documents.js";
 import { createSessionEventBus, type SessionEventBus } from "./eventBus.js";
 import { classifyPermissionRequest, type SessionPathScope } from "./pathGuard.js";
 import { discoverRepos, RepoPathError, resolveRepoPath } from "./repos.js";
@@ -441,6 +455,177 @@ function createRelayAppWithResolvedRuntime(
       }
       const message = error instanceof Error ? error.message : "Failed to list resources";
       return c.json(errorBody("invalid_resource", message), 400);
+    }
+  });
+
+  const maxFileBytes = config.documents?.maxFileBytes ?? DEFAULT_DOC_MAX_FILE_BYTES;
+  const maxTotalBytes = config.documents?.maxTotalBytes ?? DEFAULT_DOC_MAX_TOTAL_BYTES;
+
+  const respondDocumentError = (c: Context, error: unknown) => {
+    if (error instanceof DocumentLibraryError) {
+      return c.json(errorBody(error.code, error.message), error.status);
+    }
+    const message = error instanceof Error ? error.message : "Document library operation failed";
+    return c.json(errorBody("bad_request", message), 400);
+  };
+
+  app.get("/api/documents", (c) => {
+    const rawQuery = c.req.query("q")?.trim() ?? "";
+    const rawZone = c.req.query("zone")?.trim();
+    let zone: DocumentZone | undefined;
+    if (rawZone) {
+      if (rawZone !== "originals" && rawZone !== "notes") {
+        return c.json(errorBody("bad_request", `Invalid document zone "${rawZone}"`), 400);
+      }
+      zone = rawZone;
+    }
+
+    const documents = rawQuery
+      ? db.searchDocuments(rawQuery, { zone })
+      : db.listDocuments({ zone });
+
+    const payload: ListDocumentsResponse = {
+      documents,
+      totalBytes: db.getTotalDocumentBytes(),
+      maxFileBytes,
+      maxTotalBytes
+    };
+    return c.json(payload);
+  });
+
+  app.post("/api/documents/originals", async (c) => {
+    const contentType = c.req.header("content-type") ?? "";
+    const rawClone = c.req.raw.clone();
+
+    let filename = "";
+    let mimeType = "";
+    let buffer: Buffer | null = null;
+    let folder: string | undefined;
+    let title: string | undefined;
+
+    try {
+      const formData = await c.req.formData();
+      void rawClone.body?.cancel().catch(() => {});
+
+      const fileEntry = formData.get("file");
+      if (!fileEntry || typeof fileEntry === "string") {
+        return c.json(errorBody("bad_request", "Multipart field 'file' is required"), 400);
+      }
+      if (fileEntry.size > maxFileBytes) {
+        return c.json(
+          errorBody(
+            "payload_too_large",
+            `File size (${fileEntry.size} bytes) exceeds limit of ${maxFileBytes} bytes`
+          ),
+          413
+        );
+      }
+      const rawFolder = formData.get("folder");
+      const rawTitle = formData.get("title");
+      folder = typeof rawFolder === "string" ? rawFolder : undefined;
+      title = typeof rawTitle === "string" ? rawTitle : undefined;
+      filename = typeof (fileEntry as File).name === "string" ? (fileEntry as File).name : "";
+      mimeType = fileEntry.type;
+      buffer = Buffer.from(await fileEntry.arrayBuffer());
+    } catch {
+      if (!contentType.toLowerCase().includes("multipart/form-data")) {
+        void rawClone.body?.cancel().catch(() => {});
+        return c.json(errorBody("bad_request", "Expected multipart/form-data upload body"), 400);
+      }
+      try {
+        const rawBuf = Buffer.from(await rawClone.arrayBuffer());
+        const parsed = parseMultipartBuffer(rawBuf, contentType);
+        if (!parsed.file) {
+          return c.json(errorBody("bad_request", "Multipart field 'file' is required"), 400);
+        }
+        filename = parsed.file.name;
+        mimeType = parsed.file.type;
+        buffer = parsed.file.buffer;
+        folder = parsed.fields.folder;
+        title = parsed.fields.title;
+      } catch (fallbackError) {
+        return respondDocumentError(c, fallbackError);
+      }
+    }
+
+    if (!buffer) {
+      return c.json(errorBody("bad_request", "Multipart field 'file' is required"), 400);
+    }
+
+    try {
+      const { document, totalBytes } = uploadOriginalDocument({
+        db,
+        uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+        filename,
+        mimeType,
+        folder,
+        title,
+        buffer,
+        maxFileBytes,
+        maxTotalBytes
+      });
+
+      return c.json(
+        {
+          document,
+          totalBytes,
+          maxFileBytes,
+          maxTotalBytes
+        },
+        201
+      );
+    } catch (error) {
+      return respondDocumentError(c, error);
+    }
+  });
+
+  app.get("/api/documents/:id/content", (c) => {
+    const id = c.req.param("id");
+    const stored = db.getDocumentById(id);
+    if (!stored) {
+      return c.json(errorBody("not_found", "Document not found"), 404);
+    }
+
+    const wantRaw = c.req.query("raw") === "1";
+    if (wantRaw) {
+      try {
+        const hostPath = resolveStoredDocumentHostPath(
+          workspaceRoots.uploadedDocsRoot,
+          stored.document
+        );
+        const bytes = fs.readFileSync(hostPath);
+        return new Response(bytes, {
+          status: 200,
+          headers: {
+            "Content-Type": stored.document.mimeType,
+            "X-Content-Type-Options": "nosniff"
+          }
+        });
+      } catch (error) {
+        return respondDocumentError(c, error);
+      }
+    }
+
+    const preview = buildDocumentPreview(stored.document, stored.extractedText);
+    const payload: GetDocumentContentResponse = {
+      document: stored.document,
+      ...preview
+    };
+    return c.json(payload);
+  });
+
+  app.delete("/api/documents/:id", (c) => {
+    const id = c.req.param("id");
+    try {
+      const result = deleteOriginalDocument(db, workspaceRoots.uploadedDocsRoot, id);
+      const payload: DeleteDocumentResponse = {
+        deleted: true,
+        id: result.id,
+        totalBytes: result.totalBytes
+      };
+      return c.json(payload, 200);
+    } catch (error) {
+      return respondDocumentError(c, error);
     }
   });
 

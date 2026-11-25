@@ -107,6 +107,8 @@ services:
       SANDBOX_WARM_IDLE_MS: "${SANDBOX_WARM_IDLE_MS:-600000}"
       SANDBOX_MAX_WARM_SESSIONS: "${SANDBOX_MAX_WARM_SESSIONS:-4}"
       SANDBOX_SKILLS_ROOT: "${SANDBOX_SKILLS_ROOT:-}"
+      DOC_MAX_FILE_BYTES: "${DOC_MAX_FILE_BYTES:-26214400}"
+      DOC_MAX_TOTAL_BYTES: "${DOC_MAX_TOTAL_BYTES:-524288000}"
     volumes:
       - relay_data:/var/lib/system-relay-agent
       - ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}:${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}:rw
