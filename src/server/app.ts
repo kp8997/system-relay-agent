@@ -17,8 +17,10 @@ import type {
   CreateSessionResponse,
   ListReposResponse,
   ListSessionsResponse,
+  ListSkillsResponse,
   QuestionAnswer,
   QuestionOption,
+  ReasoningEffort,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
   SendMessageRequest,
@@ -56,6 +58,7 @@ import {
   type WorkspaceRoots
 } from "./resources.js";
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
+import { discoverSkills } from "./skills.js";
 
 export interface RelayAppDependencies {
   config: ServerConfig;
@@ -228,8 +231,54 @@ function errorBody(error: string, message: string): ChatApiErrorResponse {
   return { error, message };
 }
 
+const VALID_REASONING_EFFORTS = new Set<ReasoningEffort>([
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max"
+]);
+const MODEL_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/;
+
 function isValidSessionMode(value: unknown): value is SessionMode {
   return value === "plan" || value === "execute";
+}
+
+function parseOptionalModelInput(
+  raw: unknown
+): { ok: true; value: string | null | undefined } | { ok: false; message: string } {
+  if (raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (raw === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw !== "string") {
+    return { ok: false, message: "model must be a string or null" };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { ok: true, value: null };
+  }
+  if (!MODEL_ID_REGEX.test(trimmed)) {
+    return { ok: false, message: "Invalid model identifier" };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function parseOptionalEffortInput(
+  raw: unknown
+): { ok: true; value: ReasoningEffort | null | undefined } | { ok: false; message: string } {
+  if (raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (raw === null || raw === "") {
+    return { ok: true, value: null };
+  }
+  if (typeof raw === "string" && VALID_REASONING_EFFORTS.has(raw as ReasoningEffort)) {
+    return { ok: true, value: raw as ReasoningEffort };
+  }
+  return { ok: false, message: "Invalid reasoning effort level" };
 }
 
 function resolveActiveRuntime(
@@ -297,6 +346,13 @@ function createRelayAppWithResolvedRuntime(
   app.get("/api/repos", (c) => {
     const payload: ListReposResponse = {
       repos: discoverRepos(config.reposRoot)
+    };
+    return c.json(payload);
+  });
+
+  app.get("/api/skills", (c) => {
+    const payload: ListSkillsResponse = {
+      skills: discoverSkills(config.sandbox?.skillsRoot)
     };
     return c.json(payload);
   });
@@ -387,10 +443,21 @@ function createRelayAppWithResolvedRuntime(
       mode = repoName === null ? "plan" : "execute";
     }
 
+    const parsedModel = parseOptionalModelInput(body.model);
+    if (!parsedModel.ok) {
+      return c.json(errorBody("bad_request", parsedModel.message), 400);
+    }
+    const parsedEffort = parseOptionalEffortInput(body.effort);
+    if (!parsedEffort.ok) {
+      return c.json(errorBody("bad_request", parsedEffort.message), 400);
+    }
+
     const session = db.createSession({
       repoName,
       attachedResources,
       mode,
+      model: parsedModel.value ?? null,
+      effort: parsedEffort.value ?? null,
       title: typeof body.title === "string" ? body.title : undefined
     });
     const payload: CreateSessionResponse = { session };
@@ -412,18 +479,41 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("bad_request", "Invalid JSON payload"), 400);
     }
 
+    let nextRepoName: string | null | undefined;
+    if (body.repoName !== undefined) {
+      if (body.repoName === null) {
+        nextRepoName = null;
+      } else if (typeof body.repoName === "string") {
+        try {
+          resolveRepoPath(config.reposRoot, body.repoName);
+        } catch (error) {
+          const message =
+            error instanceof RepoPathError ? error.message : "Invalid repository selection";
+          return c.json(errorBody("invalid_repo", message), 400);
+        }
+        nextRepoName = body.repoName;
+      } else {
+        return c.json(errorBody("bad_request", "repoName must be a string or null"), 400);
+      }
+    }
+
+    const effectiveRepoName =
+      nextRepoName !== undefined ? nextRepoName : detail.session.repoName;
+
     let nextMode: SessionMode | undefined;
     if (body.mode !== undefined) {
       if (!isValidSessionMode(body.mode)) {
         return c.json(errorBody("bad_request", "Invalid session mode"), 400);
       }
-      if (detail.session.repoName === null && body.mode === "execute") {
+      if (effectiveRepoName === null && body.mode === "execute") {
         return c.json(
           errorBody("bad_request", "Context-only sessions must run in plan mode"),
           400
         );
       }
       nextMode = body.mode;
+    } else if (effectiveRepoName === null && detail.session.mode !== "plan") {
+      nextMode = "plan";
     }
 
     let nextAttachedResources: AttachedResource[] | undefined;
@@ -441,23 +531,43 @@ function createRelayAppWithResolvedRuntime(
           error instanceof ResourcePathError ? error.message : "Invalid attached resource";
         return c.json(errorBody("invalid_resource", message), 400);
       }
-      if (detail.session.repoName === null && nextAttachedResources.length === 0) {
-        return c.json(
-          errorBody("bad_request", "Context-only sessions require at least one attached resource"),
-          400
-        );
-      }
+    }
+
+    const effectiveAttachments = nextAttachedResources ?? detail.session.attachedResources;
+    if (effectiveRepoName === null && effectiveAttachments.length === 0) {
+      return c.json(
+        errorBody("bad_request", "Context-only sessions require at least one attached resource"),
+        400
+      );
+    }
+
+    const parsedModel = parseOptionalModelInput(body.model);
+    if (!parsedModel.ok) {
+      return c.json(errorBody("bad_request", parsedModel.message), 400);
+    }
+    const parsedEffort = parseOptionalEffortInput(body.effort);
+    if (!parsedEffort.ok) {
+      return c.json(errorBody("bad_request", parsedEffort.message), 400);
     }
 
     const updated = db.updateSession(sessionId, {
+      repoName: nextRepoName,
       mode: nextMode,
-      attachedResources: nextAttachedResources
+      attachedResources: nextAttachedResources,
+      model: parsedModel.value,
+      effort: parsedEffort.value
     });
     if (!updated) {
       return c.json(errorBody("not_found", "Session not found"), 404);
     }
 
-    if (nextMode !== undefined || nextAttachedResources !== undefined) {
+    if (
+      nextRepoName !== undefined ||
+      nextMode !== undefined ||
+      nextAttachedResources !== undefined ||
+      parsedModel.value !== undefined ||
+      parsedEffort.value !== undefined
+    ) {
       await activeRuntime?.invalidateSession?.(sessionId);
     }
 
@@ -753,6 +863,8 @@ function createRelayAppWithResolvedRuntime(
           attachedResources: detail.session.attachedResources,
           attachedScopePaths,
           mode: detail.session.mode,
+          model: detail.session.model,
+          effort: detail.session.effort,
           prompt: promptContent,
           priorMessages: detail.messages,
           signal: abortController.signal,

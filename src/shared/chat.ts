@@ -21,6 +21,23 @@ export interface ListResourcesResponse {
 
 export type SessionMode = "plan" | "execute";
 
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
+
+export const AGY_MODEL_PRESETS = [
+  "gemini-4-neon",
+  "gemini-3.1-pro-preview",
+  "gemini-3-flash-preview"
+] as const;
+
+export interface SkillSummary {
+  name: string;
+  description?: string;
+}
+
+export interface ListSkillsResponse {
+  skills: SkillSummary[];
+}
+
 export interface RepoSummary {
   name: string;
 }
@@ -30,6 +47,8 @@ export interface SessionRecord {
   repoName: string | null;
   attachedResources: AttachedResource[];
   mode: SessionMode;
+  model: string | null;
+  effort: ReasoningEffort | null;
   title: string;
   createdAt: string;
   updatedAt: string;
@@ -136,6 +155,8 @@ export interface CreateSessionRequest {
   repoName?: string | null;
   attachedResources?: AttachedResource[];
   mode?: SessionMode;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
   title?: string;
 }
 
@@ -144,8 +165,11 @@ export interface CreateSessionResponse {
 }
 
 export interface UpdateSessionRequest {
+  repoName?: string | null;
   mode?: SessionMode;
   attachedResources?: AttachedResource[];
+  model?: string | null;
+  effort?: ReasoningEffort | null;
 }
 
 export interface UpdateSessionResponse {

@@ -240,7 +240,7 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       const versionRow = inspectDb
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(versionRow.value).toBe("3");
+      expect(versionRow.value).toBe("4");
       expect(inspectDb.pragma("foreign_key_check")).toEqual([]);
     } finally {
       inspectDb.close();
@@ -316,6 +316,81 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       expect(answered.outcome).toBe("resolved");
       expect(db.expirePendingQuestions(repoSession.id).map((q) => q.id)).toEqual([q2.id]);
       expect(db.listPendingQuestions(repoSession.id)).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("migrates v3 -> v4 losslessly, persists model/effort, and clears session_approved_tools when repoName changes", () => {
+    const dbPath = makeTempDbPath();
+    const v3Db = new Database(dbPath);
+    try {
+      v3Db.pragma("journal_mode = WAL");
+      v3Db.pragma("foreign_keys = ON");
+      v3Db.exec(`
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3');
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          repo_name TEXT,
+          attached_resources_json TEXT NOT NULL DEFAULT '[]',
+          mode TEXT NOT NULL DEFAULT 'execute' CHECK (mode IN ('plan', 'execute')),
+          title TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          activity_seq INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE messages (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+          content TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          type TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+      `);
+      v3Db
+        .prepare(
+          "INSERT INTO sessions (id, repo_name, attached_resources_json, mode, title, created_at, updated_at, activity_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        .run("s-v3", "alpha", "[]", "plan", "V3 Session", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z", 1);
+    } finally {
+      v3Db.close();
+    }
+
+    const db = createDatabase(dbPath);
+    try {
+      const migrated = db.getSession("s-v3");
+      expect(migrated?.session.model).toBeNull();
+      expect(migrated?.session.effort).toBeNull();
+
+      const created = db.createSession({
+        repoName: "alpha",
+        model: "gemini-4-neon",
+        effort: "high"
+      });
+      expect(created.model).toBe("gemini-4-neon");
+      expect(created.effort).toBe("high");
+
+      db.approveToolForSession(created.id, "edit_file");
+      expect(db.isToolApprovedForSession(created.id, "edit_file")).toBe(true);
+
+      // Updating model/effort only keeps session_approved_tools intact
+      const tuned = db.updateSession(created.id, { model: "gemini-3.1-pro-preview", effort: "low" });
+      expect(tuned?.model).toBe("gemini-3.1-pro-preview");
+      expect(tuned?.effort).toBe("low");
+      expect(db.isToolApprovedForSession(created.id, "edit_file")).toBe(true);
+
+      // Switching repoName clears session_approved_tools
+      const switched = db.updateSession(created.id, { repoName: "beta" });
+      expect(switched?.repoName).toBe("beta");
+      expect(db.isToolApprovedForSession(created.id, "edit_file")).toBe(false);
     } finally {
       db.close();
     }

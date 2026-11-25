@@ -15,6 +15,7 @@ import type {
   QuestionOption,
   QuestionRecord,
   QuestionStatus,
+  ReasoningEffort,
   SessionEvent,
   SessionEventPayloadMap,
   SessionEventType,
@@ -26,12 +27,17 @@ export interface CreateSessionInput {
   repoName?: string | null;
   attachedResources?: AttachedResource[];
   mode?: SessionMode;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
   title?: string;
 }
 
 export interface UpdateSessionInput {
+  repoName?: string | null;
   mode?: SessionMode;
   attachedResources?: AttachedResource[];
+  model?: string | null;
+  effort?: ReasoningEffort | null;
 }
 
 export interface AddMessageInput {
@@ -109,6 +115,8 @@ interface SessionRow {
   repo_name: string | null;
   attached_resources_json: string;
   mode: SessionMode;
+  model: string | null;
+  effort: ReasoningEffort | null;
   title: string;
   created_at: string;
   updated_at: string;
@@ -160,6 +168,8 @@ const SESSIONS_TABLE_SQL = `
   repo_name TEXT,
   attached_resources_json TEXT NOT NULL DEFAULT '[]',
   mode TEXT NOT NULL DEFAULT 'execute' CHECK (mode IN ('plan', 'execute')),
+  model TEXT,
+  effort TEXT CHECK (effort IS NULL OR effort IN ('low', 'medium', 'high', 'xhigh', 'max')),
   title TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -257,6 +267,8 @@ function mapSessionRow(row: SessionRow): SessionRecord {
     repoName: row.repo_name ?? null,
     attachedResources: parseAttachedResourcesJson(row.attached_resources_json),
     mode: row.mode === "plan" ? "plan" : "execute",
+    model: row.model ?? null,
+    effort: row.effort ?? null,
     title: row.title,
     createdAt: row.created_at,
     updatedAt: row.updated_at
@@ -361,7 +373,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
       CREATE TABLE sessions (${SESSIONS_TABLE_SQL});
       CREATE TABLE events (${EVENTS_TABLE_SQL});
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '4')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
     db.pragma("foreign_keys = ON");
@@ -369,12 +381,14 @@ function initializeOrMigrateSchema(db: Database.Database): void {
   }
 
   const sessionColumns = getColumnNames(db, "sessions");
-  const alreadyV3 =
-    version === "3" &&
+  const alreadyV4 =
+    version === "4" &&
     sessionColumns.has("mode") &&
-    sessionColumns.has("attached_resources_json");
+    sessionColumns.has("attached_resources_json") &&
+    sessionColumns.has("model") &&
+    sessionColumns.has("effort");
 
-  if (alreadyV3) {
+  if (alreadyV4) {
     db.exec(AUXILIARY_TABLES_SQL);
     db.pragma("foreign_keys = ON");
     return;
@@ -388,35 +402,37 @@ function initializeOrMigrateSchema(db: Database.Database): void {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
-      CREATE TABLE sessions_v3 (${SESSIONS_TABLE_SQL});
+      CREATE TABLE sessions_v4 (${SESSIONS_TABLE_SQL});
     `);
 
     const modeExpr = sessionColumns.has("mode") ? "mode" : "'execute'";
     const attachedExpr = sessionColumns.has("attached_resources_json")
       ? "attached_resources_json"
       : "'[]'";
+    const modelExpr = sessionColumns.has("model") ? "model" : "NULL";
+    const effortExpr = sessionColumns.has("effort") ? "effort" : "NULL";
     const activityExpr = sessionColumns.has("activity_seq") ? "activity_seq" : "0";
 
     db.exec(`
-      INSERT INTO sessions_v3 (
-        id, repo_name, attached_resources_json, mode, title, created_at, updated_at, activity_seq
+      INSERT INTO sessions_v4 (
+        id, repo_name, attached_resources_json, mode, model, effort, title, created_at, updated_at, activity_seq
       )
       SELECT
-        id, repo_name, ${attachedExpr}, ${modeExpr}, title, created_at, updated_at, ${activityExpr}
+        id, repo_name, ${attachedExpr}, ${modeExpr}, ${modelExpr}, ${effortExpr}, title, created_at, updated_at, ${activityExpr}
       FROM sessions;
       DROP TABLE sessions;
-      ALTER TABLE sessions_v3 RENAME TO sessions;
+      ALTER TABLE sessions_v4 RENAME TO sessions;
     `);
 
     if (tableExists(db, "events")) {
       db.exec(`
-        CREATE TABLE events_v3 (${EVENTS_TABLE_SQL});
-        INSERT INTO events_v3 (id, session_id, type, payload_json, created_at)
+        CREATE TABLE events_v4 (${EVENTS_TABLE_SQL});
+        INSERT INTO events_v4 (id, session_id, type, payload_json, created_at)
         SELECT id, session_id, type, payload_json, created_at
         FROM events
         ORDER BY id ASC;
         DROP TABLE events;
-        ALTER TABLE events_v3 RENAME TO events;
+        ALTER TABLE events_v4 RENAME TO events;
       `);
     } else {
       db.exec(`CREATE TABLE events (${EVENTS_TABLE_SQL});`);
@@ -424,7 +440,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
 
     db.exec(`
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '4')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
   });
@@ -434,7 +450,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
 
   const fkViolations = db.pragma("foreign_key_check") as unknown[];
   if (fkViolations.length > 0) {
-    throw new Error(`SQLite v3 migration foreign key integrity failure: ${JSON.stringify(fkViolations)}`);
+    throw new Error(`SQLite v4 migration foreign key integrity failure: ${JSON.stringify(fkViolations)}`);
   }
 }
 
@@ -449,24 +465,27 @@ export function createDatabase(dbPath: string): RelayDatabase {
 
   const insertSessionStmt = db.prepare(`
     INSERT INTO sessions (
-      id, repo_name, attached_resources_json, mode, title, created_at, updated_at, activity_seq
+      id, repo_name, attached_resources_json, mode, model, effort, title, created_at, updated_at, activity_seq
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1)
   `);
   const listSessionsStmt = db.prepare(`
-    SELECT id, repo_name, attached_resources_json, mode, title, created_at, updated_at
+    SELECT id, repo_name, attached_resources_json, mode, model, effort, title, created_at, updated_at
     FROM sessions
     ORDER BY updated_at DESC, activity_seq DESC
   `);
   const getSessionStmt = db.prepare(`
-    SELECT id, repo_name, attached_resources_json, mode, title, created_at, updated_at
+    SELECT id, repo_name, attached_resources_json, mode, model, effort, title, created_at, updated_at
     FROM sessions
     WHERE id = ?
   `);
   const updateSessionStmt = db.prepare(`
     UPDATE sessions
-    SET mode = ?,
+    SET repo_name = ?,
+        mode = ?,
         attached_resources_json = ?,
+        model = ?,
+        effort = ?,
         updated_at = ?,
         activity_seq = COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1
     WHERE id = ?
@@ -541,6 +560,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
     VALUES (?, ?, ?)
     ON CONFLICT(session_id, tool_name) DO NOTHING
   `);
+  const clearApprovedToolsStmt = db.prepare(`
+    DELETE FROM session_approved_tools
+    WHERE session_id = ?
+  `);
 
   const insertQuestionStmt = db.prepare(`
     INSERT INTO questions (
@@ -576,13 +599,28 @@ export function createDatabase(dbPath: string): RelayDatabase {
       if (!existing) {
         return null;
       }
+      const nextRepoName =
+        input.repoName !== undefined ? input.repoName : existing.repo_name ?? null;
       const nextMode: SessionMode = input.mode ?? (existing.mode === "plan" ? "plan" : "execute");
       const nextAttached =
         input.attachedResources !== undefined
           ? input.attachedResources
           : parseAttachedResourcesJson(existing.attached_resources_json);
+      const nextModel = input.model !== undefined ? input.model : existing.model ?? null;
+      const nextEffort = input.effort !== undefined ? input.effort : existing.effort ?? null;
       const now = new Date().toISOString();
-      updateSessionStmt.run(nextMode, JSON.stringify(nextAttached), now, sessionId);
+      updateSessionStmt.run(
+        nextRepoName,
+        nextMode,
+        JSON.stringify(nextAttached),
+        nextModel,
+        nextEffort,
+        now,
+        sessionId
+      );
+      if (nextRepoName !== (existing.repo_name ?? null)) {
+        clearApprovedToolsStmt.run(sessionId);
+      }
       const updated = getSessionStmt.get(sessionId) as SessionRow;
       return mapSessionRow(updated);
     }
@@ -698,6 +736,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
       const repoName = input.repoName ?? null;
       const attachedResources = input.attachedResources ?? [];
       const mode: SessionMode = input.mode ?? (repoName === null ? "plan" : "execute");
+      const model = input.model ?? null;
+      const effort = input.effort ?? null;
       const trimmedTitle = input.title?.trim();
       const title =
         trimmedTitle && trimmedTitle.length > 0
@@ -709,6 +749,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
         repoName,
         JSON.stringify(attachedResources),
         mode,
+        model,
+        effort,
         title,
         now,
         now
@@ -719,6 +761,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
         repoName,
         attachedResources,
         mode,
+        model,
+        effort,
         title,
         createdAt: now,
         updatedAt: now

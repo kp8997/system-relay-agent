@@ -973,4 +973,71 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       db.close();
     }
   });
+
+  it("displays mounted read-only skills, selects model/effort on create, and switches repo/model/effort mid-session", async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-switch-"));
+    tempDirs.push(baseDir);
+    const reposRoot = path.join(baseDir, "repos");
+    const contextRoot = path.join(baseDir, "context");
+    const uploadedDocsRoot = path.join(baseDir, "uploaded_documents");
+    const skillsRoot = path.join(baseDir, "skills");
+
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(reposRoot, "beta", ".git"), { recursive: true });
+    fs.mkdirSync(contextRoot, { recursive: true });
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+    fs.mkdirSync(path.join(skillsRoot, "tdd"), { recursive: true });
+    fs.writeFileSync(
+      path.join(skillsRoot, "tdd", "SKILL.md"),
+      "---\nname: tdd\ndescription: Test first workflow\n---\n"
+    );
+
+    const db = createDatabase(":memory:");
+    const config = createTestConfig(reposRoot, { contextRoot, uploadedDocsRoot });
+    config.sandbox = {
+      ...loadSandboxConfig({}),
+      contextRoot,
+      uploadedDocsRoot,
+      skillsRoot
+    };
+    const app = createRelayApp({ config, db });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      // Skills pill strip appears once loaded
+      expect(await screen.findByLabelText("Mounted read-only skills")).toHaveTextContent("tdd");
+
+      await user.selectOptions(screen.getByLabelText("Model"), "gemini-4-neon");
+      await user.selectOptions(screen.getByLabelText("Effort"), "high");
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+
+      expect(await screen.findByLabelText("Switch target repo")).toHaveValue("alpha");
+      expect(screen.getByLabelText("Session model")).toHaveValue("gemini-4-neon");
+      expect(screen.getByLabelText("Reasoning effort")).toHaveValue("high");
+
+      // Switch target repo from alpha -> beta and lower effort -> low mid-session
+      await user.selectOptions(screen.getByLabelText("Switch target repo"), "beta");
+      await waitFor(() => {
+        expect(screen.getByLabelText("Switch target repo")).toHaveValue("beta");
+      });
+
+      await user.selectOptions(screen.getByLabelText("Reasoning effort"), "low");
+      await waitFor(() => {
+        expect(screen.getByLabelText("Reasoning effort")).toHaveValue("low");
+      });
+
+      await user.type(screen.getByLabelText(/prompt/i), "[[MODEL_INFO] Check beta");
+      await user.click(screen.getByRole("button", { name: /^send$/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/\[beta\]/)).toBeInTheDocument();
+        expect(screen.getByText(/MODEL_INFO\(model=gemini-4-neon,effort=low\)/)).toBeInTheDocument();
+      });
+    } finally {
+      db.close();
+    }
+  });
 });

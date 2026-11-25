@@ -1,15 +1,18 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
-import type {
-  AnswerQuestionRequest,
-  ApprovalDecision,
-  ApprovalRecord,
-  AttachedResource,
-  ChatMessage,
-  QuestionRecord,
-  RepoSummary,
-  SessionEvent,
-  SessionMode,
-  SessionRecord
+import {
+  AGY_MODEL_PRESETS,
+  type AnswerQuestionRequest,
+  type ApprovalDecision,
+  type ApprovalRecord,
+  type AttachedResource,
+  type ChatMessage,
+  type QuestionRecord,
+  type ReasoningEffort,
+  type RepoSummary,
+  type SessionEvent,
+  type SessionMode,
+  type SessionRecord,
+  type SkillSummary
 } from "../shared/chat.js";
 import {
   answerSessionQuestion,
@@ -18,6 +21,7 @@ import {
   fetchRepos,
   fetchSessionDetail,
   fetchSessions,
+  fetchSkills,
   resolveSessionApproval,
   sendSessionMessage,
   subscribeToSessionEvents,
@@ -36,6 +40,13 @@ import { isSameResource, ResourceChips, ResourcePicker } from "./ResourcePicker.
 const INITIAL_SSE_RECONNECT_DELAY_MS = 250;
 const MAX_SSE_RECONNECT_DELAY_MS = 10_000;
 const APPROVE_PLAN_PROMPT = "Approved. Please proceed with executing the plan.";
+const REASONING_EFFORT_OPTIONS: readonly ReasoningEffort[] = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max"
+];
 
 function upsertMessage(existing: ChatMessage[], incoming: ChatMessage): ChatMessage[] {
   if (existing.some((msg) => msg.id === incoming.id)) {
@@ -125,8 +136,11 @@ function waitWithAbortAndWake(
 
 export function ChatWorkspace() {
   const [repos, setRepos] = useState<RepoSummary[]>([]);
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [selectedRepo, setSelectedRepo] = useState<string>("");
   const [draftMode, setDraftMode] = useState<SessionMode>("execute");
+  const [draftModel, setDraftModel] = useState<string>("");
+  const [draftEffort, setDraftEffort] = useState<ReasoningEffort | "">("");
   const [draftAttachments, setDraftAttachments] = useState<AttachedResource[]>([]);
   const [showDraftPicker, setShowDraftPicker] = useState<boolean>(false);
 
@@ -164,9 +178,10 @@ export function ChatWorkspace() {
   const loadWorkspaceLists = useCallback(async (signal?: AbortSignal) => {
     try {
       const cursorStore = getCursorStore();
-      const [repoList, sessionList, savedActiveId] = await Promise.all([
+      const [repoList, sessionList, skillList, savedActiveId] = await Promise.all([
         fetchRepos(signal),
         fetchSessions(signal),
+        fetchSkills(signal).catch(() => []),
         cursorStore.getActiveSessionId()
       ]);
       if (signal?.aborted) {
@@ -174,6 +189,7 @@ export function ChatWorkspace() {
       }
       setRepos(repoList);
       setSessions(sessionList);
+      setSkills(skillList);
       setSelectedRepo((current) => {
         if (current && repoList.some((r) => r.name === current)) {
           return current;
@@ -504,10 +520,14 @@ export function ChatWorkspace() {
       const created = await createSession({
         repoName: selectedRepo || null,
         mode: effectiveDraftMode,
+        model: draftModel || null,
+        effort: draftEffort || null,
         attachedResources: draftAttachments,
         title: sessionTitleInput.trim() || undefined
       });
       setSessionTitleInput("");
+      setDraftModel("");
+      setDraftEffort("");
       setDraftAttachments([]);
       setShowDraftPicker(false);
       setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
@@ -553,8 +573,11 @@ export function ChatWorkspace() {
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
 
   const handleUpdateActiveSession = async (patch: {
+    repoName?: string | null;
     mode?: SessionMode;
     attachedResources?: AttachedResource[];
+    model?: string | null;
+    effort?: ReasoningEffort | null;
   }): Promise<SessionRecord | null> => {
     if (!activeSession || isSending || isUpdatingSession) {
       return null;
@@ -748,6 +771,44 @@ export function ChatWorkspace() {
             </div>
           </div>
 
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="new-model-select" className="text-xs font-medium text-slate-300">
+              Model
+            </label>
+            <select
+              id="new-model-select"
+              value={draftModel}
+              onChange={(e) => setDraftModel(e.target.value)}
+              className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+            >
+              <option value="">Default Model</option>
+              {AGY_MODEL_PRESETS.map((preset) => (
+                <option key={preset} value={preset}>
+                  {preset}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="new-effort-select" className="text-xs font-medium text-slate-300">
+              Effort
+            </label>
+            <select
+              id="new-effort-select"
+              value={draftEffort}
+              onChange={(e) => setDraftEffort(e.target.value as ReasoningEffort | "")}
+              className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+            >
+              <option value="">Default Effort</option>
+              {REASONING_EFFORT_OPTIONS.map((level) => (
+                <option key={level} value={level}>
+                  {level}
+                </option>
+              ))}
+            </select>
+          </div>
+
           <button
             type="button"
             onClick={() => setShowDraftPicker((prev) => !prev)}
@@ -767,6 +828,26 @@ export function ChatWorkspace() {
         </div>
 
         <ResourceChips resources={draftAttachments} onRemove={handleRemoveDraft} />
+
+        {skills.length > 0 && (
+          <div
+            aria-label="Mounted read-only skills"
+            className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400"
+          >
+            <span className="font-semibold text-slate-300">
+              Skills ({skills.length}):
+            </span>
+            {skills.map((skill) => (
+              <span
+                key={skill.name}
+                title={skill.description}
+                className="rounded-full border border-slate-700 bg-slate-950/70 px-2 py-0.5 font-mono text-[11px] text-slate-300"
+              >
+                {skill.name}
+              </span>
+            ))}
+          </div>
+        )}
 
         {showDraftPicker && (
           <ResourcePicker
@@ -827,12 +908,73 @@ export function ChatWorkspace() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-sm font-medium text-slate-100">{activeSession.title}</h3>
-                <span className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-0.5 font-mono text-xs text-slate-300">
-                  {activeSession.repoName ?? "read-only"}
-                </span>
+                <select
+                  aria-label="Switch target repo"
+                  value={activeSession.repoName ?? ""}
+                  disabled={isSending || isUpdatingSession}
+                  onChange={(e) => {
+                    const nextRepo = e.target.value || null;
+                    if (nextRepo !== activeSession.repoName) {
+                      void handleUpdateActiveSession({ repoName: nextRepo });
+                    }
+                  }}
+                  className="min-h-9 rounded-full border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-200 focus:border-emerald-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <option value="" disabled={activeSession.attachedResources.length === 0}>
+                    read-only
+                  </option>
+                  {repos.map((repo) => (
+                    <option key={repo.name} value={repo.name}>
+                      {repo.name}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Session model"
+                  value={activeSession.model ?? ""}
+                  disabled={isSending || isUpdatingSession}
+                  onChange={(e) => {
+                    const nextModel = e.target.value || null;
+                    if (nextModel !== activeSession.model) {
+                      void handleUpdateActiveSession({ model: nextModel });
+                    }
+                  }}
+                  className="min-h-9 rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <option value="">Default Model</option>
+                  {activeSession.model &&
+                    !(AGY_MODEL_PRESETS as readonly string[]).includes(activeSession.model) && (
+                      <option value={activeSession.model}>{activeSession.model}</option>
+                    )}
+                  {AGY_MODEL_PRESETS.map((preset) => (
+                    <option key={preset} value={preset}>
+                      {preset}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Reasoning effort"
+                  value={activeSession.effort ?? ""}
+                  disabled={isSending || isUpdatingSession}
+                  onChange={(e) => {
+                    const nextEffort = (e.target.value || null) as ReasoningEffort | null;
+                    if (nextEffort !== activeSession.effort) {
+                      void handleUpdateActiveSession({ effort: nextEffort });
+                    }
+                  }}
+                  className="min-h-9 rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <option value="">Default Effort</option>
+                  {REASONING_EFFORT_OPTIONS.map((level) => (
+                    <option key={level} value={level}>
+                      {level}
+                    </option>
+                  ))}
+                </select>
                 <div
                   className="inline-flex rounded-xl border border-slate-700 bg-slate-950 p-1"
                   role="group"

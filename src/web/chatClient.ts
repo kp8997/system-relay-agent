@@ -11,6 +11,7 @@ import type {
   ListReposResponse,
   ListResourcesResponse,
   ListSessionsResponse,
+  ListSkillsResponse,
   QuestionRecord,
   RepoSummary,
   ResolveApprovalRequest,
@@ -19,6 +20,7 @@ import type {
   SendMessageResponse,
   SessionEvent,
   SessionRecord,
+  SkillSummary,
   UpdateSessionRequest,
   UpdateSessionResponse
 } from "../shared/chat.js";
@@ -61,6 +63,15 @@ export async function fetchRepos(signal?: AbortSignal): Promise<RepoSummary[]> {
     "Failed to load repositories"
   );
   return data.repos;
+}
+
+export async function fetchSkills(signal?: AbortSignal): Promise<SkillSummary[]> {
+  const data = await requestJson<ListSkillsResponse>(
+    "/api/skills",
+    { signal },
+    "Failed to load skills"
+  );
+  return data.skills;
 }
 
 export async function fetchSessions(signal?: AbortSignal): Promise<SessionRecord[]> {

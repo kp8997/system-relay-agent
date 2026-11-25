@@ -106,6 +106,7 @@ services:
       SANDBOX_PIDS_LIMIT: "${SANDBOX_PIDS_LIMIT:-256}"
       SANDBOX_WARM_IDLE_MS: "${SANDBOX_WARM_IDLE_MS:-600000}"
       SANDBOX_MAX_WARM_SESSIONS: "${SANDBOX_MAX_WARM_SESSIONS:-4}"
+      SANDBOX_SKILLS_ROOT: "${SANDBOX_SKILLS_ROOT:-}"
     volumes:
       - relay_data:/var/lib/system-relay-agent
       - ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}:${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}:rw

@@ -6,6 +6,7 @@ import { createRelayApp } from "../app.js";
 import { loadServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
 import { buildDockerSandboxArgs, createDockerAcpRuntime } from "../sandboxLauncher.js";
+import { discoverSkills } from "../skills.js";
 
 const tempDirs: string[] = [];
 
@@ -550,5 +551,64 @@ describe("Docker Sandbox Launcher", () => {
     } finally {
       fakeDb.close();
     }
+  });
+
+  it("mounts configured read-only skills into /home/relay-agent/.gemini/config/skills, omits absent skills dirs, and discovers valid skills cleanly", () => {
+    const baseDir = makeTempDir("relay-skills-mount-");
+    const reposRoot = path.join(baseDir, "repos");
+    const skillsRoot = path.join(baseDir, "skills");
+    const outsideSkillDir = path.join(baseDir, "outside-skill");
+
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(skillsRoot, "tdd"), { recursive: true });
+    fs.writeFileSync(
+      path.join(skillsRoot, "tdd", "SKILL.md"),
+      "---\nname: tdd\ndescription: Test-driven workflow for agents\n---\nBody"
+    );
+    fs.mkdirSync(path.join(skillsRoot, ".hidden-skill"), { recursive: true });
+    fs.writeFileSync(path.join(skillsRoot, ".hidden-skill", "SKILL.md"), "# hidden\n");
+    fs.mkdirSync(path.join(skillsRoot, "no-md"), { recursive: true });
+    fs.mkdirSync(outsideSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideSkillDir, "SKILL.md"), "# escaped\n");
+    fs.symlinkSync(outsideSkillDir, path.join(skillsRoot, "escaped-link"));
+
+    expect(discoverSkills(undefined)).toEqual([]);
+    expect(discoverSkills(path.join(baseDir, "missing-skills"))).toEqual([]);
+    expect(discoverSkills(skillsRoot)).toEqual([
+      { name: "tdd", description: "Test-driven workflow for agents" }
+    ]);
+
+    const configured = loadServerConfig({ SANDBOX_SKILLS_ROOT: skillsRoot });
+    expect(configured.sandbox.skillsRoot).toBe(skillsRoot);
+
+    const argsWithSkills = buildDockerSandboxArgs(
+      {
+        reposRoot,
+        contextRoot: path.join(baseDir, "context"),
+        uploadedDocsRoot: path.join(baseDir, "uploaded_documents"),
+        skillsRoot
+      },
+      "alpha"
+    );
+    expect(argsWithSkills).toContain(
+      `${skillsRoot}:/home/relay-agent/.gemini/config/skills:ro`
+    );
+
+    const missingSkillsRoot = path.join(baseDir, "does-not-exist-skills");
+    const argsLogPath = path.join(baseDir, "no-skills-docker-args.json");
+    const fakeDockerBin = createFakeDockerBinary(baseDir, argsLogPath);
+    const runtimeWithoutSkills = createDockerAcpRuntime({
+      dockerBin: fakeDockerBin,
+      reposRoot,
+      contextRoot: path.join(baseDir, "context"),
+      uploadedDocsRoot: path.join(baseDir, "uploaded_documents"),
+      skillsRoot: missingSkillsRoot,
+      warmIdleMs: 0
+    });
+    expect(runtimeWithoutSkills).toBeDefined();
+
+    // Ensure buildDockerSandboxArgs never passes --model or --effort CLI flags directly to agy acp
+    expect(argsWithSkills).not.toContain("--model");
+    expect(argsWithSkills).not.toContain("--effort");
   });
 });

@@ -460,4 +460,56 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
       await conn.close();
     }
   });
+
+  it("forwards session/set_model and session/set_config_option while tolerating -32601 servers", async () => {
+    const repoDir = path.join(makeTempDir("relay-acp-model-"), "demo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const runtime = createFakeAcpRuntime();
+
+    const configured = await runtime.runTurn({
+      sessionId: "sess-model",
+      repoName: "demo",
+      repoPath: repoDir,
+      model: "gemini-4-neon",
+      effort: "high",
+      prompt: "[MODEL_INFO] Check config",
+      onDelta() {}
+    });
+    expect(configured.fullText).toContain("MODEL_INFO(model=gemini-4-neon,effort=high)");
+
+    // Server without session/set_model or session/set_config_option support (-32601) still completes cleanly
+    const legacyRuntime = new StdioAcpRuntime({
+      buildProcessSpec(input) {
+        const script = [
+          "const readline = require('node:readline');",
+          "const rl = readline.createInterface({ input: process.stdin });",
+          "rl.on('line', (line) => {",
+          "  const msg = JSON.parse(line);",
+          "  if (msg.method === 'initialize') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');",
+          "  } else if (msg.method === 'session/new') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'legacy-1' } }) + '\\n');",
+          "  } else if (msg.method === 'session/set_model' || msg.method === 'session/set_config_option') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } }) + '\\n');",
+          "  } else if (msg.method === 'session/prompt') {",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fallback ok' } } } }) + '\\n');",
+          "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');",
+          "  }",
+          "});"
+        ].join("\n");
+        return { command: process.execPath, args: ["-e", script], cwd: input.repoPath };
+      }
+    });
+
+    const fallback = await legacyRuntime.runTurn({
+      sessionId: "sess-legacy-model",
+      repoName: "demo",
+      repoPath: repoDir,
+      model: "gemini-4-neon",
+      effort: "xhigh",
+      prompt: "hello",
+      onDelta() {}
+    });
+    expect(fallback.fullText).toBe("fallback ok");
+  });
 });
