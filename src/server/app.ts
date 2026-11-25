@@ -15,6 +15,7 @@ import type {
   ChatMessage,
   CreateSessionRequest,
   CreateSessionResponse,
+  GitRevertRequest,
   ListReposResponse,
   ListSessionsResponse,
   ListSkillsResponse,
@@ -50,6 +51,12 @@ import type { RelayDatabase } from "./db.js";
 import { createSessionEventBus, type SessionEventBus } from "./eventBus.js";
 import { classifyPermissionRequest, type SessionPathScope } from "./pathGuard.js";
 import { discoverRepos, RepoPathError, resolveRepoPath } from "./repos.js";
+import {
+  getGitFileDiff,
+  getGitStatus,
+  GitInspectorError,
+  revertGitFile
+} from "./gitInspector.js";
 import {
   listWorkspaceResources,
   ResourcePathError,
@@ -348,6 +355,68 @@ function createRelayAppWithResolvedRuntime(
       repos: discoverRepos(config.reposRoot)
     };
     return c.json(payload);
+  });
+
+  const hasActiveTurnForRepo = (repoName: string): boolean => {
+    for (const activeSessionId of activeTurns.keys()) {
+      const detail = db.getSession(activeSessionId);
+      if (detail?.session.repoName === repoName) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const respondGitError = (c: Context, error: unknown) => {
+    if (error instanceof GitInspectorError) {
+      return c.json(errorBody(error.code, error.message), error.status);
+    }
+    const message = error instanceof Error ? error.message : "Git inspector failed";
+    return c.json(errorBody("git_error", message), 500);
+  };
+
+  app.get("/api/repos/:name/git/status", async (c) => {
+    const repoName = c.req.param("name");
+    try {
+      const status = await getGitStatus(config.reposRoot, repoName);
+      return c.json(status);
+    } catch (error) {
+      return respondGitError(c, error);
+    }
+  });
+
+  app.get("/api/repos/:name/git/diff", async (c) => {
+    const repoName = c.req.param("name");
+    const filePath = c.req.query("path");
+    if (!filePath || filePath.trim().length === 0) {
+      return c.json(errorBody("invalid_path", "Query parameter 'path' is required"), 400);
+    }
+    try {
+      const diff = await getGitFileDiff(config.reposRoot, repoName, filePath);
+      return c.json(diff);
+    } catch (error) {
+      return respondGitError(c, error);
+    }
+  });
+
+  app.post("/api/repos/:name/git/revert", async (c) => {
+    const repoName = c.req.param("name");
+    const body = await c.req.json<GitRevertRequest>().catch(() => null);
+    if (!body || typeof body.path !== "string" || body.path.trim().length === 0) {
+      return c.json(errorBody("invalid_path", "Field 'path' is required"), 400);
+    }
+    if (hasActiveTurnForRepo(repoName)) {
+      return c.json(
+        errorBody("conflict", "Cannot revert file while a turn is active on this repository"),
+        409
+      );
+    }
+    try {
+      const result = await revertGitFile(config.reposRoot, repoName, body.path);
+      return c.json(result, 200);
+    } catch (error) {
+      return respondGitError(c, error);
+    }
   });
 
   app.get("/api/skills", (c) => {

@@ -8,6 +8,9 @@ import type {
   CreateSessionRequest,
   CreateSessionResponse,
   GetSessionResponse,
+  GitFileDiffResponse,
+  GitRepoStatusResponse,
+  GitRevertResponse,
   ListReposResponse,
   ListResourcesResponse,
   ListSessionsResponse,
@@ -72,6 +75,44 @@ export async function fetchSkills(signal?: AbortSignal): Promise<SkillSummary[]>
     "Failed to load skills"
   );
   return data.skills;
+}
+
+export async function fetchGitStatus(
+  repoName: string,
+  signal?: AbortSignal
+): Promise<GitRepoStatusResponse> {
+  return requestJson<GitRepoStatusResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/git/status`,
+    { signal },
+    "Failed to load Git status"
+  );
+}
+
+export async function fetchGitFileDiff(
+  repoName: string,
+  filePath: string,
+  signal?: AbortSignal
+): Promise<GitFileDiffResponse> {
+  const query = new URLSearchParams({ path: filePath });
+  return requestJson<GitFileDiffResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/git/diff?${query.toString()}`,
+    { signal },
+    "Failed to load file diff"
+  );
+}
+
+export async function revertGitFile(
+  repoName: string,
+  filePath: string
+): Promise<GitRevertResponse> {
+  return requestJson<GitRevertResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/git/revert`,
+    {
+      method: "POST",
+      body: JSON.stringify({ path: filePath })
+    },
+    "Failed to revert file"
+  );
 }
 
 export async function fetchSessions(signal?: AbortSignal): Promise<SessionRecord[]> {

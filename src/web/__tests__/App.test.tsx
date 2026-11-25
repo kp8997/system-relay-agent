@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1036,6 +1037,79 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
         expect(screen.getByText(/\[beta\]/)).toBeInTheDocument();
         expect(screen.getByText(/MODEL_INFO\(model=gemini-4-neon,effort=low\)/)).toBeInTheDocument();
       });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("opens Git Inspector, displays unified & split diffs, and executes 1-tap per-file revert behind confirmation", async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-git-"));
+    tempDirs.push(baseDir);
+    const reposRoot = path.join(baseDir, "repos");
+    const repoDir = path.join(reposRoot, "alpha");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const runGit = (args: string[]) =>
+      execFileSync("git", args, {
+        cwd: repoDir,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Relay Test",
+          GIT_AUTHOR_EMAIL: "relay@example.com",
+          GIT_COMMITTER_NAME: "Relay Test",
+          GIT_COMMITTER_EMAIL: "relay@example.com",
+          GIT_TERMINAL_PROMPT: "0"
+        }
+      });
+
+    runGit(["init", "-b", "main"]);
+    fs.writeFileSync(path.join(repoDir, "hello.ts"), "export const greeting = 'old';\n", "utf8");
+    runGit(["add", "hello.ts"]);
+    runGit(["commit", "-m", "init"]);
+
+    fs.writeFileSync(path.join(repoDir, "hello.ts"), "export const greeting = 'new';\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "extra.txt"), "temporary note\n", "utf8");
+
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
+      });
+
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+      const openGitBtn = await screen.findByRole("button", { name: "Git Inspector" });
+      await user.click(openGitBtn);
+
+      const dialog = await screen.findByRole("dialog", { name: "Git Inspector" });
+      await waitFor(() => {
+        expect(dialog).toHaveTextContent("main");
+      });
+      // Alphabetically extra.txt is first; verify untracked diff loads first
+      expect(await screen.findByText(/temporary note/)).toBeInTheDocument();
+
+      // Select tracked modified hello.ts, check unified diff, then toggle Split View
+      await user.click(screen.getByRole("button", { name: /hello\.ts/ }));
+      expect(await screen.findByText(/export const greeting = 'new';/)).toBeInTheDocument();
+      expect(screen.getByText(/export const greeting = 'old';/)).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Split View" }));
+      expect(await screen.findByTestId("split-diff-view")).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Revert File" }));
+      await user.click(screen.getByRole("button", { name: "Confirm Revert" }));
+
+      await waitFor(() => {
+        expect(fs.readFileSync(path.join(repoDir, "hello.ts"), "utf8")).toBe(
+          "export const greeting = 'old';\n"
+        );
+      });
+      expect(fs.existsSync(path.join(repoDir, "extra.txt"))).toBe(true);
     } finally {
       db.close();
     }

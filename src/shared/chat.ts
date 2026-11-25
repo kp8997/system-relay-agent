@@ -221,3 +221,73 @@ export interface ChatApiErrorResponse {
   status?: "error";
   userMessage?: ChatMessage;
 }
+
+export type GitFileStatusKind =
+  | "modified"
+  | "added"
+  | "deleted"
+  | "renamed"
+  | "copied"
+  | "untracked"
+  | "conflicted";
+
+export interface GitFileEntry {
+  path: string;
+  oldPath?: string;
+  indexStatus: string;
+  workTreeStatus: string;
+  kind: GitFileStatusKind;
+  staged: boolean;
+  unstaged: boolean;
+  untracked: boolean;
+}
+
+export interface GitRepoStatusResponse {
+  repoName: string;
+  branch: string | null;
+  headCommit: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  clean: boolean;
+  files: GitFileEntry[];
+}
+
+export type GitDiffLineType = "context" | "add" | "del" | "meta";
+
+export interface GitDiffLine {
+  type: GitDiffLineType;
+  oldLineNumber: number | null;
+  newLineNumber: number | null;
+  content: string;
+}
+
+export interface GitDiffHunk {
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: GitDiffLine[];
+}
+
+export interface GitFileDiffResponse {
+  repoName: string;
+  path: string;
+  kind: GitFileStatusKind | "clean";
+  isBinary: boolean;
+  truncated: boolean;
+  unifiedDiff: string;
+  hunks: GitDiffHunk[];
+}
+
+export interface GitRevertRequest {
+  path: string;
+}
+
+export interface GitRevertResponse {
+  repoName: string;
+  path: string;
+  reverted: true;
+  status: GitRepoStatusResponse;
+}

@@ -35,6 +35,7 @@ import {
   ToolCallPills,
   type ToolCallItem
 } from "./InteractiveCards.js";
+import { DiffViewer } from "./DiffViewer.js";
 import { isSameResource, ResourceChips, ResourcePicker } from "./ResourcePicker.js";
 
 const INITIAL_SSE_RECONNECT_DELAY_MS = 250;
@@ -148,6 +149,8 @@ export function ChatWorkspace() {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [sessionTitleInput, setSessionTitleInput] = useState<string>("");
   const [showActivePicker, setShowActivePicker] = useState<boolean>(false);
+  const [gitInspectorOpen, setGitInspectorOpen] = useState<boolean>(false);
+  const [gitRefreshToken, setGitRefreshToken] = useState<number>(0);
   const [isUpdatingSession, setIsUpdatingSession] = useState<boolean>(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -320,6 +323,7 @@ export function ChatWorkspace() {
         setPendingApprovals([]);
         setPendingQuestions([]);
         setMessages((prev) => upsertMessage(prev, event.payload.message));
+        setGitRefreshToken((prev) => prev + 1);
         setIsSending(false);
         setIsCancelling(false);
       } else if (event.type === "turn_error") {
@@ -1024,6 +1028,15 @@ export function ChatWorkspace() {
                 >
                   + Attach
                 </button>
+                {activeSession.repoName && (
+                  <button
+                    type="button"
+                    onClick={() => setGitInspectorOpen(true)}
+                    className="min-h-10 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-500"
+                  >
+                    Git Inspector
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1160,6 +1173,16 @@ export function ChatWorkspace() {
             </div>
           </form>
         </div>
+      )}
+
+      {activeSession?.repoName && (
+        <DiffViewer
+          repoName={activeSession.repoName}
+          open={gitInspectorOpen}
+          isTurnActive={isSending}
+          refreshToken={gitRefreshToken}
+          onClose={() => setGitInspectorOpen(false)}
+        />
       )}
     </section>
   );
