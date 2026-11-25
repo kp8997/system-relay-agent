@@ -19,11 +19,17 @@ import type {
   ListResourcesResponse,
   ListSessionsResponse,
   ListSkillsResponse,
+  NoteDiffResponse,
+  NoteHistoryResponse,
+  NoteRecordResponse,
   QuestionRecord,
   RepoSummary,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
   ResourceZone,
+  RevertNoteResponse,
+  SaveNoteRequest,
+  SaveNoteResponse,
   SendMessageResponse,
   SessionEvent,
   SessionRecord,
@@ -182,6 +188,78 @@ export async function deleteOriginalDocumentById(
     `/api/documents/${encodeURIComponent(documentId)}`,
     { method: "DELETE" },
     "Failed to delete document"
+  );
+}
+
+function encodeNotePathSegments(notePath: string): string {
+  const cleaned = notePath.startsWith("notes/") ? notePath.slice("notes/".length) : notePath;
+  return cleaned.split("/").map((segment) => encodeURIComponent(segment)).join("/");
+}
+
+export async function fetchLivingNote(
+  notePath: string,
+  signal?: AbortSignal
+): Promise<NoteRecordResponse> {
+  return requestJson<NoteRecordResponse>(
+    `/api/documents/notes/${encodeNotePathSegments(notePath)}`,
+    { signal },
+    "Failed to load living note"
+  );
+}
+
+export async function saveLivingNote(
+  notePath: string,
+  input: SaveNoteRequest
+): Promise<SaveNoteResponse> {
+  return requestJson<SaveNoteResponse>(
+    `/api/documents/notes/${encodeNotePathSegments(notePath)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify(input)
+    },
+    "Failed to save living note"
+  );
+}
+
+export async function fetchNoteHistory(
+  notePath: string,
+  signal?: AbortSignal
+): Promise<NoteHistoryResponse> {
+  const query = new URLSearchParams({ path: notePath });
+  return requestJson<NoteHistoryResponse>(
+    `/api/documents/notes-history?${query.toString()}`,
+    { signal },
+    "Failed to load note history"
+  );
+}
+
+export async function fetchNoteDiff(
+  notePath: string,
+  commitHash?: string,
+  signal?: AbortSignal
+): Promise<NoteDiffResponse> {
+  const query = new URLSearchParams({ path: notePath });
+  if (commitHash) {
+    query.set("commit", commitHash);
+  }
+  return requestJson<NoteDiffResponse>(
+    `/api/documents/notes-diff?${query.toString()}`,
+    { signal },
+    "Failed to load note diff"
+  );
+}
+
+export async function revertLivingNote(
+  notePath: string,
+  commitHash?: string
+): Promise<RevertNoteResponse> {
+  return requestJson<RevertNoteResponse>(
+    "/api/documents/notes-revert",
+    {
+      method: "POST",
+      body: JSON.stringify({ path: notePath, ...(commitHash ? { commitHash } : {}) })
+    },
+    "Failed to revert living note"
   );
 }
 

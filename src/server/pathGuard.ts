@@ -23,6 +23,14 @@ export interface SessionPathScope {
   attachedResources: readonly AttachedResource[];
 }
 
+export interface NoteDiffProposalInput {
+  noteRelPath: string;
+  docRelativePath: string;
+  proposedContent?: string;
+  oldText?: string;
+  newText?: string;
+}
+
 export interface PermissionClassification {
   action: "allow" | "prompt" | "auto_deny";
   tier: ApprovalTier;
@@ -32,6 +40,7 @@ export interface PermissionClassification {
   resolvedPaths: string[];
   command?: string;
   denyReason?: string;
+  noteProposal?: NoteDiffProposalInput;
 }
 
 interface AllowedTarget {
@@ -469,6 +478,142 @@ function normalizeToolName(
   return "unknown_tool";
 }
 
+function readFirstStringKey(
+  obj: Record<string, unknown> | undefined,
+  keys: readonly string[]
+): string | undefined {
+  if (!obj) {
+    return undefined;
+  }
+  for (const key of keys) {
+    const value = obj[key];
+    if (typeof value === "string") {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function classifyUploadedNoteWriteProposal(
+  primaryPaths: ReadonlySet<string>,
+  rawInput: Record<string, unknown> | undefined,
+  params: Record<string, unknown> | undefined,
+  scope: SessionPathScope,
+  toolName: string
+): PermissionClassification | null {
+  if (primaryPaths.size !== 1) {
+    return null;
+  }
+  const [rawTarget] = [...primaryPaths];
+  if (!rawTarget) {
+    return null;
+  }
+
+  let mappedHostPath: string;
+  try {
+    mappedHostPath = mapWorkspacePathToHost(rawTarget, scope);
+  } catch {
+    return null;
+  }
+
+  const docsHostRoot = path.resolve(scope.roots.uploadedDocsRoot);
+  const relFromDocs = path.relative(docsHostRoot, mappedHostPath);
+  if (!relFromDocs || relFromDocs.startsWith("..") || path.isAbsolute(relFromDocs)) {
+    return null;
+  }
+
+  const posixRel = relFromDocs.split(path.sep).join("/");
+  if (posixRel === "originals" || posixRel.startsWith("originals/")) {
+    return {
+      action: "auto_deny",
+      tier: 2,
+      toolName,
+      accessMode: "write",
+      targetPaths: [rawTarget],
+      resolvedPaths: [],
+      denyReason: "Direct writes to immutable originals/ are strictly prohibited"
+    };
+  }
+
+  if (!posixRel.startsWith("notes/")) {
+    return null;
+  }
+
+  const noteRelPath = posixRel.slice("notes/".length);
+  if (
+    !noteRelPath ||
+    hasHiddenRelativeSegment(noteRelPath) ||
+    noteRelPath.split("/").some((seg) => !seg || seg === "." || seg === "..") ||
+    path.extname(noteRelPath).toLowerCase() !== ".md"
+  ) {
+    return {
+      action: "auto_deny",
+      tier: 2,
+      toolName,
+      accessMode: "write",
+      targetPaths: [rawTarget],
+      resolvedPaths: [],
+      denyReason: `Living note proposals require a safe .md path under notes/: "${rawTarget}"`
+    };
+  }
+
+  const docsReal = fs.existsSync(docsHostRoot) ? fs.realpathSync(docsHostRoot) : docsHostRoot;
+  const notesHost = path.join(docsReal, "notes");
+  const notesReal = fs.existsSync(notesHost) ? fs.realpathSync(notesHost) : notesHost;
+  let candidateReal: string;
+  try {
+    candidateReal = resolveDeepestRealPath(path.resolve(notesReal, noteRelPath));
+  } catch (error) {
+    return {
+      action: "auto_deny",
+      tier: 2,
+      toolName,
+      accessMode: "write",
+      targetPaths: [rawTarget],
+      resolvedPaths: [],
+      denyReason: error instanceof Error ? error.message : String(error)
+    };
+  }
+
+  const safeCheck = path.relative(notesReal, candidateReal);
+  if (!safeCheck || safeCheck.startsWith("..") || path.isAbsolute(safeCheck) || hasHiddenRelativeSegment(safeCheck)) {
+    return {
+      action: "auto_deny",
+      tier: 2,
+      toolName,
+      accessMode: "write",
+      targetPaths: [rawTarget],
+      resolvedPaths: [],
+      denyReason: `Proposed note path escapes notes/ boundary: "${rawTarget}"`
+    };
+  }
+
+  const proposedContent =
+    readFirstStringKey(rawInput, ["content", "new_content", "newContent", "text", "codeContent"]) ??
+    readFirstStringKey(params, ["content", "new_content", "newContent"]);
+  const oldText =
+    readFirstStringKey(rawInput, ["old_text", "oldText", "target", "TargetContent"]) ??
+    readFirstStringKey(params, ["old_text", "oldText", "target"]);
+  const newText =
+    readFirstStringKey(rawInput, ["new_text", "newText", "replacement", "ReplacementContent"]) ??
+    readFirstStringKey(params, ["new_text", "newText", "replacement"]);
+
+  return {
+    action: "prompt",
+    tier: 2,
+    toolName,
+    accessMode: "write",
+    targetPaths: [rawTarget],
+    resolvedPaths: [candidateReal],
+    noteProposal: {
+      noteRelPath,
+      docRelativePath: `notes/${noteRelPath}`,
+      ...(proposedContent !== undefined ? { proposedContent } : {}),
+      ...(oldText !== undefined && newText !== undefined ? { oldText, newText } : {})
+    }
+  };
+}
+
 /**
  * Classifies an ACP `session/request_permission` payload against Layer 2 Path Guard
  * and Layer 3 permission tiers (`0` auto-allow, `1` prompt/session-approve, `2` always prompt).
@@ -574,6 +719,19 @@ export function classifyPermissionRequest(
 
   const allTargets = [...primaryPaths];
   const resolvedPaths: string[] = [];
+
+  if (!explicitDeleteTool && !isShellTool && explicitWriteTool) {
+    const noteProposalResult = classifyUploadedNoteWriteProposal(
+      primaryPaths,
+      rawInput,
+      params,
+      scope,
+      toolName
+    );
+    if (noteProposalResult) {
+      return noteProposalResult;
+    }
+  }
 
   try {
     if (accessMode === "write" && scope.repoName === null) {

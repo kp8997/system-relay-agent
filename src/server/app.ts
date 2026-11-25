@@ -28,6 +28,8 @@ import type {
   ReasoningEffort,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
+  RevertNoteRequest,
+  SaveNoteRequest,
   SendMessageRequest,
   SendMessageResponse,
   SessionEvent,
@@ -71,6 +73,16 @@ import {
   GitInspectorError,
   revertGitFile
 } from "./gitInspector.js";
+import {
+  computeProposedNoteDiff,
+  getLivingNote,
+  getNoteDiff,
+  getNoteHistory,
+  NoteError,
+  revertLivingNote,
+  saveLivingNote,
+  type ProposedNoteDiffPreview
+} from "./notes.js";
 import {
   listWorkspaceResources,
   ResourcePathError,
@@ -629,6 +641,102 @@ function createRelayAppWithResolvedRuntime(
     }
   });
 
+  const respondNoteError = (c: Context, error: unknown) => {
+    if (error instanceof NoteError) {
+      return c.json(errorBody(error.code, error.message), error.status);
+    }
+    const message = error instanceof Error ? error.message : "Living note operation failed";
+    return c.json(errorBody("bad_request", message), 400);
+  };
+
+  app.get("/api/documents/notes-history", async (c) => {
+    const notePath = c.req.query("path");
+    if (!notePath || notePath.trim().length === 0) {
+      return c.json(errorBody("bad_request", "Query parameter 'path' is required"), 400);
+    }
+    try {
+      const history = await getNoteHistory(workspaceRoots.uploadedDocsRoot, notePath);
+      return c.json(history);
+    } catch (error) {
+      return respondNoteError(c, error);
+    }
+  });
+
+  app.get("/api/documents/notes-diff", async (c) => {
+    const notePath = c.req.query("path");
+    const commitHash = c.req.query("commit")?.trim() || undefined;
+    if (!notePath || notePath.trim().length === 0) {
+      return c.json(errorBody("bad_request", "Query parameter 'path' is required"), 400);
+    }
+    try {
+      const diff = await getNoteDiff(workspaceRoots.uploadedDocsRoot, notePath, commitHash);
+      return c.json(diff);
+    } catch (error) {
+      return respondNoteError(c, error);
+    }
+  });
+
+  app.post("/api/documents/notes-revert", async (c) => {
+    const body = await c.req.json<RevertNoteRequest>().catch(() => null);
+    if (!body || typeof body.path !== "string" || body.path.trim().length === 0) {
+      return c.json(errorBody("bad_request", "Field 'path' is required"), 400);
+    }
+    const commitHash =
+      typeof body.commitHash === "string" && body.commitHash.trim().length > 0
+        ? body.commitHash.trim()
+        : undefined;
+    try {
+      const reverted = await revertLivingNote({
+        db,
+        uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+        notePath: body.path,
+        commitHash
+      });
+      return c.json(reverted, 200);
+    } catch (error) {
+      return respondNoteError(c, error);
+    }
+  });
+
+  const extractNotesRoutePath = (requestPath: string): string => {
+    const prefix = "/api/documents/notes/";
+    if (!requestPath.startsWith(prefix)) {
+      return "";
+    }
+    return decodeURIComponent(requestPath.slice(prefix.length));
+  };
+
+  app.get("/api/documents/notes/*", async (c) => {
+    const notePath = extractNotesRoutePath(c.req.path);
+    try {
+      const note = await getLivingNote(db, workspaceRoots.uploadedDocsRoot, notePath);
+      return c.json(note);
+    } catch (error) {
+      return respondNoteError(c, error);
+    }
+  });
+
+  app.put("/api/documents/notes/*", async (c) => {
+    const notePath = extractNotesRoutePath(c.req.path);
+    const body = await c.req.json<SaveNoteRequest>().catch(() => null);
+    if (!body || typeof body.content !== "string") {
+      return c.json(errorBody("bad_request", "Field 'content' must be a string"), 400);
+    }
+    try {
+      const saved = await saveLivingNote({
+        db,
+        uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+        notePath,
+        content: body.content,
+        title: typeof body.title === "string" ? body.title : undefined,
+        commitMessage: typeof body.commitMessage === "string" ? body.commitMessage : undefined
+      });
+      return c.json(saved, 200);
+    } catch (error) {
+      return respondNoteError(c, error);
+    }
+  });
+
   app.get("/api/sessions", (c) => {
     const payload: ListSessionsResponse = {
       sessions: db.listSessions()
@@ -1101,7 +1209,12 @@ function createRelayAppWithResolvedRuntime(
     const attachedScopePaths = resolvedAttachments.map((item) =>
       config.runtimeMode === "docker-acp" ? item.containerPath : item.hostPath
     );
-    const turnRepoPath = resolvedRepoPath ?? resolvedAttachments[0]!.hostPath;
+    const primaryAttachment = resolvedAttachments[0];
+    const turnRepoPath =
+      resolvedRepoPath ??
+      (primaryAttachment!.resource.kind === "file"
+        ? path.dirname(primaryAttachment!.hostPath)
+        : primaryAttachment!.hostPath);
     const pathScope: SessionPathScope = {
       roots: workspaceRoots,
       repoName: detail.session.repoName,
@@ -1159,6 +1272,42 @@ function createRelayAppWithResolvedRuntime(
               return buildPermissionOutcome(params, "approve_session");
             }
 
+            let notePreview: ProposedNoteDiffPreview | null = null;
+            if (classification.noteProposal) {
+              const proposal = classification.noteProposal;
+              let proposedContent = proposal.proposedContent;
+              if (
+                proposedContent === undefined &&
+                proposal.oldText !== undefined &&
+                proposal.newText !== undefined
+              ) {
+                const currentPath = path.resolve(
+                  workspaceRoots.uploadedDocsRoot,
+                  "notes",
+                  proposal.noteRelPath
+                );
+                const existing = fs.existsSync(currentPath)
+                  ? fs.readFileSync(currentPath, "utf8")
+                  : "";
+                if (!existing.includes(proposal.oldText)) {
+                  return buildPermissionOutcome(params, "deny");
+                }
+                proposedContent = existing.replace(proposal.oldText, proposal.newText);
+              }
+              if (proposedContent === undefined) {
+                return buildPermissionOutcome(params, "deny");
+              }
+              try {
+                notePreview = computeProposedNoteDiff(
+                  workspaceRoots.uploadedDocsRoot,
+                  proposal.noteRelPath,
+                  proposedContent
+                );
+              } catch {
+                return buildPermissionOutcome(params, "deny");
+              }
+            }
+
             const approval = db.createApproval({
               sessionId,
               toolName: classification.toolName,
@@ -1174,7 +1323,16 @@ function createRelayAppWithResolvedRuntime(
                 accessMode: classification.accessMode,
                 targetPaths: classification.targetPaths,
                 resolvedPaths: classification.resolvedPaths,
-                ...(classification.command ? { command: classification.command } : {})
+                ...(classification.command ? { command: classification.command } : {}),
+                ...(notePreview
+                  ? {
+                      noteProposal: {
+                        relativePath: notePreview.docRelativePath,
+                        unifiedDiff: notePreview.unifiedDiff,
+                        hunks: notePreview.hunks
+                      }
+                    }
+                  : {})
               }
             });
             safeAppendAndPublish(sessionId, "approval_required", { approval });
@@ -1199,6 +1357,16 @@ function createRelayAppWithResolvedRuntime(
               });
               abortController.signal.addEventListener("abort", onAbort, { once: true });
             });
+
+            if (notePreview && (decision === "approve" || decision === "approve_session")) {
+              await saveLivingNote({
+                db,
+                uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+                notePath: notePreview.noteRelPath,
+                content: notePreview.proposedContent,
+                commitMessage: `AI-approved note update: ${notePreview.noteRelPath}`
+              });
+            }
 
             return buildPermissionOutcome(params, decision);
           },

@@ -1246,4 +1246,96 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       db.close();
     }
   });
+
+  it("authors living Markdown notes with Git snapshots & history revert, and approves Tier-2 AI note diffs inline", async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-notes-"));
+    tempDirs.push(baseDir);
+    const reposRoot = path.join(baseDir, "repos");
+    const contextRoot = path.join(baseDir, "context");
+    const uploadedDocsRoot = path.join(baseDir, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(contextRoot, { recursive: true });
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({
+      config: createTestConfig(reposRoot, { contextRoot, uploadedDocsRoot }),
+      db
+    });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
+      });
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+      await screen.findByLabelText(/prompt/i);
+
+      // Open Document Library and create a new living note
+      await user.click(screen.getByRole("button", { name: "Documents" }));
+      const dialog = await screen.findByRole("dialog", { name: "Document Library" });
+      await user.click(within(dialog).getByRole("button", { name: "+ New Note" }));
+      await user.type(within(dialog).getByLabelText("New note filename"), "career-log.md");
+      await user.click(within(dialog).getByRole("button", { name: "Create Note" }));
+
+      const editor = await within(dialog).findByLabelText("Note markdown editor");
+      await user.clear(editor);
+      await user.type(editor, "# Career Log\n- Initial entry\n");
+      await user.type(within(dialog).getByLabelText("Snapshot commit message"), "Seed career log");
+      await user.click(within(dialog).getByRole("button", { name: "Save Snapshot" }));
+
+      expect(await within(dialog).findByText(/notes\/career-log\.md ·/)).toBeInTheDocument();
+
+      // Save second snapshot & verify Rendered Preview tab
+      await user.type(editor, "- Temporary draft line\n");
+      await user.type(within(dialog).getByLabelText("Snapshot commit message"), "Second snapshot");
+      await user.click(within(dialog).getByRole("button", { name: "Save Snapshot" }));
+      await user.click(within(dialog).getByRole("button", { name: "Rendered Preview" }));
+      expect(await within(dialog).findByLabelText("Markdown note preview")).toHaveTextContent(
+        "Temporary draft line"
+      );
+
+      // Inspect History & Revert to first snapshot ("Seed career log")
+      await user.click(within(dialog).getByRole("button", { name: "History" }));
+      expect(await within(dialog).findByText("Seed career log")).toBeInTheDocument();
+
+      const revertButtons = await within(dialog).findAllByRole("button", {
+        name: "Revert to Snapshot"
+      });
+      // Commits ordered newest-first; second button reverts to "Seed career log"
+      await user.click(revertButtons[1]!);
+      await user.click(within(dialog).getByRole("button", { name: "Confirm Revert" }));
+
+      await waitFor(() => {
+        expect(fs.readFileSync(path.join(uploadedDocsRoot, "notes", "career-log.md"), "utf8")).toBe(
+          "# Career Log\n- Initial entry\n"
+        );
+      });
+
+      await user.click(within(dialog).getByRole("button", { name: "Close" }));
+
+      // Run AI turn proposing a diff on notes/career-log.md -> Tier-2 Approval Card renders diff
+      await user.type(screen.getByLabelText(/prompt/i), "[[PROPOSE_NOTE_DIFF]");
+      await user.click(screen.getByRole("button", { name: /^send$/i }));
+
+      expect(await screen.findByText("Tier 2 Approval")).toBeInTheDocument();
+      const diffPreview = await screen.findByLabelText("Proposed note diff");
+      expect(diffPreview).toHaveTextContent("notes/career-log.md");
+      expect(diffPreview).toHaveTextContent("Shipped Phase 3 Living Notes");
+
+      await user.click(screen.getByRole("button", { name: /^Approve$/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/NoteProposal=selected:allow_once/)).toBeInTheDocument();
+      });
+      expect(fs.readFileSync(path.join(uploadedDocsRoot, "notes", "career-log.md"), "utf8")).toContain(
+        "Shipped Phase 3 Living Notes"
+      );
+    } finally {
+      db.close();
+    }
+  });
 });

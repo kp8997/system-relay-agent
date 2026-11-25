@@ -395,6 +395,44 @@ async function handleMessage(msg) {
         extraChunks.push(`Tier2=${formatPermissionOutcome(res)} `);
       }
 
+      if (currentPromptText.includes("[PROPOSE_NOTE_DIFF]")) {
+        const res = await sendClientRequest("session/request_permission", {
+          sessionId: targetSessionId,
+          toolCall: {
+            toolCallId: "perm-note-diff-1",
+            toolName: "write_file",
+            kind: "edit",
+            title: "Propose update to uploaded_documents/notes/career-log.md",
+            locations: [{ path: "/workspace/uploaded_documents/notes/career-log.md" }],
+            rawInput: {
+              path: "/workspace/uploaded_documents/notes/career-log.md",
+              content: "# Career Log\n- Initial entry\n- Shipped Phase 3 Living Notes\n"
+            }
+          },
+          options: DEFAULT_PERMISSION_OPTIONS
+        });
+        extraChunks.push(`NoteProposal=${formatPermissionOutcome(res)} `);
+      }
+
+      if (currentPromptText.includes("[WRITE_ORIGINALS_DENY]")) {
+        const res = await sendClientRequest("session/request_permission", {
+          sessionId: targetSessionId,
+          toolCall: {
+            toolCallId: "perm-originals-deny-1",
+            toolName: "write_file",
+            kind: "edit",
+            title: "Attempt write in uploaded_documents/originals/immutable.md",
+            locations: [{ path: "/workspace/uploaded_documents/originals/immutable.md" }],
+            rawInput: {
+              path: "/workspace/uploaded_documents/originals/immutable.md",
+              content: "tampered"
+            }
+          },
+          options: DEFAULT_PERMISSION_OPTIONS
+        });
+        extraChunks.push(`OriginalsWrite=${formatPermissionOutcome(res)} `);
+      }
+
       if (
         currentPromptText.includes("[ASK_QUESTION_STRICT]") ||
         currentPromptText.includes("[ASK_QUESTION]")

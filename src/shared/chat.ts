@@ -342,3 +342,56 @@ export interface DeleteDocumentResponse {
   id: string;
   totalBytes: number;
 }
+
+export interface NoteCommitEntry {
+  hash: string;
+  shortHash: string;
+  message: string;
+  author: string;
+  date: string;
+}
+
+export interface NoteRecordResponse {
+  document: DocumentRecord;
+  content: string;
+  commitHash: string;
+  commits: NoteCommitEntry[];
+}
+
+export interface SaveNoteRequest {
+  content: string;
+  title?: string;
+  commitMessage?: string;
+}
+
+export interface SaveNoteResponse {
+  document: DocumentRecord;
+  content: string;
+  commitHash: string;
+  changed: boolean;
+}
+
+export interface NoteHistoryResponse {
+  relativePath: string;
+  commits: NoteCommitEntry[];
+}
+
+export interface NoteDiffResponse {
+  relativePath: string;
+  fromCommit: string | null;
+  toCommit: string | null;
+  unifiedDiff: string;
+  hunks: GitDiffHunk[];
+}
+
+export interface RevertNoteRequest {
+  path: string;
+  commitHash?: string;
+}
+
+export interface RevertNoteResponse {
+  document: DocumentRecord;
+  content: string;
+  commitHash: string;
+  commits: NoteCommitEntry[];
+}
