@@ -607,8 +607,26 @@ describe("Docker Sandbox Launcher", () => {
     });
     expect(runtimeWithoutSkills).toBeDefined();
 
-    // Ensure buildDockerSandboxArgs never passes --model or --effort CLI flags directly to agy acp
+    // Ensure buildDockerSandboxArgs never passes --model, --effort, or host GITHUB_PAT to sandbox
     expect(argsWithSkills).not.toContain("--model");
     expect(argsWithSkills).not.toContain("--effort");
+
+    const priorPat = process.env.GITHUB_PAT;
+    process.env.GITHUB_PAT = "github_pat_never_leak_to_sandbox_999";
+    try {
+      const cfgWithPat = loadServerConfig({ GITHUB_PAT: process.env.GITHUB_PAT });
+      const argsWithPatHost = buildDockerSandboxArgs(
+        { ...cfgWithPat.sandbox, reposRoot: cfgWithPat.reposRoot },
+        "alpha"
+      );
+      expect(argsWithPatHost.join(" ")).not.toContain("GITHUB_PAT");
+      expect(argsWithPatHost.join(" ")).not.toContain("github_pat_never_leak_to_sandbox_999");
+    } finally {
+      if (priorPat === undefined) {
+        delete process.env.GITHUB_PAT;
+      } else {
+        process.env.GITHUB_PAT = priorPat;
+      }
+    }
   });
 });

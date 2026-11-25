@@ -11,7 +11,12 @@ import type {
   DocumentZone,
   GetDocumentContentResponse,
   GetSessionResponse,
+  GitCommitRequest,
+  GitCommitResponse,
   GitFileDiffResponse,
+  GitHubBrokerStatusResponse,
+  GitPushRequest,
+  GitPushResponse,
   GitRepoStatusResponse,
   GitRevertResponse,
   ListDocumentsResponse,
@@ -36,7 +41,9 @@ import type {
   SkillSummary,
   UpdateSessionRequest,
   UpdateSessionResponse,
-  UploadDocumentResponse
+  UploadDocumentResponse,
+  UpsertPullRequestRequest,
+  UpsertPullRequestResponse
 } from "../shared/chat.js";
 
 async function readErrorMessage(response: Response, fallback: string): Promise<string> {
@@ -123,6 +130,59 @@ export async function revertGitFile(
       body: JSON.stringify({ path: filePath })
     },
     "Failed to revert file"
+  );
+}
+
+export async function fetchGitHubBrokerStatus(
+  repoName: string,
+  signal?: AbortSignal
+): Promise<GitHubBrokerStatusResponse> {
+  return requestJson<GitHubBrokerStatusResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/github/status`,
+    { signal },
+    "Failed to load GitHub broker status"
+  );
+}
+
+export async function commitRepoChanges(
+  repoName: string,
+  input: GitCommitRequest
+): Promise<GitCommitResponse> {
+  return requestJson<GitCommitResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/github/commit`,
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to commit changes"
+  );
+}
+
+export async function pushRepoBranch(
+  repoName: string,
+  input: GitPushRequest
+): Promise<GitPushResponse> {
+  return requestJson<GitPushResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/github/push`,
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to push branch"
+  );
+}
+
+export async function upsertRepoPullRequest(
+  repoName: string,
+  input: UpsertPullRequestRequest
+): Promise<UpsertPullRequestResponse> {
+  return requestJson<UpsertPullRequestResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/github/pr`,
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to open or update Pull Request"
   );
 }
 

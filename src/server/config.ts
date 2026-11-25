@@ -37,6 +37,13 @@ export interface DocumentStorageConfig {
   maxTotalBytes: number;
 }
 
+export interface GitHubBrokerConfig {
+  pat?: string;
+  apiBaseUrl: string;
+  authorName: string;
+  authorEmail: string;
+}
+
 export interface ServerConfig {
   host: string;
   port: number;
@@ -47,11 +54,13 @@ export interface ServerConfig {
   staticDir?: string;
   sandbox?: SandboxConfig;
   documents?: DocumentStorageConfig;
+  github?: GitHubBrokerConfig;
 }
 
 export interface LoadedServerConfig extends ServerConfig {
   sandbox: SandboxConfig;
   documents: DocumentStorageConfig;
+  github: GitHubBrokerConfig;
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -195,6 +204,12 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): LoadedSe
         DEFAULT_DOC_MAX_TOTAL_BYTES,
         "DOC_MAX_TOTAL_BYTES"
       )
+    },
+    github: {
+      ...(env.GITHUB_PAT?.trim() ? { pat: env.GITHUB_PAT.trim() } : {}),
+      apiBaseUrl: (env.GITHUB_API_BASE_URL?.trim() || "https://api.github.com").replace(/\/+$/, ""),
+      authorName: env.GIT_AUTHOR_NAME?.trim() || "System Relay Agent",
+      authorEmail: env.GIT_AUTHOR_EMAIL?.trim() || "relay@local"
     },
     ...(staticDir ? { staticDir } : {})
   };

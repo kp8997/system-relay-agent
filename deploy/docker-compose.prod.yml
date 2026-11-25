@@ -109,6 +109,10 @@ services:
       SANDBOX_SKILLS_ROOT: "${SANDBOX_SKILLS_ROOT:-}"
       DOC_MAX_FILE_BYTES: "${DOC_MAX_FILE_BYTES:-26214400}"
       DOC_MAX_TOTAL_BYTES: "${DOC_MAX_TOTAL_BYTES:-524288000}"
+      GITHUB_PAT: ${GITHUB_PAT:-}
+      GITHUB_API_BASE_URL: ${GITHUB_API_BASE_URL:-https://api.github.com}
+      GIT_AUTHOR_NAME: ${GIT_AUTHOR_NAME:-System Relay Agent}
+      GIT_AUTHOR_EMAIL: ${GIT_AUTHOR_EMAIL:-relay@local}
     volumes:
       - relay_data:/var/lib/system-relay-agent
       - ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}:${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}:rw

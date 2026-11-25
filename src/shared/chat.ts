@@ -395,3 +395,68 @@ export interface RevertNoteResponse {
   commitHash: string;
   commits: NoteCommitEntry[];
 }
+
+export interface GitHubBrokerStatusResponse {
+  configured: boolean;
+  repoName: string;
+  branch: string | null;
+  remoteUrl: string | null;
+  githubRepo: { owner: string; repo: string } | null;
+  canCommit: boolean;
+  canPush: boolean;
+  canCreatePr: boolean;
+}
+
+export interface GitCommitRequest {
+  message: string;
+  confirmTier2: boolean;
+}
+
+export interface GitCommitResponse {
+  repoName: string;
+  branch: string | null;
+  commitHash: string;
+  shortHash: string;
+  message: string;
+  status: GitRepoStatusResponse;
+}
+
+export interface GitPushRequest {
+  remote?: string;
+  branch?: string;
+  setUpstream?: boolean;
+  confirmTier2: boolean;
+}
+
+export interface GitPushResponse {
+  repoName: string;
+  remote: string;
+  branch: string;
+  output: string;
+  status: GitRepoStatusResponse;
+}
+
+export interface GitHubPullRequestSummary {
+  number: number;
+  title: string;
+  body: string;
+  state: string;
+  htmlUrl: string;
+  head: string;
+  base: string;
+  draft: boolean;
+}
+
+export interface UpsertPullRequestRequest {
+  title: string;
+  body?: string;
+  base?: string;
+  head?: string;
+  draft?: boolean;
+  confirmTier2: boolean;
+}
+
+export interface UpsertPullRequestResponse {
+  action: "created" | "updated";
+  pullRequest: GitHubPullRequestSummary;
+}

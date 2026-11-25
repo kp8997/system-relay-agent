@@ -18,6 +18,8 @@ import type {
   DeleteDocumentResponse,
   DocumentZone,
   GetDocumentContentResponse,
+  GitCommitRequest,
+  GitPushRequest,
   GitRevertRequest,
   ListDocumentsResponse,
   ListReposResponse,
@@ -37,7 +39,8 @@ import type {
   SessionEventType,
   SessionMode,
   UpdateSessionRequest,
-  UpdateSessionResponse
+  UpdateSessionResponse,
+  UpsertPullRequestRequest
 } from "../shared/chat.js";
 import type { HealthResponse } from "../shared/health.js";
 import {
@@ -74,6 +77,15 @@ import {
   revertGitFile
 } from "./gitInspector.js";
 import {
+  commitRepoChanges,
+  getGitHubBrokerStatus,
+  GitHubBrokerError,
+  pushRepoBranch,
+  upsertGitHubPullRequest,
+  type GitHubBrokerOptions,
+  type GitHubFetchTransport
+} from "./githubBroker.js";
+import {
   computeProposedNoteDiff,
   getLivingNote,
   getNoteDiff,
@@ -98,6 +110,7 @@ export interface RelayAppDependencies {
   db: RelayDatabase;
   runtime?: AgentRuntime;
   eventBus?: SessionEventBus;
+  githubTransport?: GitHubFetchTransport;
 }
 
 export interface RunningRelayServer {
@@ -345,7 +358,8 @@ function createRelayAppWithResolvedRuntime(
   {
     config,
     db,
-    eventBus: providedEventBus
+    eventBus: providedEventBus,
+    githubTransport
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): Hono<{
@@ -442,6 +456,119 @@ function createRelayAppWithResolvedRuntime(
       return c.json(result, 200);
     } catch (error) {
       return respondGitError(c, error);
+    }
+  });
+
+  const githubBrokerOptions: GitHubBrokerOptions = {
+    pat: config.github?.pat,
+    apiBaseUrl: config.github?.apiBaseUrl,
+    authorName: config.github?.authorName,
+    authorEmail: config.github?.authorEmail,
+    transport: githubTransport
+  };
+
+  const respondGitHubBrokerError = (c: Context, error: unknown) => {
+    if (error instanceof GitHubBrokerError) {
+      return c.json(errorBody(error.code, error.message), error.status);
+    }
+    const message = error instanceof Error ? error.message : "GitHub broker failed";
+    return c.json(errorBody("git_error", message), 500);
+  };
+
+  app.get("/api/repos/:name/github/status", async (c) => {
+    const repoName = c.req.param("name");
+    try {
+      const status = await getGitHubBrokerStatus(config.reposRoot, repoName, githubBrokerOptions);
+      return c.json(status);
+    } catch (error) {
+      return respondGitHubBrokerError(c, error);
+    }
+  });
+
+  app.post("/api/repos/:name/github/commit", async (c) => {
+    const repoName = c.req.param("name");
+    const body = await c.req.json<GitCommitRequest>().catch(() => null);
+    if (!body || typeof body.message !== "string") {
+      return c.json(errorBody("bad_request", "Field 'message' is required"), 400);
+    }
+    if (hasActiveTurnForRepo(repoName)) {
+      return c.json(
+        errorBody("conflict", "Cannot commit while a turn is active on this repository"),
+        409
+      );
+    }
+    try {
+      const res = await commitRepoChanges(
+        config.reposRoot,
+        repoName,
+        { message: body.message, confirmTier2: Boolean(body.confirmTier2) },
+        githubBrokerOptions
+      );
+      return c.json(res, 200);
+    } catch (error) {
+      return respondGitHubBrokerError(c, error);
+    }
+  });
+
+  app.post("/api/repos/:name/github/push", async (c) => {
+    const repoName = c.req.param("name");
+    const body = await c.req.json<GitPushRequest>().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json(errorBody("bad_request", "Invalid JSON payload"), 400);
+    }
+    if (hasActiveTurnForRepo(repoName)) {
+      return c.json(
+        errorBody("conflict", "Cannot push while a turn is active on this repository"),
+        409
+      );
+    }
+    try {
+      const res = await pushRepoBranch(
+        config.reposRoot,
+        repoName,
+        {
+          remote: typeof body.remote === "string" ? body.remote : undefined,
+          branch: typeof body.branch === "string" ? body.branch : undefined,
+          setUpstream: body.setUpstream,
+          confirmTier2: Boolean(body.confirmTier2)
+        },
+        githubBrokerOptions
+      );
+      return c.json(res, 200);
+    } catch (error) {
+      return respondGitHubBrokerError(c, error);
+    }
+  });
+
+  app.post("/api/repos/:name/github/pr", async (c) => {
+    const repoName = c.req.param("name");
+    const body = await c.req.json<UpsertPullRequestRequest>().catch(() => null);
+    if (!body || typeof body.title !== "string") {
+      return c.json(errorBody("bad_request", "Field 'title' is required"), 400);
+    }
+    if (hasActiveTurnForRepo(repoName)) {
+      return c.json(
+        errorBody("conflict", "Cannot open Pull Request while a turn is active on this repository"),
+        409
+      );
+    }
+    try {
+      const res = await upsertGitHubPullRequest(
+        config.reposRoot,
+        repoName,
+        {
+          title: body.title,
+          body: typeof body.body === "string" ? body.body : undefined,
+          base: typeof body.base === "string" ? body.base : undefined,
+          head: typeof body.head === "string" ? body.head : undefined,
+          draft: Boolean(body.draft),
+          confirmTier2: Boolean(body.confirmTier2)
+        },
+        githubBrokerOptions
+      );
+      return c.json(res, 200);
+    } catch (error) {
+      return respondGitHubBrokerError(c, error);
     }
   });
 
@@ -1603,11 +1730,12 @@ export async function startRelayServer({
   config,
   db,
   runtime,
-  eventBus
+  eventBus,
+  githubTransport
 }: RelayAppDependencies): Promise<RunningRelayServer> {
   const activeRuntime = resolveActiveRuntime(config, runtime);
   const app = createRelayAppWithResolvedRuntime(
-    { config, db, runtime: activeRuntime, eventBus },
+    { config, db, runtime: activeRuntime, eventBus, githubTransport },
     activeRuntime
   );
 

@@ -8,6 +8,7 @@ import type {
   GitRepoStatusResponse
 } from "../shared/chat.js";
 import { fetchGitFileDiff, fetchGitStatus, revertGitFile } from "./chatClient.js";
+import { GitHubActionSheet } from "./GitHubActionSheet.js";
 
 export interface DiffViewerProps {
   repoName: string;
@@ -102,6 +103,7 @@ export function DiffViewer({
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [diff, setDiff] = useState<GitFileDiffResponse | null>(null);
   const [layoutMode, setLayoutMode] = useState<DiffLayoutMode>("unified");
+  const [activeTab, setActiveTab] = useState<"diffs" | "github">("diffs");
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
   const [loadingDiff, setLoadingDiff] = useState<boolean>(false);
   const [confirmingRevertPath, setConfirmingRevertPath] = useState<string | null>(null);
@@ -254,6 +256,36 @@ export function DiffViewer({
           </div>
 
           <div className="flex items-center gap-2">
+            <div
+              className="inline-flex rounded-xl border border-slate-700 bg-slate-950 p-0.5"
+              role="group"
+              aria-label="Git inspector section"
+            >
+              <button
+                type="button"
+                aria-pressed={activeTab === "diffs"}
+                onClick={() => setActiveTab("diffs")}
+                className={`min-h-8 rounded-lg px-2.5 py-1 text-xs font-medium ${
+                  activeTab === "diffs"
+                    ? "bg-slate-700 text-slate-100"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Diffs
+              </button>
+              <button
+                type="button"
+                aria-pressed={activeTab === "github"}
+                onClick={() => setActiveTab("github")}
+                className={`min-h-8 rounded-lg px-2.5 py-1 text-xs font-medium ${
+                  activeTab === "github"
+                    ? "bg-slate-700 text-slate-100"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Commit / Push / PR
+              </button>
+            </div>
             <button
               type="button"
               onClick={() => void loadStatus()}
@@ -281,6 +313,21 @@ export function DiffViewer({
           </div>
         )}
 
+        {activeTab === "github" ? (
+          <GitHubActionSheet
+            repoName={repoName}
+            isTurnActive={isTurnActive}
+            hasLocalChanges={Boolean(status && status.files.length > 0)}
+            onStatusUpdated={(nextStatus) => {
+              setStatus(nextStatus);
+              const nextSelected = nextStatus.files[0]?.path ?? null;
+              setSelectedPath(nextSelected);
+              if (!nextSelected) {
+                setDiff(null);
+              }
+            }}
+          />
+        ) : (
         <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-[15rem_1fr]">
           <div className="flex max-h-44 flex-col gap-2 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/60 p-2 lg:max-h-none">
             <div className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
@@ -503,6 +550,7 @@ export function DiffViewer({
             )}
           </div>
         </div>
+        )}
       </section>
     </div>
   );

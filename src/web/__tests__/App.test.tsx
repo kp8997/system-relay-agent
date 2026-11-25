@@ -1338,4 +1338,133 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       db.close();
     }
   });
+
+  it("commits changes, pushes branch, and opens a GitHub Pull Request behind Tier-2 confirmations", async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-gh-"));
+    tempDirs.push(baseDir);
+    const reposRoot = path.join(baseDir, "repos");
+    const repoDir = path.join(reposRoot, "alpha");
+    const bareRemoteDir = path.join(baseDir, "origin.git");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const runGit = (cwd: string, args: string[]) =>
+      execFileSync("git", args, {
+        cwd,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Relay Test",
+          GIT_AUTHOR_EMAIL: "relay@example.com",
+          GIT_COMMITTER_NAME: "Relay Test",
+          GIT_COMMITTER_EMAIL: "relay@example.com",
+          GIT_TERMINAL_PROMPT: "0"
+        },
+        encoding: "utf8"
+      });
+
+    runGit(repoDir, ["init", "-b", "main"]);
+    fs.writeFileSync(path.join(repoDir, "app.ts"), "export const v = 1;\n", "utf8");
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "Init"]);
+    runGit(baseDir, ["init", "--bare", bareRemoteDir]);
+    runGit(repoDir, ["remote", "add", "origin", bareRemoteDir]);
+    runGit(repoDir, ["push", "-u", "origin", "main"]);
+
+    runGit(repoDir, ["checkout", "-b", "feat/ui-broker"]);
+    fs.writeFileSync(path.join(repoDir, "app.ts"), "export const v = 2;\n", "utf8");
+
+    const db = createDatabase(":memory:");
+    const config: ServerConfig = {
+      ...createTestConfig(reposRoot),
+      github: {
+        pat: "github_pat_pwa_test_secret_1234",
+        apiBaseUrl: "https://api.github.com",
+        authorName: "System Relay Agent",
+        authorEmail: "relay@local"
+      }
+    };
+
+    const app = createRelayApp({
+      config,
+      db,
+      githubTransport: async (_url, init) => {
+        if (init.method === "GET") {
+          return {
+            status: 200,
+            json: async () => [] as unknown as never,
+            text: async () => "[]"
+          };
+        }
+        const created = {
+          number: 77,
+          title: "Ship GitHub Broker",
+          body: "Tested end-to-end",
+          state: "open",
+          html_url: "https://github.com/kp8997/alpha/pull/77",
+          head: { ref: "feat/ui-broker" },
+          base: { ref: "main" },
+          draft: false
+        };
+        return {
+          status: 201,
+          json: async () => created as unknown as never,
+          text: async () => JSON.stringify(created)
+        };
+      }
+    });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
+      });
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+      await user.click(await screen.findByRole("button", { name: "Git Inspector" }));
+
+      const dialog = await screen.findByRole("dialog", { name: "Git Inspector" });
+      await user.click(within(dialog).getByRole("button", { name: "Commit / Push / PR" }));
+
+      expect(await within(dialog).findByText("Host GITHUB_PAT configured")).toBeInTheDocument();
+
+      // 1. Tier-2 Commit
+      await user.type(within(dialog).getByLabelText("Commit message"), "feat: bump v to 2");
+      await user.click(within(dialog).getByRole("button", { name: "Commit Changes" }));
+      await user.click(within(dialog).getByRole("button", { name: "Confirm Tier-2 Commit" }));
+      expect(await within(dialog).findByText(/Committed [0-9a-f]{7}: feat: bump v to 2/)).toBeInTheDocument();
+
+      // 2. Tier-2 Push to local bare remote
+      const pushBranchBtn = within(dialog).getByRole("button", { name: "Push Branch" });
+      await waitFor(() => {
+        expect(pushBranchBtn).toBeEnabled();
+      });
+      await user.click(pushBranchBtn);
+      await user.click(within(dialog).getByRole("button", { name: "Confirm Tier-2 Push" }));
+      expect(await within(dialog).findByText(/Pushed feat\/ui-broker → origin/)).toBeInTheDocument();
+      expect(runGit(bareRemoteDir, ["branch", "--list"])).toContain("feat/ui-broker");
+
+      // 3. Configure GitHub HTTPS origin and open PR behind Tier-2 confirmation
+      runGit(repoDir, ["remote", "set-url", "origin", "https://github.com/kp8997/alpha.git"]);
+      await user.click(within(dialog).getByRole("button", { name: "Diffs" }));
+      await user.click(within(dialog).getByRole("button", { name: "Commit / Push / PR" }));
+      expect(await within(dialog).findByText("kp8997/alpha")).toBeInTheDocument();
+
+      const openPrBtn = within(dialog).getByRole("button", { name: "Open / Update PR" });
+      await user.type(within(dialog).getByLabelText("Pull Request title"), "Ship GitHub Broker");
+      await waitFor(() => {
+        expect(openPrBtn).toBeEnabled();
+      });
+      await user.click(openPrBtn);
+      await user.click(within(dialog).getByRole("button", { name: "Confirm Tier-2 PR" }));
+
+      expect(await within(dialog).findByText(/Pull Request #77 \(created\)/)).toBeInTheDocument();
+      expect(within(dialog).getByRole("link", { name: "Ship GitHub Broker" })).toHaveAttribute(
+        "href",
+        "https://github.com/kp8997/alpha/pull/77"
+      );
+    } finally {
+      db.close();
+    }
+  });
 });
