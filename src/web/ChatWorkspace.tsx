@@ -50,6 +50,7 @@ import type { ExplorerTargetRequest } from "./ExplorerPanel.js";
 import type { ProviderInspectorTab } from "./ProviderInspector.js";
 import { isSameResource, ResourceChips } from "./ResourceChips.js";
 import { SidebarSkillsSection } from "./SidebarSkillsSection.js";
+import { getSkillPackInfo } from "./skillGroups.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
@@ -1252,7 +1253,13 @@ export function ChatWorkspace() {
 
   const availableCommands = activeCapabilities?.availableCommands ?? [];
   const mergedSlashItems = (() => {
-    const items: Array<{ name: string; description?: string; kind: "command" | "skill" }> = [];
+    const items: Array<{
+      name: string;
+      description?: string;
+      kind: "command" | "skill";
+      packLabel?: string;
+      sourceRepo?: string;
+    }> = [];
     const seenNames = new Set<string>();
     for (const cmd of availableCommands) {
       if (!seenNames.has(cmd.name)) {
@@ -1263,7 +1270,14 @@ export function ChatWorkspace() {
     for (const skill of activeProviderSkills) {
       if (!seenNames.has(skill.name)) {
         seenNames.add(skill.name);
-        items.push({ name: skill.name, description: skill.description, kind: "skill" });
+        const pack = getSkillPackInfo(skill);
+        items.push({
+          name: skill.name,
+          description: skill.description,
+          kind: "skill",
+          packLabel: pack.shortLabel,
+          sourceRepo: pack.label
+        });
       }
     }
     return items;
@@ -1277,7 +1291,9 @@ export function ChatWorkspace() {
     ? mergedSlashItems.filter(
         (cmd) =>
           cmd.name.toLowerCase().includes(slashQuery) ||
-          (cmd.description?.toLowerCase().includes(slashQuery) ?? false)
+          (cmd.description?.toLowerCase().includes(slashQuery) ?? false) ||
+          (cmd.packLabel?.toLowerCase().includes(slashQuery) ?? false) ||
+          (cmd.sourceRepo?.toLowerCase().includes(slashQuery) ?? false)
       )
     : mergedSlashItems;
   const safeSlashIndex =
@@ -2183,8 +2199,11 @@ export function ChatWorkspace() {
                             <span className="font-mono font-semibold text-zinc-100">
                               /{cmd.name}
                             </span>
-                            <span className="rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                              {cmd.kind}
+                            <span
+                              title={cmd.sourceRepo}
+                              className="rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
+                            >
+                              {cmd.packLabel ?? cmd.kind}
                             </span>
                           </span>
                           {cmd.description && (

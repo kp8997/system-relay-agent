@@ -628,7 +628,7 @@ describe("Polish regression checks", () => {
     const promptInput = await screen.findByLabelText("Prompt");
     await user.click(screen.getByRole("button", { name: "Slash commands" }));
     const slashMenu = await screen.findByRole("listbox", { name: "Slash commands menu" });
-    expect(within(slashMenu).getByRole("option", { name: /\/tdd/i })).toHaveTextContent("skill");
+    expect(within(slashMenu).getByRole("option", { name: /\/tdd/i })).toHaveTextContent("mattpocock");
     await user.click(within(slashMenu).getByRole("option", { name: /\/tdd/i }));
     expect(promptInput).toHaveValue("/tdd ");
 
