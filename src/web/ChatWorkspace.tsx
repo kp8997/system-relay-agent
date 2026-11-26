@@ -9,6 +9,7 @@ import {
   type AttachedResource,
   type ChatMessage,
   type ContextUsageSnapshot,
+  type GitRepoStatusResponse,
   type ProviderCapabilitiesResponse,
   type ProviderSummary,
   type QuestionRecord,
@@ -30,10 +31,12 @@ import {
   createSession,
   fetchProviderCapabilities,
   fetchProviders,
+  fetchRepoRemote,
   fetchRepos,
   fetchSessionDetail,
   fetchSessions,
   fetchSkills,
+  pullRepoFastForward,
   resolveSessionApproval,
   sendSessionMessage,
   subscribeToSessionEvents,
@@ -62,6 +65,7 @@ const ResourcePicker = lazy(() =>
 const INITIAL_SSE_RECONNECT_DELAY_MS = 250;
 const MAX_SSE_RECONNECT_DELAY_MS = 10_000;
 const INITIAL_MESSAGE_PAGE_LIMIT = 60;
+const REPO_BREAK_SYNC_MS = 180_000;
 const APPROVE_PLAN_PROMPT = "Approved. Please proceed with executing the plan.";
 const REASONING_EFFORT_OPTIONS: readonly ReasoningEffort[] = [
   "low",
@@ -277,6 +281,9 @@ export function ChatWorkspace() {
   const [selectedSkillName, setSelectedSkillName] = useState<string | null>(null);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [gitRefreshToken, setGitRefreshToken] = useState<number>(0);
+  const [repoSyncStatus, setRepoSyncStatus] = useState<GitRepoStatusResponse | null>(null);
+  const [isSyncingRepo, setIsSyncingRepo] = useState<boolean>(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [isUpdatingSession, setIsUpdatingSession] = useState<boolean>(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -305,9 +312,12 @@ export function ChatWorkspace() {
 
   const lastEventIdRef = useRef<number>(0);
   const activeSessionIdRef = useRef<string | null>(null);
+  const isSendingRef = useRef<boolean>(false);
+  const lastHiddenAtRef = useRef<number | null>(null);
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const liveActivityRef = useRef<TurnActivityRecord>(EMPTY_TURN_ACTIVITY);
   activeSessionIdRef.current = activeSessionId;
+  isSendingRef.current = isSending;
 
   const {
     scrollContainerRef,
@@ -343,6 +353,67 @@ export function ChatWorkspace() {
       // Ignore transient skills fetch failure
     }
   }, []);
+
+  const syncRepository = useCallback(
+    async (
+      repoName: string,
+      options: { force?: boolean; allowAutoPull?: boolean; showErrors?: boolean } = {}
+    ) => {
+      if (!repoName) {
+        return;
+      }
+      setIsSyncingRepo(true);
+      if (options.showErrors) {
+        setSyncNotice(null);
+      }
+      try {
+        const fetchRes = await fetchRepoRemote(repoName, { force: Boolean(options.force) });
+        let nextStatus = fetchRes.status;
+        if (
+          options.allowAutoPull !== false &&
+          !isSendingRef.current &&
+          nextStatus.clean &&
+          nextStatus.behind > 0 &&
+          nextStatus.upstream
+        ) {
+          try {
+            const pullRes = await pullRepoFastForward(repoName);
+            nextStatus = pullRes.status;
+            if (pullRes.updated) {
+              setGitRefreshToken((prev) => prev + 1);
+            }
+            if (options.showErrors) {
+              setSyncNotice(pullRes.updated ? "Pulled latest commits." : "Repository is up to date.");
+            }
+          } catch (pullErr) {
+            if (options.showErrors) {
+              setSyncNotice(
+                pullErr instanceof Error ? pullErr.message : "Auto-pull skipped due to conflict."
+              );
+            }
+          }
+        } else if (options.showErrors) {
+          if (nextStatus.behind > 0 && !nextStatus.clean) {
+            setSyncNotice(`Dirty tree — fetched only (↓${nextStatus.behind} behind).`);
+          } else if (nextStatus.behind > 0 && nextStatus.ahead > 0) {
+            setSyncNotice(`Diverged (↑${nextStatus.ahead} ↓${nextStatus.behind}).`);
+          } else if (nextStatus.behind > 0) {
+            setSyncNotice(`↓${nextStatus.behind} behind upstream.`);
+          } else {
+            setSyncNotice("Up to date.");
+          }
+        }
+        setRepoSyncStatus(nextStatus);
+      } catch (err) {
+        if (options.showErrors) {
+          setSyncNotice(err instanceof Error ? err.message : "Sync failed");
+        }
+      } finally {
+        setIsSyncingRepo(false);
+      }
+    },
+    []
+  );
 
   const selectSession = useCallback((nextId: string | null) => {
     setActiveSessionId(nextId);
@@ -966,6 +1037,13 @@ export function ChatWorkspace() {
       setShowDraftPicker(false);
       setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
       selectSession(created.id);
+      if (created.repoName) {
+        void syncRepository(created.repoName, {
+          force: false,
+          allowAutoPull: true,
+          showErrors: false
+        });
+      }
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : "Failed to create session");
     } finally {
@@ -1018,6 +1096,51 @@ export function ChatWorkspace() {
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
   const sessionsRef = useRef<SessionRecord[]>(sessions);
   sessionsRef.current = sessions;
+
+  const activeRepoName = activeSession?.repoName ?? null;
+  useEffect(() => {
+    setRepoSyncStatus(null);
+    setSyncNotice(null);
+    if (!activeRepoName) {
+      return;
+    }
+    void syncRepository(activeRepoName, {
+      force: false,
+      allowAutoPull: !isSendingRef.current,
+      showErrors: false
+    });
+  }, [activeSessionId, activeRepoName, syncRepository]);
+
+  useEffect(() => {
+    if (!activeRepoName) {
+      return;
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        lastHiddenAtRef.current = Date.now();
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        const hiddenAt = lastHiddenAtRef.current;
+        lastHiddenAtRef.current = null;
+        if (
+          hiddenAt !== null &&
+          Date.now() - hiddenAt >= REPO_BREAK_SYNC_MS &&
+          !isSendingRef.current
+        ) {
+          void syncRepository(activeRepoName, {
+            force: false,
+            allowAutoPull: true,
+            showErrors: false
+          });
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [activeRepoName, syncRepository]);
 
   const activeProviderId = activeSession?.providerId ?? selectedProviderId;
 
@@ -1658,6 +1781,50 @@ export function ChatWorkspace() {
                     </option>
                   ))}
                 </select>
+                {activeSession.repoName && (
+                  <div className="inline-flex items-center gap-1 rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
+                    {repoSyncStatus?.repoName === activeSession.repoName && (
+                      <>
+                        <span className="text-zinc-300">
+                          {repoSyncStatus.branch ?? "detached"}
+                        </span>
+                        {repoSyncStatus.ahead > 0 && (
+                          <span className="text-sky-300 tabular-nums">
+                            ↑{repoSyncStatus.ahead}
+                          </span>
+                        )}
+                        {repoSyncStatus.behind > 0 && (
+                          <span className="text-amber-300 tabular-nums">
+                            ↓{repoSyncStatus.behind}
+                          </span>
+                        )}
+                        {!repoSyncStatus.clean && (
+                          <span className="text-amber-300">· dirty</span>
+                        )}
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      aria-label="Sync repository"
+                      disabled={isSyncingRepo || isSending}
+                      onClick={() =>
+                        void syncRepository(activeSession.repoName!, {
+                          force: true,
+                          allowAutoPull: !isSending,
+                          showErrors: true
+                        })
+                      }
+                      className="min-h-7 rounded px-1.5 py-0.5 font-sans text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-800 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50"
+                    >
+                      {isSyncingRepo ? "Syncing…" : "Sync"}
+                    </button>
+                  </div>
+                )}
+                {syncNotice && (
+                  <span role="status" className="text-[11px] text-zinc-400">
+                    {syncNotice}
+                  </span>
+                )}
                 {streamStatus === "reconnecting" && (
                   <span
                     role="status"

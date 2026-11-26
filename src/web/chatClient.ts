@@ -15,8 +15,12 @@ import type {
   GetSessionUsageResponse,
   GitCommitRequest,
   GitCommitResponse,
+  GitFetchRequest,
+  GitFetchResponse,
   GitFileDiffResponse,
   GitHubBrokerStatusResponse,
+  GitPullRequest,
+  GitPullResponse,
   GitPushRequest,
   GitPushResponse,
   GitRepoStatusResponse,
@@ -223,6 +227,34 @@ export async function fetchGitStatus(
     `/api/repos/${encodeURIComponent(repoName)}/git/status`,
     { signal },
     "Failed to load Git status"
+  );
+}
+
+export async function fetchRepoRemote(
+  repoName: string,
+  input: GitFetchRequest = {}
+): Promise<GitFetchResponse> {
+  return requestJson<GitFetchResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/git/fetch`,
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to fetch remote repository"
+  );
+}
+
+export async function pullRepoFastForward(
+  repoName: string,
+  input: GitPullRequest = {}
+): Promise<GitPullResponse> {
+  return requestJson<GitPullResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/git/pull`,
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to fast-forward pull repository"
   );
 }
 

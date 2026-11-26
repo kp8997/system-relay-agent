@@ -522,6 +522,34 @@ export interface GitRepoStatusResponse {
   behind: number;
   clean: boolean;
   files: GitFileEntry[];
+  lastFetchedAt?: string | null;
+}
+
+export interface GitFetchRequest {
+  remote?: string;
+  force?: boolean;
+}
+
+export interface GitFetchResponse {
+  repoName: string;
+  remote: string;
+  fetched: boolean;
+  cached: boolean;
+  lastFetchedAt: string;
+  status: GitRepoStatusResponse;
+}
+
+export interface GitPullRequest {
+  remote?: string;
+}
+
+export interface GitPullResponse {
+  repoName: string;
+  remote: string;
+  branch: string;
+  updated: boolean;
+  output: string;
+  status: GitRepoStatusResponse;
 }
 
 export type GitDiffLineType = "context" | "add" | "del" | "meta";

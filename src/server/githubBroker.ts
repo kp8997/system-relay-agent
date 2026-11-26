@@ -5,8 +5,12 @@ import { promisify } from "node:util";
 import type {
   GitCommitRequest,
   GitCommitResponse,
+  GitFetchRequest,
+  GitFetchResponse,
   GitHubBrokerStatusResponse,
   GitHubPullRequestSummary,
+  GitPullRequest,
+  GitPullResponse,
   GitPushRequest,
   GitPushResponse,
   UpsertPullRequestRequest,
@@ -19,8 +23,35 @@ const execFileAsync = promisify(execFile);
 
 const GIT_TIMEOUT_MS = 20_000;
 const GIT_MAX_BUFFER = 4 * 1024 * 1024;
+const DEFAULT_FETCH_TTL_MS = 180_000;
 const REMOTE_NAME_REGEX = /^[a-zA-Z0-9._-]+$/;
 const BRANCH_NAME_REGEX = /^[a-zA-Z0-9._/-]+$/;
+
+interface CachedFetchEntry {
+  fetchedAtMs: number;
+  lastFetchedAt: string;
+}
+
+const repoFetchCache = new Map<string, CachedFetchEntry>();
+const inFlightFetches = new Map<string, Promise<GitFetchResponse>>();
+
+export function clearGitFetchCache(): void {
+  repoFetchCache.clear();
+  inFlightFetches.clear();
+}
+
+export function getRepoLastFetchedAt(
+  reposRoot: string,
+  repoName: string,
+  remote = "origin"
+): string | null {
+  try {
+    const repoReal = resolveRepoPath(reposRoot, repoName);
+    return repoFetchCache.get(`${repoReal}:${remote}`)?.lastFetchedAt ?? null;
+  } catch {
+    return null;
+  }
+}
 
 export interface GitHubHttpResponse {
   status: number;
@@ -381,6 +412,207 @@ export async function pushRepoBranch(
     branch: targetBranch,
     output: (pushRes.stderr || pushRes.stdout).trim() || `Pushed ${targetBranch} to ${remote}`,
     status: updatedStatus
+  };
+}
+
+function buildHttpsAuthGitArgs(remoteUrl: string, pat?: string): string[] {
+  const trimmedPat = pat?.trim();
+  if (!trimmedPat || !remoteUrl.startsWith("https://")) {
+    return [];
+  }
+  const basicAuth = Buffer.from(`x-access-token:${trimmedPat}`, "utf8").toString("base64");
+  return [
+    "-c",
+    "credential.helper=",
+    "-c",
+    `http.extraheader=Authorization: Basic ${basicAuth}`
+  ];
+}
+
+export async function fetchRepoRemote(
+  reposRoot: string,
+  repoName: string,
+  input: GitFetchRequest = {},
+  options: GitHubBrokerOptions & { ttlMs?: number } = {}
+): Promise<GitFetchResponse> {
+  const remote = input.remote?.trim() || "origin";
+  if (!REMOTE_NAME_REGEX.test(remote)) {
+    throw new GitHubBrokerError("bad_request", `Invalid remote name "${remote}"`, 400, options.pat);
+  }
+
+  const repoReal = resolveValidatedRepo(reposRoot, repoName, options.pat);
+  const cacheKey = `${repoReal}:${remote}`;
+  const ttlMs = options.ttlMs ?? DEFAULT_FETCH_TTL_MS;
+  const cachedEntry = repoFetchCache.get(cacheKey);
+  if (!input.force && cachedEntry && Date.now() - cachedEntry.fetchedAtMs < ttlMs) {
+    const status = await getGitStatus(reposRoot, repoName);
+    return {
+      repoName,
+      remote,
+      fetched: false,
+      cached: true,
+      lastFetchedAt: cachedEntry.lastFetchedAt,
+      status: {
+        ...status,
+        lastFetchedAt: cachedEntry.lastFetchedAt
+      }
+    };
+  }
+
+  const existingFlight = inFlightFetches.get(cacheKey);
+  if (existingFlight) {
+    return await existingFlight;
+  }
+
+  const runFetch = (async (): Promise<GitFetchResponse> => {
+    const remoteUrl = await readRemoteUrl(repoReal, remote, options.pat);
+    if (!remoteUrl) {
+      throw new GitHubBrokerError(
+        "invalid_remote",
+        `Remote "${remote}" is not configured for repository "${repoName}"`,
+        400,
+        options.pat
+      );
+    }
+
+    const isLocalBare = isLocalBareRemoteUrl(remoteUrl);
+    const githubRepo = parseGitHubRemoteUrl(remoteUrl);
+    if (!isLocalBare && !githubRepo) {
+      throw new GitHubBrokerError(
+        "invalid_remote",
+        `Remote "${remote}" must target github.com or an approved local bare repo`,
+        400,
+        options.pat
+      );
+    }
+
+    const authArgs = isLocalBare ? [] : buildHttpsAuthGitArgs(remoteUrl, options.pat);
+    const fetchRes = await execGit(repoReal, [...authArgs, "fetch", "--prune", remote], options.pat);
+    if (fetchRes.exitCode !== 0) {
+      const detail = (fetchRes.stderr || fetchRes.stdout).trim() || "git fetch failed";
+      throw new GitHubBrokerError("git_error", detail, 502, options.pat);
+    }
+
+    const lastFetchedAt = new Date().toISOString();
+    repoFetchCache.set(cacheKey, {
+      fetchedAtMs: Date.now(),
+      lastFetchedAt
+    });
+
+    const status = await getGitStatus(reposRoot, repoName);
+    return {
+      repoName,
+      remote,
+      fetched: true,
+      cached: false,
+      lastFetchedAt,
+      status: {
+        ...status,
+        lastFetchedAt
+      }
+    };
+  })();
+
+  inFlightFetches.set(cacheKey, runFetch);
+  try {
+    return await runFetch;
+  } finally {
+    inFlightFetches.delete(cacheKey);
+  }
+}
+
+export async function pullRepoFastForward(
+  reposRoot: string,
+  repoName: string,
+  input: GitPullRequest = {},
+  options: GitHubBrokerOptions = {}
+): Promise<GitPullResponse> {
+  const remote = input.remote?.trim() || "origin";
+  if (!REMOTE_NAME_REGEX.test(remote)) {
+    throw new GitHubBrokerError("bad_request", `Invalid remote name "${remote}"`, 400, options.pat);
+  }
+
+  const repoReal = resolveValidatedRepo(reposRoot, repoName, options.pat);
+  const statusBefore = await getGitStatus(reposRoot, repoName);
+
+  if (!statusBefore.clean) {
+    throw new GitHubBrokerError(
+      "conflict",
+      "Cannot fast-forward pull while repository has uncommitted changes",
+      409,
+      options.pat
+    );
+  }
+  if (!statusBefore.branch) {
+    throw new GitHubBrokerError(
+      "conflict",
+      "Cannot pull while repository is on detached HEAD",
+      409,
+      options.pat
+    );
+  }
+  if (!statusBefore.upstream) {
+    throw new GitHubBrokerError(
+      "conflict",
+      "Current branch has no upstream tracking branch",
+      409,
+      options.pat
+    );
+  }
+
+  const remoteUrl = await readRemoteUrl(repoReal, remote, options.pat);
+  if (!remoteUrl) {
+    throw new GitHubBrokerError(
+      "invalid_remote",
+      `Remote "${remote}" is not configured for repository "${repoName}"`,
+      400,
+      options.pat
+    );
+  }
+
+  const isLocalBare = isLocalBareRemoteUrl(remoteUrl);
+  const githubRepo = parseGitHubRemoteUrl(remoteUrl);
+  if (!isLocalBare && !githubRepo) {
+    throw new GitHubBrokerError(
+      "invalid_remote",
+      `Remote "${remote}" must target github.com or an approved local bare repo`,
+      400,
+      options.pat
+    );
+  }
+
+  const authArgs = isLocalBare ? [] : buildHttpsAuthGitArgs(remoteUrl, options.pat);
+  const pullRes = await execGit(
+    repoReal,
+    [...authArgs, "pull", "--ff-only", remote, statusBefore.branch],
+    options.pat
+  );
+  if (pullRes.exitCode !== 0) {
+    const detail = (pullRes.stderr || pullRes.stdout).trim() || "git pull --ff-only failed";
+    if (/not possible to fast-forward|diverging|divergent/i.test(detail)) {
+      throw new GitHubBrokerError("conflict", detail, 409, options.pat);
+    }
+    throw new GitHubBrokerError("git_error", detail, 502, options.pat);
+  }
+
+  const nowIso = new Date().toISOString();
+  repoFetchCache.set(`${repoReal}:${remote}`, {
+    fetchedAtMs: Date.now(),
+    lastFetchedAt: nowIso
+  });
+
+  const updatedStatus = await getGitStatus(reposRoot, repoName);
+  const output = (pullRes.stdout || pullRes.stderr).trim() || "Already up to date.";
+  return {
+    repoName,
+    remote,
+    branch: statusBefore.branch,
+    updated: updatedStatus.headCommit !== statusBefore.headCommit,
+    output,
+    status: {
+      ...updatedStatus,
+      lastFetchedAt: nowIso
+    }
   };
 }
 

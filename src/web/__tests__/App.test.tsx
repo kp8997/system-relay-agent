@@ -1297,6 +1297,10 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       await user.type(editor, "- Temporary draft line\n");
       await user.type(within(dialog).getByLabelText("Snapshot commit message"), "Second snapshot");
       await user.click(within(dialog).getByRole("button", { name: "Save Snapshot" }));
+      await waitFor(() => {
+        expect(within(dialog).getByRole("button", { name: "Save Snapshot" })).toBeEnabled();
+        expect(within(dialog).getByLabelText("Snapshot commit message")).toHaveValue("");
+      });
       await user.click(within(dialog).getByRole("button", { name: "Rendered Preview" }));
       expect(await within(dialog).findByLabelText("Markdown note preview")).toHaveTextContent(
         "Temporary draft line"

@@ -21,6 +21,8 @@ import type {
   DocumentZone,
   GetDocumentContentResponse,
   GitCommitRequest,
+  GitFetchRequest,
+  GitPullRequest,
   GitPushRequest,
   GitRevertRequest,
   ImportExternalSkillRequest,
@@ -90,8 +92,11 @@ import {
 } from "./gitInspector.js";
 import {
   commitRepoChanges,
+  fetchRepoRemote,
   getGitHubBrokerStatus,
+  getRepoLastFetchedAt,
   GitHubBrokerError,
+  pullRepoFastForward,
   pushRepoBranch,
   upsertGitHubPullRequest,
   type GitHubBrokerOptions,
@@ -605,9 +610,56 @@ function createRelayAppWithResolvedRuntime(
     const repoName = c.req.param("name");
     try {
       const status = await getGitStatus(config.reposRoot, repoName);
-      return c.json(status);
+      const lastFetchedAt = getRepoLastFetchedAt(config.reposRoot, repoName);
+      return c.json({
+        ...status,
+        ...(lastFetchedAt ? { lastFetchedAt } : {})
+      });
     } catch (error) {
       return respondGitError(c, error);
+    }
+  });
+
+  app.post("/api/repos/:name/git/fetch", async (c) => {
+    const repoName = c.req.param("name");
+    const body = await c.req.json<Partial<GitFetchRequest>>().catch(() => ({} as Partial<GitFetchRequest>));
+    try {
+      const res = await fetchRepoRemote(
+        config.reposRoot,
+        repoName,
+        {
+          remote: typeof body.remote === "string" ? body.remote : undefined,
+          force: Boolean(body.force)
+        },
+        githubBrokerOptions
+      );
+      return c.json(res, 200);
+    } catch (error) {
+      return respondGitHubBrokerError(c, error);
+    }
+  });
+
+  app.post("/api/repos/:name/git/pull", async (c) => {
+    const repoName = c.req.param("name");
+    const body = await c.req.json<Partial<GitPullRequest>>().catch(() => ({} as Partial<GitPullRequest>));
+    if (hasActiveTurnForRepo(repoName)) {
+      return c.json(
+        errorBody("conflict", "Cannot pull while a turn is active on this repository"),
+        409
+      );
+    }
+    try {
+      const res = await pullRepoFastForward(
+        config.reposRoot,
+        repoName,
+        {
+          remote: typeof body.remote === "string" ? body.remote : undefined
+        },
+        githubBrokerOptions
+      );
+      return c.json(res, 200);
+    } catch (error) {
+      return respondGitHubBrokerError(c, error);
     }
   });
 

@@ -7,7 +7,13 @@ import type {
   GitFileStatusKind,
   GitRepoStatusResponse
 } from "../shared/chat.js";
-import { fetchGitFileDiff, fetchGitStatus, revertGitFile } from "./chatClient.js";
+import {
+  fetchGitFileDiff,
+  fetchGitStatus,
+  fetchRepoRemote,
+  pullRepoFastForward,
+  revertGitFile
+} from "./chatClient.js";
 import { DrawerSheet } from "./DrawerSheet.js";
 import { GitHubActionSheet } from "./GitHubActionSheet.js";
 
@@ -106,6 +112,7 @@ export function DiffViewer({
   const [layoutMode, setLayoutMode] = useState<DiffLayoutMode>("unified");
   const [activeTab, setActiveTab] = useState<"diffs" | "github">("diffs");
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [loadingDiff, setLoadingDiff] = useState<boolean>(false);
   const [confirmingRevertPath, setConfirmingRevertPath] = useState<string | null>(null);
   const [isReverting, setIsReverting] = useState<boolean>(false);
@@ -222,6 +229,39 @@ export function DiffViewer({
     }
   };
 
+  const handleSyncRepo = async () => {
+    if (isSyncing) {
+      return;
+    }
+    setIsSyncing(true);
+    setErrorMessage(null);
+    setRevertNotice(null);
+    try {
+      const fetchRes = await fetchRepoRemote(repoName, { force: true });
+      let nextStatus = fetchRes.status;
+      if (!isTurnActive && nextStatus.clean && nextStatus.behind > 0 && nextStatus.upstream) {
+        const pullRes = await pullRepoFastForward(repoName);
+        nextStatus = pullRes.status;
+        setRevertNotice(
+          pullRes.updated
+            ? `Pulled ${nextStatus.branch ?? "branch"} cleanly (fast-forward).`
+            : "Repository is up to date."
+        );
+      } else if (nextStatus.behind > 0 && !nextStatus.clean) {
+        setRevertNotice(`Fetched remote: ↓${nextStatus.behind} behind (working tree has local edits).`);
+      } else if (nextStatus.behind > 0 && nextStatus.ahead > 0) {
+        setRevertNotice(`Branches diverged (↑${nextStatus.ahead} ↓${nextStatus.behind}).`);
+      } else {
+        setRevertNotice("Remote status fetched.");
+      }
+      setStatus(nextStatus);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Failed to sync repository");
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
   return (
     <DrawerSheet open={open} onClose={onClose} ariaLabel="Git Inspector" maxWidthClass="lg:max-w-4xl">
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
@@ -244,6 +284,14 @@ export function DiffViewer({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={isSyncing}
+            onClick={() => void handleSyncRepo()}
+            className="min-h-11 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-50 sm:min-h-9"
+          >
+            {isSyncing ? "Syncing…" : "Sync"}
+          </button>
           <div
             className="inline-flex rounded-xl border border-zinc-700 bg-zinc-950 p-0.5"
             role="group"

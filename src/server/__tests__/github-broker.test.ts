@@ -5,7 +5,9 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
   GitCommitResponse,
+  GitFetchResponse,
   GitHubBrokerStatusResponse,
+  GitPullResponse,
   GitPushResponse,
   UpsertPullRequestResponse
 } from "../../shared/chat.js";
@@ -13,6 +15,8 @@ import { createRelayApp } from "../app.js";
 import { loadServerConfig, type ServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
 import {
+  clearGitFetchCache,
+  fetchRepoRemote,
   GitHubBrokerError,
   type GitHubFetchTransport,
   parseGitHubRemoteUrl,
@@ -369,6 +373,141 @@ describe("Host GitHub Action Broker", () => {
         headers: AUTH_HEADERS
       });
     } finally {
+      db.close();
+    }
+  });
+
+  it("supports TTL-throttled host git fetch, coalesces concurrent fetches, fast-forward pulls clean branches, and blocks dirty/diverged/active-turn pulls with 409", async () => {
+    clearGitFetchCache();
+    const baseDir = makeTempDir("relay-gh-sync-");
+    const reposRoot = path.join(baseDir, "repos");
+    const repoDir = path.join(reposRoot, "alpha");
+    const peerDir = path.join(baseDir, "peer");
+    const remoteDir = path.join(baseDir, "origin.git");
+
+    fs.mkdirSync(repoDir, { recursive: true });
+    runGit(repoDir, ["init", "-b", "main"]);
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# v1\n", "utf8");
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "v1"]);
+
+    runGit(baseDir, ["init", "--bare", remoteDir]);
+    runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+    runGit(repoDir, ["push", "-u", "origin", "main"]);
+
+    // Second clone pushes v2 upstream
+    runGit(baseDir, ["clone", remoteDir, peerDir]);
+    runGit(peerDir, ["checkout", "main"]);
+    fs.writeFileSync(path.join(peerDir, "README.md"), "# v2\n", "utf8");
+    runGit(peerDir, ["add", "."]);
+    runGit(peerDir, ["commit", "-m", "v2 from peer"]);
+    runGit(peerDir, ["push", "origin", "main"]);
+
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+
+    try {
+      // Concurrent TTL fetch coalesces and detects behind=1
+      const [r1, r2] = await Promise.all([
+        fetchRepoRemote(reposRoot, "alpha"),
+        fetchRepoRemote(reposRoot, "alpha")
+      ]);
+      expect(r1.fetched).toBe(true);
+      expect(r2.fetched).toBe(true);
+      expect(r1.status.behind).toBe(1);
+
+      // Push v3 upstream; unforced fetch within TTL returns cached=true
+      fs.writeFileSync(path.join(peerDir, "README.md"), "# v3\n", "utf8");
+      runGit(peerDir, ["add", "."]);
+      runGit(peerDir, ["commit", "-m", "v3 from peer"]);
+      runGit(peerDir, ["push", "origin", "main"]);
+
+      const cachedFetchRes = await app.request("/api/repos/alpha/git/fetch", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      expect(cachedFetchRes.status).toBe(200);
+      const cachedFetch = (await cachedFetchRes.json()) as GitFetchResponse;
+      expect(cachedFetch.cached).toBe(true);
+      expect(cachedFetch.status.behind).toBe(1);
+
+      // Force fetch bypasses TTL and sees behind=2
+      const forceFetchRes = await app.request("/api/repos/alpha/git/fetch", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true })
+      });
+      expect(forceFetchRes.status).toBe(200);
+      const forced = (await forceFetchRes.json()) as GitFetchResponse;
+      expect(forced.cached).toBe(false);
+      expect(forced.fetched).toBe(true);
+      expect(forced.status.behind).toBe(2);
+
+      // Dirty working tree blocks pull with 409 without clobbering uncommitted edits
+      fs.writeFileSync(path.join(repoDir, "dirty.txt"), "uncommitted\n", "utf8");
+      const dirtyPull = await app.request("/api/repos/alpha/git/pull", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      expect(dirtyPull.status).toBe(409);
+      fs.unlinkSync(path.join(repoDir, "dirty.txt"));
+
+      // Clean fast-forward pull updates HEAD to v3
+      const cleanPullRes = await app.request("/api/repos/alpha/git/pull", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      expect(cleanPullRes.status).toBe(200);
+      const cleanPull = (await cleanPullRes.json()) as GitPullResponse;
+      expect(cleanPull.updated).toBe(true);
+      expect(cleanPull.status.behind).toBe(0);
+      expect(fs.readFileSync(path.join(repoDir, "README.md"), "utf8")).toBe("# v3\n");
+
+      // Diverged branches -> 409 Conflict cleanly
+      fs.writeFileSync(path.join(peerDir, "peer.txt"), "peer\n", "utf8");
+      runGit(peerDir, ["add", "."]);
+      runGit(peerDir, ["commit", "-m", "peer diverge"]);
+      runGit(peerDir, ["push", "origin", "main"]);
+
+      fs.writeFileSync(path.join(repoDir, "local.txt"), "local\n", "utf8");
+      runGit(repoDir, ["add", "."]);
+      runGit(repoDir, ["commit", "-m", "local diverge"]);
+
+      const divergedPull = await app.request("/api/repos/alpha/git/pull", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      expect(divergedPull.status).toBe(409);
+
+      // Active turn on repo blocks pull with 409 Conflict
+      const createSessionRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "alpha" })
+      });
+      const { session } = (await createSessionRes.json()) as { session: { id: string } };
+      await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "[[SLOW_CANCEL]" })
+      });
+      const activeTurnPull = await app.request("/api/repos/alpha/git/pull", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      expect(activeTurnPull.status).toBe(409);
+
+      await app.request(`/api/sessions/${session.id}/cancel`, {
+        method: "POST",
+        headers: AUTH_HEADERS
+      });
+    } finally {
+      clearGitFetchCache();
       db.close();
     }
   });
