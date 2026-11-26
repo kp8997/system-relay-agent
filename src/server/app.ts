@@ -22,6 +22,7 @@ import type {
   GitPushRequest,
   GitRevertRequest,
   ListDocumentsResponse,
+  ListProvidersResponse,
   ListReposResponse,
   ListSessionsResponse,
   ListSkillsResponse,
@@ -102,6 +103,7 @@ import {
   type ResolvedAttachedResource,
   type WorkspaceRoots
 } from "./resources.js";
+import { createDefaultProviderRegistry, type ProviderRegistry } from "./providers/index.js";
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
 import { discoverSkills } from "./skills.js";
 
@@ -109,6 +111,7 @@ export interface RelayAppDependencies {
   config: ServerConfig;
   db: RelayDatabase;
   runtime?: AgentRuntime;
+  providerRegistry?: ProviderRegistry;
   eventBus?: SessionEventBus;
   githubTransport?: GitHubFetchTransport;
 }
@@ -327,9 +330,23 @@ function parseOptionalEffortInput(
   return { ok: false, message: "Invalid reasoning effort level" };
 }
 
+function resolveProviderRegistry(
+  config: ServerConfig,
+  providedRegistry?: ProviderRegistry
+): ProviderRegistry {
+  if (providedRegistry) {
+    return providedRegistry;
+  }
+  return createDefaultProviderRegistry({
+    defaultImage: config.sandbox?.image,
+    defaultOAuthVolume: config.sandbox?.oauthVolume
+  });
+}
+
 function resolveActiveRuntime(
   config: ServerConfig,
-  providedRuntime?: AgentRuntime
+  providedRuntime?: AgentRuntime,
+  providerRegistry?: ProviderRegistry
 ): AgentRuntime | undefined {
   if (providedRuntime) {
     return providedRuntime;
@@ -341,7 +358,8 @@ function resolveActiveRuntime(
     const sandbox = config.sandbox ?? loadSandboxConfig({});
     return createDockerAcpRuntime({
       ...sandbox,
-      reposRoot: config.reposRoot
+      reposRoot: config.reposRoot,
+      providerRegistry
     });
   }
   return undefined;
@@ -350,14 +368,23 @@ function resolveActiveRuntime(
 export function createRelayApp(dependencies: RelayAppDependencies): Hono<{
   Variables: AuthVariables;
 }> {
-  const activeRuntime = resolveActiveRuntime(dependencies.config, dependencies.runtime);
-  return createRelayAppWithResolvedRuntime(dependencies, activeRuntime);
+  const providerRegistry = resolveProviderRegistry(dependencies.config, dependencies.providerRegistry);
+  const activeRuntime = resolveActiveRuntime(
+    dependencies.config,
+    dependencies.runtime,
+    providerRegistry
+  );
+  return createRelayAppWithResolvedRuntime(
+    { ...dependencies, providerRegistry },
+    activeRuntime
+  );
 }
 
 function createRelayAppWithResolvedRuntime(
   {
     config,
     db,
+    providerRegistry: providedRegistry,
     eventBus: providedEventBus,
     githubTransport
   }: RelayAppDependencies,
@@ -366,6 +393,7 @@ function createRelayAppWithResolvedRuntime(
   Variables: AuthVariables;
 }> {
   const app = new Hono<{ Variables: AuthVariables }>();
+  const providerRegistry = resolveProviderRegistry(config, providedRegistry);
   const eventBus = providedEventBus ?? createSessionEventBus();
   const activeTurns = new Map<string, ActiveTurnState>();
   const pendingApprovalWaiters = new Map<string, PendingApprovalWaiter>();
@@ -393,6 +421,14 @@ function createRelayAppWithResolvedRuntime(
   app.get("/api/repos", (c) => {
     const payload: ListReposResponse = {
       repos: discoverRepos(config.reposRoot)
+    };
+    return c.json(payload);
+  });
+
+  app.get("/api/providers", (c) => {
+    const payload: ListProvidersResponse = {
+      providers: providerRegistry.list(),
+      defaultProviderId: providerRegistry.getDefaultId()
     };
     return c.json(payload);
   });
@@ -941,9 +977,25 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("bad_request", parsedEffort.message), 400);
     }
 
+    let providerId = providerRegistry.getDefaultId();
+    if (body.providerId !== undefined) {
+      if (typeof body.providerId !== "string" || body.providerId.trim().length === 0) {
+        return c.json(errorBody("invalid_provider", "providerId must be a non-empty string"), 400);
+      }
+      const requestedProviderId = body.providerId.trim();
+      if (!providerRegistry.has(requestedProviderId)) {
+        return c.json(
+          errorBody("invalid_provider", `Unknown provider "${requestedProviderId}"`),
+          400
+        );
+      }
+      providerId = requestedProviderId;
+    }
+
     const session = db.createSession({
       repoName,
       attachedResources,
+      providerId,
       mode,
       model: parsedModel.value ?? null,
       effort: parsedEffort.value ?? null,
@@ -1352,6 +1404,7 @@ function createRelayAppWithResolvedRuntime(
       try {
         const { fullText } = await activeRuntime.runTurn({
           sessionId,
+          providerId: detail.session.providerId,
           repoName: detail.session.repoName,
           repoPath: turnRepoPath,
           attachedResources: detail.session.attachedResources,
@@ -1730,12 +1783,14 @@ export async function startRelayServer({
   config,
   db,
   runtime,
+  providerRegistry: providedRegistry,
   eventBus,
   githubTransport
 }: RelayAppDependencies): Promise<RunningRelayServer> {
-  const activeRuntime = resolveActiveRuntime(config, runtime);
+  const providerRegistry = resolveProviderRegistry(config, providedRegistry);
+  const activeRuntime = resolveActiveRuntime(config, runtime, providerRegistry);
   const app = createRelayAppWithResolvedRuntime(
-    { config, db, runtime: activeRuntime, eventBus, githubTransport },
+    { config, db, runtime: activeRuntime, providerRegistry, eventBus, githubTransport },
     activeRuntime
   );
 

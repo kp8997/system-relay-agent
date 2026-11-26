@@ -2,14 +2,15 @@ import { spawn, type ChildProcessByStdio } from "node:child_process";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath, URL as NodeURL } from "node:url";
-import type {
-  AttachedResource,
-  ChatMessage,
-  QuestionAnswer,
-  ReasoningEffort,
-  SessionMode
+import {
+  DEFAULT_PROVIDER_ID,
+  type AttachedResource,
+  type ChatMessage,
+  type QuestionAnswer,
+  type ReasoningEffort,
+  type SessionMode
 } from "../shared/chat.js";
-import { WarmAcpSessionPool } from "./sessionPool.js";
+import { WarmAcpSessionPool, type WarmPoolEntrySnapshot } from "./sessionPool.js";
 
 export class TurnCancelledError extends Error {
   constructor(message = "Turn cancelled") {
@@ -38,6 +39,7 @@ export interface PermissionRequestOutcome {
 
 export interface RunTurnInput {
   sessionId: string;
+  providerId?: string;
   repoName: string | null;
   repoPath: string;
   attachedResources?: AttachedResource[];
@@ -66,6 +68,8 @@ export interface RunTurnResult {
 export interface AgentRuntime {
   runTurn(input: RunTurnInput): Promise<RunTurnResult>;
   invalidateSession?(sessionId: string): Promise<void> | void;
+  invalidateByProvider?(providerId: string): Promise<number> | number;
+  getPoolSnapshot?(): WarmPoolEntrySnapshot[];
   close?(): Promise<void> | void;
 }
 
@@ -322,6 +326,7 @@ function extractSessionUpdate(
 
 export interface LiveAcpConnectionOptions {
   spec: AcpProcessSpec;
+  providerId?: string;
   defaultSessionId: string;
   defaultRepoPath: string;
   initialMode?: SessionMode;
@@ -338,6 +343,7 @@ export interface LiveAcpConnectionOptions {
 export class LiveAcpConnection {
   private readonly child: ChildProcessByStdio<Writable, Readable, Readable>;
   private readonly spec: AcpProcessSpec;
+  readonly providerId: string;
   private readonly defaultSessionId: string;
   private readonly defaultRepoPath: string;
   private readonly initialMode?: SessionMode;
@@ -367,6 +373,7 @@ export class LiveAcpConnection {
 
   constructor(options: LiveAcpConnectionOptions) {
     this.spec = options.spec;
+    this.providerId = options.providerId ?? DEFAULT_PROVIDER_ID;
     this.defaultSessionId = options.defaultSessionId;
     this.defaultRepoPath = options.defaultRepoPath;
     this.initialMode = options.initialMode;
@@ -922,6 +929,7 @@ export class StdioAcpRuntime implements AgentRuntime {
 
     const spec = this.buildProcessSpec({
       sessionId: input.sessionId,
+      providerId: input.providerId ?? DEFAULT_PROVIDER_ID,
       repoName: input.repoName,
       repoPath: input.repoPath,
       attachedResources: input.attachedResources,
@@ -935,6 +943,7 @@ export class StdioAcpRuntime implements AgentRuntime {
 
     const connection = new LiveAcpConnection({
       spec,
+      providerId: input.providerId ?? DEFAULT_PROVIDER_ID,
       defaultSessionId: input.sessionId,
       defaultRepoPath: input.repoPath,
       initialMode: input.mode,

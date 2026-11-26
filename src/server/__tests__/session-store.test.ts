@@ -240,7 +240,7 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       const versionRow = inspectDb
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(versionRow.value).toBe("5");
+      expect(versionRow.value).toBe("6");
       expect(inspectDb.pragma("foreign_key_check")).toEqual([]);
     } finally {
       inspectDb.close();
@@ -462,6 +462,130 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       expect(db.getTotalDocumentBytes()).toBe(0);
     } finally {
       db.close();
+    }
+  });
+
+  it("upgrades v5 databases cleanly to v6, persists providerId/acpConfig/turn_usage, and passes foreign_key_check", () => {
+    const dbPath = makeTempDbPath();
+    const v5SeedDb = createDatabase(dbPath);
+    let existingSessionId = "";
+    try {
+      const s = v5SeedDb.createSession({
+        repoName: "alpha",
+        model: "gemini-4-neon",
+        effort: "high",
+        title: "Legacy V5 Session"
+      });
+      existingSessionId = s.id;
+      const msg = v5SeedDb.addMessage({ sessionId: s.id, role: "user", content: "v5 prompt" });
+      v5SeedDb.appendEvent({
+        sessionId: s.id,
+        type: "user_message",
+        payload: { message: msg }
+      });
+      v5SeedDb.upsertDocument({
+        zone: "notes",
+        relativePath: "notes/v5.md",
+        title: "V5 Note",
+        filename: "v5.md",
+        mimeType: "text/markdown",
+        extension: ".md",
+        sizeBytes: 12,
+        sha256: "deadbeef",
+        extractedText: "Preserved markdown note content",
+        extractionStatus: "indexed"
+      });
+    } finally {
+      v5SeedDb.close();
+    }
+
+    // Downgrade the opened file's schema_version & strip v6 columns/table to simulate a real v5 DB on disk.
+    const rawDb = new Database(dbPath);
+    try {
+      rawDb.pragma("foreign_keys = OFF");
+      rawDb.exec(`
+        DROP TABLE IF EXISTS turn_usage;
+        CREATE TABLE sessions_v5 (
+          id TEXT PRIMARY KEY,
+          repo_name TEXT,
+          attached_resources_json TEXT NOT NULL DEFAULT '[]',
+          mode TEXT NOT NULL DEFAULT 'execute',
+          model TEXT,
+          effort TEXT,
+          title TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          activity_seq INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO sessions_v5 (
+          id, repo_name, attached_resources_json, mode, model, effort, title, created_at, updated_at, activity_seq
+        )
+        SELECT id, repo_name, attached_resources_json, mode, model, effort, title, created_at, updated_at, activity_seq
+        FROM sessions;
+        DROP TABLE sessions;
+        ALTER TABLE sessions_v5 RENAME TO sessions;
+        INSERT INTO schema_meta (key, value) VALUES ('schema_version', '5')
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+      `);
+      rawDb.pragma("foreign_keys = ON");
+    } finally {
+      rawDb.close();
+    }
+
+    const db = createDatabase(dbPath);
+    try {
+      const migrated = db.getSession(existingSessionId);
+      expect(migrated).not.toBeNull();
+      expect(migrated?.session.providerId).toBe("agy");
+      expect(migrated?.session.acpConfig).toEqual({});
+      expect(migrated?.messages.map((m) => m.content)).toEqual(["v5 prompt"]);
+      expect(db.searchDocuments("Preserved").map((d) => d.relativePath)).toEqual(["notes/v5.md"]);
+
+      // New Phase 4 event types insert cleanly against migrated v6 events table CHECK constraint.
+      const usageEvent = db.appendEvent({
+        sessionId: existingSessionId,
+        type: "usage_update",
+        payload: { used: 9469, size: 1048576 }
+      });
+      expect(usageEvent.type).toBe("usage_update");
+
+      const recorded = db.recordTurnUsage({
+        sessionId: existingSessionId,
+        modelId: "gemini-pro-orchestrator-neon",
+        inputTokens: 9447,
+        outputTokens: 22,
+        cachedReadTokens: 0,
+        cachedWriteTokens: 0,
+        thoughtTokens: 20,
+        totalTokens: 9469,
+        contextUsed: 9469,
+        contextSize: 1048576,
+        stopReason: "end_turn",
+        durationMs: 1240
+      });
+      expect(recorded.providerId).toBe("agy");
+      expect(db.listTurnUsage(existingSessionId)).toHaveLength(1);
+
+      const updated = db.updateSession(existingSessionId, {
+        acpConfig: { model: "gemini-pro-orchestrator-neon", thought_level: "high" }
+      });
+      expect(updated?.acpConfig).toEqual({
+        model: "gemini-pro-orchestrator-neon",
+        thought_level: "high"
+      });
+    } finally {
+      db.close();
+    }
+
+    const checkDb = new Database(dbPath, { readonly: true });
+    try {
+      const versionRow = checkDb
+        .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+        .get() as { value: string };
+      expect(versionRow.value).toBe("6");
+      expect(checkDb.pragma("foreign_key_check")).toEqual([]);
+    } finally {
+      checkDb.close();
     }
   });
 });

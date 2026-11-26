@@ -19,6 +19,79 @@ export interface ListResourcesResponse {
   entries: ResourceEntry[];
 }
 
+export const DEFAULT_PROVIDER_ID = "agy" as const;
+
+export type ProviderTransport = "acp";
+
+export interface ProviderSummary {
+  id: string;
+  displayName: string;
+  transport: ProviderTransport;
+  isDefault: boolean;
+  supportsSettings: boolean;
+  supportsSlashCommands: boolean;
+}
+
+export interface ListProvidersResponse {
+  providers: ProviderSummary[];
+  defaultProviderId: string;
+}
+
+export interface ProviderMeta {
+  tier?: {
+    id: string;
+    name: string;
+    upgradeUri?: string;
+  };
+  [key: string]: unknown;
+}
+
+export interface AcpConfigOptionChoice {
+  value: string;
+  name: string;
+  description?: string;
+}
+
+export interface AcpConfigOption {
+  id: string;
+  name: string;
+  category?: string;
+  type: string;
+  currentValue: string;
+  options: AcpConfigOptionChoice[];
+}
+
+export interface AcpAvailableCommand {
+  name: string;
+  description?: string;
+}
+
+export interface ContextUsageSnapshot {
+  used: number;
+  size: number;
+}
+
+export interface TurnUsageSummary {
+  inputTokens: number;
+  outputTokens: number;
+  cachedReadTokens: number;
+  cachedWriteTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  contextUsed: number | null;
+  contextSize: number | null;
+  stopReason: string | null;
+  durationMs: number;
+}
+
+export interface TurnUsageRecord extends TurnUsageSummary {
+  id: string;
+  sessionId: string;
+  providerId: string;
+  modelId: string | null;
+  createdAt: string;
+}
+
 export type SessionMode = "plan" | "execute";
 
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -46,6 +119,8 @@ export interface SessionRecord {
   id: string;
   repoName: string | null;
   attachedResources: AttachedResource[];
+  providerId: string;
+  acpConfig: Record<string, string>;
   mode: SessionMode;
   model: string | null;
   effort: ReasoningEffort | null;
@@ -115,6 +190,10 @@ export type SessionEventType =
   | "approval_resolved"
   | "question_required"
   | "question_answered"
+  | "usage_update"
+  | "config_option_update"
+  | "available_commands_update"
+  | "session_info_update"
   | "turn_done"
   | "turn_error"
   | "turn_cancelled";
@@ -128,6 +207,13 @@ export interface SessionEventPayloadMap {
   approval_resolved: { approval: ApprovalRecord };
   question_required: { question: QuestionRecord };
   question_answered: { question: QuestionRecord };
+  usage_update: ContextUsageSnapshot;
+  config_option_update: {
+    configOptions: AcpConfigOption[];
+    configValues: Record<string, string>;
+  };
+  available_commands_update: { availableCommands: AcpAvailableCommand[] };
+  session_info_update: { title: string };
   turn_done: { message: ChatMessage };
   turn_error: { error: string };
   turn_cancelled: { reason: string };
@@ -154,6 +240,7 @@ export interface ListSessionsResponse {
 export interface CreateSessionRequest {
   repoName?: string | null;
   attachedResources?: AttachedResource[];
+  providerId?: string;
   mode?: SessionMode;
   model?: string | null;
   effort?: ReasoningEffort | null;
@@ -170,6 +257,7 @@ export interface UpdateSessionRequest {
   attachedResources?: AttachedResource[];
   model?: string | null;
   effort?: ReasoningEffort | null;
+  acpConfig?: Record<string, string>;
 }
 
 export interface UpdateSessionResponse {

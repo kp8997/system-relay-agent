@@ -716,4 +716,52 @@ describe("WarmAcpSessionPool and Warm Runtime Lifecycle", () => {
       db.close();
     }
   });
+
+  it("tracks providerId in pool snapshots, recycles on providerId change, and invalidates by provider", async () => {
+    const repoPath = makeTempDir("relay-pool-provider-");
+    const pool = createFakePool({ warmIdleMs: 60_000, maxWarmSessions: 4 });
+
+    try {
+      const r1 = await pool.runTurn({
+        sessionId: "sess-a",
+        providerId: "agy",
+        repoName: "alpha",
+        repoPath,
+        prompt: "[POOL_INFO] Turn 1",
+        onDelta: () => {}
+      });
+      const r2 = await pool.runTurn({
+        sessionId: "sess-b",
+        providerId: "custom-cli",
+        repoName: "alpha",
+        repoPath,
+        prompt: "[POOL_INFO] Turn 2",
+        onDelta: () => {}
+      });
+
+      const snapshot = pool.getPoolSnapshot();
+      expect(snapshot.map((entry) => [entry.sessionId, entry.providerId, entry.turnCount])).toEqual([
+        ["sess-a", "agy", 1],
+        ["sess-b", "custom-cli", 1]
+      ]);
+
+      // Switching providerId on same sessionId forces container recycle.
+      const r1Changed = await pool.runTurn({
+        sessionId: "sess-a",
+        providerId: "custom-cli",
+        repoName: "alpha",
+        repoPath,
+        prompt: "[POOL_INFO] Turn 3",
+        onDelta: () => {}
+      });
+      expect(parsePoolInfo(r1Changed.fullText).pid).not.toBe(parsePoolInfo(r1.fullText).pid);
+      expect(parsePoolInfo(r2.fullText).turns).toBe(1);
+
+      const disposedCount = await pool.invalidateByProvider("custom-cli");
+      expect(disposedCount).toBe(2);
+      expect(pool.getPoolSize()).toBe(0);
+    } finally {
+      await pool.close();
+    }
+  });
 });

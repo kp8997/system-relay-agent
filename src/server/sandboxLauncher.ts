@@ -2,6 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AttachedResource, SessionMode } from "../shared/chat.js";
 import { StdioAcpRuntime, type AgentRuntime, type BuildAcpProcessSpec } from "./acpRuntime.js";
+import {
+  createAgyProviderAdapter,
+  createDefaultProviderRegistry,
+  type AgentProviderAdapter,
+  type ProviderRegistry
+} from "./providers/index.js";
 import { assertValidRepoName } from "./repos.js";
 import {
   buildContainerResourcePath,
@@ -48,6 +54,8 @@ export interface SandboxConfig {
 export interface DockerSandboxOptions extends Partial<SandboxConfig> {
   reposRoot: string;
   timeoutMs?: number;
+  provider?: AgentProviderAdapter;
+  providerRegistry?: ProviderRegistry;
 }
 
 export interface SandboxTarget {
@@ -177,7 +185,7 @@ export function resolveSandboxWorkdir(targetOrRepoName: string | SandboxTarget):
 }
 
 /**
- * Builds the hardened `docker run` argument array for launching `agy acp`
+ * Builds the hardened `docker run` argument array for launching a provider ACP server
  * inside an isolated, read-only, non-root, proxy-egress-only container.
  */
 export function buildDockerSandboxArgs(
@@ -186,7 +194,7 @@ export function buildDockerSandboxArgs(
 ): string[] {
   const { repoName, attachments, workdir } = normalizeSandboxTarget(targetOrRepoName);
 
-  const image = assertNonFlagOption(options.image ?? DEFAULT_SANDBOX_IMAGE, "image");
+  const requestedImage = options.image ?? DEFAULT_SANDBOX_IMAGE;
   const network = assertNonFlagOption(options.network ?? DEFAULT_SANDBOX_NETWORK, "network");
   const proxyUrl = assertValidProxyUrl(options.proxyUrl ?? DEFAULT_SANDBOX_PROXY_URL);
   const oauthVolume = assertNonFlagOption(
@@ -207,11 +215,47 @@ export function buildDockerSandboxArgs(
   const cpus = assertValidCpus(options.cpus ?? DEFAULT_SANDBOX_CPUS);
   const pidsLimit = assertPositiveInt(options.pidsLimit ?? DEFAULT_SANDBOX_PIDS_LIMIT, "pidsLimit");
 
+  const adapter =
+    options.provider ??
+    createAgyProviderAdapter({
+      defaultImage: requestedImage,
+      defaultOAuthVolume: oauthVolume
+    });
+
+  const addDirs: string[] = [];
+  const seenAddDirs = new Set<string>();
+  for (const attachment of attachments) {
+    if (attachment.containerDir !== workdir && !seenAddDirs.has(attachment.containerDir)) {
+      seenAddDirs.add(attachment.containerDir);
+      addDirs.push(attachment.containerDir);
+    }
+  }
+
+  const launchSpec = adapter.buildLaunchSpec({
+    image: requestedImage,
+    oauthVolume,
+    skillsRoot: options.skillsRoot,
+    workdir,
+    addDirs
+  });
+
+  const image = assertNonFlagOption(launchSpec.image ?? requestedImage, "image");
+  if (!Array.isArray(launchSpec.command) || launchSpec.command.length === 0) {
+    throw new Error(`Provider "${adapter.id}" returned an empty launch command`);
+  }
+  const commandArgs = launchSpec.command.map((arg, index) =>
+    assertNonEmptyOption(arg, `command[${index}]`)
+  );
+
   const hasReposAttachment = attachments.some((item) => item.zone === "repos");
-  const volumeArgs: string[] = [
-    "-v",
-    `${oauthVolume}:${CONTAINER_HOME_DIR}/.gemini:rw`
-  ];
+  const volumeArgs: string[] = [];
+  for (const mount of launchSpec.volumeMounts) {
+    const validatedMount = assertNonFlagOption(mount, "volumeMount");
+    if (!validatedMount.includes(":")) {
+      throw new Error(`Invalid volumeMount "${mount}" from provider "${adapter.id}"`);
+    }
+    volumeArgs.push("-v", validatedMount);
+  }
 
   if (repoName !== null) {
     volumeArgs.push("-v", `${reposRoot}:${CONTAINER_WORKSPACE_ROOT}/repos:rw`);
@@ -226,21 +270,24 @@ export function buildDockerSandboxArgs(
     `${uploadedDocsRoot}:${CONTAINER_WORKSPACE_ROOT}/uploaded_documents:ro`
   );
 
-  if (options.skillsRoot !== undefined) {
+  if (options.skillsRoot !== undefined && launchSpec.skillsContainerDir) {
     const trimmedSkills = options.skillsRoot.trim();
     if (trimmedSkills.length > 0) {
       const skillsRoot = path.resolve(assertNonEmptyOption(trimmedSkills, "skillsRoot"));
-      volumeArgs.push("-v", `${skillsRoot}:${CONTAINER_HOME_DIR}/.gemini/config/skills:ro`);
+      const skillsTarget = assertNonEmptyOption(launchSpec.skillsContainerDir, "skillsContainerDir");
+      volumeArgs.push("-v", `${skillsRoot}:${skillsTarget}:ro`);
     }
   }
 
-  const agyArgs: string[] = ["agy", "acp", "--stdio", "--disable-telemetry"];
-
-  const seenAddDirs = new Set<string>();
-  for (const attachment of attachments) {
-    if (attachment.containerDir !== workdir && !seenAddDirs.has(attachment.containerDir)) {
-      seenAddDirs.add(attachment.containerDir);
-      agyArgs.push("--add-dir", attachment.containerDir);
+  const adapterEnvArgs: string[] = [];
+  if (launchSpec.env) {
+    for (const [key, value] of Object.entries(launchSpec.env)) {
+      const cleanKey = assertNonEmptyOption(key, "envKey");
+      if (cleanKey.includes("=")) {
+        throw new Error(`Invalid provider env key "${key}"`);
+      }
+      const cleanVal = assertNonEmptyOption(value, `env[${cleanKey}]`);
+      adapterEnvArgs.push("-e", `${cleanKey}=${cleanVal}`);
     }
   }
 
@@ -281,18 +328,17 @@ export function buildDockerSandboxArgs(
     "XDG_STATE_HOME=/tmp/.local/state",
     "-e",
     "npm_config_cache=/tmp/.npm",
-    "-e",
-    "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+    ...adapterEnvArgs,
     ...volumeArgs,
     "-w",
     workdir,
     image,
-    ...agyArgs
+    ...commandArgs
   ];
 }
 
 /**
- * Creates an AgentRuntime that launches `agy acp` inside the hardened Docker
+ * Creates an AgentRuntime that launches the selected ACP provider inside the hardened Docker
  * sandbox and maps ACP `session/new` `cwd` to `/workspace/...`.
  */
 export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRuntime {
@@ -306,6 +352,13 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
       ? assertPositiveInt(options.maxWarmSessions, "maxWarmSessions")
       : DEFAULT_SANDBOX_MAX_WARM_SESSIONS;
 
+  const registry =
+    options.providerRegistry ??
+    createDefaultProviderRegistry({
+      defaultImage: options.image,
+      defaultOAuthVolume: options.oauthVolume
+    });
+
   const effectiveOptions: DockerSandboxOptions = {
     ...options,
     skillsRoot:
@@ -313,12 +366,14 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
   };
 
   const buildProcessSpec: BuildAcpProcessSpec = (input) => {
+    const providerId = input.providerId ?? registry.getDefaultId();
+    const provider = registry.require(providerId);
     const target: SandboxTarget = {
       repoName: input.repoName,
       attachedResources: input.attachedResources,
       mode: input.mode
     };
-    const args = buildDockerSandboxArgs(effectiveOptions, target);
+    const args = buildDockerSandboxArgs({ ...effectiveOptions, provider }, target);
     return {
       command: dockerBin,
       args,

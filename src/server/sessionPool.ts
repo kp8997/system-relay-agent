@@ -1,3 +1,4 @@
+import { DEFAULT_PROVIDER_ID } from "../shared/chat.js";
 import {
   LiveAcpConnection,
   TurnCancelledError,
@@ -17,18 +18,32 @@ export interface WarmAcpSessionPoolOptions {
   maxWarmSessions?: number;
 }
 
+export interface WarmPoolEntrySnapshot {
+  sessionId: string;
+  providerId: string;
+  busy: boolean;
+  turnCount: number;
+  lastUsedSeq: number;
+  createdAt: string;
+  lastUsedAt: string;
+}
+
 interface PoolEntry {
   sessionId: string;
+  providerId: string;
   fingerprint: string;
   connection: LiveAcpConnection;
   busy: boolean;
   turnCount: number;
   lastUsedSeq: number;
+  createdAt: string;
+  lastUsedAt: string;
   idleTimer: NodeJS.Timeout | null;
 }
 
 function computeSessionFingerprint(input: RunTurnInput): string {
   const mode = input.mode ?? (input.repoName === null ? "plan" : "execute");
+  const providerId = input.providerId ?? DEFAULT_PROVIDER_ID;
   const normalizedResources = (input.attachedResources ?? [])
     .map((item) => ({
       zone: item.zone,
@@ -46,6 +61,7 @@ function computeSessionFingerprint(input: RunTurnInput): string {
     });
 
   return JSON.stringify({
+    providerId,
     repoName: input.repoName,
     repoPath: input.repoPath,
     mode,
@@ -82,6 +98,18 @@ export class WarmAcpSessionPool implements AgentRuntime {
 
   getSessionIds(): string[] {
     return [...this.entries.keys()];
+  }
+
+  getPoolSnapshot(): WarmPoolEntrySnapshot[] {
+    return [...this.entries.values()].map((entry) => ({
+      sessionId: entry.sessionId,
+      providerId: entry.providerId,
+      busy: entry.busy,
+      turnCount: entry.turnCount,
+      lastUsedSeq: entry.lastUsedSeq,
+      createdAt: entry.createdAt,
+      lastUsedAt: entry.lastUsedAt
+    }));
   }
 
   private clearIdleTimer(entry: PoolEntry): void {
@@ -162,8 +190,10 @@ export class WarmAcpSessionPool implements AgentRuntime {
         await this.evictIdleToCapacity(this.maxWarmSessions - 1);
       }
 
+      const providerId = input.providerId ?? DEFAULT_PROVIDER_ID;
       const spec = this.buildProcessSpec({
         sessionId: input.sessionId,
+        providerId,
         repoName: input.repoName,
         repoPath: input.repoPath,
         attachedResources: input.attachedResources,
@@ -177,6 +207,7 @@ export class WarmAcpSessionPool implements AgentRuntime {
 
       const connection = new LiveAcpConnection({
         spec,
+        providerId,
         defaultSessionId: input.sessionId,
         defaultRepoPath: input.repoPath,
         initialMode: input.mode,
@@ -186,13 +217,17 @@ export class WarmAcpSessionPool implements AgentRuntime {
         timeoutMs: this.timeoutMs
       });
 
+      const now = new Date().toISOString();
       const createdEntry: PoolEntry = {
         sessionId: input.sessionId,
+        providerId,
         fingerprint,
         connection,
         busy: true,
         turnCount: 0,
         lastUsedSeq: ++this.accessSeq,
+        createdAt: now,
+        lastUsedAt: now,
         idleTimer: null
       };
 
@@ -208,6 +243,7 @@ export class WarmAcpSessionPool implements AgentRuntime {
     } else {
       entry.busy = true;
       entry.lastUsedSeq = ++this.accessSeq;
+      entry.lastUsedAt = new Date().toISOString();
     }
 
     try {
@@ -215,6 +251,7 @@ export class WarmAcpSessionPool implements AgentRuntime {
       entry.turnCount += 1;
       entry.busy = false;
       entry.lastUsedSeq = ++this.accessSeq;
+      entry.lastUsedAt = new Date().toISOString();
 
       if (this.closing || this.warmIdleMs === 0 || !entry.connection.isAlive()) {
         await this.disposeEntry(entry);
@@ -239,6 +276,14 @@ export class WarmAcpSessionPool implements AgentRuntime {
       return;
     }
     await this.disposeEntry(entry);
+  }
+
+  async invalidateByProvider(providerId: string): Promise<number> {
+    const idleMatches = [...this.entries.values()].filter(
+      (entry) => entry.providerId === providerId && !entry.busy
+    );
+    await Promise.all(idleMatches.map((entry) => this.disposeEntry(entry)));
+    return idleMatches.length;
   }
 
   async close(): Promise<void> {
