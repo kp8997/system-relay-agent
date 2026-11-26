@@ -6,37 +6,48 @@ import type {
   ProviderStatusResponse,
   ProviderSummary,
   SessionUsageContext,
+  SkillPreviewItem,
+  SkillRecord,
   TurnUsageRecord
 } from "../shared/chat.js";
 import {
+  deleteInstalledSkill,
   fetchProviderCapabilities,
   fetchProviderSettings,
   fetchProviderStatus,
   fetchSessionUsage,
+  fetchSkillsWithMeta,
+  installGitHubSkills,
+  previewGitHubSkills,
   recycleProviderPool,
-  updateProviderSettings
+  syncGitHubSkills,
+  updateProviderSettings,
+  updateSkillSettings
 } from "./chatClient.js";
 import { DrawerSheet } from "./DrawerSheet.js";
 
-export type ProviderInspectorTab = "overview" | "pool" | "usage" | "settings";
+export type ProviderInspectorTab = "overview" | "pool" | "usage" | "settings" | "skills";
 
 const INSPECTOR_TABS: ReadonlyArray<{ id: ProviderInspectorTab; label: string }> = [
   { id: "overview", label: "Overview" },
   { id: "pool", label: "Warm Pool" },
   { id: "usage", label: "Usage" },
-  { id: "settings", label: "Settings" }
+  { id: "settings", label: "Settings" },
+  { id: "skills", label: "Skills" }
 ];
 
 export interface ProviderInspectorProps {
   open: boolean;
   providers: ProviderSummary[];
   initialProviderId: string;
+  initialTab?: ProviderInspectorTab;
   activeSessionId: string | null;
   activeSessionTitle?: string | null;
   contextUsage?: SessionUsageContext | null;
   turnUsages?: TurnUsageRecord[];
   onClose: () => void;
   onCapabilitiesUpdated?: (capabilities: ProviderCapabilitiesResponse) => void;
+  onSkillsChanged?: () => void;
 }
 
 function formatDurationMs(ms: number): string {
@@ -65,19 +76,42 @@ export function ProviderInspector({
   open,
   providers,
   initialProviderId,
+  initialTab = "overview",
   activeSessionId,
   activeSessionTitle,
   contextUsage,
   turnUsages = [],
   onClose,
-  onCapabilitiesUpdated
+  onCapabilitiesUpdated,
+  onSkillsChanged
 }: ProviderInspectorProps) {
   const [selectedProviderId, setSelectedProviderId] = useState<string>(initialProviderId);
-  const [activeTab, setActiveTab] = useState<ProviderInspectorTab>("overview");
+  const [activeTab, setActiveTab] = useState<ProviderInspectorTab>(initialTab);
   const [status, setStatus] = useState<ProviderStatusResponse | null>(null);
   const [settingsData, setSettingsData] = useState<ProviderSettingsResponse | null>(null);
   const [draftSettings, setDraftSettings] = useState<Record<string, string | boolean>>({});
   const [sessionUsage, setSessionUsage] = useState<GetSessionUsageResponse | null>(null);
+
+  // Skills tab state
+  const [skillsList, setSkillsList] = useState<SkillRecord[]>([]);
+  const [skillsRootConfigured, setSkillsRootConfigured] = useState<boolean>(true);
+  const [skillsLoading, setSkillsLoading] = useState<boolean>(false);
+  const [repoInput, setRepoInput] = useState<string>("");
+  const [refInput, setRefInput] = useState<string>("");
+  const [targetAllProviders, setTargetAllProviders] = useState<boolean>(true);
+  const [targetProviderIds, setTargetProviderIds] = useState<string[]>([]);
+  const [previewData, setPreviewData] = useState<{
+    repo: string;
+    ref: string | null;
+    commitSha: string;
+    availableSkills: SkillPreviewItem[];
+  } | null>(null);
+  const [selectedPreviewSkills, setSelectedPreviewSkills] = useState<Record<string, boolean>>({});
+  const [isPreviewingSkills, setIsPreviewingSkills] = useState<boolean>(false);
+  const [isInstallingSkills, setIsInstallingSkills] = useState<boolean>(false);
+  const [syncingRepo, setSyncingRepo] = useState<string | null>(null);
+  const [busySkillName, setBusySkillName] = useState<string | null>(null);
+  const [confirmRemoveSkill, setConfirmRemoveSkill] = useState<string | null>(null);
 
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isRefreshingProbe, setIsRefreshingProbe] = useState<boolean>(false);
@@ -92,11 +126,13 @@ export function ProviderInspector({
   useEffect(() => {
     if (open) {
       setSelectedProviderId(initialProviderId);
+      setActiveTab(initialTab);
       setConfirmingRecycleAll(false);
+      setConfirmRemoveSkill(null);
       setError(null);
       setNotice(null);
     }
-  }, [open, initialProviderId]);
+  }, [open, initialProviderId, initialTab]);
 
   const loadProviderData = useCallback(
     async (providerId: string, signal?: AbortSignal) => {
@@ -124,6 +160,27 @@ export function ProviderInspector({
     []
   );
 
+  const loadSkillsData = useCallback(async (signal?: AbortSignal) => {
+    setSkillsLoading(true);
+    try {
+      const response = await fetchSkillsWithMeta(signal);
+      if (signal?.aborted) {
+        return;
+      }
+      setSkillsList(response.skills);
+      setSkillsRootConfigured(response.skillsRootConfigured ?? true);
+    } catch (err) {
+      if (signal?.aborted) {
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Failed to load workspace skills");
+    } finally {
+      if (!signal?.aborted) {
+        setSkillsLoading(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (!open || !selectedProviderId) {
       return;
@@ -134,6 +191,17 @@ export function ProviderInspector({
       controller.abort();
     };
   }, [open, selectedProviderId, loadProviderData]);
+
+  useEffect(() => {
+    if (!open || activeTab !== "skills") {
+      return;
+    }
+    const controller = new AbortController();
+    void loadSkillsData(controller.signal);
+    return () => {
+      controller.abort();
+    };
+  }, [open, activeTab, loadSkillsData]);
 
   useEffect(() => {
     if (!open || !activeSessionId) {
@@ -220,6 +288,186 @@ export function ProviderInspector({
     }
   };
 
+  const handlePreviewSkills = async (event: FormEvent) => {
+    event.preventDefault();
+    const repo = repoInput.trim();
+    if (!repo) {
+      setError("Enter a GitHub repository (owner/repo) or https://github.com/owner/repo URL.");
+      return;
+    }
+    setIsPreviewingSkills(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const preview = await previewGitHubSkills({
+        repo,
+        ...(refInput.trim() ? { ref: refInput.trim() } : {})
+      });
+      setPreviewData(preview);
+      const defaults: Record<string, boolean> = {};
+      for (const item of preview.availableSkills) {
+        defaults[item.name] = item.status !== "conflict";
+      }
+      setSelectedPreviewSkills(defaults);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to preview GitHub skills");
+    } finally {
+      setIsPreviewingSkills(false);
+    }
+  };
+
+  const handleInstallSelectedSkills = async () => {
+    if (!previewData) {
+      return;
+    }
+    const skillNames = previewData.availableSkills
+      .filter((item) => Boolean(selectedPreviewSkills[item.name]))
+      .map((item) => item.name);
+    if (skillNames.length === 0) {
+      setError("Select at least one skill to install.");
+      return;
+    }
+    const providersScope = targetAllProviders
+      ? ["*"]
+      : targetProviderIds.length > 0
+        ? targetProviderIds
+        : ["*"];
+
+    setIsInstallingSkills(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await installGitHubSkills({
+        repo: previewData.repo,
+        ...(previewData.ref ? { ref: previewData.ref } : {}),
+        skillNames,
+        providers: providersScope
+      });
+      setPreviewData(null);
+      setSelectedPreviewSkills({});
+      setRepoInput("");
+      setRefInput("");
+      await Promise.all([loadSkillsData(), loadProviderData(selectedProviderId)]);
+      onSkillsChanged?.();
+      setNotice(
+        `Installed ${res.installed.length} skill(s) from ${previewData.repo} @ ${res.commitSha.slice(
+          0,
+          7
+        )}.${res.recycledCount > 0 ? ` Recycled ${res.recycledCount} warm sandbox(es).` : ""}`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to install selected skills");
+    } finally {
+      setIsInstallingSkills(false);
+    }
+  };
+
+  const handleSyncPack = async (repo: string) => {
+    setSyncingRepo(repo);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await syncGitHubSkills({ repo });
+      await Promise.all([loadSkillsData(), loadProviderData(selectedProviderId)]);
+      onSkillsChanged?.();
+      setNotice(
+        `Synced ${res.updated.length} skill(s) from ${repo} @ ${res.commitSha.slice(0, 7)}.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to sync ${repo}`);
+    } finally {
+      setSyncingRepo(null);
+    }
+  };
+
+  const handleToggleSkillEnabled = async (skill: SkillRecord) => {
+    setBusySkillName(skill.name);
+    setError(null);
+    setNotice(null);
+    try {
+      const currentlyEnabled = skill.enabled !== false;
+      const res = await updateSkillSettings(skill.name, { enabled: !currentlyEnabled });
+      setSkillsList((prev) => prev.map((item) => (item.name === skill.name ? res.skill : item)));
+      onSkillsChanged?.();
+      setNotice(
+        `${res.skill.enabled ? "Enabled" : "Disabled"} skill "${skill.name}".`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update skill");
+    } finally {
+      setBusySkillName(null);
+    }
+  };
+
+  const handleToggleSkillProvider = async (skill: SkillRecord, providerId: string) => {
+    setBusySkillName(skill.name);
+    setError(null);
+    setNotice(null);
+    try {
+      const current = skill.providers ?? ["*"];
+      let nextProviders: string[];
+      if (providerId === "*") {
+        nextProviders = ["*"];
+      } else if (current.includes("*")) {
+        nextProviders = [providerId];
+      } else if (current.includes(providerId)) {
+        const filtered = current.filter((p) => p !== providerId);
+        nextProviders = filtered.length > 0 ? filtered : ["*"];
+      } else {
+        nextProviders = [...current, providerId];
+      }
+      const res = await updateSkillSettings(skill.name, { providers: nextProviders });
+      setSkillsList((prev) => prev.map((item) => (item.name === skill.name ? res.skill : item)));
+      onSkillsChanged?.();
+      setNotice(`Updated provider access for "${skill.name}".`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update provider scope");
+    } finally {
+      setBusySkillName(null);
+    }
+  };
+
+  const handleRemoveSkill = async (skillName: string) => {
+    setBusySkillName(skillName);
+    setError(null);
+    setNotice(null);
+    try {
+      await deleteInstalledSkill(skillName);
+      setConfirmRemoveSkill(null);
+      setSkillsList((prev) => prev.filter((item) => item.name !== skillName));
+      await loadProviderData(selectedProviderId);
+      onSkillsChanged?.();
+      setNotice(`Removed skill "${skillName}".`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to remove skill");
+    } finally {
+      setBusySkillName(null);
+    }
+  };
+
+  const groupedSkills = useMemo(() => {
+    const groups = new Map<string, { label: string; repo?: string; commitSha?: string; items: SkillRecord[] }>();
+    for (const skill of skillsList) {
+      const repo = skill.sourceRepo;
+      const key = repo ? `github:${repo}` : "local";
+      const existingGroup = groups.get(key);
+      if (existingGroup) {
+        existingGroup.items.push(skill);
+        if (!existingGroup.commitSha && skill.commitSha) {
+          existingGroup.commitSha = skill.commitSha;
+        }
+      } else {
+        groups.set(key, {
+          label: repo ?? "Local / Unmanaged",
+          ...(repo ? { repo } : {}),
+          ...(skill.commitSha ? { commitSha: skill.commitSha } : {}),
+          items: [skill]
+        });
+      }
+    }
+    return Array.from(groups.values());
+  }, [skillsList]);
+
   const hasBusyWarmEntries = Boolean(status?.warmPool.entries.some((entry) => entry.busy));
 
   const displayedUsage = sessionUsage?.latestContext ?? contextUsage ?? null;
@@ -235,6 +483,10 @@ export function ProviderInspector({
     turnCount: displayedRecentTurns.length
   };
 
+  const selectedPreviewCount = previewData
+    ? previewData.availableSkills.filter((item) => Boolean(selectedPreviewSkills[item.name])).length
+    : 0;
+
   return (
     <DrawerSheet open={open} onClose={onClose} ariaLabel="Provider Inspector" maxWidthClass="lg:max-w-3xl">
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-3">
@@ -249,7 +501,7 @@ export function ProviderInspector({
                 setConfirmingRecycleAll(false);
                 setNotice(null);
               }}
-              className="min-h-11 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
+              className="min-h-11 rounded-lg border border-zinc-800 bg-[#111113] px-2.5 py-1 text-base text-zinc-100 focus:border-zinc-500 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-9 sm:text-xs"
             >
               {providers.map((provider) => (
                 <option key={provider.id} value={provider.id}>
@@ -265,7 +517,7 @@ export function ProviderInspector({
             type="button"
             disabled={isRefreshingProbe || isLoading}
             onClick={() => void handleRefreshProbe()}
-            className="min-h-11 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9"
+            className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9"
           >
             {isRefreshingProbe ? "Refreshing…" : "Refresh Status"}
           </button>
@@ -273,7 +525,7 @@ export function ProviderInspector({
             type="button"
             aria-label="Close Provider Inspector"
             onClick={onClose}
-            className="min-h-11 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9"
+            className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-9"
           >
             Close
           </button>
@@ -283,7 +535,7 @@ export function ProviderInspector({
       <nav
         role="tablist"
         aria-label="Inspector sections"
-        className="-mx-4 flex overflow-x-auto border-b border-zinc-800 bg-zinc-950/60 px-4 lg:-mx-5 lg:px-5"
+        className="-mx-4 flex overflow-x-auto border-b border-zinc-800 bg-[#111113]/80 px-4 lg:-mx-5 lg:px-5"
       >
         {INSPECTOR_TABS.map((tab, idx) => {
           const selected = activeTab === tab.id;
@@ -318,9 +570,9 @@ export function ProviderInspector({
                   tabButtonRefs.current[nextTab.id]?.focus();
                 }
               }}
-              className={`min-h-11 shrink-0 border-b-2 px-3 py-2 text-xs font-medium transition focus-visible:ring-2 focus-visible:ring-sky-400 ${
+              className={`min-h-11 shrink-0 border-b-2 px-3 py-2 text-xs font-medium transition focus-visible:ring-2 focus-visible:ring-zinc-400 ${
                 selected
-                  ? "border-sky-400 text-sky-300"
+                  ? "border-zinc-100 text-zinc-100"
                   : "border-transparent text-zinc-400 hover:text-zinc-200"
               }`}
             >
@@ -334,7 +586,7 @@ export function ProviderInspector({
         {error && (
           <div
             role="alert"
-            className="rounded-xl border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-rose-200"
+            className="rounded-xl border border-rose-500/40 bg-rose-950/35 px-3 py-2 text-rose-200"
           >
             {error}
           </div>
@@ -343,13 +595,15 @@ export function ProviderInspector({
         {notice && (
           <div
             role="status"
-            className="rounded-xl border border-emerald-500/40 bg-emerald-950/40 px-3 py-2 text-emerald-200"
+            className="rounded-xl border border-zinc-700 bg-[#1a1a1f] px-3 py-2 text-zinc-200"
           >
             {notice}
           </div>
         )}
 
-        {isLoading && !status && <p className="text-zinc-400">Loading provider status…</p>}
+        {isLoading && !status && activeTab !== "skills" && (
+          <p className="text-zinc-400">Loading provider status…</p>
+        )}
 
         <div
           role="tabpanel"
@@ -359,7 +613,7 @@ export function ProviderInspector({
           {activeTab === "overview" && status && (
             <div className="space-y-3">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3">
+                <div className="rounded-xl border border-zinc-800 bg-[#111113] p-3">
                   <div className="text-[11px] uppercase tracking-wider text-zinc-400">Runtime</div>
                   <div className="mt-1 font-medium text-zinc-100">{status.displayName}</div>
                   <div className="mt-1 text-zinc-300">
@@ -370,7 +624,7 @@ export function ProviderInspector({
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3">
+                <div className="rounded-xl border border-zinc-800 bg-[#111113] p-3">
                   <div className="text-[11px] uppercase tracking-wider text-zinc-400">
                     Egress Proxy & Image
                   </div>
@@ -396,7 +650,7 @@ export function ProviderInspector({
                 </div>
               </div>
 
-              <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3">
+              <div className="rounded-xl border border-zinc-800 bg-[#111113] p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] uppercase tracking-wider text-zinc-400">
                     Auth Status (Metadata Only)
@@ -404,7 +658,7 @@ export function ProviderInspector({
                   <span
                     className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
                       status.auth.configured
-                        ? "bg-emerald-500/20 text-emerald-300"
+                        ? "bg-emerald-500/15 text-emerald-300"
                         : "bg-zinc-800 text-zinc-300"
                     }`}
                   >
@@ -446,7 +700,7 @@ export function ProviderInspector({
 
           {activeTab === "pool" && status && (
             <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-[#111113] p-3">
                 <div>
                   <div className="font-medium text-zinc-100 tabular-nums">
                     Warm Pool: {status.warmPool.activeCount} / {status.warmPool.maxWarmSessions} active
@@ -464,7 +718,7 @@ export function ProviderInspector({
                       type="button"
                       disabled={isRecycling}
                       onClick={() => void handleRecycle({ all: true })}
-                      className="min-h-10 rounded-lg bg-rose-500 px-3 py-1 font-semibold text-zinc-950 hover:bg-rose-400 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-50 sm:min-h-8"
+                      className="min-h-10 rounded-lg bg-rose-500 px-3 py-1 font-semibold text-zinc-950 hover:bg-rose-400 focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50 sm:min-h-8"
                     >
                       Confirm Recycle All
                     </button>
@@ -472,7 +726,7 @@ export function ProviderInspector({
                       type="button"
                       disabled={isRecycling}
                       onClick={() => setConfirmingRecycleAll(false)}
-                      className="min-h-10 rounded-lg border border-zinc-700 px-2.5 py-1 text-zinc-200 hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
+                      className="min-h-10 rounded-lg border border-zinc-700 px-2.5 py-1 text-zinc-200 hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-8"
                     >
                       Cancel
                     </button>
@@ -488,7 +742,7 @@ export function ProviderInspector({
                         void handleRecycle({ all: true });
                       }
                     }}
-                    className="min-h-11 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1 font-medium text-amber-200 transition hover:bg-amber-500/25 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9"
+                    className="min-h-11 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1 font-medium text-zinc-200 transition hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9"
                   >
                     Recycle All
                   </button>
@@ -496,7 +750,7 @@ export function ProviderInspector({
               </div>
 
               {status.warmPool.entries.length === 0 ? (
-                <p className="rounded-xl border border-zinc-800 bg-zinc-950/40 p-4 text-center text-zinc-400">
+                <p className="rounded-xl border border-zinc-800 bg-[#111113]/60 p-4 text-center text-zinc-400">
                   No warm containers running for {status.displayName}.
                 </p>
               ) : (
@@ -504,7 +758,7 @@ export function ProviderInspector({
                   {status.warmPool.entries.map((entry) => (
                     <li
                       key={entry.sessionId}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3"
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-[#111113] p-3"
                     >
                       <div>
                         <div className="font-medium text-zinc-100">
@@ -519,7 +773,7 @@ export function ProviderInspector({
                         type="button"
                         disabled={isRecycling}
                         onClick={() => void handleRecycle({ sessionId: entry.sessionId })}
-                        className="min-h-11 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1 font-medium text-zinc-200 transition hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9"
+                        className="min-h-11 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1 font-medium text-zinc-200 transition hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9"
                       >
                         Recycle
                       </button>
@@ -533,12 +787,12 @@ export function ProviderInspector({
           {activeTab === "usage" && (
             <div className="space-y-3">
               {!activeSessionId ? (
-                <p className="rounded-xl border border-zinc-800 bg-zinc-950/40 p-4 text-center text-zinc-400">
+                <p className="rounded-xl border border-zinc-800 bg-[#111113]/60 p-4 text-center text-zinc-400">
                   Select an active session to inspect token usage and context window fill.
                 </p>
               ) : (
                 <>
-                  <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3">
+                  <div className="rounded-xl border border-zinc-800 bg-[#111113] p-3">
                     <div className="text-[11px] uppercase tracking-wider text-zinc-400">
                       Session Context ({activeSessionTitle || activeSessionId})
                     </div>
@@ -564,7 +818,7 @@ export function ProviderInspector({
                   </div>
 
                   {displayedRecentTurns.length === 0 ? (
-                    <p className="rounded-xl border border-zinc-800 bg-zinc-950/40 p-4 text-center text-zinc-400">
+                    <p className="rounded-xl border border-zinc-800 bg-[#111113]/60 p-4 text-center text-zinc-400">
                       No per-turn usage metrics recorded yet.
                     </p>
                   ) : (
@@ -572,7 +826,7 @@ export function ProviderInspector({
                       {displayedRecentTurns.map((turn, index) => (
                         <li
                           key={turn.id}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-950/60 px-3 py-2 font-mono text-[11px] tabular-nums"
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-[#111113] px-3 py-2 font-mono text-[11px] tabular-nums"
                         >
                           <span className="text-zinc-200">
                             Turn #{index + 1} · {turn.totalTokens.toLocaleString()} tok
@@ -597,12 +851,12 @@ export function ProviderInspector({
               {!settingsData ? (
                 <p className="text-zinc-400">Loading settings…</p>
               ) : !settingsData.supportsSettings ? (
-                <p className="rounded-xl border border-zinc-800 bg-zinc-950/40 p-4 text-zinc-400">
+                <p className="rounded-xl border border-zinc-800 bg-[#111113]/60 p-4 text-zinc-400">
                   Allowlisted settings editing is not supported for {selectedProviderId}.
                 </p>
               ) : (
                 <form onSubmit={(e) => void handleSaveSettings(e)} className="space-y-3">
-                  <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3 text-zinc-300">
+                  <div className="rounded-xl border border-zinc-800 bg-[#111113] p-3 text-zinc-300">
                     <div>
                       Target file:{" "}
                       <span className="font-mono text-zinc-100">
@@ -622,7 +876,7 @@ export function ProviderInspector({
                         return (
                           <label
                             key={field.key}
-                            className="flex min-h-11 items-start gap-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3"
+                            className="flex min-h-11 items-start gap-3 rounded-xl border border-zinc-800 bg-[#111113] p-3"
                           >
                             <input
                               type="checkbox"
@@ -634,7 +888,7 @@ export function ProviderInspector({
                                   [field.key]: e.target.checked
                                 }))
                               }
-                              className="mt-0.5 h-4 w-4 accent-sky-500"
+                              className="mt-0.5 h-4 w-4 accent-zinc-200"
                             />
                             <div>
                               <div className="font-medium text-zinc-100">{field.label}</div>
@@ -648,7 +902,7 @@ export function ProviderInspector({
                         return (
                           <div
                             key={field.key}
-                            className="flex flex-col gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3"
+                            className="flex flex-col gap-1.5 rounded-xl border border-zinc-800 bg-[#111113] p-3"
                           >
                             <label
                               htmlFor={`setting-${field.key}`}
@@ -672,7 +926,7 @@ export function ProviderInspector({
                                   return { ...prev, [field.key]: nextVal };
                                 });
                               }}
-                              className="min-h-11 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-10 sm:text-xs"
+                              className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-base text-zinc-100 focus:border-zinc-500 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-10 sm:text-xs"
                             >
                               <option value="">(Unset / CLI Default)</option>
                               {(field.options ?? []).map((opt) => (
@@ -688,7 +942,7 @@ export function ProviderInspector({
                       return (
                         <div
                           key={field.key}
-                          className="flex flex-col gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3"
+                          className="flex flex-col gap-1.5 rounded-xl border border-zinc-800 bg-[#111113] p-3"
                         >
                           <label
                             htmlFor={`setting-${field.key}`}
@@ -708,7 +962,7 @@ export function ProviderInspector({
                                 [field.key]: e.target.value
                               }))
                             }
-                            className="min-h-11 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-10 sm:text-xs"
+                            className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-base text-zinc-100 focus:border-zinc-500 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-10 sm:text-xs"
                           />
                         </div>
                       );
@@ -719,13 +973,400 @@ export function ProviderInspector({
                     <button
                       type="submit"
                       disabled={isSavingSettings || !isSettingsDirty}
-                      className="min-h-11 rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-10"
+                      className="min-h-11 rounded-lg bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-10"
                     >
                       {isSavingSettings ? "Saving…" : "Save Settings"}
                     </button>
                   </div>
                 </form>
               )}
+            </div>
+          )}
+
+          {activeTab === "skills" && (
+            <div className="space-y-4">
+              {!skillsRootConfigured && (
+                <div
+                  role="status"
+                  className="rounded-xl border border-amber-500/40 bg-amber-950/25 px-3 py-2 text-amber-200"
+                >
+                  `SANDBOX_SKILLS_ROOT` is not configured on the Relay server yet. Set it to mount
+                  cloud skills into sandboxes.
+                </div>
+              )}
+
+              <form
+                onSubmit={(e) => void handlePreviewSkills(e)}
+                className="space-y-3 rounded-xl border border-zinc-800 bg-[#111113] p-3.5"
+              >
+                <div>
+                  <h3 className="font-semibold text-zinc-100">Install Skills from GitHub</h3>
+                  <p className="mt-0.5 text-zinc-400">
+                    Installed once and mounted read-only across future sessions for matching agents.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div className="flex flex-col gap-1 sm:col-span-2">
+                    <label htmlFor="skills-repo-input" className="text-[11px] text-zinc-400">
+                      GitHub repository or URL
+                    </label>
+                    <input
+                      id="skills-repo-input"
+                      type="text"
+                      value={repoInput}
+                      onChange={(e) => setRepoInput(e.target.value)}
+                      placeholder="mattpocock/skills or https://github.com/mattpocock/skills"
+                      className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-9 sm:text-xs"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label htmlFor="skills-ref-input" className="text-[11px] text-zinc-400">
+                      Branch / tag (optional)
+                    </label>
+                    <input
+                      id="skills-ref-input"
+                      type="text"
+                      value={refInput}
+                      onChange={(e) => setRefInput(e.target.value)}
+                      placeholder="main"
+                      className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-9 sm:text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-300">
+                    <span className="text-zinc-400">Apply to:</span>
+                    <label className="inline-flex min-h-8 cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={targetAllProviders}
+                        onChange={(e) => setTargetAllProviders(e.target.checked)}
+                        className="h-4 w-4 accent-zinc-200"
+                      />
+                      <span>All Providers (*)</span>
+                    </label>
+                    {!targetAllProviders &&
+                      providers.map((provider) => {
+                        const checked = targetProviderIds.includes(provider.id);
+                        return (
+                          <label
+                            key={provider.id}
+                            className="inline-flex min-h-8 cursor-pointer items-center gap-1.5"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                setTargetProviderIds((prev) =>
+                                  e.target.checked
+                                    ? [...prev, provider.id]
+                                    : prev.filter((id) => id !== provider.id)
+                                )
+                              }
+                              className="h-4 w-4 accent-zinc-200"
+                            />
+                            <span>{provider.id}</span>
+                          </label>
+                        );
+                      })}
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isPreviewingSkills || !repoInput.trim()}
+                    className="min-h-11 rounded-lg bg-zinc-100 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9"
+                  >
+                    {isPreviewingSkills ? "Cloning Preview…" : "Preview Skills"}
+                  </button>
+                </div>
+              </form>
+
+              {previewData && (
+                <div className="space-y-3 rounded-xl border border-zinc-700 bg-[#1a1a1f] p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-zinc-100">
+                        Preview: {previewData.repo}{" "}
+                        <span className="font-mono text-[11px] text-zinc-400">
+                          @{previewData.commitSha.slice(0, 7)}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-zinc-400">
+                        {previewData.availableSkills.length} skill(s) discovered
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const all: Record<string, boolean> = {};
+                          for (const item of previewData.availableSkills) {
+                            all[item.name] = true;
+                          }
+                          setSelectedPreviewSkills(all);
+                        }}
+                        className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:border-zinc-500"
+                      >
+                        Select All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPreviewSkills({})}
+                        className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-500"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+
+                  {previewData.availableSkills.length === 0 ? (
+                    <p className="text-zinc-400">
+                      No `&lt;skill&gt;/SKILL.md` directories were found in this repository.
+                    </p>
+                  ) : (
+                    <ul className="max-h-60 space-y-1.5 overflow-y-auto pr-1">
+                      {previewData.availableSkills.map((item) => {
+                        const checked = Boolean(selectedPreviewSkills[item.name]);
+                        return (
+                          <li key={item.name}>
+                            <label className="flex min-h-11 cursor-pointer items-start gap-2.5 rounded-lg border border-zinc-800 bg-[#111113] p-2.5 hover:border-zinc-700">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) =>
+                                  setSelectedPreviewSkills((prev) => ({
+                                    ...prev,
+                                    [item.name]: e.target.checked
+                                  }))
+                                }
+                                className="mt-0.5 h-4 w-4 accent-zinc-200"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-mono font-medium text-zinc-100">
+                                    {item.name}
+                                  </span>
+                                  {item.status === "new" && (
+                                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                                      New
+                                    </span>
+                                  )}
+                                  {item.status === "update" && (
+                                    <span className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-200">
+                                      Update
+                                    </span>
+                                  )}
+                                  {item.status === "conflict" && (
+                                    <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-950/30 px-1.5 py-0.5 text-[10px] text-amber-200">
+                                      Conflict · {item.existingSource}
+                                    </span>
+                                  )}
+                                </div>
+                                {item.description && (
+                                  <p className="mt-0.5 text-[11px] text-zinc-400">
+                                    {item.description}
+                                  </p>
+                                )}
+                              </div>
+                            </label>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewData(null)}
+                      className="min-h-11 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-500 sm:min-h-9"
+                    >
+                      Dismiss Preview
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isInstallingSkills || selectedPreviewCount === 0}
+                      onClick={() => void handleInstallSelectedSkills()}
+                      className="min-h-11 rounded-lg bg-zinc-100 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9"
+                    >
+                      {isInstallingSkills
+                        ? "Installing…"
+                        : `Install Selected (${selectedPreviewCount})`}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Installed Workspace Skills ({skillsList.length})
+                  </h3>
+                  {skillsLoading && <span className="text-[11px] text-zinc-400">Loading…</span>}
+                </div>
+
+                {!skillsLoading && groupedSkills.length === 0 ? (
+                  <p className="rounded-xl border border-zinc-800 bg-[#111113]/60 p-4 text-center text-zinc-400">
+                    No skills installed yet. Enter `mattpocock/skills` above to preview and install.
+                  </p>
+                ) : (
+                  groupedSkills.map((group) => (
+                    <div
+                      key={group.label}
+                      className="space-y-2 rounded-xl border border-zinc-800 bg-[#111113] p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-2">
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-zinc-100">{group.label}</span>
+                          {group.commitSha && (
+                            <span className="font-mono text-[11px] text-zinc-400">
+                              @{group.commitSha.slice(0, 7)}
+                            </span>
+                          )}
+                        </div>
+                        {group.repo && (
+                          <button
+                            type="button"
+                            disabled={syncingRepo === group.repo}
+                            onClick={() => void handleSyncPack(group.repo!)}
+                            className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-500 disabled:opacity-50"
+                          >
+                            {syncingRepo === group.repo ? "Syncing…" : "Sync"}
+                          </button>
+                        )}
+                      </div>
+
+                      <ul className="space-y-2">
+                        {group.items.map((skill) => {
+                          const enabled = skill.enabled !== false;
+                          const scope = skill.providers ?? ["*"];
+                          const isBusy = busySkillName === skill.name;
+                          const confirmingRemove = confirmRemoveSkill === skill.name;
+
+                          return (
+                            <li
+                              key={skill.name}
+                              className="flex flex-col gap-2 rounded-lg border border-zinc-800/90 bg-[#141416] p-2.5"
+                            >
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span
+                                      className={`font-mono font-medium ${
+                                        enabled ? "text-zinc-100" : "text-zinc-500 line-through"
+                                      }`}
+                                    >
+                                      {skill.name}
+                                    </span>
+                                    <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                                      {scope.includes("*") ? "all agents" : scope.join(", ")}
+                                    </span>
+                                    {!enabled && (
+                                      <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                                        Disabled
+                                      </span>
+                                    )}
+                                  </div>
+                                  {skill.description && (
+                                    <p className="mt-1 text-[11px] text-zinc-400">
+                                      {skill.description}
+                                    </p>
+                                  )}
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    aria-label={`${enabled ? "Disable" : "Enable"} ${skill.name}`}
+                                    onClick={() => void handleToggleSkillEnabled(skill)}
+                                    className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-500 disabled:opacity-50"
+                                  >
+                                    {enabled ? "Disable" : "Enable"}
+                                  </button>
+
+                                  {confirmingRemove ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => void handleRemoveSkill(skill.name)}
+                                        className="min-h-9 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+                                      >
+                                        Confirm Remove
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => setConfirmRemoveSkill(null)}
+                                        className="min-h-9 rounded-lg border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      aria-label={`Remove ${skill.name}`}
+                                      onClick={() => setConfirmRemoveSkill(skill.name)}
+                                      className="min-h-9 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
+                                    >
+                                      Remove
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {providers.length > 0 && (
+                                <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-800/70 pt-2 text-[11px]">
+                                  <span className="text-zinc-500">Agents:</span>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    aria-pressed={scope.includes("*")}
+                                    onClick={() => void handleToggleSkillProvider(skill, "*")}
+                                    className={`rounded border px-2 py-0.5 text-[10px] transition ${
+                                      scope.includes("*")
+                                        ? "border-zinc-500 bg-zinc-800 text-zinc-100"
+                                        : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                                    }`}
+                                  >
+                                    All (*)
+                                  </button>
+                                  {providers.map((provider) => {
+                                    const active = !scope.includes("*") && scope.includes(provider.id);
+                                    return (
+                                      <button
+                                        key={provider.id}
+                                        type="button"
+                                        disabled={isBusy}
+                                        aria-pressed={active}
+                                        onClick={() =>
+                                          void handleToggleSkillProvider(skill, provider.id)
+                                        }
+                                        className={`rounded border px-2 py-0.5 font-mono text-[10px] transition ${
+                                          active
+                                            ? "border-zinc-500 bg-zinc-800 text-zinc-100"
+                                            : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                                        }`}
+                                      >
+                                        {provider.id}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
           )}
         </div>

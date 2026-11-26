@@ -8,6 +8,7 @@ import type {
   CreateSessionRequest,
   CreateSessionResponse,
   DeleteDocumentResponse,
+  DeleteSkillResponse,
   DocumentZone,
   GetDocumentContentResponse,
   GetSessionResponse,
@@ -20,6 +21,8 @@ import type {
   GitPushResponse,
   GitRepoStatusResponse,
   GitRevertResponse,
+  InstallGitHubSkillsRequest,
+  InstallGitHubSkillsResponse,
   ListDocumentsResponse,
   ListProvidersResponse,
   ListReposResponse,
@@ -29,6 +32,8 @@ import type {
   NoteDiffResponse,
   NoteHistoryResponse,
   NoteRecordResponse,
+  PreviewGitHubSkillsRequest,
+  PreviewGitHubSkillsResponse,
   ProviderCapabilitiesResponse,
   ProviderSettingsResponse,
   ProviderStatusResponse,
@@ -45,9 +50,13 @@ import type {
   SendMessageResponse,
   SessionEvent,
   SessionRecord,
-  SkillSummary,
+  SkillRecord,
+  SyncSkillsRequest,
+  SyncSkillsResponse,
   UpdateSessionRequest,
   UpdateSessionResponse,
+  UpdateSkillRequest,
+  UpdateSkillResponse,
   UploadDocumentResponse,
   UpsertPullRequestRequest,
   UpsertPullRequestResponse
@@ -113,13 +122,82 @@ export async function fetchProviderCapabilities(
   );
 }
 
-export async function fetchSkills(signal?: AbortSignal): Promise<SkillSummary[]> {
-  const data = await requestJson<ListSkillsResponse>(
-    "/api/skills",
+export async function fetchSkills(signal?: AbortSignal): Promise<SkillRecord[]> {
+  const data = await fetchSkillsWithMeta(signal);
+  return data.skills;
+}
+
+export async function fetchSkillsWithMeta(
+  signal?: AbortSignal,
+  providerId?: string
+): Promise<ListSkillsResponse> {
+  const query = providerId ? `?providerId=${encodeURIComponent(providerId)}` : "";
+  return await requestJson<ListSkillsResponse>(
+    `/api/skills${query}`,
     { signal },
     "Failed to load skills"
   );
-  return data.skills;
+}
+
+export async function previewGitHubSkills(
+  input: PreviewGitHubSkillsRequest
+): Promise<PreviewGitHubSkillsResponse> {
+  return await requestJson<PreviewGitHubSkillsResponse>(
+    "/api/skills/preview-github",
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to preview GitHub skills"
+  );
+}
+
+export async function installGitHubSkills(
+  input: InstallGitHubSkillsRequest
+): Promise<InstallGitHubSkillsResponse> {
+  return await requestJson<InstallGitHubSkillsResponse>(
+    "/api/skills/install-github",
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to install GitHub skills"
+  );
+}
+
+export async function syncGitHubSkills(
+  input: SyncSkillsRequest
+): Promise<SyncSkillsResponse> {
+  return await requestJson<SyncSkillsResponse>(
+    "/api/skills/sync",
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to sync GitHub skills"
+  );
+}
+
+export async function updateSkillSettings(
+  skillName: string,
+  input: UpdateSkillRequest
+): Promise<UpdateSkillResponse> {
+  return await requestJson<UpdateSkillResponse>(
+    `/api/skills/${encodeURIComponent(skillName)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input)
+    },
+    "Failed to update skill settings"
+  );
+}
+
+export async function deleteInstalledSkill(skillName: string): Promise<DeleteSkillResponse> {
+  return await requestJson<DeleteSkillResponse>(
+    `/api/skills/${encodeURIComponent(skillName)}`,
+    { method: "DELETE" },
+    "Failed to remove skill"
+  );
 }
 
 export async function fetchGitStatus(

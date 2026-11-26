@@ -17,16 +17,19 @@ import type {
   CreateSessionRequest,
   CreateSessionResponse,
   DeleteDocumentResponse,
+  DeleteSkillResponse,
   DocumentZone,
   GetDocumentContentResponse,
   GitCommitRequest,
   GitPushRequest,
   GitRevertRequest,
+  InstallGitHubSkillsRequest,
   ListDocumentsResponse,
   ListProvidersResponse,
   ListReposResponse,
   ListSessionsResponse,
   ListSkillsResponse,
+  PreviewGitHubSkillsRequest,
   QuestionAnswer,
   QuestionOption,
   ReasoningEffort,
@@ -40,8 +43,11 @@ import type {
   SessionEventPayloadMap,
   SessionEventType,
   SessionMode,
+  SyncSkillsRequest,
   UpdateSessionRequest,
   UpdateSessionResponse,
+  UpdateSkillRequest,
+  UpdateSkillResponse,
   UpsertPullRequestRequest
 } from "../shared/chat.js";
 import type { HealthResponse } from "../shared/health.js";
@@ -113,7 +119,16 @@ import {
   type ProviderControl
 } from "./providerControl.js";
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
-import { discoverSkills } from "./skills.js";
+import {
+  installSkillsFromGitHub,
+  listAllSkills,
+  previewSkillsFromGitHub,
+  removeSkill,
+  SkillsManagerError,
+  syncSkillsFromSource,
+  updateSkillSettings,
+  type GitCloneImpl
+} from "./skillsManager.js";
 
 export interface RelayAppDependencies {
   config: ServerConfig;
@@ -123,6 +138,7 @@ export interface RelayAppDependencies {
   providerControl?: ProviderControl;
   eventBus?: SessionEventBus;
   githubTransport?: GitHubFetchTransport;
+  skillsGitCloneImpl?: GitCloneImpl;
 }
 
 export interface RunningRelayServer {
@@ -396,7 +412,8 @@ function createRelayAppWithResolvedRuntime(
     providerRegistry: providedRegistry,
     providerControl: providedControl,
     eventBus: providedEventBus,
-    githubTransport
+    githubTransport,
+    skillsGitCloneImpl
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): Hono<{
@@ -737,11 +754,175 @@ function createRelayAppWithResolvedRuntime(
     }
   });
 
+  const knownProviderIds = () => providerRegistry.list().map((p) => p.id);
+
+  const recycleAfterSkillChange = async (affectedProviders?: readonly string[]): Promise<number> => {
+    const ids = knownProviderIds();
+    const targets =
+      !affectedProviders || affectedProviders.length === 0 || affectedProviders.includes("*")
+        ? ids
+        : ids.filter((id) => affectedProviders.includes(id));
+    let recycledCount = 0;
+    for (const id of targets) {
+      recycledCount += (await activeRuntime?.invalidateByProvider?.(id)) ?? 0;
+      providerControl.invalidateCapabilities?.(id);
+    }
+    return recycledCount;
+  };
+
+  const respondSkillsError = (c: Context, error: unknown) => {
+    if (error instanceof SkillsManagerError) {
+      return c.json(errorBody(error.code, error.message), error.status);
+    }
+    const message = error instanceof Error ? error.message : "Skills management operation failed";
+    return c.json(errorBody("bad_request", message), 400);
+  };
+
   app.get("/api/skills", (c) => {
+    const providerId = c.req.query("providerId")?.trim();
+    const skillsRoot = config.sandbox?.skillsRoot?.trim();
     const payload: ListSkillsResponse = {
-      skills: discoverSkills(config.sandbox?.skillsRoot)
+      skills: listAllSkills(skillsRoot, providerId ? { providerId } : undefined),
+      skillsRootConfigured: Boolean(skillsRoot)
     };
     return c.json(payload);
+  });
+
+  app.post("/api/skills/preview-github", async (c) => {
+    const body = await c.req.json<Partial<PreviewGitHubSkillsRequest>>().catch(() => null);
+    if (!body || typeof body.repo !== "string") {
+      return c.json(errorBody("bad_request", "Field 'repo' is required"), 400);
+    }
+    if (body.ref !== undefined && typeof body.ref !== "string") {
+      return c.json(errorBody("bad_request", "Field 'ref' must be a string"), 400);
+    }
+    try {
+      const preview = await previewSkillsFromGitHub({
+        skillsRoot: config.sandbox?.skillsRoot,
+        repo: body.repo,
+        ref: body.ref,
+        githubPat: config.github?.pat,
+        gitCloneImpl: skillsGitCloneImpl
+      });
+      return c.json(preview);
+    } catch (error) {
+      return respondSkillsError(c, error);
+    }
+  });
+
+  app.post("/api/skills/install-github", async (c) => {
+    const body = await c.req.json<Partial<InstallGitHubSkillsRequest>>().catch(() => null);
+    if (!body || typeof body.repo !== "string") {
+      return c.json(errorBody("bad_request", "Field 'repo' is required"), 400);
+    }
+    if (body.ref !== undefined && typeof body.ref !== "string") {
+      return c.json(errorBody("bad_request", "Field 'ref' must be a string"), 400);
+    }
+    if (
+      body.skillNames !== undefined &&
+      (!Array.isArray(body.skillNames) || body.skillNames.some((n) => typeof n !== "string"))
+    ) {
+      return c.json(errorBody("bad_request", "Field 'skillNames' must be an array of strings"), 400);
+    }
+    if (
+      body.providers !== undefined &&
+      (!Array.isArray(body.providers) || body.providers.some((p) => typeof p !== "string"))
+    ) {
+      return c.json(errorBody("bad_request", "Field 'providers' must be an array of strings"), 400);
+    }
+    try {
+      const result = await installSkillsFromGitHub({
+        skillsRoot: config.sandbox?.skillsRoot,
+        repo: body.repo,
+        ref: body.ref,
+        skillNames: body.skillNames,
+        providers: body.providers,
+        knownProviderIds: knownProviderIds(),
+        githubPat: config.github?.pat,
+        gitCloneImpl: skillsGitCloneImpl
+      });
+      const recycledCount = await recycleAfterSkillChange(body.providers);
+      return c.json({ ...result, recycledCount });
+    } catch (error) {
+      return respondSkillsError(c, error);
+    }
+  });
+
+  app.post("/api/skills/sync", async (c) => {
+    const body = await c.req.json<Partial<SyncSkillsRequest>>().catch(() => null);
+    if (!body || typeof body.repo !== "string") {
+      return c.json(errorBody("bad_request", "Field 'repo' is required"), 400);
+    }
+    if (body.ref !== undefined && typeof body.ref !== "string") {
+      return c.json(errorBody("bad_request", "Field 'ref' must be a string"), 400);
+    }
+    try {
+      const result = await syncSkillsFromSource({
+        skillsRoot: config.sandbox?.skillsRoot,
+        repo: body.repo,
+        ref: body.ref,
+        knownProviderIds: knownProviderIds(),
+        githubPat: config.github?.pat,
+        gitCloneImpl: skillsGitCloneImpl
+      });
+      const affected = Array.from(new Set(result.updated.flatMap((skill) => skill.providers)));
+      const recycledCount = await recycleAfterSkillChange(affected);
+      return c.json({ ...result, recycledCount });
+    } catch (error) {
+      return respondSkillsError(c, error);
+    }
+  });
+
+  app.patch("/api/skills/:name", async (c) => {
+    const name = c.req.param("name");
+    const body = await c.req.json<Partial<UpdateSkillRequest>>().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return c.json(errorBody("bad_request", "Request body must be a JSON object"), 400);
+    }
+    if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
+      return c.json(errorBody("bad_request", "Field 'enabled' must be a boolean"), 400);
+    }
+    if (
+      body.providers !== undefined &&
+      (!Array.isArray(body.providers) || body.providers.some((p) => typeof p !== "string"))
+    ) {
+      return c.json(errorBody("bad_request", "Field 'providers' must be an array of strings"), 400);
+    }
+    try {
+      const before = listAllSkills(config.sandbox?.skillsRoot).find((item) => item.name === name);
+      const skill = updateSkillSettings({
+        skillsRoot: config.sandbox?.skillsRoot,
+        name,
+        enabled: body.enabled,
+        providers: body.providers,
+        knownProviderIds: knownProviderIds()
+      });
+      const affected = Array.from(
+        new Set([...(before?.providers ?? []), ...skill.providers])
+      );
+      const recycledCount = await recycleAfterSkillChange(affected);
+      const payload: UpdateSkillResponse = { skill, recycledCount };
+      return c.json(payload);
+    } catch (error) {
+      return respondSkillsError(c, error);
+    }
+  });
+
+  app.delete("/api/skills/:name", async (c) => {
+    const name = c.req.param("name");
+    try {
+      const before = listAllSkills(config.sandbox?.skillsRoot).find((item) => item.name === name);
+      removeSkill({
+        skillsRoot: config.sandbox?.skillsRoot,
+        name,
+        knownProviderIds: knownProviderIds()
+      });
+      const recycledCount = await recycleAfterSkillChange(before?.providers);
+      const payload: DeleteSkillResponse = { deleted: true, name, recycledCount };
+      return c.json(payload);
+    } catch (error) {
+      return respondSkillsError(c, error);
+    }
   });
 
   app.get("/api/resources", (c) => {

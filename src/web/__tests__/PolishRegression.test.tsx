@@ -475,4 +475,379 @@ describe("Polish regression checks", () => {
       expect(promptInput).toHaveValue("Keep my prompt safe");
     });
   });
+
+  it("renders strict Antigravity per-turn order (ActivityTimeline -> Reasoning -> Final Answer at bottom), auto-collapses on turn_done, docks pending approvals above composer, and merges mounted skills into / slash menu", async () => {
+    setViewportWidth(1280);
+    const user = userEvent.setup();
+    const encoder = new TextEncoder();
+    const now = "2026-11-26T00:00:00.000Z";
+
+    const session = {
+      id: "sess-timeline",
+      repoName: "alpha",
+      attachedResources: [],
+      providerId: "agy",
+      acpConfig: {},
+      mode: "execute",
+      model: "gemini-4-neon",
+      effort: "high",
+      title: "Timeline Order Session",
+      createdAt: now,
+      updatedAt: now
+    };
+
+    const userMsg = {
+      id: "msg-u1",
+      sessionId: "sess-timeline",
+      role: "user",
+      content: "Review architecture and run checks",
+      createdAt: now
+    };
+    const assistantMsg = {
+      id: "msg-a1",
+      sessionId: "sess-timeline",
+      role: "assistant",
+      content: "Final architecture answer at bottom.",
+      createdAt: now
+    };
+    const pendingApproval = {
+      id: "appr-1",
+      sessionId: "sess-timeline",
+      toolName: "run_command",
+      tier: 1,
+      title: "Run unit suite",
+      detail: { command: "pnpm test" },
+      status: "pending",
+      decision: null,
+      createdAt: now,
+      resolvedAt: null
+    };
+
+    let pushSse!: (chunk: string) => void;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/repos") {
+        return jsonResponse({ repos: [{ name: "alpha" }] });
+      }
+      if (url === "/api/sessions") {
+        return jsonResponse({ sessions: [session] });
+      }
+      if (url === "/api/skills") {
+        return jsonResponse({
+          skillsRootConfigured: true,
+          skills: [
+            {
+              name: "tdd",
+              description: "Test-driven workflow",
+              enabled: true,
+              providers: ["*"],
+              sourceType: "github",
+              sourceRepo: "mattpocock/skills"
+            }
+          ]
+        });
+      }
+      if (url === "/api/providers") {
+        return jsonResponse({
+          defaultProviderId: "agy",
+          providers: [
+            {
+              id: "agy",
+              displayName: "Antigravity CLI",
+              transport: "acp",
+              isDefault: true,
+              supportsSettings: true,
+              supportsSlashCommands: true
+            }
+          ]
+        });
+      }
+      if (url.includes("/api/providers/agy/capabilities")) {
+        return jsonResponse({
+          providerId: "agy",
+          agentInfo: { name: "Antigravity ACP Server", version: "1.5.16" },
+          agentCapabilities: {},
+          authMethods: [],
+          configOptions: [],
+          modes: [],
+          currentModeId: null,
+          availableCommands: [{ name: "compact", description: "Compact context" }],
+          providerMeta: null,
+          fetchedAt: now,
+          cached: true
+        });
+      }
+      if (url === "/api/sessions/sess-timeline") {
+        return jsonResponse({
+          session,
+          messages: [],
+          latestEventId: 0,
+          activeTurn: false,
+          pendingApprovals: [],
+          pendingQuestions: []
+        });
+      }
+      if (url.includes("/api/sessions/sess-timeline/events")) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              pushSse = (chunk: string) => controller.enqueue(encoder.encode(chunk));
+              controller.enqueue(encoder.encode(": connected\n\n"));
+              init?.signal?.addEventListener("abort", () => {
+                try {
+                  controller.close();
+                } catch {
+                  // Ignore
+                }
+              });
+            }
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } }
+        );
+      }
+      if (url === "/api/sessions/sess-timeline/approvals/appr-1" && init?.method === "POST") {
+        return jsonResponse({
+          approval: {
+            ...pendingApproval,
+            status: "approved",
+            decision: "approve",
+            resolvedAt: now
+          }
+        });
+      }
+      return jsonResponse({ error: "not_found", message: url }, 404);
+    });
+
+    render(<ChatWorkspace />);
+
+    // Wait for session + skills to load
+    await user.click(await screen.findByRole("button", { name: /Timeline Order Session/i }));
+
+    // Merged "/" menu includes mounted skill "tdd" with skill tag alongside command "compact"
+    const promptInput = await screen.findByLabelText("Prompt");
+    await user.click(screen.getByRole("button", { name: "Slash commands" }));
+    const slashMenu = await screen.findByRole("listbox", { name: "Slash commands menu" });
+    expect(within(slashMenu).getByRole("option", { name: /\/tdd/i })).toHaveTextContent("skill");
+    await user.click(within(slashMenu).getByRole("option", { name: /\/tdd/i }));
+    expect(promptInput).toHaveValue("/tdd ");
+
+    // Emit a live multi-step turn (6 tool calls, thought, approval_required, then resolve + turn_done)
+    const emitEvent = (id: number, type: string, payload: unknown) => {
+      pushSse(
+        `id: ${id}\nevent: ${type}\ndata: ${JSON.stringify({
+          id,
+          sessionId: "sess-timeline",
+          type,
+          payload,
+          createdAt: now
+        })}\n\n`
+      );
+    };
+
+    emitEvent(1, "user_message", { message: userMsg });
+    for (let i = 1; i <= 6; i += 1) {
+      emitEvent(1 + i, "tool_call", {
+        callId: `c${i}`,
+        title: `File src/file${i}.ts`,
+        status: "completed",
+        detail: `/workspace/repos/alpha/src/file${i}.ts`
+      });
+    }
+    emitEvent(8, "thought_delta", { delta: "Analyzing step order" });
+    emitEvent(9, "approval_required", { approval: pendingApproval });
+
+    // Rolling window shows latest 4 steps and "+ Show all 6 steps"
+    expect(await screen.findByRole("button", { name: /\+ Show all 6 steps/i })).toBeInTheDocument();
+    expect(screen.queryByText("Read src/file1.ts")).not.toBeInTheDocument();
+    expect(screen.getByText("Read src/file6.ts")).toBeInTheDocument();
+
+    // Pending approval is docked outside the scroll container above composer
+    const decisionDock = screen.getByLabelText("Pending decisions");
+    expect(within(decisionDock).getByText("Tier 1 Approval")).toBeInTheDocument();
+    await user.click(within(decisionDock).getByRole("button", { name: /^Approve$/i }));
+    emitEvent(10, "approval_resolved", {
+      approval: { ...pendingApproval, status: "approved", decision: "approve", resolvedAt: now }
+    });
+    emitEvent(11, "turn_done", { message: assistantMsg });
+
+    // Final answer is rendered; activity summary auto-collapses; DOM order is strictly U -> A -> R -> O
+    const answerEl = await screen.findByText("Final architecture answer at bottom.");
+    const summaryBtn = screen.getByRole("button", { name: /6 steps/i });
+    expect(summaryBtn).toHaveAttribute("aria-expanded", "false");
+    const reasoningEl = screen.getByText("Reasoning");
+
+    expect(
+      summaryBtn.compareDocumentPosition(reasoningEl) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(
+      reasoningEl.compareDocumentPosition(answerEl) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+
+    // Expanding collapsed activity shows resolved approval folded quietly inside rail (no floating stack outside)
+    expect(screen.queryByText("Approved · run_command")).not.toBeInTheDocument();
+    await user.click(summaryBtn);
+    expect(screen.getByText("Approved · run_command")).toBeInTheDocument();
+  });
+
+  it("supports ProviderInspector Skills tab preview (conflict unchecked), install, sync, enable/disable, and remove", async () => {
+    const user = userEvent.setup();
+    let skillsState = [
+      {
+        name: "existing-skill",
+        description: "Already local",
+        enabled: true,
+        providers: ["*"],
+        sourceType: "local"
+      }
+    ];
+    let installedPayload: unknown = null;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/providers/agy/status")) {
+        return jsonResponse({
+          providerId: "agy",
+          displayName: "Antigravity CLI",
+          cliVersion: "1.5.16",
+          supportsSettings: false,
+          checkedAt: "2026-11-26T00:00:00.000Z",
+          auth: { configured: true, activeAccount: "owner@example.com", tier: null, credentialFiles: [], configDirConfigured: true },
+          proxy: { proxyUrl: "http://relay-proxy:3128", healthy: true, latencyMs: 2, error: null },
+          image: { image: "system-relay-sandbox:latest", available: true, error: null },
+          skillsCount: skillsState.length,
+          warmPool: { activeCount: 0, maxWarmSessions: 4, warmIdleMs: 600_000, entries: [] },
+          capabilitiesCachedAt: null
+        });
+      }
+      if (url.includes("/api/providers/agy/settings")) {
+        return jsonResponse({
+          providerId: "agy",
+          supportsSettings: false,
+          settingsPath: null,
+          allowedKeys: [],
+          schema: [],
+          settings: {}
+        });
+      }
+      if (url === "/api/skills" && (!init?.method || init.method === "GET")) {
+        return jsonResponse({ skills: skillsState, skillsRootConfigured: true });
+      }
+      if (url === "/api/skills/preview-github" && init?.method === "POST") {
+        return jsonResponse({
+          repo: "mattpocock/skills",
+          ref: null,
+          commitSha: "abcdef1234567",
+          availableSkills: [
+            { name: "tdd", description: "TDD skill", status: "new" },
+            {
+              name: "existing-skill",
+              description: "Conflicting",
+              status: "conflict",
+              existingSource: "local"
+            }
+          ]
+        });
+      }
+      if (url === "/api/skills/install-github" && init?.method === "POST") {
+        installedPayload = JSON.parse(String(init.body));
+        const newSkill = {
+          name: "tdd",
+          description: "TDD skill",
+          enabled: true,
+          providers: ["*"],
+          sourceType: "github",
+          sourceRepo: "mattpocock/skills",
+          commitSha: "abcdef1234567"
+        };
+        skillsState = [...skillsState, newSkill];
+        return jsonResponse({
+          installed: [newSkill],
+          commitSha: "abcdef1234567",
+          recycledCount: 1
+        });
+      }
+      if (url === "/api/skills/tdd" && init?.method === "PATCH") {
+        const patch = JSON.parse(String(init.body)) as { enabled?: boolean };
+        skillsState = skillsState.map((s) =>
+          s.name === "tdd" ? { ...s, enabled: patch.enabled ?? s.enabled } : s
+        );
+        return jsonResponse({
+          skill: skillsState.find((s) => s.name === "tdd"),
+          recycledCount: 0
+        });
+      }
+      if (url === "/api/skills/sync" && init?.method === "POST") {
+        return jsonResponse({
+          repo: "mattpocock/skills",
+          updated: skillsState.filter((s) => s.name === "tdd"),
+          commitSha: "fedcba7654321",
+          recycledCount: 0
+        });
+      }
+      if (url === "/api/skills/tdd" && init?.method === "DELETE") {
+        skillsState = skillsState.filter((s) => s.name !== "tdd");
+        return jsonResponse({ deleted: true, name: "tdd", recycledCount: 0 });
+      }
+      return jsonResponse({ error: "not_found", message: url }, 404);
+    });
+
+    const onSkillsChanged = vi.fn();
+    render(
+      <ProviderInspector
+        open
+        providers={[
+          {
+            id: "agy",
+            displayName: "Antigravity CLI",
+            transport: "acp",
+            isDefault: true,
+            supportsSettings: false,
+            supportsSlashCommands: true
+          }
+        ]}
+        initialProviderId="agy"
+        initialTab="skills"
+        activeSessionId={null}
+        onClose={vi.fn()}
+        onSkillsChanged={onSkillsChanged}
+      />
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Provider Inspector" });
+    expect(within(dialog).getByRole("tab", { name: "Skills" })).toHaveAttribute(
+      "aria-selected",
+      "true"
+    );
+
+    await user.type(within(dialog).getByLabelText("GitHub repository or URL"), "mattpocock/skills");
+    await user.click(within(dialog).getByRole("button", { name: "Preview Skills" }));
+
+    expect(await within(dialog).findByText("Conflict · local")).toBeInTheDocument();
+    const installBtn = within(dialog).getByRole("button", { name: /Install Selected \(1\)/i });
+    await user.click(installBtn);
+
+    await waitFor(() => {
+      expect(installedPayload).toEqual({
+        repo: "mattpocock/skills",
+        skillNames: ["tdd"],
+        providers: ["*"]
+      });
+      expect(onSkillsChanged).toHaveBeenCalled();
+    });
+
+    // Toggle Disable -> Sync -> Remove with confirmation
+    await user.click(within(dialog).getByRole("button", { name: "Disable tdd" }));
+    expect(await within(dialog).findByRole("button", { name: "Enable tdd" })).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Sync" }));
+    expect(await within(dialog).findByText(/Synced 1 skill\(s\) from mattpocock\/skills/i)).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Remove tdd" }));
+    await user.click(within(dialog).getByRole("button", { name: "Confirm Remove" }));
+    await waitFor(() => {
+      expect(within(dialog).queryByRole("button", { name: "Disable tdd" })).not.toBeInTheDocument();
+      expect(within(dialog).queryByRole("button", { name: "Enable tdd" })).not.toBeInTheDocument();
+    });
+  });
 });

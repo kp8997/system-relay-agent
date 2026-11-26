@@ -18,9 +18,13 @@ import {
   type SessionMode,
   type SessionRecord,
   type SessionUsageContext,
-  type SkillSummary,
+  type SkillRecord,
+  type TurnActivityRecord,
+  type TurnApprovalReceipt,
+  type TurnToolCallRecord,
   type TurnUsageRecord
 } from "../shared/chat.js";
+import { ActivityTimeline } from "./ActivityTimeline.js";
 import {
   answerSessionQuestion,
   cancelSessionTurn,
@@ -40,15 +44,14 @@ import { getCursorStore } from "./cursorStore.js";
 import {
   PermissionCard,
   QuestionCard,
-  ThoughtBlock,
-  ToolCallPills,
-  type ToolCallItem
+  ThoughtBlock
 } from "./InteractiveCards.js";
 import { DiffViewer } from "./DiffViewer.js";
 import { DocumentLibrary } from "./DocumentLibrary.js";
 import { MarkdownContent } from "./MarkdownContent.js";
-import { ProviderInspector } from "./ProviderInspector.js";
+import { ProviderInspector, type ProviderInspectorTab } from "./ProviderInspector.js";
 import { isSameResource, ResourceChips, ResourcePicker } from "./ResourcePicker.js";
+import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
 
 const INITIAL_SSE_RECONNECT_DELAY_MS = 250;
 const MAX_SSE_RECONNECT_DELAY_MS = 10_000;
@@ -145,7 +148,20 @@ function mergeMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMe
   return Array.from(byId.values());
 }
 
-function upsertToolCall(existing: ToolCallItem[], incoming: ToolCallItem): ToolCallItem[] {
+function createEmptyTurnActivity(): TurnActivityRecord {
+  return {
+    toolCalls: [],
+    thoughtText: "",
+    receipts: []
+  };
+}
+
+const EMPTY_TURN_ACTIVITY: TurnActivityRecord = createEmptyTurnActivity();
+
+function upsertToolCall(
+  existing: readonly TurnToolCallRecord[],
+  incoming: TurnToolCallRecord
+): TurnToolCallRecord[] {
   const idx = existing.findIndex((item) => item.callId === incoming.callId);
   if (idx === -1) {
     return [...existing, incoming];
@@ -156,6 +172,19 @@ function upsertToolCall(existing: ToolCallItem[], incoming: ToolCallItem): ToolC
     ...incoming,
     detail: incoming.detail ?? updated[idx]!.detail
   };
+  return updated;
+}
+
+function upsertReceipt(
+  existing: readonly TurnApprovalReceipt[],
+  incoming: TurnApprovalReceipt
+): TurnApprovalReceipt[] {
+  const idx = existing.findIndex((item) => item.id === incoming.id);
+  if (idx === -1) {
+    return [...existing, incoming];
+  }
+  const updated = [...existing];
+  updated[idx] = incoming;
   return updated;
 }
 
@@ -218,7 +247,7 @@ export function ChatWorkspace() {
   const [capabilitiesByProvider, setCapabilitiesByProvider] = useState<
     Record<string, ProviderCapabilitiesResponse>
   >({});
-  const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [selectedRepo, setSelectedRepo] = useState<string>("");
   const [draftMode, setDraftMode] = useState<SessionMode>("execute");
   const [draftModel, setDraftModel] = useState<string>("");
@@ -234,6 +263,7 @@ export function ChatWorkspace() {
   const [gitInspectorOpen, setGitInspectorOpen] = useState<boolean>(false);
   const [documentLibraryOpen, setDocumentLibraryOpen] = useState<boolean>(false);
   const [providerInspectorOpen, setProviderInspectorOpen] = useState<boolean>(false);
+  const [providerInspectorTab, setProviderInspectorTab] = useState<ProviderInspectorTab>("overview");
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window === "undefined" ? true : window.innerWidth >= 1024
   );
@@ -243,14 +273,13 @@ export function ChatWorkspace() {
   const [isUpdatingSession, setIsUpdatingSession] = useState<boolean>(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [thoughtText, setThoughtText] = useState<string>("");
-  const [toolCalls, setToolCalls] = useState<ToolCallItem[]>([]);
+  const [turnActivitiesByMessageId, setTurnActivitiesByMessageId] = useState<
+    Record<string, TurnActivityRecord>
+  >({});
+  const [liveActivity, setLiveActivity] = useState<TurnActivityRecord>(EMPTY_TURN_ACTIVITY);
   const [streamingText, setStreamingText] = useState<string>("");
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalRecord[]>([]);
   const [pendingQuestions, setPendingQuestions] = useState<QuestionRecord[]>([]);
-  const [resolvedReceipts, setResolvedReceipts] = useState<Array<{ id: string; label: string }>>(
-    []
-  );
   const [contextUsage, setContextUsage] = useState<SessionUsageContext | null>(null);
   const [turnUsages, setTurnUsages] = useState<TurnUsageRecord[]>([]);
   const [resolvingPromptIds, setResolvingPromptIds] = useState<Record<string, boolean>>({});
@@ -259,7 +288,6 @@ export function ChatWorkspace() {
   const [activeSlashIndex, setActiveSlashIndex] = useState<number>(0);
   const [streamStatus, setStreamStatus] = useState<"idle" | "live" | "reconnecting">("idle");
   const [reconnectingAfterId, setReconnectingAfterId] = useState<number | null>(null);
-  const [showJumpToLatest, setShowJumpToLatest] = useState<boolean>(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [turnError, setTurnError] = useState<string | null>(null);
   const [isCreatingSession, setIsCreatingSession] = useState<boolean>(false);
@@ -269,9 +297,43 @@ export function ChatWorkspace() {
   const lastEventIdRef = useRef<number>(0);
   const activeSessionIdRef = useRef<string | null>(null);
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const timelineRef = useRef<HTMLDivElement | null>(null);
-  const isNearBottomRef = useRef<boolean>(true);
+  const liveActivityRef = useRef<TurnActivityRecord>(EMPTY_TURN_ACTIVITY);
   activeSessionIdRef.current = activeSessionId;
+
+  const {
+    scrollContainerRef,
+    contentRef,
+    showJumpToLatest,
+    handleScroll,
+    jumpToLatest,
+    pinToBottom
+  } = useAutoFollowScroll(activeSessionId);
+
+  const updateLiveActivity = useCallback(
+    (updater: (prev: TurnActivityRecord) => TurnActivityRecord) => {
+      const next = updater(liveActivityRef.current);
+      liveActivityRef.current = next;
+      setLiveActivity(next);
+    },
+    []
+  );
+
+  const resetLiveActivity = useCallback(() => {
+    const empty = createEmptyTurnActivity();
+    liveActivityRef.current = empty;
+    setLiveActivity(empty);
+  }, []);
+
+  const refreshSkills = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const skillList = await fetchSkills(signal);
+      if (!signal?.aborted) {
+        setSkills(skillList);
+      }
+    } catch {
+      // Ignore transient skills fetch failure
+    }
+  }, []);
 
   const selectSession = useCallback((nextId: string | null) => {
     setActiveSessionId(nextId);
@@ -360,12 +422,11 @@ export function ChatWorkspace() {
   useEffect(() => {
     if (!activeSessionId) {
       setMessages([]);
-      setThoughtText("");
-      setToolCalls([]);
+      setTurnActivitiesByMessageId({});
+      resetLiveActivity();
       setStreamingText("");
       setPendingApprovals([]);
       setPendingQuestions([]);
-      setResolvedReceipts([]);
       setContextUsage(null);
       setTurnUsages([]);
       setTurnError(null);
@@ -393,14 +454,11 @@ export function ChatWorkspace() {
     let wakeRequested = false;
 
     lastEventIdRef.current = 0;
-    isNearBottomRef.current = true;
-    setShowJumpToLatest(false);
     setMessages([]);
-    setThoughtText("");
-    setToolCalls([]);
+    setTurnActivitiesByMessageId({});
+    resetLiveActivity();
     setPendingApprovals([]);
     setPendingQuestions([]);
-    setResolvedReceipts([]);
     setContextUsage(null);
     setTurnUsages([]);
     setResolvingPromptIds({});
@@ -431,18 +489,24 @@ export function ChatWorkspace() {
         setMessages((prev) => upsertMessage(prev, event.payload.message));
         if (!isHistoricalAlreadyLoaded) {
           setStreamingText("");
-          setThoughtText("");
-          setToolCalls([]);
+          resetLiveActivity();
           setTurnError(null);
           setIsSending(true);
+          pinToBottom();
         }
       } else if (event.type === "thought_delta") {
         if (!isHistoricalAlreadyLoaded) {
-          setThoughtText((prev) => prev + event.payload.delta);
+          updateLiveActivity((prev) => ({
+            ...prev,
+            thoughtText: prev.thoughtText + event.payload.delta
+          }));
         }
       } else if (event.type === "tool_call") {
         if (!isHistoricalAlreadyLoaded) {
-          setToolCalls((prev) => upsertToolCall(prev, event.payload));
+          updateLiveActivity((prev) => ({
+            ...prev,
+            toolCalls: upsertToolCall(prev.toolCalls, event.payload)
+          }));
         }
       } else if (event.type === "assistant_delta") {
         if (!isHistoricalAlreadyLoaded) {
@@ -459,9 +523,15 @@ export function ChatWorkspace() {
         setPendingApprovals((prev) => prev.filter((item) => item.id !== approval.id));
         if (!isHistoricalAlreadyLoaded) {
           const label = formatApprovalReceiptLabel(approval);
-          setResolvedReceipts((prev) =>
-            prev.some((r) => r.id === approval.id) ? prev : [...prev, { id: approval.id, label }]
-          );
+          updateLiveActivity((prev) => ({
+            ...prev,
+            receipts: upsertReceipt(prev.receipts, {
+              id: approval.id,
+              kind: "approval",
+              label,
+              ...(approval.decision ? { decision: approval.decision } : {})
+            })
+          }));
         }
       } else if (event.type === "question_required") {
         const question = event.payload.question;
@@ -473,11 +543,14 @@ export function ChatWorkspace() {
         resolvedQuestionIds.add(question.id);
         setPendingQuestions((prev) => prev.filter((item) => item.id !== question.id));
         if (!isHistoricalAlreadyLoaded) {
-          setResolvedReceipts((prev) =>
-            prev.some((r) => r.id === question.id)
-              ? prev
-              : [...prev, { id: question.id, label: "Answered clarification" }]
-          );
+          updateLiveActivity((prev) => ({
+            ...prev,
+            receipts: upsertReceipt(prev.receipts, {
+              id: question.id,
+              kind: "question",
+              label: "Answered clarification"
+            })
+          }));
         }
       } else if (event.type === "config_option_update") {
         const { configOptions, configValues } = event.payload;
@@ -538,6 +611,20 @@ export function ChatWorkspace() {
           setContextUsage(computeContextUsage(event.payload));
         }
       } else if (event.type === "turn_done") {
+        if (!isHistoricalAlreadyLoaded) {
+          const snapshot = liveActivityRef.current;
+          if (
+            snapshot.toolCalls.length > 0 ||
+            snapshot.thoughtText.length > 0 ||
+            snapshot.receipts.length > 0
+          ) {
+            setTurnActivitiesByMessageId((prev) => ({
+              ...prev,
+              [event.payload.message.id]: snapshot
+            }));
+          }
+          resetLiveActivity();
+        }
         setStreamingText("");
         setTurnError(null);
         setPendingApprovals([]);
@@ -564,15 +651,19 @@ export function ChatWorkspace() {
         setIsCancelling(false);
       } else if (event.type === "turn_error") {
         setStreamingText("");
-        setPendingApprovals([]);
-        setPendingQuestions([]);
         if (!isHistoricalAlreadyLoaded) {
+          resetLiveActivity();
           setTurnError(event.payload.error);
         }
+        setPendingApprovals([]);
+        setPendingQuestions([]);
         setIsSending(false);
         setIsCancelling(false);
       } else if (event.type === "turn_cancelled") {
         setStreamingText("");
+        if (!isHistoricalAlreadyLoaded) {
+          resetLiveActivity();
+        }
         setPendingApprovals([]);
         setPendingQuestions([]);
         setIsSending(false);
@@ -599,6 +690,20 @@ export function ChatWorkspace() {
           return prev.map((item) => (item.id === detail.session.id ? detail.session : item));
         });
         setMessages((prev) => mergeMessages(prev, detail.messages));
+        if (detail.turnActivities) {
+          setTurnActivitiesByMessageId((prev) => ({
+            ...detail.turnActivities,
+            ...prev
+          }));
+        }
+        if (
+          detail.activeTurnActivity &&
+          !detailCompletedAssistantTurn &&
+          highestAppliedLiveEventId <= detailLatestEventId
+        ) {
+          liveActivityRef.current = detail.activeTurnActivity;
+          setLiveActivity(detail.activeTurnActivity);
+        }
         if (detail.latestUsage !== undefined) {
           setContextUsage(detail.latestUsage);
         }
@@ -742,7 +847,7 @@ export function ChatWorkspace() {
       window.removeEventListener("online", onOnline);
       controller.abort();
     };
-  }, [activeSessionId]);
+  }, [activeSessionId, pinToBottom, resetLiveActivity, updateLiveActivity]);
 
   const effectiveDraftMode: SessionMode = selectedRepo === "" ? "plan" : draftMode;
   const canCreateSession =
@@ -797,9 +902,9 @@ export function ChatWorkspace() {
     const targetSessionId = activeSessionId;
     setTurnError(null);
     setStreamingText("");
-    setThoughtText("");
-    setToolCalls([]);
+    resetLiveActivity();
     setIsSending(true);
+    pinToBottom();
     if (clearComposer) {
       setPromptInput("");
     }
@@ -913,32 +1018,50 @@ export function ChatWorkspace() {
       ? effortConfigOption.options
       : REASONING_EFFORT_OPTIONS.map((level) => ({ value: level, name: level }));
 
+  const activeProviderSkills = skills.filter(
+    (skill) =>
+      skill.enabled !== false &&
+      (!skill.providers ||
+        skill.providers.includes("*") ||
+        skill.providers.includes(activeProviderId))
+  );
+
   const availableCommands = activeCapabilities?.availableCommands ?? [];
+  const mergedSlashItems = (() => {
+    const items: Array<{ name: string; description?: string; kind: "command" | "skill" }> = [];
+    const seenNames = new Set<string>();
+    for (const cmd of availableCommands) {
+      if (!seenNames.has(cmd.name)) {
+        seenNames.add(cmd.name);
+        items.push({ name: cmd.name, description: cmd.description, kind: "command" });
+      }
+    }
+    for (const skill of activeProviderSkills) {
+      if (!seenNames.has(skill.name)) {
+        seenNames.add(skill.name);
+        items.push({ name: skill.name, description: skill.description, kind: "skill" });
+      }
+    }
+    return items;
+  })();
+
   const slashPrefixMatch = /^\/([^\s]*)$/.exec(promptInput);
   const slashQuery = slashPrefixMatch ? slashPrefixMatch[1]!.toLowerCase() : "";
   const isSlashMenuVisible =
-    availableCommands.length > 0 && (slashMenuOpen || slashPrefixMatch !== null);
+    mergedSlashItems.length > 0 && (slashMenuOpen || slashPrefixMatch !== null);
   const filteredCommands = slashQuery
-    ? availableCommands.filter(
+    ? mergedSlashItems.filter(
         (cmd) =>
           cmd.name.toLowerCase().includes(slashQuery) ||
           (cmd.description?.toLowerCase().includes(slashQuery) ?? false)
       )
-    : availableCommands;
+    : mergedSlashItems;
   const safeSlashIndex =
     filteredCommands.length > 0 ? Math.min(activeSlashIndex, filteredCommands.length - 1) : 0;
 
   useEffect(() => {
     setActiveSlashIndex(0);
   }, [slashQuery, isSlashMenuVisible]);
-
-  useEffect(() => {
-    const el = timelineRef.current;
-    if (!el || !isNearBottomRef.current) {
-      return;
-    }
-    el.scrollTop = el.scrollHeight;
-  }, [messages.length, streamingText, thoughtText, pendingApprovals.length, pendingQuestions.length]);
 
   const handleUpdateActiveSession = async (patch: {
     repoName?: string | null;
@@ -998,9 +1121,9 @@ export function ChatWorkspace() {
     }
     setTurnError(null);
     setStreamingText("");
-    setThoughtText("");
-    setToolCalls([]);
+    resetLiveActivity();
     setIsSending(true);
+    pinToBottom();
     try {
       const result = await sendSessionMessage(updated.id, APPROVE_PLAN_PROMPT);
       if (activeSessionIdRef.current === updated.id) {
@@ -1034,9 +1157,15 @@ export function ChatWorkspace() {
       const updated = await resolveSessionApproval(activeSession.id, approvalId, decision);
       setPendingApprovals((prev) => prev.filter((item) => item.id !== updated.id));
       const label = formatApprovalReceiptLabel(updated);
-      setResolvedReceipts((prev) =>
-        prev.some((r) => r.id === updated.id) ? prev : [...prev, { id: updated.id, label }]
-      );
+      updateLiveActivity((prev) => ({
+        ...prev,
+        receipts: upsertReceipt(prev.receipts, {
+          id: updated.id,
+          kind: "approval",
+          label,
+          ...(updated.decision ? { decision: updated.decision } : {})
+        })
+      }));
     } catch (error) {
       setTurnError(error instanceof Error ? error.message : "Failed to submit approval");
     } finally {
@@ -1052,11 +1181,14 @@ export function ChatWorkspace() {
     try {
       const updated = await answerSessionQuestion(activeSession.id, questionId, answer);
       setPendingQuestions((prev) => prev.filter((item) => item.id !== updated.id));
-      setResolvedReceipts((prev) =>
-        prev.some((r) => r.id === updated.id)
-          ? prev
-          : [...prev, { id: updated.id, label: "Answered clarification" }]
-      );
+      updateLiveActivity((prev) => ({
+        ...prev,
+        receipts: upsertReceipt(prev.receipts, {
+          id: updated.id,
+          kind: "question",
+          label: "Answered clarification"
+        })
+      }));
     } catch (error) {
       setTurnError(error instanceof Error ? error.message : "Failed to submit answer");
     } finally {
@@ -1279,19 +1411,33 @@ export function ChatWorkspace() {
               type="button"
               onClick={() => void handleCreateSession()}
               disabled={!canCreateSession}
-              className="min-h-11 w-full rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+              className="min-h-11 w-full rounded-xl bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {isCreatingSession ? "Creating…" : "New Session"}
             </button>
 
-            {skills.length > 0 && (
-              <div className="flex flex-col gap-1.5 pt-1">
+            <div className="flex flex-col gap-1.5 pt-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-zinc-400">
+                  Skills ({activeProviderSkills.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProviderInspectorTab("skills");
+                    setProviderInspectorOpen(true);
+                  }}
+                  className="min-h-7 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-zinc-400"
+                >
+                  Manage Skills
+                </button>
+              </div>
+              {activeProviderSkills.length > 0 && (
                 <div
                   aria-label="Mounted read-only skills"
                   className="flex flex-wrap items-center gap-1 text-[11px] text-zinc-400"
                 >
-                  <span className="font-medium text-zinc-300">Skills ({skills.length}):</span>
-                  {skills.map((skill) => {
+                  {activeProviderSkills.map((skill) => {
                     const selected = selectedSkillName === skill.name;
                     return (
                       <button
@@ -1301,9 +1447,9 @@ export function ChatWorkspace() {
                         onClick={() =>
                           setSelectedSkillName((cur) => (cur === skill.name ? null : skill.name))
                         }
-                        className={`min-h-7 rounded-full border px-2 py-0.5 font-mono text-[10px] transition focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                        className={`min-h-7 rounded-md border px-2 py-0.5 font-mono text-[10px] transition focus-visible:ring-2 focus-visible:ring-zinc-400 ${
                           selected
-                            ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
+                            ? "border-zinc-500 bg-zinc-800 text-zinc-100"
                             : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700"
                         }`}
                       >
@@ -1312,14 +1458,14 @@ export function ChatWorkspace() {
                     );
                   })}
                 </div>
-                {selectedSkillName && (
-                  <p className="rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-1.5 text-[11px] text-zinc-300">
-                    {skills.find((s) => s.name === selectedSkillName)?.description ||
-                      "Read-only workspace skill"}
-                  </p>
-                )}
-              </div>
-            )}
+              )}
+              {selectedSkillName && (
+                <p className="rounded-lg border border-zinc-800 bg-[#111113] px-2.5 py-1.5 text-[11px] text-zinc-300">
+                  {activeProviderSkills.find((s) => s.name === selectedSkillName)?.description ||
+                    "Read-only workspace skill"}
+                </p>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-1 flex-col gap-2 overflow-y-auto">
@@ -1464,8 +1610,11 @@ export function ChatWorkspace() {
 
             <button
               type="button"
-              onClick={() => setProviderInspectorOpen(true)}
-              className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
+              onClick={() => {
+                setProviderInspectorTab("overview");
+                setProviderInspectorOpen(true);
+              }}
+              className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-8"
             >
               Provider
             </button>
@@ -1492,170 +1641,186 @@ export function ChatWorkspace() {
         {activeSession ? (
           <div className="relative flex min-h-0 flex-1 flex-col justify-between gap-2.5 p-2.5 sm:gap-3 sm:p-4">
             <div
-              ref={timelineRef}
-              onScroll={() => {
-                const el = timelineRef.current;
-                if (!el) {
-                  return;
-                }
-                const near = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
-                isNearBottomRef.current = near;
-                setShowJumpToLatest(!near);
-              }}
-              className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-4 overflow-y-auto pr-1"
+              ref={scrollContainerRef}
+              onScroll={handleScroll}
+              className="mx-auto min-h-0 w-full max-w-3xl flex-1 overflow-y-auto pr-1"
             >
-              <ResourceChips
-                resources={activeSession.attachedResources}
-                disabled={
-                  isSending ||
-                  isUpdatingSession ||
-                  (activeSession.repoName === null && activeSession.attachedResources.length <= 1)
-                }
-                onRemove={handleRemoveActiveAttachment}
-              />
-
-              {showActivePicker && (
-                <ResourcePicker
-                  attachedResources={activeSession.attachedResources}
-                  disabled={isSending || isUpdatingSession}
-                  onAttach={handleAttachActive}
-                  onClose={() => setShowActivePicker(false)}
+              <div ref={contentRef} className="flex min-h-full flex-col gap-4">
+                <ResourceChips
+                  resources={activeSession.attachedResources}
+                  disabled={
+                    isSending ||
+                    isUpdatingSession ||
+                    (activeSession.repoName === null && activeSession.attachedResources.length <= 1)
+                  }
+                  onRemove={handleRemoveActiveAttachment}
                 />
-              )}
 
-              {messages.length === 0 && !thoughtText && toolCalls.length === 0 && !streamingText ? (
-                <div className="my-auto py-12 text-center text-sm text-zinc-400">
-                  Send a prompt to start this session.
-                </div>
-              ) : (
-                (() => {
-                  let assistantIndex = 0;
-                  return messages.map((msg) => {
-                    const turnUsage =
-                      msg.role === "assistant" ? (turnUsages[assistantIndex++] ?? null) : null;
-                    if (msg.role === "user") {
-                      return (
-                        <article
-                          key={msg.id}
-                          className="ml-auto max-w-[88%] rounded-2xl border border-zinc-700/70 bg-zinc-800/85 px-4 py-2.5 text-sm text-zinc-100 shadow-sm"
-                        >
-                          <p className="whitespace-pre-wrap break-words leading-relaxed">
-                            {msg.content}
-                          </p>
-                        </article>
-                      );
-                    }
-                    return (
-                      <article key={msg.id} className="w-full py-1 text-sm text-zinc-200">
-                        <MarkdownContent content={msg.content} />
-                        <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
-                          <button
-                            type="button"
-                            onClick={() => handleCopyMessage(msg.id, msg.content)}
-                            aria-label="Copy response"
-                            className="min-h-8 rounded-md px-2 py-0.5 text-[11px] text-zinc-300 transition hover:bg-zinc-800 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400"
-                          >
-                            {copiedMessageId === msg.id ? "Copied" : "Copy"}
-                          </button>
-                          {turnUsage && (
-                            <details className="inline-block">
-                              <summary className="cursor-pointer select-none font-mono text-zinc-400 tabular-nums transition hover:text-zinc-200">
-                                {turnUsage.totalTokens.toLocaleString()} tok · {turnUsage.durationMs}ms
-                                {turnUsage.stopReason ? ` · ${turnUsage.stopReason}` : ""}
-                              </summary>
-                              <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-zinc-400 tabular-nums">
-                                <span>In: {turnUsage.inputTokens.toLocaleString()}</span>
-                                <span>Cached: {turnUsage.cachedReadTokens.toLocaleString()}</span>
-                                <span>Thought: {turnUsage.thoughtTokens.toLocaleString()}</span>
-                                <span>Out: {turnUsage.outputTokens.toLocaleString()}</span>
-                              </div>
-                            </details>
-                          )}
-                        </div>
-                      </article>
-                    );
-                  });
-                })()
-              )}
+                {showActivePicker && (
+                  <ResourcePicker
+                    attachedResources={activeSession.attachedResources}
+                    disabled={isSending || isUpdatingSession}
+                    onAttach={handleAttachActive}
+                    onClose={() => setShowActivePicker(false)}
+                  />
+                )}
 
-              <ThoughtBlock thoughtText={thoughtText} isStreaming={isSending} />
-              <ToolCallPills toolCalls={toolCalls} />
-
-              {resolvedReceipts.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {resolvedReceipts.map((receipt) => (
-                    <span
-                      key={receipt.id}
-                      role="status"
-                      className="inline-flex items-center rounded-full border border-zinc-800 bg-zinc-900/70 px-2.5 py-0.5 text-[11px] text-zinc-300"
-                    >
-                      {receipt.label}
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              {pendingApprovals.map((approval) => (
-                <PermissionCard
-                  key={approval.id}
-                  approval={approval}
-                  busy={Boolean(resolvingPromptIds[approval.id])}
-                  onResolve={(id, decision) => void handleResolveApproval(id, decision)}
-                />
-              ))}
-
-              {pendingQuestions.map((question) => (
-                <QuestionCard
-                  key={question.id}
-                  question={question}
-                  busy={Boolean(resolvingPromptIds[question.id])}
-                  onSubmit={(id, answer) => void handleAnswerQuestion(id, answer)}
-                />
-              ))}
-
-              {streamingText && (
-                <article
-                  aria-live="polite"
-                  className="w-full rounded-xl border border-zinc-800/80 bg-zinc-900/40 px-3.5 py-3 text-sm text-zinc-100"
-                >
-                  <div className="mb-1.5 flex items-center gap-2 text-[11px] font-medium uppercase tracking-wider text-sky-400">
-                    <span className="h-1.5 w-1.5 rounded-full bg-sky-400 motion-safe:animate-pulse" />
-                    Streaming
+                {messages.length === 0 &&
+                !liveActivity.thoughtText &&
+                liveActivity.toolCalls.length === 0 &&
+                liveActivity.receipts.length === 0 &&
+                !streamingText ? (
+                  <div className="my-auto py-12 text-center text-sm text-zinc-400">
+                    Send a prompt to start this session.
                   </div>
-                  <MarkdownContent content={streamingText} />
-                </article>
-              )}
+                ) : (
+                  (() => {
+                    let assistantIndex = 0;
+                    return messages.map((msg) => {
+                      const turnUsage =
+                        msg.role === "assistant" ? (turnUsages[assistantIndex++] ?? null) : null;
+                      if (msg.role === "user") {
+                        return (
+                          <article
+                            key={msg.id}
+                            className="ml-auto max-w-[88%] rounded-2xl border border-zinc-800 bg-[#1a1a1f] px-4 py-2.5 text-sm text-zinc-100"
+                          >
+                            <p className="whitespace-pre-wrap break-words leading-relaxed">
+                              {msg.content}
+                            </p>
+                          </article>
+                        );
+                      }
+                      const turnActivity = turnActivitiesByMessageId[msg.id];
+                      return (
+                        <div
+                          key={msg.id}
+                          data-turn-message-id={msg.id}
+                          className="flex flex-col gap-2"
+                        >
+                          {turnActivity &&
+                            (turnActivity.toolCalls.length > 0 ||
+                              turnActivity.receipts.length > 0) && (
+                              <ActivityTimeline
+                                toolCalls={turnActivity.toolCalls}
+                                receipts={turnActivity.receipts}
+                                isLive={false}
+                                repoName={activeSession.repoName}
+                              />
+                            )}
+                          {turnActivity?.thoughtText && (
+                            <ThoughtBlock thoughtText={turnActivity.thoughtText} isStreaming={false} />
+                          )}
+                          <article className="w-full py-1 text-sm text-zinc-200">
+                            <MarkdownContent content={msg.content} />
+                            <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
+                              <button
+                                type="button"
+                                onClick={() => handleCopyMessage(msg.id, msg.content)}
+                                aria-label="Copy response"
+                                className="min-h-8 rounded-md px-2 py-0.5 text-[11px] text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-zinc-400"
+                              >
+                                {copiedMessageId === msg.id ? "Copied" : "Copy"}
+                              </button>
+                              {turnUsage && (
+                                <details className="inline-block">
+                                  <summary className="cursor-pointer select-none font-mono text-zinc-400 tabular-nums transition hover:text-zinc-200">
+                                    {turnUsage.totalTokens.toLocaleString()} tok · {turnUsage.durationMs}ms
+                                    {turnUsage.stopReason ? ` · ${turnUsage.stopReason}` : ""}
+                                  </summary>
+                                  <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-zinc-400 tabular-nums">
+                                    <span>In: {turnUsage.inputTokens.toLocaleString()}</span>
+                                    <span>Cached: {turnUsage.cachedReadTokens.toLocaleString()}</span>
+                                    <span>Thought: {turnUsage.thoughtTokens.toLocaleString()}</span>
+                                    <span>Out: {turnUsage.outputTokens.toLocaleString()}</span>
+                                  </div>
+                                </details>
+                              )}
+                            </div>
+                          </article>
+                        </div>
+                      );
+                    });
+                  })()
+                )}
+
+                {(liveActivity.toolCalls.length > 0 ||
+                  liveActivity.receipts.length > 0 ||
+                  liveActivity.thoughtText ||
+                  streamingText) && (
+                  <div data-live-turn="true" className="flex flex-col gap-2">
+                    <ActivityTimeline
+                      toolCalls={liveActivity.toolCalls}
+                      receipts={liveActivity.receipts}
+                      isLive={isSending}
+                      repoName={activeSession.repoName}
+                    />
+                    <ThoughtBlock thoughtText={liveActivity.thoughtText} isStreaming={isSending} />
+                    {streamingText && (
+                      <article
+                        aria-live="polite"
+                        className="w-full rounded-xl border border-zinc-800 bg-[#1a1a1f] px-3.5 py-3 text-sm text-zinc-100"
+                      >
+                        <div className="mb-1.5 flex items-center gap-2 text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+                          <span className="h-1.5 w-1.5 rounded-full bg-zinc-300 motion-safe:animate-pulse" />
+                          Streaming
+                        </div>
+                        <MarkdownContent content={streamingText} />
+                      </article>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             {showJumpToLatest && (
               <div className="pointer-events-none mx-auto flex w-full max-w-3xl justify-end">
                 <button
                   type="button"
-                  onClick={() => {
-                    const el = timelineRef.current;
-                    if (el) {
-                      el.scrollTop = el.scrollHeight;
-                    }
-                    isNearBottomRef.current = true;
-                    setShowJumpToLatest(false);
-                  }}
-                  className="pointer-events-auto min-h-9 rounded-full border border-zinc-700 bg-zinc-900/95 px-3 py-1 text-xs font-medium text-sky-300 shadow-lg transition hover:border-sky-500/60 hover:text-sky-200 focus-visible:ring-2 focus-visible:ring-sky-400"
+                  aria-label="Jump to latest"
+                  onClick={jumpToLatest}
+                  className="pointer-events-auto min-h-9 rounded-full border border-zinc-700 bg-[#1a1a1f]/95 px-3 py-1 text-xs font-medium text-zinc-200 shadow-lg transition hover:border-zinc-500 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400"
                 >
-                  Jump to latest
+                  ↓ Latest
                 </button>
               </div>
             )}
 
             <div className="mx-auto flex w-full max-w-3xl shrink-0 flex-col gap-2.5 pb-[max(0.25rem,env(safe-area-inset-bottom))]">
+              {(pendingApprovals.length > 0 || pendingQuestions.length > 0) && (
+                <div
+                  aria-label="Pending decisions"
+                  className="flex max-h-[45dvh] flex-col gap-2 overflow-y-auto pr-0.5"
+                >
+                  {pendingApprovals.map((approval) => (
+                    <PermissionCard
+                      key={approval.id}
+                      approval={approval}
+                      busy={Boolean(resolvingPromptIds[approval.id])}
+                      onResolve={(id, decision) => void handleResolveApproval(id, decision)}
+                    />
+                  ))}
+
+                  {pendingQuestions.map((question) => (
+                    <QuestionCard
+                      key={question.id}
+                      question={question}
+                      busy={Boolean(resolvingPromptIds[question.id])}
+                      onSubmit={(id, answer) => void handleAnswerQuestion(id, answer)}
+                    />
+                  ))}
+                </div>
+              )}
+
               {showApprovePlanCta && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-950/25 px-4 py-2.5">
-                  <span className="text-xs text-emerald-200">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-[#1a1a1f] px-4 py-2.5">
+                  <span className="text-xs text-zinc-300">
                     Plan ready. Switch to Execute mode and carry out the plan?
                   </span>
                   <button
                     type="button"
                     onClick={() => void handleApprovePlanAndExecute()}
-                    className="min-h-11 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9"
+                    className="min-h-11 rounded-lg bg-zinc-100 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-white focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-9"
                   >
                     Approve Plan & Execute
                   </button>
@@ -1710,7 +1875,14 @@ export function ChatWorkspace() {
                             isOptionActive ? "bg-zinc-800 text-zinc-50" : ""
                           }`}
                         >
-                          <span className="font-mono font-semibold text-sky-400">/{cmd.name}</span>
+                          <span className="flex items-center gap-2 shrink-0">
+                            <span className="font-mono font-semibold text-zinc-100">
+                              /{cmd.name}
+                            </span>
+                            <span className="rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                              {cmd.kind}
+                            </span>
+                          </span>
                           {cmd.description && (
                             <span className="truncate text-zinc-400">{cmd.description}</span>
                           )}
@@ -1801,13 +1973,13 @@ export function ChatWorkspace() {
                         + Attach
                       </button>
 
-                      {availableCommands.length > 0 && (
+                      {mergedSlashItems.length > 0 && (
                         <button
                           type="button"
                           aria-label="Slash commands"
                           aria-expanded={isSlashMenuVisible}
                           onClick={() => setSlashMenuOpen((prev) => !prev)}
-                          className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-1 font-mono text-xs font-semibold text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8 sm:px-2.5"
+                          className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-1 font-mono text-xs font-semibold text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-8 sm:px-2.5"
                         >
                           /
                         </button>
@@ -1947,7 +2119,7 @@ export function ChatWorkspace() {
                       <button
                         type="submit"
                         disabled={isSending || promptInput.trim().length === 0}
-                        className="min-h-11 rounded-lg bg-sky-500 px-4 py-1 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:px-3.5"
+                        className="min-h-11 rounded-lg bg-zinc-100 px-4 py-1 text-xs font-semibold text-zinc-950 transition hover:bg-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:px-3.5"
                       >
                         {isSending ? "Running…" : "Send"}
                       </button>
@@ -2002,11 +2174,15 @@ export function ChatWorkspace() {
         open={providerInspectorOpen}
         providers={providers}
         initialProviderId={activeProviderId}
+        initialTab={providerInspectorTab}
         activeSessionId={activeSession?.id ?? null}
         activeSessionTitle={activeSession?.title ?? null}
         contextUsage={contextUsage}
         turnUsages={turnUsages}
         onClose={() => setProviderInspectorOpen(false)}
+        onSkillsChanged={() => {
+          void refreshSkills();
+        }}
         onCapabilitiesUpdated={(caps) => {
           setCapabilitiesByProvider((prev) => ({
             ...prev,

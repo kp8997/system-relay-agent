@@ -167,8 +167,84 @@ export interface SkillSummary {
   description?: string;
 }
 
+export type SkillSourceType = "github" | "local";
+
+export interface SkillRecord extends SkillSummary {
+  enabled: boolean;
+  providers: string[];
+  sourceType: SkillSourceType;
+  sourceRepo?: string;
+  ref?: string;
+  commitSha?: string;
+  installedAt?: string;
+  updatedAt?: string;
+}
+
 export interface ListSkillsResponse {
-  skills: SkillSummary[];
+  skills: SkillRecord[];
+  skillsRootConfigured?: boolean;
+}
+
+export type SkillPreviewStatus = "new" | "update" | "conflict";
+
+export interface SkillPreviewItem {
+  name: string;
+  description?: string;
+  status: SkillPreviewStatus;
+  existingSource?: string;
+}
+
+export interface PreviewGitHubSkillsRequest {
+  repo: string;
+  ref?: string;
+}
+
+export interface PreviewGitHubSkillsResponse {
+  repo: string;
+  ref: string | null;
+  commitSha: string;
+  availableSkills: SkillPreviewItem[];
+}
+
+export interface InstallGitHubSkillsRequest {
+  repo: string;
+  ref?: string;
+  skillNames?: string[];
+  providers?: string[];
+}
+
+export interface InstallGitHubSkillsResponse {
+  installed: SkillRecord[];
+  commitSha: string;
+  recycledCount: number;
+}
+
+export interface SyncSkillsRequest {
+  repo: string;
+  ref?: string;
+}
+
+export interface SyncSkillsResponse {
+  repo: string;
+  updated: SkillRecord[];
+  commitSha: string;
+  recycledCount: number;
+}
+
+export interface UpdateSkillRequest {
+  enabled?: boolean;
+  providers?: string[];
+}
+
+export interface UpdateSkillResponse {
+  skill: SkillRecord;
+  recycledCount: number;
+}
+
+export interface DeleteSkillResponse {
+  deleted: true;
+  name: string;
+  recycledCount: number;
 }
 
 export interface RepoSummary {
@@ -324,6 +400,26 @@ export interface UpdateSessionResponse {
   session: SessionRecord;
 }
 
+export interface TurnToolCallRecord {
+  callId: string;
+  title: string;
+  status: string;
+  detail?: string;
+}
+
+export interface TurnApprovalReceipt {
+  id: string;
+  kind: "approval" | "question";
+  label: string;
+  decision?: ApprovalDecision;
+}
+
+export interface TurnActivityRecord {
+  toolCalls: TurnToolCallRecord[];
+  thoughtText: string;
+  receipts: TurnApprovalReceipt[];
+}
+
 export interface GetSessionResponse {
   session: SessionRecord;
   messages: ChatMessage[];
@@ -334,6 +430,8 @@ export interface GetSessionResponse {
   latestUsage?: SessionUsageContext | null;
   usageTotals?: SessionUsageTotals;
   recentUsage?: TurnUsageRecord[];
+  turnActivities?: Record<string, TurnActivityRecord>;
+  activeTurnActivity?: TurnActivityRecord | null;
 }
 
 export interface SendMessageRequest {

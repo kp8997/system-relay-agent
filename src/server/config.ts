@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import type { RuntimeMode } from "../shared/health.js";
 import {
   DEFAULT_DEV_AUTH_USER,
@@ -126,7 +127,14 @@ function parseNonNegativeIntEnv(
 
 /** Builds default sandbox settings merged with any provided environment overrides. */
 export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): SandboxConfig {
-  const skillsRoot = env.SANDBOX_SKILLS_ROOT?.trim();
+  const configuredSkillsRoot = env.SANDBOX_SKILLS_ROOT?.trim();
+  const localSkillsFallback =
+    !configuredSkillsRoot &&
+    fs.existsSync("./workspace/skills") &&
+    fs.statSync("./workspace/skills").isDirectory()
+      ? "./workspace/skills"
+      : undefined;
+  const skillsRoot = configuredSkillsRoot || localSkillsFallback;
   const agyConfigDir = env.AGY_CONFIG_DIR?.trim();
   const ghToken = env.SANDBOX_GH_TOKEN?.trim();
 

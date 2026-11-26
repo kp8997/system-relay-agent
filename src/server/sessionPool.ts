@@ -19,6 +19,7 @@ export interface WarmAcpSessionPoolOptions {
     initResult: unknown,
     newSessionResult: unknown
   ) => ProviderMeta | null;
+  getExtraFingerprint?: (providerId: string) => string;
   timeoutMs?: number;
   warmIdleMs?: number;
   maxWarmSessions?: number;
@@ -47,7 +48,7 @@ interface PoolEntry {
   idleTimer: NodeJS.Timeout | null;
 }
 
-function computeSessionFingerprint(input: RunTurnInput): string {
+function computeSessionFingerprint(input: RunTurnInput, extraFingerprint = ""): string {
   const mode = input.mode ?? (input.repoName === null ? "plan" : "execute");
   const providerId = input.providerId ?? DEFAULT_PROVIDER_ID;
   const normalizedResources = (input.attachedResources ?? [])
@@ -74,7 +75,8 @@ function computeSessionFingerprint(input: RunTurnInput): string {
     model: input.model ?? null,
     effort: input.effort ?? null,
     acpConfig: input.acpConfig ?? {},
-    attachedResources: normalizedResources
+    attachedResources: normalizedResources,
+    extraFingerprint
   });
 }
 
@@ -90,6 +92,7 @@ export class WarmAcpSessionPool implements AgentRuntime {
     initResult: unknown,
     newSessionResult: unknown
   ) => ProviderMeta | null;
+  private readonly getExtraFingerprint?: (providerId: string) => string;
   private readonly timeoutMs: number | undefined;
   private readonly warmIdleMs: number;
   private readonly maxWarmSessions: number;
@@ -101,6 +104,7 @@ export class WarmAcpSessionPool implements AgentRuntime {
   constructor(options: WarmAcpSessionPoolOptions) {
     this.buildProcessSpec = options.buildProcessSpec;
     this.extractProviderMeta = options.extractProviderMeta;
+    this.getExtraFingerprint = options.getExtraFingerprint;
     this.timeoutMs = options.timeoutMs;
     this.warmIdleMs = Math.max(0, options.warmIdleMs ?? DEFAULT_WARM_IDLE_MS);
     this.maxWarmSessions = Math.max(1, options.maxWarmSessions ?? DEFAULT_MAX_WARM_SESSIONS);
@@ -183,7 +187,11 @@ export class WarmAcpSessionPool implements AgentRuntime {
       throw new TurnCancelledError();
     }
 
-    const fingerprint = computeSessionFingerprint(input);
+    const providerId = input.providerId ?? DEFAULT_PROVIDER_ID;
+    const fingerprint = computeSessionFingerprint(
+      input,
+      this.getExtraFingerprint?.(providerId) ?? ""
+    );
     let entry = this.entries.get(input.sessionId);
 
     if (entry) {
@@ -344,6 +352,7 @@ export class WarmAcpSessionPool implements AgentRuntime {
       effort: string | null;
       acpConfig: Record<string, string>;
       attachedResources: unknown[];
+      extraFingerprint?: string;
     };
     const nextAcpConfig = { ...prev.acpConfig, ...result.configValues };
     const nextModel = nextAcpConfig.model ?? configPatch.model ?? prev.model;

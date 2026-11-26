@@ -4,7 +4,7 @@ import type { SkillSummary } from "../shared/chat.js";
 
 const MAX_DESCRIPTION_LENGTH = 240;
 
-function extractSkillDescription(markdown: string): string | undefined {
+export function extractSkillDescription(markdown: string): string | undefined {
   const fmMatch = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (!fmMatch || !fmMatch[1]) {
     return undefined;

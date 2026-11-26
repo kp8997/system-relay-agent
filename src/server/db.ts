@@ -29,6 +29,9 @@ import {
   type SessionUsageContext,
   type SessionUsageTotals,
   type GetSessionUsageResponse,
+  type TurnActivityRecord,
+  type TurnApprovalReceipt,
+  type TurnToolCallRecord,
   type TurnUsageRecord,
   type TurnUsageSummary
 } from "../shared/chat.js";
@@ -527,6 +530,151 @@ function mapDocumentRow(row: DocumentRow): DocumentRecord {
     extractionStatus: row.extraction_status,
     createdAt: row.created_at,
     updatedAt: row.updated_at
+  };
+}
+
+function formatApprovalReceiptLabel(approval: ApprovalRecord): string {
+  if (approval.decision === "approve_session") {
+    return `Approved for session · ${approval.toolName}`;
+  }
+  if (approval.decision === "deny") {
+    return `Denied · ${approval.toolName}`;
+  }
+  if (approval.decision === "approve") {
+    return `Approved · ${approval.toolName}`;
+  }
+  if (approval.status === "expired") {
+    return `Expired · ${approval.toolName}`;
+  }
+  return `Approved · ${approval.toolName}`;
+}
+
+function createEmptyTurnActivity(): TurnActivityRecord {
+  return {
+    toolCalls: [],
+    thoughtText: "",
+    receipts: []
+  };
+}
+
+function isTurnActivityNonEmpty(activity: TurnActivityRecord): boolean {
+  return (
+    activity.toolCalls.length > 0 ||
+    activity.thoughtText.length > 0 ||
+    activity.receipts.length > 0
+  );
+}
+
+function upsertTurnToolCall(
+  existing: TurnToolCallRecord[],
+  incoming: TurnToolCallRecord
+): TurnToolCallRecord[] {
+  const index = existing.findIndex((item) => item.callId === incoming.callId);
+  if (index === -1) {
+    return [...existing, incoming];
+  }
+  const prev = existing[index]!;
+  const next = [...existing];
+  next[index] = {
+    ...prev,
+    ...incoming,
+    detail: incoming.detail ?? prev.detail
+  };
+  return next;
+}
+
+function upsertTurnReceipt(
+  existing: TurnApprovalReceipt[],
+  incoming: TurnApprovalReceipt
+): TurnApprovalReceipt[] {
+  const index = existing.findIndex((item) => item.id === incoming.id);
+  if (index === -1) {
+    return [...existing, incoming];
+  }
+  const next = [...existing];
+  next[index] = incoming;
+  return next;
+}
+
+/**
+ * Reconstructs per-turn tool calls, reasoning text, and resolved decision receipts
+ * from ordered `events` rows without requiring any SQLite schema migration.
+ */
+export function reconstructTurnActivities(events: readonly SessionEvent[]): {
+  turnActivities: Record<string, TurnActivityRecord>;
+  activeTurnActivity: TurnActivityRecord | null;
+} {
+  const turnActivities: Record<string, TurnActivityRecord> = {};
+  let current = createEmptyTurnActivity();
+
+  for (const event of events) {
+    switch (event.type) {
+      case "user_message": {
+        current = createEmptyTurnActivity();
+        break;
+      }
+      case "thought_delta": {
+        if (typeof event.payload.delta === "string" && event.payload.delta.length > 0) {
+          current.thoughtText += event.payload.delta;
+        }
+        break;
+      }
+      case "tool_call": {
+        current.toolCalls = upsertTurnToolCall(current.toolCalls, {
+          callId: event.payload.callId,
+          title: event.payload.title,
+          status: event.payload.status,
+          ...(event.payload.detail !== undefined ? { detail: event.payload.detail } : {})
+        });
+        break;
+      }
+      case "approval_resolved": {
+        const approval = event.payload.approval;
+        current.receipts = upsertTurnReceipt(current.receipts, {
+          id: approval.id,
+          kind: "approval",
+          label: formatApprovalReceiptLabel(approval),
+          ...(approval.decision ? { decision: approval.decision } : {})
+        });
+        break;
+      }
+      case "question_answered": {
+        const question = event.payload.question;
+        current.receipts = upsertTurnReceipt(current.receipts, {
+          id: question.id,
+          kind: "question",
+          label:
+            question.status === "expired"
+              ? "Expired clarification"
+              : "Answered clarification"
+        });
+        break;
+      }
+      case "turn_done": {
+        const messageId = event.payload.message?.id;
+        if (messageId && isTurnActivityNonEmpty(current)) {
+          turnActivities[messageId] = {
+            toolCalls: [...current.toolCalls],
+            thoughtText: current.thoughtText,
+            receipts: [...current.receipts]
+          };
+        }
+        current = createEmptyTurnActivity();
+        break;
+      }
+      case "turn_error":
+      case "turn_cancelled": {
+        current = createEmptyTurnActivity();
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  return {
+    turnActivities,
+    activeTurnActivity: isTurnActivityNonEmpty(current) ? current : null
   };
 }
 
@@ -1220,6 +1368,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
         return null;
       }
       const messageRows = listMessagesStmt.all(sessionId) as MessageRow[];
+      const eventRows = listEventsAfterStmt.all(sessionId, 0) as EventRow[];
+      const { turnActivities, activeTurnActivity } = reconstructTurnActivities(
+        eventRows.map(mapEventRow)
+      );
       const latestRow = getLatestEventIdStmt.get(sessionId) as { latest_id: number } | undefined;
       const pendingApprovals = (listPendingApprovalsStmt.all(sessionId) as ApprovalRow[]).map(
         mapApprovalRow
@@ -1238,7 +1390,9 @@ export function createDatabase(dbPath: string): RelayDatabase {
         pendingQuestions,
         latestUsage: usageSummary.latestContext,
         usageTotals: usageSummary.totals,
-        recentUsage: usageSummary.turns
+        recentUsage: usageSummary.turns,
+        turnActivities,
+        activeTurnActivity
       };
     },
     addMessage(input: AddMessageInput): ChatMessage {

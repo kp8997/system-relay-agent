@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import path from "node:path";
 import type { AttachedResource, SessionMode } from "../shared/chat.js";
 import { StdioAcpRuntime, type AgentRuntime, type BuildAcpProcessSpec } from "./acpRuntime.js";
@@ -15,6 +14,7 @@ import {
   normalizeRelativeResourcePath
 } from "./resources.js";
 import { WarmAcpSessionPool } from "./sessionPool.js";
+import { computeSkillsFingerprint, resolveProviderSkillsDir } from "./skillsManager.js";
 
 export const DEFAULT_SANDBOX_IMAGE = "system-relay-sandbox:latest";
 export const DEFAULT_SANDBOX_NETWORK = "system-relay-internal";
@@ -375,22 +375,31 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
     });
 
   const normalizedGhToken = options.ghToken?.trim() || undefined;
+  const rawSkillsRoot = options.skillsRoot?.trim() || undefined;
+  const knownProviderIds = registry.list().map((p) => p.id);
   const effectiveOptions: DockerSandboxOptions = {
     ...options,
     ghToken: normalizedGhToken,
-    skillsRoot:
-      options.skillsRoot && fs.existsSync(options.skillsRoot) ? options.skillsRoot : undefined
+    skillsRoot: rawSkillsRoot
   };
 
   const buildProcessSpec: BuildAcpProcessSpec = (input) => {
     const providerId = input.providerId ?? registry.getDefaultId();
     const provider = registry.require(providerId);
+    const resolvedSkillsRoot = resolveProviderSkillsDir(
+      rawSkillsRoot,
+      provider.id,
+      knownProviderIds
+    );
     const target: SandboxTarget = {
       repoName: input.repoName,
       attachedResources: input.attachedResources,
       mode: input.mode
     };
-    const args = buildDockerSandboxArgs({ ...effectiveOptions, provider }, target);
+    const args = buildDockerSandboxArgs(
+      { ...effectiveOptions, skillsRoot: resolvedSkillsRoot, provider },
+      target
+    );
     return {
       command: dockerBin,
       args,
@@ -410,6 +419,7 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
     buildProcessSpec,
     extractProviderMeta: (providerId, initResult, newSessionResult) =>
       registry.get(providerId)?.extractProviderMeta(initResult, newSessionResult) ?? null,
+    getExtraFingerprint: (providerId) => computeSkillsFingerprint(rawSkillsRoot, providerId),
     timeoutMs: options.timeoutMs,
     warmIdleMs,
     maxWarmSessions

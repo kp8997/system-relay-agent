@@ -39,7 +39,7 @@ docker volume create system-relay-tailscale-state >/dev/null
 docker run --rm --user 0:0 \
   -v system-relay-data:/var/lib/system-relay-agent \
   -v system-relay-gemini-oauth:/home/relay-agent/.gemini \
-  alpine:3.20 chown -R "${SANDBOX_UID}:${SANDBOX_GID}" /var/lib/system-relay-agent /home/relay-agent/.gemini
+  alpine:3.20 sh -c "mkdir -p /home/relay-agent/.gemini/config/skills && chown -R ${SANDBOX_UID}:${SANDBOX_GID} /var/lib/system-relay-agent /home/relay-agent/.gemini"
 
 ENV_FILE="${REPO_ROOT}/.env"
 if [ ! -f "$ENV_FILE" ]; then

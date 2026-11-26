@@ -29,7 +29,7 @@ import {
   type ProviderStatusSnapshot
 } from "./providers/index.js";
 import { buildDockerSandboxArgs, type SandboxConfig } from "./sandboxLauncher.js";
-import { discoverSkills } from "./skills.js";
+import { listAllSkills, resolveProviderSkillsDir } from "./skillsManager.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -68,6 +68,7 @@ export interface CreateProviderControlOptions {
 
 export interface ProviderControl {
   recordCapabilities(providerId: string, snapshot: AcpCapabilitiesSnapshot): void;
+  invalidateCapabilities?(providerId?: string): void;
   getCachedCapabilities(providerId: string): ProviderCapabilitiesResponse | null;
   getCapabilities(
     providerId: string,
@@ -263,6 +264,14 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
       });
     },
 
+    invalidateCapabilities(providerId?: string): void {
+      if (providerId) {
+        cache.delete(providerId);
+      } else {
+        cache.clear();
+      }
+    },
+
     getCachedCapabilities(providerId: string): ProviderCapabilitiesResponse | null {
       const fromCache = cache.get(providerId);
       if (fromCache) {
@@ -295,9 +304,15 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
         spec = probeProcessSpecBuilder(adapter);
       } else if (config.runtimeMode === "docker-acp") {
         const sandbox = config.sandbox ?? loadSandboxConfig({});
+        const providerSkillsDir = resolveProviderSkillsDir(
+          sandbox.skillsRoot,
+          adapter.id,
+          providerRegistry.list().map((p) => p.id)
+        );
         const args = buildDockerSandboxArgs(
           {
             ...sandbox,
+            skillsRoot: providerSkillsDir,
             ghToken: undefined,
             reposRoot: config.reposRoot,
             provider: adapter
@@ -394,7 +409,9 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
         imagePromise
       ]);
 
-      const skillsCount = sandbox.skillsRoot ? discoverSkills(sandbox.skillsRoot).length : 0;
+      const skillsCount = sandbox.skillsRoot
+        ? listAllSkills(sandbox.skillsRoot, { providerId: adapter.id }).length
+        : 0;
       const warmPool = buildWarmPoolStatus(adapter.id, sandbox);
 
       return {

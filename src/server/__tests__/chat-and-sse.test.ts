@@ -1067,7 +1067,16 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       const skillsRes = await app.request("/api/skills", { headers: AUTH_HEADERS });
       expect(skillsRes.status).toBe(200);
       await expect(skillsRes.json()).resolves.toEqual({
-        skills: [{ name: "to-spec", description: "Synthesize feature specs cleanly" }]
+        skills: [
+          {
+            name: "to-spec",
+            description: "Synthesize feature specs cleanly",
+            enabled: true,
+            providers: ["*"],
+            sourceType: "local"
+          }
+        ],
+        skillsRootConfigured: true
       });
 
       const createRes = await app.request("/api/sessions", {

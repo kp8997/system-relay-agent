@@ -588,4 +588,105 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       checkDb.close();
     }
   });
+
+  it("reconstructs per-turn tool calls, thoughts, receipts, and trailing activeTurnActivity from events with zero migration", () => {
+    const db = createDatabase(":memory:");
+    try {
+      const session = db.createSession({ repoName: "alpha", title: "Timeline Reconstruction" });
+
+      // Turn 1
+      const u1 = db.addMessage({ sessionId: session.id, role: "user", content: "Inspect codebase" });
+      db.appendEvent({ sessionId: session.id, type: "user_message", payload: { message: u1 } });
+      db.appendEvent({
+        sessionId: session.id,
+        type: "thought_delta",
+        payload: { delta: "First checking " }
+      });
+      db.appendEvent({
+        sessionId: session.id,
+        type: "thought_delta",
+        payload: { delta: "package.json" }
+      });
+      db.appendEvent({
+        sessionId: session.id,
+        type: "tool_call",
+        payload: {
+          callId: "call-1",
+          title: "File package.json",
+          status: "pending",
+          detail: "/workspace/repos/alpha/package.json"
+        }
+      });
+      db.appendEvent({
+        sessionId: session.id,
+        type: "tool_call",
+        payload: {
+          callId: "call-1",
+          title: "File package.json",
+          status: "completed"
+        }
+      });
+      const approval = db.createApproval({
+        sessionId: session.id,
+        toolName: "run_command",
+        tier: 1,
+        title: "Run tests",
+        detail: { command: "pnpm test" }
+      });
+      const resolved = db.resolveApproval(session.id, approval.id, "approve_session");
+      if (resolved.outcome !== "resolved") {
+        throw new Error("Expected approval to resolve");
+      }
+      db.appendEvent({
+        sessionId: session.id,
+        type: "approval_resolved",
+        payload: { approval: resolved.approval }
+      });
+
+      const a1 = db.addMessage({ sessionId: session.id, role: "assistant", content: "Turn 1 done." });
+      db.appendEvent({ sessionId: session.id, type: "turn_done", payload: { message: a1 } });
+
+      // Turn 2 in-progress (trailing activeTurnActivity)
+      const u2 = db.addMessage({ sessionId: session.id, role: "user", content: "Continue" });
+      db.appendEvent({ sessionId: session.id, type: "user_message", payload: { message: u2 } });
+      db.appendEvent({
+        sessionId: session.id,
+        type: "thought_delta",
+        payload: { delta: "Running step 2" }
+      });
+      db.appendEvent({
+        sessionId: session.id,
+        type: "tool_call",
+        payload: { callId: "call-2", title: "git status", status: "completed" }
+      });
+
+      const detail = db.getSession(session.id);
+      expect(detail?.turnActivities?.[a1.id]).toEqual({
+        toolCalls: [
+          {
+            callId: "call-1",
+            title: "File package.json",
+            status: "completed",
+            detail: "/workspace/repos/alpha/package.json"
+          }
+        ],
+        thoughtText: "First checking package.json",
+        receipts: [
+          {
+            id: approval.id,
+            kind: "approval",
+            label: "Approved for session · run_command",
+            decision: "approve_session"
+          }
+        ]
+      });
+      expect(detail?.activeTurnActivity).toEqual({
+        toolCalls: [{ callId: "call-2", title: "git status", status: "completed" }],
+        thoughtText: "Running step 2",
+        receipts: []
+      });
+    } finally {
+      db.close();
+    }
+  });
 });
