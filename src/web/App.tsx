@@ -5,7 +5,7 @@ import { fetchHealth, type HealthState } from "./healthClient";
 const STATUS_BADGE: Record<HealthState["kind"], { label: string; className: string }> = {
   loading: {
     label: "Checking…",
-    className: "border-slate-700 bg-slate-800/80 text-slate-300"
+    className: "border-zinc-700 bg-zinc-800/80 text-zinc-300"
   },
   connected: {
     label: "Connected",
@@ -55,7 +55,7 @@ function StatusAlert({ tone, title, message, hint, onRetry }: StatusAlertProps) 
   return (
     <section
       role="alert"
-      className={`flex flex-col gap-3 rounded-2xl border p-5 ${styles.container}`}
+      className={`mx-auto mt-6 flex w-full max-w-xl flex-col gap-3 rounded-2xl border p-5 ${styles.container}`}
     >
       <div>
         <h2 className={`text-base font-semibold ${styles.title}`}>{title}</h2>
@@ -66,7 +66,7 @@ function StatusAlert({ tone, title, message, hint, onRetry }: StatusAlertProps) 
         <button
           type="button"
           onClick={onRetry}
-          className={`rounded-xl px-4 py-2 text-sm font-medium text-slate-950 transition active:scale-[0.99] ${styles.button}`}
+          className={`rounded-xl px-4 py-2 text-sm font-medium text-zinc-950 transition active:scale-[0.99] ${styles.button}`}
         >
           Retry
         </button>
@@ -101,24 +101,47 @@ export function App() {
   const badge = STATUS_BADGE[state.kind];
 
   return (
-    <div className="min-h-dvh bg-slate-950 text-slate-100 px-4 py-6 sm:px-6">
-      <div className="mx-auto flex w-full max-w-2xl flex-col gap-5">
-        <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/80 px-4 py-3.5 shadow-sm">
-          <div>
-            <h1 className="text-lg font-semibold tracking-tight text-slate-50">
+    <div className="flex min-h-dvh flex-col bg-[#141416] text-zinc-100">
+      <header className="sticky top-0 z-20 border-b border-zinc-800/80 bg-[#141416]/95 px-4 py-2.5 backdrop-blur-md">
+        <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <h1 className="text-sm font-semibold tracking-tight text-zinc-100">
               System Relay Agent
             </h1>
-            <p className="text-xs text-slate-400">Private Tailscale Workspace Control Surface</p>
+            <span
+              className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badge.className}`}
+            >
+              {badge.label}
+            </span>
           </div>
-          <span
-            className={`inline-flex items-center rounded-full border px-3 py-1 text-xs font-medium ${badge.className}`}
-          >
-            {badge.label}
-          </span>
-        </header>
 
+          {state.kind === "connected" && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+              <span className="hidden font-mono text-[11px] text-emerald-300/90 sm:inline">
+                {state.data.database}
+              </span>
+              <span className="hidden text-zinc-700 sm:inline">·</span>
+              <span className="rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
+                {state.data.runtimeMode}
+              </span>
+              <span className="max-w-44 truncate font-mono text-[11px] text-zinc-400">
+                {state.data.user}
+              </span>
+              <button
+                type="button"
+                onClick={() => void loadHealth()}
+                className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100"
+              >
+                Refresh
+              </button>
+            </div>
+          )}
+        </div>
+      </header>
+
+      <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col px-3 py-3 sm:px-5 sm:py-4">
         {state.kind === "loading" && (
-          <section className="rounded-2xl border border-slate-800 bg-slate-900/50 p-5 text-sm text-slate-300">
+          <section className="mx-auto mt-6 w-full max-w-xl rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-300">
             Checking Relay server and SQLite status…
           </section>
         )}
@@ -151,48 +174,8 @@ export function App() {
           />
         )}
 
-        {state.kind === "connected" && (
-          <>
-            <section className="flex flex-col gap-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-medium text-slate-200">Relay Readiness</h2>
-                <button
-                  type="button"
-                  onClick={() => void loadHealth()}
-                  className="rounded-xl border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
-                >
-                  Refresh
-                </button>
-              </div>
-              <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                  <dt className="text-xs text-slate-400">Relay Status</dt>
-                  <dd className="mt-1 text-sm font-medium text-emerald-300">{state.data.status}</dd>
-                </div>
-                <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                  <dt className="text-xs text-slate-400">SQLite Store</dt>
-                  <dd className="mt-1 text-sm font-medium text-emerald-300">
-                    {state.data.database}
-                  </dd>
-                </div>
-                <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                  <dt className="text-xs text-slate-400">Runtime Mode</dt>
-                  <dd className="mt-1 font-mono text-sm text-slate-100">
-                    {state.data.runtimeMode}
-                  </dd>
-                </div>
-                <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-                  <dt className="text-xs text-slate-400">Tailscale Identity</dt>
-                  <dd className="mt-1 truncate font-mono text-sm text-slate-100">
-                    {state.data.user}
-                  </dd>
-                </div>
-              </dl>
-            </section>
-            <ChatWorkspace />
-          </>
-        )}
-      </div>
+        {state.kind === "connected" && <ChatWorkspace />}
+      </main>
     </div>
   );
 }

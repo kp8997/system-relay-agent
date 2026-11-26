@@ -46,6 +46,7 @@ import {
 } from "./InteractiveCards.js";
 import { DiffViewer } from "./DiffViewer.js";
 import { DocumentLibrary } from "./DocumentLibrary.js";
+import { MarkdownContent } from "./MarkdownContent.js";
 import { ProviderInspector } from "./ProviderInspector.js";
 import { isSameResource, ResourceChips, ResourcePicker } from "./ResourcePicker.js";
 
@@ -200,6 +201,8 @@ export function ChatWorkspace() {
   const [gitInspectorOpen, setGitInspectorOpen] = useState<boolean>(false);
   const [documentLibraryOpen, setDocumentLibraryOpen] = useState<boolean>(false);
   const [providerInspectorOpen, setProviderInspectorOpen] = useState<boolean>(false);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [gitRefreshToken, setGitRefreshToken] = useState<number>(0);
   const [isUpdatingSession, setIsUpdatingSession] = useState<boolean>(false);
 
@@ -961,253 +964,263 @@ export function ChatWorkspace() {
           : "normal";
   const supportsCompactCommand = availableCommands.some((cmd) => cmd.name === "compact");
 
+  const handleCopyMessage = (messageId: string, text: string) => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedMessageId(messageId);
+      setTimeout(() => {
+        setCopiedMessageId((current) => (current === messageId ? null : current));
+      }, 1800);
+    });
+  };
+
   return (
-    <section className="flex flex-col gap-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-      <div className="flex flex-col gap-3">
-        <div className="flex flex-wrap items-end gap-3">
-          <div className="flex min-w-44 flex-1 flex-col gap-1.5">
-            <label htmlFor="repo-select" className="text-xs font-medium text-slate-300">
-              Target Repository
-            </label>
-            <select
-              id="repo-select"
-              value={selectedRepo}
-              onChange={(e) => {
-                const next = e.target.value;
-                setSelectedRepo(next);
-                if (next === "") {
-                  setDraftMode("plan");
-                }
-              }}
-              className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-emerald-500 focus:outline-none"
-            >
-              <option value="">None (Read-Only Context/Docs)</option>
-              {repos.map((repo) => (
-                <option key={repo.name} value={repo.name}>
-                  {repo.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="flex min-w-44 flex-1 flex-col gap-1.5">
-            <label htmlFor="session-title" className="text-xs font-medium text-slate-300">
-              Session Title
-            </label>
-            <input
-              id="session-title"
-              type="text"
-              value={sessionTitleInput}
-              onChange={(e) => setSessionTitleInput(e.target.value)}
-              placeholder="Optional session title"
-              className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
-            />
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-slate-300">Mode</span>
-            <div className="inline-flex rounded-xl border border-slate-700 bg-slate-950 p-1" role="group" aria-label="New session mode">
-              <button
-                type="button"
-                aria-pressed={effectiveDraftMode === "plan"}
-                onClick={() => setDraftMode("plan")}
-                className={`min-h-9 rounded-lg px-3 py-1 text-xs font-medium transition ${
-                  effectiveDraftMode === "plan"
-                    ? "bg-sky-500/25 text-sky-200"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                Plan
-              </button>
-              <button
-                type="button"
-                aria-pressed={effectiveDraftMode === "execute"}
-                disabled={selectedRepo === ""}
-                onClick={() => setDraftMode("execute")}
-                className={`min-h-9 rounded-lg px-3 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                  effectiveDraftMode === "execute"
-                    ? "bg-emerald-500/25 text-emerald-200"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                Execute
-              </button>
+    <section className="flex flex-1 flex-col gap-3 overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/60 lg:flex-row">
+      {sidebarOpen && (
+        <aside
+          aria-label="Workspace sidebar"
+          className="flex w-full shrink-0 flex-col gap-4 border-b border-zinc-800/80 bg-zinc-900/40 p-3.5 lg:w-80 lg:border-r lg:border-b-0"
+        >
+          <div className="flex flex-col gap-2.5 rounded-xl border border-zinc-800/80 bg-zinc-950/60 p-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                New Conversation
+              </h2>
             </div>
-          </div>
 
-          {providers.length > 1 && (
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="provider-select" className="text-xs font-medium text-slate-300">
-                Provider
+            <div className="flex flex-col gap-1">
+              <label htmlFor="repo-select" className="text-[11px] font-medium text-zinc-400">
+                Target Repository
               </label>
               <select
-                id="provider-select"
-                value={selectedProviderId}
-                onChange={(e) => setSelectedProviderId(e.target.value)}
-                className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+                id="repo-select"
+                value={selectedRepo}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setSelectedRepo(next);
+                  if (next === "") {
+                    setDraftMode("plan");
+                  }
+                }}
+                className="min-h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
               >
-                {providers.map((provider) => (
-                  <option key={provider.id} value={provider.id}>
-                    {provider.displayName}
+                <option value="">None (Read-Only Context/Docs)</option>
+                {repos.map((repo) => (
+                  <option key={repo.name} value={repo.name}>
+                    {repo.name}
                   </option>
                 ))}
               </select>
             </div>
-          )}
 
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor="new-model-select" className="text-xs font-medium text-slate-300">
-              Model
-            </label>
-            <select
-              id="new-model-select"
-              value={draftModel}
-              onChange={(e) => setDraftModel(e.target.value)}
-              className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
-            >
-              <option value="">Default Model</option>
-              {draftModelChoices.map((choice) => (
-                <option key={choice.value} value={choice.value}>
-                  {choice.name}
-                </option>
-              ))}
-            </select>
-          </div>
+            <div className="flex flex-col gap-1">
+              <label htmlFor="session-title" className="text-[11px] font-medium text-zinc-400">
+                Session Title
+              </label>
+              <input
+                id="session-title"
+                type="text"
+                value={sessionTitleInput}
+                onChange={(e) => setSessionTitleInput(e.target.value)}
+                placeholder="Optional session title"
+                className="min-h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+              />
+            </div>
 
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor="new-effort-select" className="text-xs font-medium text-slate-300">
-              Effort
-            </label>
-            <select
-              id="new-effort-select"
-              value={draftEffort}
-              onChange={(e) => setDraftEffort(e.target.value as ReasoningEffort | "")}
-              className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
-            >
-              <option value="">Default Effort</option>
-              {draftEffortChoices.map((choice) => (
-                <option key={choice.value} value={choice.value}>
-                  {choice.name}
-                </option>
-              ))}
-            </select>
-          </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="flex flex-col gap-1">
+                <label htmlFor="new-model-select" className="text-[11px] font-medium text-zinc-400">
+                  Model
+                </label>
+                <select
+                  id="new-model-select"
+                  value={draftModel}
+                  onChange={(e) => setDraftModel(e.target.value)}
+                  className="min-h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                >
+                  <option value="">Default Model</option>
+                  {draftModelChoices.map((choice) => (
+                    <option key={choice.value} value={choice.value}>
+                      {choice.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-          <button
-            type="button"
-            onClick={() => setShowDraftPicker((prev) => !prev)}
-            className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500"
-          >
-            + Attach Folder / File
-          </button>
+              <div className="flex flex-col gap-1">
+                <label htmlFor="new-effort-select" className="text-[11px] font-medium text-zinc-400">
+                  Effort
+                </label>
+                <select
+                  id="new-effort-select"
+                  value={draftEffort}
+                  onChange={(e) => setDraftEffort(e.target.value as ReasoningEffort | "")}
+                  className="min-h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                >
+                  <option value="">Default Effort</option>
+                  {draftEffortChoices.map((choice) => (
+                    <option key={choice.value} value={choice.value}>
+                      {choice.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
 
-          <button
-            type="button"
-            onClick={() => setDocumentLibraryOpen(true)}
-            className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500"
-          >
-            Documents
-          </button>
+            {providers.length > 1 && (
+              <div className="flex flex-col gap-1">
+                <label htmlFor="provider-select" className="text-[11px] font-medium text-zinc-400">
+                  Provider
+                </label>
+                <select
+                  id="provider-select"
+                  value={selectedProviderId}
+                  onChange={(e) => setSelectedProviderId(e.target.value)}
+                  className="min-h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                >
+                  {providers.map((provider) => (
+                    <option key={provider.id} value={provider.id}>
+                      {provider.displayName}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
-          <button
-            type="button"
-            onClick={() => setProviderInspectorOpen(true)}
-            className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500"
-          >
-            Provider
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleCreateSession()}
-            disabled={!canCreateSession}
-            className="min-h-11 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {isCreatingSession ? "Creating…" : "New Session"}
-          </button>
-        </div>
-
-        <ResourceChips resources={draftAttachments} onRemove={handleRemoveDraft} />
-
-        {skills.length > 0 && (
-          <div
-            aria-label="Mounted read-only skills"
-            className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400"
-          >
-            <span className="font-semibold text-slate-300">
-              Skills ({skills.length}):
-            </span>
-            {skills.map((skill) => (
-              <span
-                key={skill.name}
-                title={skill.description}
-                className="rounded-full border border-slate-700 bg-slate-950/70 px-2 py-0.5 font-mono text-[11px] text-slate-300"
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <div
+                className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5"
+                role="group"
+                aria-label="New session mode"
               >
-                {skill.name}
-              </span>
-            ))}
-          </div>
-        )}
-
-        {showDraftPicker && (
-          <ResourcePicker
-            attachedResources={draftAttachments}
-            onAttach={handleAttachDraft}
-            onClose={() => setShowDraftPicker(false)}
-          />
-        )}
-      </div>
-
-      {workspaceError && (
-        <div
-          role="alert"
-          className="rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-3 text-sm text-rose-200"
-        >
-          {workspaceError}
-        </div>
-      )}
-
-      <div className="flex flex-col gap-2">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-          Sessions
-        </h2>
-        {sessions.length === 0 ? (
-          <p className="text-sm text-slate-400">
-            No sessions yet. Select a repository or attach a workspace folder and create a session.
-          </p>
-        ) : (
-          <div className="flex flex-wrap gap-2">
-            {sessions.map((session) => {
-              const isSelected = session.id === activeSessionId;
-              return (
                 <button
-                  key={session.id}
                   type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => selectSession(session.id)}
-                  className={`min-h-10 rounded-xl border px-3 py-2 text-left text-xs transition ${
-                    isSelected
-                      ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-200"
-                      : "border-slate-700 bg-slate-950/60 text-slate-300 hover:border-slate-600 hover:bg-slate-800/80"
+                  aria-pressed={effectiveDraftMode === "plan"}
+                  onClick={() => setDraftMode("plan")}
+                  className={`min-h-8 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                    effectiveDraftMode === "plan"
+                      ? "bg-sky-500/20 text-sky-200"
+                      : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  <span className="font-medium">{session.title}</span>
-                  <span className="ml-2 font-mono text-[11px] text-slate-400">
-                    {session.repoName ?? "read-only"} · {session.mode}
-                  </span>
+                  Plan
                 </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
+                <button
+                  type="button"
+                  aria-pressed={effectiveDraftMode === "execute"}
+                  disabled={selectedRepo === ""}
+                  onClick={() => setDraftMode("execute")}
+                  className={`min-h-8 rounded-md px-2.5 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                    effectiveDraftMode === "execute"
+                      ? "bg-emerald-500/20 text-emerald-200"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  Execute
+                </button>
+              </div>
 
-      {activeSession && (
-        <div className="flex flex-col gap-4 border-t border-slate-800 pt-4">
-          <div className="flex flex-col gap-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-sm font-medium text-slate-100">{activeSession.title}</h3>
+              <button
+                type="button"
+                onClick={() => setShowDraftPicker((prev) => !prev)}
+                className="min-h-9 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100"
+              >
+                + Attach Folder / File
+              </button>
+            </div>
+
+            <ResourceChips resources={draftAttachments} onRemove={handleRemoveDraft} />
+
+            {showDraftPicker && (
+              <ResourcePicker
+                attachedResources={draftAttachments}
+                onAttach={handleAttachDraft}
+                onClose={() => setShowDraftPicker(false)}
+              />
+            )}
+
+            <button
+              type="button"
+              onClick={() => void handleCreateSession()}
+              disabled={!canCreateSession}
+              className="min-h-10 w-full rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isCreatingSession ? "Creating…" : "New Session"}
+            </button>
+
+            {skills.length > 0 && (
+              <div
+                aria-label="Mounted read-only skills"
+                className="flex flex-wrap items-center gap-1 pt-1 text-[11px] text-zinc-400"
+              >
+                <span className="font-medium text-zinc-300">Skills ({skills.length}):</span>
+                {skills.map((skill) => (
+                  <span
+                    key={skill.name}
+                    title={skill.description}
+                    className="rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-300"
+                  >
+                    {skill.name}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-1 flex-col gap-2 overflow-y-auto">
+            <h2 className="px-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+              Sessions
+            </h2>
+            {sessions.length === 0 ? (
+              <p className="px-1 text-xs text-zinc-500">
+                No sessions yet. Select a repository or attach a workspace folder and create a session.
+              </p>
+            ) : (
+              <div className="flex flex-col gap-1">
+                {sessions.map((session) => {
+                  const isSelected = session.id === activeSessionId;
+                  return (
+                    <button
+                      key={session.id}
+                      type="button"
+                      aria-pressed={isSelected}
+                      onClick={() => selectSession(session.id)}
+                      className={`flex w-full flex-col gap-0.5 rounded-xl border px-3 py-2 text-left text-xs transition ${
+                        isSelected
+                          ? "border-zinc-700 bg-zinc-800/80 text-zinc-50"
+                          : "border-transparent bg-transparent text-zinc-400 hover:bg-zinc-900/80 hover:text-zinc-200"
+                      }`}
+                    >
+                      <span className="truncate font-medium">{session.title}</span>
+                      <span className="font-mono text-[10px] text-zinc-500">
+                        {session.repoName ?? "read-only"} · {session.mode}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </aside>
+      )}
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/80 px-3.5 py-2.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <button
+              type="button"
+              aria-label="Toggle sidebar"
+              aria-expanded={sidebarOpen}
+              onClick={() => setSidebarOpen((prev) => !prev)}
+              className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+            >
+              {sidebarOpen ? "Hide Sidebar" : "Show Sidebar"}
+            </button>
+
+            {activeSession ? (
+              <>
+                <h3 className="truncate text-sm font-semibold text-zinc-100">
+                  {activeSession.title}
+                </h3>
                 <select
                   aria-label="Switch target repo"
                   value={activeSession.repoName ?? ""}
@@ -1218,7 +1231,7 @@ export function ChatWorkspace() {
                       void handleUpdateActiveSession({ repoName: nextRepo });
                     }
                   }}
-                  className="min-h-9 rounded-full border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-200 focus:border-emerald-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                  className="min-h-8 rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-0.5 font-mono text-[11px] text-zinc-300 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <option value="" disabled={activeSession.attachedResources.length === 0}>
                     read-only
@@ -1229,370 +1242,437 @@ export function ChatWorkspace() {
                     </option>
                   ))}
                 </select>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <select
-                  aria-label="Session model"
-                  value={activeSession.model ?? ""}
-                  disabled={isSending || isUpdatingSession}
-                  onChange={(e) => {
-                    const nextModel = e.target.value || null;
-                    if (nextModel !== activeSession.model) {
-                      void handleUpdateActiveSession({ model: nextModel });
-                    }
-                  }}
-                  className="min-h-9 rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <option value="">Default Model</option>
-                  {activeSession.model &&
-                    !modelChoices.some((choice) => choice.value === activeSession.model) && (
-                      <option value={activeSession.model}>{activeSession.model}</option>
-                    )}
-                  {modelChoices.map((choice) => (
-                    <option key={choice.value} value={choice.value}>
-                      {choice.name}
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  aria-label="Reasoning effort"
-                  value={activeSession.effort ?? ""}
-                  disabled={isSending || isUpdatingSession}
-                  onChange={(e) => {
-                    const nextEffort = (e.target.value || null) as ReasoningEffort | null;
-                    if (nextEffort !== activeSession.effort) {
-                      void handleUpdateActiveSession({ effort: nextEffort });
-                    }
-                  }}
-                  className="min-h-9 rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <option value="">Default Effort</option>
-                  {activeSession.effort &&
-                    !effortChoices.some((choice) => choice.value === activeSession.effort) && (
-                      <option value={activeSession.effort}>{activeSession.effort}</option>
-                    )}
-                  {effortChoices.map((choice) => (
-                    <option key={choice.value} value={choice.value}>
-                      {choice.name}
-                    </option>
-                  ))}
-                </select>
-
-                {extraConfigOptions.map((opt) => (
-                  <select
-                    key={opt.id}
-                    aria-label={opt.name}
-                    value={activeSession.acpConfig[opt.id] ?? opt.currentValue}
-                    disabled={isSending || isUpdatingSession}
-                    onChange={(e) => {
-                      const nextValue = e.target.value;
-                      void handleUpdateActiveSession({
-                        acpConfig: {
-                          ...activeSession.acpConfig,
-                          [opt.id]: nextValue
-                        }
-                      });
-                    }}
-                    className="min-h-9 rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {opt.options.map((choice) => (
-                      <option key={choice.value} value={choice.value}>
-                        {choice.name}
-                      </option>
-                    ))}
-                  </select>
-                ))}
-                <div
-                  className="inline-flex rounded-xl border border-slate-700 bg-slate-950 p-1"
-                  role="group"
-                  aria-label="Session mode"
-                >
-                  <button
-                    type="button"
-                    aria-pressed={activeSession.mode === "plan"}
-                    disabled={isSending || isUpdatingSession}
-                    onClick={() => {
-                      if (activeSession.mode !== "plan") {
-                        void handleUpdateActiveSession({ mode: "plan" });
-                      }
-                    }}
-                    className={`min-h-9 rounded-lg px-2.5 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                      activeSession.mode === "plan"
-                        ? "bg-sky-500/25 text-sky-200"
-                        : "text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    Plan
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={activeSession.mode === "execute"}
-                    disabled={isSending || isUpdatingSession || activeSession.repoName === null}
-                    onClick={() => {
-                      if (activeSession.mode !== "execute") {
-                        void handleUpdateActiveSession({ mode: "execute" });
-                      }
-                    }}
-                    className={`min-h-9 rounded-lg px-2.5 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                      activeSession.mode === "execute"
-                        ? "bg-emerald-500/25 text-emerald-200"
-                        : "text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    Execute
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={isSending || isUpdatingSession}
-                  onClick={() => setShowActivePicker((prev) => !prev)}
-                  className="min-h-10 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  + Attach
-                </button>
-                {activeSession.repoName && (
-                  <button
-                    type="button"
-                    onClick={() => setGitInspectorOpen(true)}
-                    className="min-h-10 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-500"
-                  >
-                    Git Inspector
-                  </button>
-                )}
-
-                {contextUsage && (
-                  <div
-                    aria-label="Context window usage"
-                    data-threshold={contextThreshold}
-                    className={`inline-flex min-h-9 items-center gap-2 rounded-full border px-2.5 py-1 font-mono text-[11px] ${
-                      contextThreshold === "critical"
-                        ? "border-rose-500/50 bg-rose-950/40 text-rose-200"
-                        : contextThreshold === "warning"
-                          ? "border-amber-500/50 bg-amber-950/40 text-amber-200"
-                          : "border-slate-700 bg-slate-950 text-slate-300"
-                    }`}
-                  >
-                    <span>
-                      {formatCompactTokens(contextUsage.used)} / {formatCompactTokens(contextUsage.size)}{" "}
-                      · {contextUsage.percent}%
-                    </span>
-                    {contextThreshold !== "normal" && supportsCompactCommand && (
-                      <button
-                        type="button"
-                        aria-label="Compact context"
-                        disabled={isSending}
-                        onClick={() => void sendPromptText("/compact")}
-                        className="rounded-md border border-current/40 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        Compact
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <ResourceChips
-              resources={activeSession.attachedResources}
-              disabled={
-                isSending ||
-                isUpdatingSession ||
-                (activeSession.repoName === null && activeSession.attachedResources.length <= 1)
-              }
-              onRemove={handleRemoveActiveAttachment}
-            />
-
-            {showActivePicker && (
-              <ResourcePicker
-                attachedResources={activeSession.attachedResources}
-                disabled={isSending || isUpdatingSession}
-                onAttach={handleAttachActive}
-                onClose={() => setShowActivePicker(false)}
-              />
-            )}
-          </div>
-
-          <div className="flex max-h-[30rem] flex-col gap-3 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/60 p-4">
-            {messages.length === 0 && !thoughtText && toolCalls.length === 0 && !streamingText ? (
-              <p className="text-sm text-slate-500">Send a prompt to start this session.</p>
+              </>
             ) : (
-              (() => {
-                let assistantIndex = 0;
-                return messages.map((msg) => {
-                  const turnUsage =
-                    msg.role === "assistant" ? (turnUsages[assistantIndex++] ?? null) : null;
-                  return (
-                    <article
-                      key={msg.id}
-                      className={`rounded-xl border px-3.5 py-2.5 text-sm ${
-                        msg.role === "user"
-                          ? "border-slate-700 bg-slate-900 text-slate-100"
-                          : "border-emerald-500/20 bg-emerald-950/20 text-slate-100"
-                      }`}
-                    >
-                      <div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                        {msg.role === "user" ? "You" : "Assistant"}
-                      </div>
-                      <p className="whitespace-pre-wrap break-words">{msg.content}</p>
-                      {turnUsage && (
-                        <details className="mt-2 border-t border-emerald-500/20 pt-1.5 text-[11px] text-slate-400">
-                          <summary className="cursor-pointer select-none font-mono text-slate-300">
-                            {turnUsage.totalTokens.toLocaleString()} tok · {turnUsage.durationMs}ms
-                            {turnUsage.stopReason ? ` · ${turnUsage.stopReason}` : ""}
-                          </summary>
-                          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-slate-400">
-                            <span>In: {turnUsage.inputTokens.toLocaleString()}</span>
-                            <span>Cached: {turnUsage.cachedReadTokens.toLocaleString()}</span>
-                            <span>Thought: {turnUsage.thoughtTokens.toLocaleString()}</span>
-                            <span>Out: {turnUsage.outputTokens.toLocaleString()}</span>
-                          </div>
-                        </details>
-                      )}
-                    </article>
-                  );
-                });
-              })()
-            )}
-
-            <ThoughtBlock thoughtText={thoughtText} isStreaming={isSending} />
-            <ToolCallPills toolCalls={toolCalls} />
-
-            {pendingApprovals.map((approval) => (
-              <PermissionCard
-                key={approval.id}
-                approval={approval}
-                busy={Boolean(resolvingPromptIds[approval.id])}
-                onResolve={(id, decision) => void handleResolveApproval(id, decision)}
-              />
-            ))}
-
-            {pendingQuestions.map((question) => (
-              <QuestionCard
-                key={question.id}
-                question={question}
-                busy={Boolean(resolvingPromptIds[question.id])}
-                onSubmit={(id, answer) => void handleAnswerQuestion(id, answer)}
-              />
-            ))}
-
-            {streamingText && (
-              <article
-                aria-live="polite"
-                className="rounded-xl border border-emerald-500/30 bg-emerald-950/30 px-3.5 py-2.5 text-sm text-slate-100"
-              >
-                <div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
-                  Assistant (Streaming)
-                </div>
-                <p className="whitespace-pre-wrap break-words">{streamingText}</p>
-              </article>
+              <span className="text-xs text-zinc-400">Select or create a session to begin</span>
             )}
           </div>
 
-          {showApprovePlanCta && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-950/20 px-4 py-3">
-              <span className="text-xs text-emerald-200">
-                Plan ready. Switch to Execute mode and carry out the plan?
-              </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {contextUsage && (
+              <div
+                aria-label="Context window usage"
+                data-threshold={contextThreshold}
+                className={`inline-flex min-h-8 items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] ${
+                  contextThreshold === "critical"
+                    ? "border-rose-500/50 bg-rose-950/40 text-rose-200"
+                    : contextThreshold === "warning"
+                      ? "border-amber-500/50 bg-amber-950/40 text-amber-200"
+                      : "border-zinc-800 bg-zinc-900 text-zinc-300"
+                }`}
+              >
+                <span>
+                  {formatCompactTokens(contextUsage.used)} / {formatCompactTokens(contextUsage.size)}{" "}
+                  · {contextUsage.percent}%
+                </span>
+                {contextThreshold !== "normal" && supportsCompactCommand && (
+                  <button
+                    type="button"
+                    aria-label="Compact context"
+                    disabled={isSending}
+                    onClick={() => void sendPromptText("/compact")}
+                    className="rounded border border-current/40 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    Compact
+                  </button>
+                )}
+              </div>
+            )}
+
+            {activeSession?.repoName && (
               <button
                 type="button"
-                onClick={() => void handleApprovePlanAndExecute()}
-                className="min-h-11 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400"
+                onClick={() => setGitInspectorOpen(true)}
+                className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
               >
-                Approve Plan & Execute
+                Git Inspector
               </button>
-            </div>
-          )}
-
-          {turnError && (
-            <div
-              role="alert"
-              className="rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-3 text-sm text-rose-200"
-            >
-              <strong className="font-semibold">Turn Error:</strong> {turnError}
-            </div>
-          )}
-
-          <form onSubmit={(e) => void handleSubmitPrompt(e)} className="flex flex-col gap-3">
-            <label htmlFor="prompt-input" className="text-xs font-medium text-slate-300">
-              Prompt
-            </label>
-            {isSlashMenuVisible && filteredCommands.length > 0 && (
-              <div
-                role="listbox"
-                aria-label="Slash commands menu"
-                className="flex max-h-48 flex-col gap-1 overflow-y-auto rounded-xl border border-slate-700 bg-slate-950 p-1.5"
-              >
-                {filteredCommands.map((cmd) => (
-                  <button
-                    key={cmd.name}
-                    type="button"
-                    role="option"
-                    aria-selected={false}
-                    onClick={() => {
-                      setPromptInput(`/${cmd.name} `);
-                      setSlashMenuOpen(false);
-                      promptTextareaRef.current?.focus();
-                    }}
-                    className="flex min-h-10 items-center justify-between gap-3 rounded-lg px-3 py-1.5 text-left text-xs text-slate-200 transition hover:bg-slate-800"
-                  >
-                    <span className="font-mono font-semibold text-emerald-300">/{cmd.name}</span>
-                    {cmd.description && (
-                      <span className="truncate text-slate-400">{cmd.description}</span>
-                    )}
-                  </button>
-                ))}
-              </div>
             )}
-            <textarea
-              ref={promptTextareaRef}
-              id="prompt-input"
-              rows={3}
-              value={promptInput}
-              onChange={(e) => setPromptInput(e.target.value)}
-              placeholder={`Ask about ${activeSession.repoName ?? "this workspace"}…`}
-              disabled={isSending}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none disabled:opacity-60"
-            />
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                {availableCommands.length > 0 && (
-                  <button
-                    type="button"
-                    aria-label="Slash commands"
-                    aria-expanded={isSlashMenuVisible}
-                    onClick={() => setSlashMenuOpen((prev) => !prev)}
-                    className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 font-mono text-xs font-semibold text-slate-200 transition hover:border-slate-500"
-                  >
-                    /
-                  </button>
-                )}
-              </div>
-              <div className="flex flex-wrap justify-end gap-2">
-                {isSending && (
-                  <button
-                    type="button"
-                    disabled={isCancelling}
-                    onClick={() => void handleCancelTurn()}
-                    className="min-h-11 rounded-xl border border-rose-500/50 bg-rose-500/15 px-4 py-2 text-sm font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {isCancelling ? "Cancelling…" : "Cancel"}
-                  </button>
-                )}
-                <button
-                  type="submit"
-                  disabled={isSending || promptInput.trim().length === 0}
-                  className="min-h-11 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {isSending ? "Running…" : "Send"}
-                </button>
-              </div>
-            </div>
-          </form>
+
+            <button
+              type="button"
+              onClick={() => setDocumentLibraryOpen(true)}
+              className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+            >
+              Documents
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setProviderInspectorOpen(true)}
+              className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+            >
+              Provider
+            </button>
+          </div>
         </div>
-      )}
+
+        {workspaceError && (
+          <div
+            role="alert"
+            className="mx-3.5 mt-3 rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200"
+          >
+            {workspaceError}
+          </div>
+        )}
+
+        {activeSession ? (
+          <div className="flex flex-1 flex-col justify-between gap-3 p-3.5 sm:p-4">
+            <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 overflow-y-auto pr-1">
+              <ResourceChips
+                resources={activeSession.attachedResources}
+                disabled={
+                  isSending ||
+                  isUpdatingSession ||
+                  (activeSession.repoName === null && activeSession.attachedResources.length <= 1)
+                }
+                onRemove={handleRemoveActiveAttachment}
+              />
+
+              {showActivePicker && (
+                <ResourcePicker
+                  attachedResources={activeSession.attachedResources}
+                  disabled={isSending || isUpdatingSession}
+                  onAttach={handleAttachActive}
+                  onClose={() => setShowActivePicker(false)}
+                />
+              )}
+
+              {messages.length === 0 && !thoughtText && toolCalls.length === 0 && !streamingText ? (
+                <div className="my-auto py-12 text-center text-sm text-zinc-500">
+                  Send a prompt to start this session.
+                </div>
+              ) : (
+                (() => {
+                  let assistantIndex = 0;
+                  return messages.map((msg) => {
+                    const turnUsage =
+                      msg.role === "assistant" ? (turnUsages[assistantIndex++] ?? null) : null;
+                    if (msg.role === "user") {
+                      return (
+                        <article
+                          key={msg.id}
+                          className="ml-auto max-w-[88%] rounded-2xl border border-zinc-700/70 bg-zinc-800/85 px-4 py-2.5 text-sm text-zinc-100 shadow-sm"
+                        >
+                          <p className="whitespace-pre-wrap break-words leading-relaxed">
+                            {msg.content}
+                          </p>
+                        </article>
+                      );
+                    }
+                    return (
+                      <article key={msg.id} className="w-full py-1 text-sm text-zinc-200">
+                        <MarkdownContent content={msg.content} />
+                        <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-zinc-500">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyMessage(msg.id, msg.content)}
+                            aria-label="Copy response"
+                            className="rounded-md px-1.5 py-0.5 text-[11px] text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
+                          >
+                            {copiedMessageId === msg.id ? "Copied" : "Copy"}
+                          </button>
+                          {turnUsage && (
+                            <details className="inline-block">
+                              <summary className="cursor-pointer select-none font-mono text-zinc-400 transition hover:text-zinc-200">
+                                {turnUsage.totalTokens.toLocaleString()} tok · {turnUsage.durationMs}ms
+                                {turnUsage.stopReason ? ` · ${turnUsage.stopReason}` : ""}
+                              </summary>
+                              <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-zinc-400">
+                                <span>In: {turnUsage.inputTokens.toLocaleString()}</span>
+                                <span>Cached: {turnUsage.cachedReadTokens.toLocaleString()}</span>
+                                <span>Thought: {turnUsage.thoughtTokens.toLocaleString()}</span>
+                                <span>Out: {turnUsage.outputTokens.toLocaleString()}</span>
+                              </div>
+                            </details>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  });
+                })()
+              )}
+
+              <ThoughtBlock thoughtText={thoughtText} isStreaming={isSending} />
+              <ToolCallPills toolCalls={toolCalls} />
+
+              {pendingApprovals.map((approval) => (
+                <PermissionCard
+                  key={approval.id}
+                  approval={approval}
+                  busy={Boolean(resolvingPromptIds[approval.id])}
+                  onResolve={(id, decision) => void handleResolveApproval(id, decision)}
+                />
+              ))}
+
+              {pendingQuestions.map((question) => (
+                <QuestionCard
+                  key={question.id}
+                  question={question}
+                  busy={Boolean(resolvingPromptIds[question.id])}
+                  onSubmit={(id, answer) => void handleAnswerQuestion(id, answer)}
+                />
+              ))}
+
+              {streamingText && (
+                <article
+                  aria-live="polite"
+                  className="w-full rounded-xl border border-zinc-800/80 bg-zinc-900/40 px-3.5 py-3 text-sm text-zinc-100"
+                >
+                  <div className="mb-1.5 flex items-center gap-2 text-[11px] font-medium uppercase tracking-wider text-sky-400">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
+                    Streaming
+                  </div>
+                  <MarkdownContent content={streamingText} />
+                </article>
+              )}
+            </div>
+
+            <div className="mx-auto flex w-full max-w-3xl flex-col gap-2.5">
+              {showApprovePlanCta && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-950/25 px-4 py-2.5">
+                  <span className="text-xs text-emerald-200">
+                    Plan ready. Switch to Execute mode and carry out the plan?
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleApprovePlanAndExecute()}
+                    className="min-h-9 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400"
+                  >
+                    Approve Plan & Execute
+                  </button>
+                </div>
+              )}
+
+              {turnError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200"
+                >
+                  <strong className="font-semibold">Turn Error:</strong> {turnError}
+                </div>
+              )}
+
+              <form onSubmit={(e) => void handleSubmitPrompt(e)} className="flex flex-col gap-2">
+                {isSlashMenuVisible && filteredCommands.length > 0 && (
+                  <div
+                    role="listbox"
+                    aria-label="Slash commands menu"
+                    className="flex max-h-48 flex-col gap-0.5 overflow-y-auto rounded-xl border border-zinc-700 bg-zinc-900 p-1.5 shadow-xl"
+                  >
+                    {filteredCommands.map((cmd) => (
+                      <button
+                        key={cmd.name}
+                        type="button"
+                        role="option"
+                        aria-selected={false}
+                        onClick={() => {
+                          setPromptInput(`/${cmd.name} `);
+                          setSlashMenuOpen(false);
+                          promptTextareaRef.current?.focus();
+                        }}
+                        className="flex min-h-9 items-center justify-between gap-3 rounded-lg px-3 py-1.5 text-left text-xs text-zinc-200 transition hover:bg-zinc-800"
+                      >
+                        <span className="font-mono font-semibold text-sky-400">/{cmd.name}</span>
+                        {cmd.description && (
+                          <span className="truncate text-zinc-400">{cmd.description}</span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex flex-col gap-2 rounded-2xl border border-zinc-700/80 bg-zinc-900/90 p-3 shadow-lg focus-within:border-zinc-500">
+                  <label htmlFor="prompt-input" className="sr-only">
+                    Prompt
+                  </label>
+                  <textarea
+                    ref={promptTextareaRef}
+                    id="prompt-input"
+                    rows={3}
+                    value={promptInput}
+                    onChange={(e) => setPromptInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                        e.preventDefault();
+                        if (!isSending && promptInput.trim().length > 0) {
+                          void sendPromptText(promptInput, true);
+                        }
+                      }
+                    }}
+                    placeholder={`Ask about ${activeSession.repoName ?? "this workspace"}…`}
+                    disabled={isSending}
+                    className="w-full resize-none bg-transparent text-sm leading-relaxed text-zinc-100 placeholder:text-zinc-500 focus:outline-none disabled:opacity-60"
+                  />
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isSending || isUpdatingSession}
+                        onClick={() => setShowActivePicker((prev) => !prev)}
+                        className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        + Attach
+                      </button>
+
+                      {availableCommands.length > 0 && (
+                        <button
+                          type="button"
+                          aria-label="Slash commands"
+                          aria-expanded={isSlashMenuVisible}
+                          onClick={() => setSlashMenuOpen((prev) => !prev)}
+                          className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 font-mono text-xs font-semibold text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100"
+                        >
+                          /
+                        </button>
+                      )}
+
+                      <div
+                        className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950/70 p-0.5"
+                        role="group"
+                        aria-label="Session mode"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={activeSession.mode === "plan"}
+                          disabled={isSending || isUpdatingSession}
+                          onClick={() => {
+                            if (activeSession.mode !== "plan") {
+                              void handleUpdateActiveSession({ mode: "plan" });
+                            }
+                          }}
+                          className={`min-h-7 rounded-md px-2 py-0.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                            activeSession.mode === "plan"
+                              ? "bg-sky-500/20 text-sky-200"
+                              : "text-zinc-400 hover:text-zinc-200"
+                          }`}
+                        >
+                          Plan
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={activeSession.mode === "execute"}
+                          disabled={isSending || isUpdatingSession || activeSession.repoName === null}
+                          onClick={() => {
+                            if (activeSession.mode !== "execute") {
+                              void handleUpdateActiveSession({ mode: "execute" });
+                            }
+                          }}
+                          className={`min-h-7 rounded-md px-2 py-0.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                            activeSession.mode === "execute"
+                              ? "bg-emerald-500/20 text-emerald-200"
+                              : "text-zinc-400 hover:text-zinc-200"
+                          }`}
+                        >
+                          Execute
+                        </button>
+                      </div>
+
+                      <select
+                        aria-label="Session model"
+                        value={activeSession.model ?? ""}
+                        disabled={isSending || isUpdatingSession}
+                        onChange={(e) => {
+                          const nextModel = e.target.value || null;
+                          if (nextModel !== activeSession.model) {
+                            void handleUpdateActiveSession({ model: nextModel });
+                          }
+                        }}
+                        className="min-h-8 max-w-44 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <option value="">Default Model</option>
+                        {activeSession.model &&
+                          !modelChoices.some((choice) => choice.value === activeSession.model) && (
+                            <option value={activeSession.model}>{activeSession.model}</option>
+                          )}
+                        {modelChoices.map((choice) => (
+                          <option key={choice.value} value={choice.value}>
+                            {choice.name}
+                          </option>
+                        ))}
+                      </select>
+
+                      <select
+                        aria-label="Reasoning effort"
+                        value={activeSession.effort ?? ""}
+                        disabled={isSending || isUpdatingSession}
+                        onChange={(e) => {
+                          const nextEffort = (e.target.value || null) as ReasoningEffort | null;
+                          if (nextEffort !== activeSession.effort) {
+                            void handleUpdateActiveSession({ effort: nextEffort });
+                          }
+                        }}
+                        className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <option value="">Default Effort</option>
+                        {activeSession.effort &&
+                          !effortChoices.some((choice) => choice.value === activeSession.effort) && (
+                            <option value={activeSession.effort}>{activeSession.effort}</option>
+                          )}
+                        {effortChoices.map((choice) => (
+                          <option key={choice.value} value={choice.value}>
+                            {choice.name}
+                          </option>
+                        ))}
+                      </select>
+
+                      {extraConfigOptions.map((opt) => (
+                        <select
+                          key={opt.id}
+                          aria-label={opt.name}
+                          value={activeSession.acpConfig[opt.id] ?? opt.currentValue}
+                          disabled={isSending || isUpdatingSession}
+                          onChange={(e) => {
+                            const nextValue = e.target.value;
+                            void handleUpdateActiveSession({
+                              acpConfig: {
+                                ...activeSession.acpConfig,
+                                [opt.id]: nextValue
+                              }
+                            });
+                          }}
+                          className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {opt.options.map((choice) => (
+                            <option key={choice.value} value={choice.value}>
+                              {choice.name}
+                            </option>
+                          ))}
+                        </select>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {isSending && (
+                        <button
+                          type="button"
+                          disabled={isCancelling}
+                          onClick={() => void handleCancelTurn()}
+                          className="min-h-8 rounded-lg border border-rose-500/50 bg-rose-500/15 px-3 py-1 text-xs font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {isCancelling ? "Cancelling…" : "Cancel"}
+                        </button>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={isSending || promptInput.trim().length === 0}
+                        className="min-h-8 rounded-lg bg-sky-500 px-3.5 py-1 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {isSending ? "Running…" : "Send"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-1 items-center justify-center p-8 text-center text-sm text-zinc-500">
+            Select a session from the sidebar or create a new conversation to start chatting.
+          </div>
+        )}
+      </div>
 
       {activeSession?.repoName && (
         <DiffViewer
