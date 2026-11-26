@@ -49,6 +49,8 @@ function computeSessionFingerprint(input: RunTurnInput): string {
     repoName: input.repoName,
     repoPath: input.repoPath,
     mode,
+    model: input.model ?? null,
+    effort: input.effort ?? null,
     attachedResources: normalizedResources
   });
 }
@@ -167,6 +169,8 @@ export class WarmAcpSessionPool implements AgentRuntime {
         attachedResources: input.attachedResources,
         attachedScopePaths: input.attachedScopePaths,
         mode: input.mode,
+        model: input.model,
+        effort: input.effort,
         prompt: input.prompt,
         priorMessages: input.priorMessages
       });
@@ -176,6 +180,8 @@ export class WarmAcpSessionPool implements AgentRuntime {
         defaultSessionId: input.sessionId,
         defaultRepoPath: input.repoPath,
         initialMode: input.mode,
+        initialModel: input.model,
+        initialEffort: input.effort,
         initialRepoName: input.repoName,
         timeoutMs: this.timeoutMs
       });

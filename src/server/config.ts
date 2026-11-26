@@ -29,6 +29,21 @@ import {
 
 export { DEFAULT_CONTEXT_ROOT, DEFAULT_UPLOADED_DOCS_ROOT, type SandboxConfig };
 
+export const DEFAULT_DOC_MAX_FILE_BYTES = 25 * 1024 * 1024;
+export const DEFAULT_DOC_MAX_TOTAL_BYTES = 500 * 1024 * 1024;
+
+export interface DocumentStorageConfig {
+  maxFileBytes: number;
+  maxTotalBytes: number;
+}
+
+export interface GitHubBrokerConfig {
+  pat?: string;
+  apiBaseUrl: string;
+  authorName: string;
+  authorEmail: string;
+}
+
 export interface ServerConfig {
   host: string;
   port: number;
@@ -38,10 +53,14 @@ export interface ServerConfig {
   runtimeMode: RuntimeMode;
   staticDir?: string;
   sandbox?: SandboxConfig;
+  documents?: DocumentStorageConfig;
+  github?: GitHubBrokerConfig;
 }
 
 export interface LoadedServerConfig extends ServerConfig {
   sandbox: SandboxConfig;
+  documents: DocumentStorageConfig;
+  github: GitHubBrokerConfig;
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -107,6 +126,8 @@ function parseNonNegativeIntEnv(
 
 /** Builds default sandbox settings merged with any provided environment overrides. */
 export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): SandboxConfig {
+  const skillsRoot = env.SANDBOX_SKILLS_ROOT?.trim();
+
   return {
     dockerBin: env.DOCKER_BIN?.trim() || DEFAULT_DOCKER_BIN,
     image: env.SANDBOX_IMAGE?.trim() || DEFAULT_SANDBOX_IMAGE,
@@ -118,6 +139,7 @@ export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): Sandbox
     oauthVolume: env.SANDBOX_OAUTH_VOLUME?.trim() || DEFAULT_SANDBOX_OAUTH_VOLUME,
     contextRoot: env.CONTEXT_ROOT?.trim() || DEFAULT_CONTEXT_ROOT,
     uploadedDocsRoot: env.UPLOADED_DOCS_ROOT?.trim() || DEFAULT_UPLOADED_DOCS_ROOT,
+    ...(skillsRoot ? { skillsRoot } : {}),
     uid: parsePositiveIntEnv(env.SANDBOX_UID, DEFAULT_SANDBOX_UID, "SANDBOX_UID"),
     gid: parsePositiveIntEnv(env.SANDBOX_GID, DEFAULT_SANDBOX_GID, "SANDBOX_GID"),
     memoryLimit: assertValidMemoryLimit(
@@ -171,6 +193,24 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): LoadedSe
     },
     runtimeMode: parseRuntimeMode(env.RUNTIME_MODE?.trim()),
     sandbox: loadSandboxConfig(env),
+    documents: {
+      maxFileBytes: parsePositiveIntEnv(
+        env.DOC_MAX_FILE_BYTES,
+        DEFAULT_DOC_MAX_FILE_BYTES,
+        "DOC_MAX_FILE_BYTES"
+      ),
+      maxTotalBytes: parsePositiveIntEnv(
+        env.DOC_MAX_TOTAL_BYTES,
+        DEFAULT_DOC_MAX_TOTAL_BYTES,
+        "DOC_MAX_TOTAL_BYTES"
+      )
+    },
+    github: {
+      ...(env.GITHUB_PAT?.trim() ? { pat: env.GITHUB_PAT.trim() } : {}),
+      apiBaseUrl: (env.GITHUB_API_BASE_URL?.trim() || "https://api.github.com").replace(/\/+$/, ""),
+      authorName: env.GIT_AUTHOR_NAME?.trim() || "System Relay Agent",
+      authorEmail: env.GIT_AUTHOR_EMAIL?.trim() || "relay@local"
+    },
     ...(staticDir ? { staticDir } : {})
   };
 }

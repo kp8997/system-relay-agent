@@ -6,6 +6,7 @@ import type {
   AttachedResource,
   ChatMessage,
   QuestionAnswer,
+  ReasoningEffort,
   SessionMode
 } from "../shared/chat.js";
 import { WarmAcpSessionPool } from "./sessionPool.js";
@@ -42,6 +43,8 @@ export interface RunTurnInput {
   attachedResources?: AttachedResource[];
   attachedScopePaths?: string[];
   mode?: SessionMode;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
   prompt: string;
   priorMessages?: ChatMessage[];
   signal?: AbortSignal;
@@ -322,6 +325,8 @@ export interface LiveAcpConnectionOptions {
   defaultSessionId: string;
   defaultRepoPath: string;
   initialMode?: SessionMode;
+  initialModel?: string | null;
+  initialEffort?: ReasoningEffort | null;
   initialRepoName: string | null;
   timeoutMs?: number;
 }
@@ -336,6 +341,8 @@ export class LiveAcpConnection {
   private readonly defaultSessionId: string;
   private readonly defaultRepoPath: string;
   private readonly initialMode?: SessionMode;
+  private readonly initialModel?: string | null;
+  private readonly initialEffort?: ReasoningEffort | null;
   private readonly initialRepoName: string | null;
   private readonly timeoutMs: number;
 
@@ -363,6 +370,8 @@ export class LiveAcpConnection {
     this.defaultSessionId = options.defaultSessionId;
     this.defaultRepoPath = options.defaultRepoPath;
     this.initialMode = options.initialMode;
+    this.initialModel = options.initialModel;
+    this.initialEffort = options.initialEffort;
     this.initialRepoName = options.initialRepoName;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_ACP_TIMEOUT_MS;
 
@@ -705,19 +714,40 @@ export class LiveAcpConnection {
           : this.defaultSessionId;
       this.activeAcpSessionId = acpSessionId;
 
-      if (this.initialMode === "plan" || this.initialRepoName === null) {
+      const sendOptionalConfig = async (
+        method: string,
+        params: Record<string, unknown>
+      ): Promise<void> => {
         try {
-          await this.sendRequest("session/set_mode", {
-            sessionId: acpSessionId,
-            modeId: "plan"
-          });
-        } catch (setModeError) {
-          const message =
-            setModeError instanceof Error ? setModeError.message : String(setModeError);
+          await this.sendRequest(method, params);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
           if (!/method not found|-32601|unsupported/i.test(message)) {
-            throw setModeError;
+            throw error;
           }
         }
+      };
+
+      if (this.initialMode === "plan" || this.initialRepoName === null) {
+        await sendOptionalConfig("session/set_mode", {
+          sessionId: acpSessionId,
+          modeId: "plan"
+        });
+      }
+
+      if (this.initialModel) {
+        await sendOptionalConfig("session/set_model", {
+          sessionId: acpSessionId,
+          modelId: this.initialModel
+        });
+      }
+
+      if (this.initialEffort) {
+        await sendOptionalConfig("session/set_config_option", {
+          sessionId: acpSessionId,
+          configId: "reasoning_effort",
+          value: this.initialEffort
+        });
       }
     })();
     return await this.initPromise;
@@ -897,6 +927,8 @@ export class StdioAcpRuntime implements AgentRuntime {
       attachedResources: input.attachedResources,
       attachedScopePaths: input.attachedScopePaths,
       mode: input.mode,
+      model: input.model,
+      effort: input.effort,
       prompt: input.prompt,
       priorMessages: input.priorMessages
     });
@@ -906,6 +938,8 @@ export class StdioAcpRuntime implements AgentRuntime {
       defaultSessionId: input.sessionId,
       defaultRepoPath: input.repoPath,
       initialMode: input.mode,
+      initialModel: input.model,
+      initialEffort: input.effort,
       initialRepoName: input.repoName,
       timeoutMs: this.timeoutMs
     });

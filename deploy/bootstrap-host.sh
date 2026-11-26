@@ -27,7 +27,8 @@ sudo mkdir -p \
   "${WORKSPACE_ROOT}/repos" \
   "${WORKSPACE_ROOT}/context" \
   "${WORKSPACE_ROOT}/uploaded_documents/originals" \
-  "${WORKSPACE_ROOT}/uploaded_documents/notes"
+  "${WORKSPACE_ROOT}/uploaded_documents/notes" \
+  "${WORKSPACE_ROOT}/skills"
 sudo chown -R "${SANDBOX_UID}:${SANDBOX_GID}" "${WORKSPACE_ROOT}"
 
 echo "==> Initializing persistent Docker volumes (system-relay-data, system-relay-gemini-oauth, system-relay-tailscale-state)"

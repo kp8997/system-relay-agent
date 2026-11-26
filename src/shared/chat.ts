@@ -21,6 +21,23 @@ export interface ListResourcesResponse {
 
 export type SessionMode = "plan" | "execute";
 
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
+
+export const AGY_MODEL_PRESETS = [
+  "gemini-4-neon",
+  "gemini-3.1-pro-preview",
+  "gemini-3-flash-preview"
+] as const;
+
+export interface SkillSummary {
+  name: string;
+  description?: string;
+}
+
+export interface ListSkillsResponse {
+  skills: SkillSummary[];
+}
+
 export interface RepoSummary {
   name: string;
 }
@@ -30,6 +47,8 @@ export interface SessionRecord {
   repoName: string | null;
   attachedResources: AttachedResource[];
   mode: SessionMode;
+  model: string | null;
+  effort: ReasoningEffort | null;
   title: string;
   createdAt: string;
   updatedAt: string;
@@ -136,6 +155,8 @@ export interface CreateSessionRequest {
   repoName?: string | null;
   attachedResources?: AttachedResource[];
   mode?: SessionMode;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
   title?: string;
 }
 
@@ -144,8 +165,11 @@ export interface CreateSessionResponse {
 }
 
 export interface UpdateSessionRequest {
+  repoName?: string | null;
   mode?: SessionMode;
   attachedResources?: AttachedResource[];
+  model?: string | null;
+  effort?: ReasoningEffort | null;
 }
 
 export interface UpdateSessionResponse {
@@ -196,4 +220,243 @@ export interface ChatApiErrorResponse {
   message: string;
   status?: "error";
   userMessage?: ChatMessage;
+}
+
+export type GitFileStatusKind =
+  | "modified"
+  | "added"
+  | "deleted"
+  | "renamed"
+  | "copied"
+  | "untracked"
+  | "conflicted";
+
+export interface GitFileEntry {
+  path: string;
+  oldPath?: string;
+  indexStatus: string;
+  workTreeStatus: string;
+  kind: GitFileStatusKind;
+  staged: boolean;
+  unstaged: boolean;
+  untracked: boolean;
+}
+
+export interface GitRepoStatusResponse {
+  repoName: string;
+  branch: string | null;
+  headCommit: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  clean: boolean;
+  files: GitFileEntry[];
+}
+
+export type GitDiffLineType = "context" | "add" | "del" | "meta";
+
+export interface GitDiffLine {
+  type: GitDiffLineType;
+  oldLineNumber: number | null;
+  newLineNumber: number | null;
+  content: string;
+}
+
+export interface GitDiffHunk {
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: GitDiffLine[];
+}
+
+export interface GitFileDiffResponse {
+  repoName: string;
+  path: string;
+  kind: GitFileStatusKind | "clean";
+  isBinary: boolean;
+  truncated: boolean;
+  unifiedDiff: string;
+  hunks: GitDiffHunk[];
+}
+
+export interface GitRevertRequest {
+  path: string;
+}
+
+export interface GitRevertResponse {
+  repoName: string;
+  path: string;
+  reverted: true;
+  status: GitRepoStatusResponse;
+}
+
+export type DocumentZone = "originals" | "notes";
+
+export type DocumentExtractionStatus = "indexed" | "empty" | "binary" | "failed";
+
+export interface DocumentRecord {
+  id: string;
+  zone: DocumentZone;
+  relativePath: string;
+  title: string;
+  filename: string;
+  mimeType: string;
+  extension: string;
+  sizeBytes: number;
+  sha256: string;
+  extractionStatus: DocumentExtractionStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DocumentSearchItem extends DocumentRecord {
+  snippet: string | null;
+  rank: number | null;
+}
+
+export interface ListDocumentsResponse {
+  documents: DocumentSearchItem[];
+  totalBytes: number;
+  maxFileBytes: number;
+  maxTotalBytes: number;
+}
+
+export interface UploadDocumentResponse {
+  document: DocumentRecord;
+  totalBytes: number;
+  maxFileBytes: number;
+  maxTotalBytes: number;
+}
+
+export interface GetDocumentContentResponse {
+  document: DocumentRecord;
+  previewText: string;
+  isBinary: boolean;
+  truncated: boolean;
+}
+
+export interface DeleteDocumentResponse {
+  deleted: true;
+  id: string;
+  totalBytes: number;
+}
+
+export interface NoteCommitEntry {
+  hash: string;
+  shortHash: string;
+  message: string;
+  author: string;
+  date: string;
+}
+
+export interface NoteRecordResponse {
+  document: DocumentRecord;
+  content: string;
+  commitHash: string;
+  commits: NoteCommitEntry[];
+}
+
+export interface SaveNoteRequest {
+  content: string;
+  title?: string;
+  commitMessage?: string;
+}
+
+export interface SaveNoteResponse {
+  document: DocumentRecord;
+  content: string;
+  commitHash: string;
+  changed: boolean;
+}
+
+export interface NoteHistoryResponse {
+  relativePath: string;
+  commits: NoteCommitEntry[];
+}
+
+export interface NoteDiffResponse {
+  relativePath: string;
+  fromCommit: string | null;
+  toCommit: string | null;
+  unifiedDiff: string;
+  hunks: GitDiffHunk[];
+}
+
+export interface RevertNoteRequest {
+  path: string;
+  commitHash?: string;
+}
+
+export interface RevertNoteResponse {
+  document: DocumentRecord;
+  content: string;
+  commitHash: string;
+  commits: NoteCommitEntry[];
+}
+
+export interface GitHubBrokerStatusResponse {
+  configured: boolean;
+  repoName: string;
+  branch: string | null;
+  remoteUrl: string | null;
+  githubRepo: { owner: string; repo: string } | null;
+  canCommit: boolean;
+  canPush: boolean;
+  canCreatePr: boolean;
+}
+
+export interface GitCommitRequest {
+  message: string;
+  confirmTier2: boolean;
+}
+
+export interface GitCommitResponse {
+  repoName: string;
+  branch: string | null;
+  commitHash: string;
+  shortHash: string;
+  message: string;
+  status: GitRepoStatusResponse;
+}
+
+export interface GitPushRequest {
+  remote?: string;
+  branch?: string;
+  setUpstream?: boolean;
+  confirmTier2: boolean;
+}
+
+export interface GitPushResponse {
+  repoName: string;
+  remote: string;
+  branch: string;
+  output: string;
+  status: GitRepoStatusResponse;
+}
+
+export interface GitHubPullRequestSummary {
+  number: number;
+  title: string;
+  body: string;
+  state: string;
+  htmlUrl: string;
+  head: string;
+  base: string;
+  draft: boolean;
+}
+
+export interface UpsertPullRequestRequest {
+  title: string;
+  body?: string;
+  base?: string;
+  head?: string;
+  draft?: boolean;
+  confirmTier2: boolean;
+}
+
+export interface UpsertPullRequestResponse {
+  action: "created" | "updated";
+  pullRequest: GitHubPullRequestSummary;
 }

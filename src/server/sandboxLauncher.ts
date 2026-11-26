@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import type { AttachedResource, SessionMode } from "../shared/chat.js";
 import { StdioAcpRuntime, type AgentRuntime, type BuildAcpProcessSpec } from "./acpRuntime.js";
@@ -34,6 +35,7 @@ export interface SandboxConfig {
   oauthVolume: string;
   contextRoot: string;
   uploadedDocsRoot: string;
+  skillsRoot?: string;
   uid: number;
   gid: number;
   memoryLimit: string;
@@ -224,6 +226,14 @@ export function buildDockerSandboxArgs(
     `${uploadedDocsRoot}:${CONTAINER_WORKSPACE_ROOT}/uploaded_documents:ro`
   );
 
+  if (options.skillsRoot !== undefined) {
+    const trimmedSkills = options.skillsRoot.trim();
+    if (trimmedSkills.length > 0) {
+      const skillsRoot = path.resolve(assertNonEmptyOption(trimmedSkills, "skillsRoot"));
+      volumeArgs.push("-v", `${skillsRoot}:${CONTAINER_HOME_DIR}/.gemini/config/skills:ro`);
+    }
+  }
+
   const agyArgs: string[] = ["agy", "acp", "--stdio", "--disable-telemetry"];
 
   const seenAddDirs = new Set<string>();
@@ -296,13 +306,19 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
       ? assertPositiveInt(options.maxWarmSessions, "maxWarmSessions")
       : DEFAULT_SANDBOX_MAX_WARM_SESSIONS;
 
+  const effectiveOptions: DockerSandboxOptions = {
+    ...options,
+    skillsRoot:
+      options.skillsRoot && fs.existsSync(options.skillsRoot) ? options.skillsRoot : undefined
+  };
+
   const buildProcessSpec: BuildAcpProcessSpec = (input) => {
     const target: SandboxTarget = {
       repoName: input.repoName,
       attachedResources: input.attachedResources,
       mode: input.mode
     };
-    const args = buildDockerSandboxArgs(options, target);
+    const args = buildDockerSandboxArgs(effectiveOptions, target);
     return {
       command: dockerBin,
       args,

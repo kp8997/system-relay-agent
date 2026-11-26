@@ -1026,4 +1026,166 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       db.close();
     }
   });
+
+  it("supports GET /api/skills, mid-session repo switching (Repo A -> Repo B -> Read-Only), and re-scoped Layer 2 Path Guard", async () => {
+    const workspaceBase = makeTempDir("relay-repo-switch-");
+    const reposRoot = path.join(workspaceBase, "repos");
+    const contextRoot = path.join(workspaceBase, "context");
+    const uploadedDocsRoot = path.join(workspaceBase, "uploaded_documents");
+    const skillsRoot = path.join(workspaceBase, "skills");
+
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(reposRoot, "beta", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(contextRoot, "ref-notes"), { recursive: true });
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+    fs.mkdirSync(path.join(skillsRoot, "to-spec"), { recursive: true });
+    fs.writeFileSync(
+      path.join(skillsRoot, "to-spec", "SKILL.md"),
+      "---\nname: to-spec\ndescription: Synthesize feature specs cleanly\n---\n"
+    );
+
+    const db = createDatabase(":memory:");
+    try {
+      const app = createRelayApp({
+        config: createTestConfig(reposRoot, {
+          sandbox: {
+            ...loadSandboxConfig({}),
+            contextRoot,
+            uploadedDocsRoot,
+            skillsRoot
+          }
+        }),
+        db
+      });
+
+      const skillsRes = await app.request("/api/skills", { headers: AUTH_HEADERS });
+      expect(skillsRes.status).toBe(200);
+      await expect(skillsRes.json()).resolves.toEqual({
+        skills: [{ name: "to-spec", description: "Synthesize feature specs cleanly" }]
+      });
+
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repoName: "alpha",
+          model: "gemini-4-neon",
+          effort: "high",
+          attachedResources: [{ zone: "context", path: "ref-notes" }]
+        })
+      });
+      expect(createRes.status).toBe(201);
+      const { session } = (await createRes.json()) as {
+        session: { id: string; model: string | null; effort: string | null };
+      };
+      expect(session.model).toBe("gemini-4-neon");
+      expect(session.effort).toBe("high");
+
+      // Approve edit_file while in alpha
+      db.approveToolForSession(session.id, "edit_file");
+      expect(db.isToolApprovedForSession(session.id, "edit_file")).toBe(true);
+
+      // Invalid model / missing repo rejected cleanly
+      const badModel = await app.request(`/api/sessions/${session.id}`, {
+        method: "PATCH",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "bad model name!" })
+      });
+      expect(badModel.status).toBe(400);
+
+      // Switch target repo from alpha -> beta (clears session_approved_tools & updates Path Guard scope)
+      const switchBeta = await app.request(`/api/sessions/${session.id}`, {
+        method: "PATCH",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "beta" })
+      });
+      expect(switchBeta.status).toBe(200);
+      expect(db.isToolApprovedForSession(session.id, "edit_file")).toBe(false);
+
+      // Turn inside beta: Layer 2 Path Guard prompts for edit_file inside beta (not auto-approved!)
+      const sseBeta = await app.request(`/api/sessions/${session.id}/events`, {
+        headers: AUTH_HEADERS
+      });
+      const betaDonePromise = readSseEventsUntil(
+        sseBeta,
+        (_all, latest) => latest.type === "turn_done"
+      );
+
+      const betaMsg = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "[MODEL_INFO] [NEED_APPROVAL_TIER1]" })
+      });
+      expect(betaMsg.status).toBe(202);
+
+      let betaApprovalId = "";
+      for (let i = 0; i < 60; i += 1) {
+        const snapshot = (await (
+          await app.request(`/api/sessions/${session.id}`, { headers: AUTH_HEADERS })
+        ).json()) as GetSessionResponse;
+        if (snapshot.pendingApprovals.length > 0) {
+          betaApprovalId = snapshot.pendingApprovals[0]!.id;
+          expect(snapshot.pendingApprovals[0]?.detail.resolvedPaths).toContain(
+            path.join(fs.realpathSync(path.join(reposRoot, "beta")), "src", "index.ts")
+          );
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(betaApprovalId).not.toBe("");
+
+      await app.request(`/api/sessions/${session.id}/approvals/${betaApprovalId}`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ decision: "approve" })
+      });
+
+      const betaEvents = await betaDonePromise;
+      const betaDone = betaEvents.at(-1)!;
+      if (betaDone.type === "turn_done") {
+        expect(betaDone.payload.message.content).toContain("MODEL_INFO(model=gemini-4-neon,effort=high)");
+        expect(betaDone.payload.message.content).toContain("Tier1=selected:allow_once");
+      }
+
+      // Switch to Read-Only (repoName = null): automatically enforces plan mode; rejects execute
+      const badReadOnlyExec = await app.request(`/api/sessions/${session.id}`, {
+        method: "PATCH",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: null, mode: "execute" })
+      });
+      expect(badReadOnlyExec.status).toBe(400);
+
+      const switchReadOnly = await app.request(`/api/sessions/${session.id}`, {
+        method: "PATCH",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: null })
+      });
+      expect(switchReadOnly.status).toBe(200);
+      const readOnlyBody = (await switchReadOnly.json()) as {
+        session: { repoName: string | null; mode: string };
+      };
+      expect(readOnlyBody.session.repoName).toBeNull();
+      expect(readOnlyBody.session.mode).toBe("plan");
+
+      // Writing inside Read-Only session is auto-denied without emitting approval_required
+      const sseRo = await app.request(
+        `/api/sessions/${session.id}/events?after=${betaDone.id}`,
+        { headers: AUTH_HEADERS }
+      );
+      const roDonePromise = readSseEventsUntil(sseRo, (_all, latest) => latest.type === "turn_done");
+      await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "[NEED_APPROVAL_TIER1]" })
+      });
+      const roEvents = await roDonePromise;
+      expect(roEvents.filter((ev) => ev.type === "approval_required")).toHaveLength(0);
+      const roDone = roEvents.at(-1);
+      if (roDone?.type === "turn_done") {
+        expect(roDone.payload.message.content).toContain("Tier1=selected:reject_once");
+      }
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -6,6 +6,8 @@ import { setTimeout as delay } from "node:timers/promises";
 let activeSessionId = "fake-acp-session-1";
 let sessionCwd = process.cwd();
 let sessionMode = "execute";
+let sessionModel = "default";
+let sessionEffort = "default";
 let turnCancelled = false;
 let initializeCount = 0;
 let sessionNewCount = 0;
@@ -152,6 +154,8 @@ async function handleMessage(msg) {
       sessionCwd = msg.params.cwd;
     }
     sessionMode = "execute";
+    sessionModel = "default";
+    sessionEffort = "default";
     send({
       jsonrpc: "2.0",
       id: msg.id,
@@ -171,6 +175,39 @@ async function handleMessage(msg) {
       id: msg.id,
       result: {
         modeId: sessionMode
+      }
+    });
+    return;
+  }
+
+  if (msg.method === "session/set_model") {
+    if (typeof msg.params?.modelId === "string" && msg.params.modelId.length > 0) {
+      sessionModel = msg.params.modelId;
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        modelId: sessionModel
+      }
+    });
+    return;
+  }
+
+  if (msg.method === "session/set_config_option") {
+    if (
+      msg.params?.configId === "reasoning_effort" &&
+      typeof msg.params?.value === "string" &&
+      msg.params.value.length > 0
+    ) {
+      sessionEffort = msg.params.value;
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        configId: msg.params?.configId ?? null,
+        value: msg.params?.value ?? null
       }
     });
     return;
@@ -358,6 +395,44 @@ async function handleMessage(msg) {
         extraChunks.push(`Tier2=${formatPermissionOutcome(res)} `);
       }
 
+      if (currentPromptText.includes("[PROPOSE_NOTE_DIFF]")) {
+        const res = await sendClientRequest("session/request_permission", {
+          sessionId: targetSessionId,
+          toolCall: {
+            toolCallId: "perm-note-diff-1",
+            toolName: "write_file",
+            kind: "edit",
+            title: "Propose update to uploaded_documents/notes/career-log.md",
+            locations: [{ path: "/workspace/uploaded_documents/notes/career-log.md" }],
+            rawInput: {
+              path: "/workspace/uploaded_documents/notes/career-log.md",
+              content: "# Career Log\n- Initial entry\n- Shipped Phase 3 Living Notes\n"
+            }
+          },
+          options: DEFAULT_PERMISSION_OPTIONS
+        });
+        extraChunks.push(`NoteProposal=${formatPermissionOutcome(res)} `);
+      }
+
+      if (currentPromptText.includes("[WRITE_ORIGINALS_DENY]")) {
+        const res = await sendClientRequest("session/request_permission", {
+          sessionId: targetSessionId,
+          toolCall: {
+            toolCallId: "perm-originals-deny-1",
+            toolName: "write_file",
+            kind: "edit",
+            title: "Attempt write in uploaded_documents/originals/immutable.md",
+            locations: [{ path: "/workspace/uploaded_documents/originals/immutable.md" }],
+            rawInput: {
+              path: "/workspace/uploaded_documents/originals/immutable.md",
+              content: "tampered"
+            }
+          },
+          options: DEFAULT_PERMISSION_OPTIONS
+        });
+        extraChunks.push(`OriginalsWrite=${formatPermissionOutcome(res)} `);
+      }
+
       if (
         currentPromptText.includes("[ASK_QUESTION_STRICT]") ||
         currentPromptText.includes("[ASK_QUESTION]")
@@ -389,6 +464,10 @@ async function handleMessage(msg) {
       extraChunks.push(
         `POOL_INFO(pid=${process.pid},inits=${initializeCount},news=${sessionNewCount},turns=${promptCount},mode=${sessionMode},sessionId=${targetSessionId}) `
       );
+    }
+
+    if (currentPromptText.includes("[MODEL_INFO]")) {
+      extraChunks.push(`MODEL_INFO(model=${sessionModel},effort=${sessionEffort}) `);
     }
 
     const chunks = [

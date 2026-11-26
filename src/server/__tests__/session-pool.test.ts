@@ -630,4 +630,90 @@ describe("WarmAcpSessionPool and Warm Runtime Lifecycle", () => {
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(isProcessRunning(lastWarmPid)).toBe(false);
   });
+
+  it("recycles warm processes on PATCH repoName, model, or effort switches and boots with updated config + priorMessages", async () => {
+    const workspaceBase = makeTempDir("relay-warm-switch-");
+    const reposRoot = path.join(workspaceBase, "repos");
+    const contextRoot = path.join(workspaceBase, "context");
+    const uploadedDocsRoot = path.join(workspaceBase, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(reposRoot, "beta", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(contextRoot, "docs-a"), { recursive: true });
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+
+    const db = createDatabase(":memory:");
+    const pool = createFakePool({ warmIdleMs: 60_000, maxWarmSessions: 4 });
+    const config = loadServerConfig({
+      HOST: "127.0.0.1",
+      REPOS_ROOT: reposRoot,
+      ALLOWED_TAILSCALE_USER: "owner@example.com"
+    });
+    config.port = 0;
+    config.sandbox = {
+      ...loadSandboxConfig({}),
+      contextRoot,
+      uploadedDocsRoot
+    };
+
+    const app = createRelayApp({ config, db, runtime: pool });
+
+    try {
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repoName: "alpha",
+          model: "gemini-3.1-pro-preview",
+          effort: "medium"
+        })
+      });
+      expect(createRes.status).toBe(201);
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const sse1 = pollAppSseUntilType(app, session.id, 0, "turn_done");
+      await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "[POOL_INFO] [MODEL_INFO] Seed WOMBAT" })
+      });
+      const events1 = await sse1;
+      const done1 = events1.at(-1)!;
+      const text1 = String((done1.payload.message as { content: string }).content);
+      const pid1 = parsePoolInfo(text1).pid;
+      expect(text1).toContain("MODEL_INFO(model=gemini-3.1-pro-preview,effort=medium)");
+      expect(pool.getPoolSize()).toBe(1);
+
+      // Switching model + effort + repoName recycles warm pool and respawns with updated config + history
+      const patchRes = await app.request(`/api/sessions/${session.id}`, {
+        method: "PATCH",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repoName: "beta",
+          model: "gemini-4-neon",
+          effort: "high"
+        })
+      });
+      expect(patchRes.status).toBe(200);
+      expect(pool.getPoolSize()).toBe(0);
+
+      const sse2 = pollAppSseUntilType(app, session.id, done1.id, "turn_done");
+      await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "[POOL_INFO] [MODEL_INFO] Follow-up" })
+      });
+      const events2 = await sse2;
+      const done2 = events2.at(-1)!;
+      const text2 = String((done2.payload.message as { content: string }).content);
+      const info2 = parsePoolInfo(text2);
+      expect(info2.pid).not.toBe(pid1);
+      expect(info2.turns).toBe(1);
+      expect(text2).toContain("MODEL_INFO(model=gemini-4-neon,effort=high)");
+      expect(text2).toContain("[beta]");
+      expect(text2).toContain("Seed WOMBAT");
+    } finally {
+      await pool.close();
+      db.close();
+    }
+  });
 });

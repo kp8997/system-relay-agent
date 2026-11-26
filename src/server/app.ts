@@ -15,12 +15,23 @@ import type {
   ChatMessage,
   CreateSessionRequest,
   CreateSessionResponse,
+  DeleteDocumentResponse,
+  DocumentZone,
+  GetDocumentContentResponse,
+  GitCommitRequest,
+  GitPushRequest,
+  GitRevertRequest,
+  ListDocumentsResponse,
   ListReposResponse,
   ListSessionsResponse,
+  ListSkillsResponse,
   QuestionAnswer,
   QuestionOption,
+  ReasoningEffort,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
+  RevertNoteRequest,
+  SaveNoteRequest,
   SendMessageRequest,
   SendMessageResponse,
   SessionEvent,
@@ -28,7 +39,8 @@ import type {
   SessionEventType,
   SessionMode,
   UpdateSessionRequest,
-  UpdateSessionResponse
+  UpdateSessionResponse,
+  UpsertPullRequestRequest
 } from "../shared/chat.js";
 import type { HealthResponse } from "../shared/health.js";
 import {
@@ -40,14 +52,49 @@ import {
 import { createTailscaleAuthMiddleware, type AuthVariables } from "./auth.js";
 import {
   DEFAULT_CONTEXT_ROOT,
+  DEFAULT_DOC_MAX_FILE_BYTES,
+  DEFAULT_DOC_MAX_TOTAL_BYTES,
   DEFAULT_UPLOADED_DOCS_ROOT,
   loadSandboxConfig,
   type ServerConfig
 } from "./config.js";
 import type { RelayDatabase } from "./db.js";
+import {
+  buildDocumentPreview,
+  deleteOriginalDocument,
+  DocumentLibraryError,
+  parseMultipartBuffer,
+  resolveStoredDocumentHostPath,
+  uploadOriginalDocument
+} from "./documents.js";
 import { createSessionEventBus, type SessionEventBus } from "./eventBus.js";
 import { classifyPermissionRequest, type SessionPathScope } from "./pathGuard.js";
 import { discoverRepos, RepoPathError, resolveRepoPath } from "./repos.js";
+import {
+  getGitFileDiff,
+  getGitStatus,
+  GitInspectorError,
+  revertGitFile
+} from "./gitInspector.js";
+import {
+  commitRepoChanges,
+  getGitHubBrokerStatus,
+  GitHubBrokerError,
+  pushRepoBranch,
+  upsertGitHubPullRequest,
+  type GitHubBrokerOptions,
+  type GitHubFetchTransport
+} from "./githubBroker.js";
+import {
+  computeProposedNoteDiff,
+  getLivingNote,
+  getNoteDiff,
+  getNoteHistory,
+  NoteError,
+  revertLivingNote,
+  saveLivingNote,
+  type ProposedNoteDiffPreview
+} from "./notes.js";
 import {
   listWorkspaceResources,
   ResourcePathError,
@@ -56,12 +103,14 @@ import {
   type WorkspaceRoots
 } from "./resources.js";
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
+import { discoverSkills } from "./skills.js";
 
 export interface RelayAppDependencies {
   config: ServerConfig;
   db: RelayDatabase;
   runtime?: AgentRuntime;
   eventBus?: SessionEventBus;
+  githubTransport?: GitHubFetchTransport;
 }
 
 export interface RunningRelayServer {
@@ -228,8 +277,54 @@ function errorBody(error: string, message: string): ChatApiErrorResponse {
   return { error, message };
 }
 
+const VALID_REASONING_EFFORTS = new Set<ReasoningEffort>([
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max"
+]);
+const MODEL_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/;
+
 function isValidSessionMode(value: unknown): value is SessionMode {
   return value === "plan" || value === "execute";
+}
+
+function parseOptionalModelInput(
+  raw: unknown
+): { ok: true; value: string | null | undefined } | { ok: false; message: string } {
+  if (raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (raw === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw !== "string") {
+    return { ok: false, message: "model must be a string or null" };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { ok: true, value: null };
+  }
+  if (!MODEL_ID_REGEX.test(trimmed)) {
+    return { ok: false, message: "Invalid model identifier" };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function parseOptionalEffortInput(
+  raw: unknown
+): { ok: true; value: ReasoningEffort | null | undefined } | { ok: false; message: string } {
+  if (raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (raw === null || raw === "") {
+    return { ok: true, value: null };
+  }
+  if (typeof raw === "string" && VALID_REASONING_EFFORTS.has(raw as ReasoningEffort)) {
+    return { ok: true, value: raw as ReasoningEffort };
+  }
+  return { ok: false, message: "Invalid reasoning effort level" };
 }
 
 function resolveActiveRuntime(
@@ -263,7 +358,8 @@ function createRelayAppWithResolvedRuntime(
   {
     config,
     db,
-    eventBus: providedEventBus
+    eventBus: providedEventBus,
+    githubTransport
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): Hono<{
@@ -301,6 +397,188 @@ function createRelayAppWithResolvedRuntime(
     return c.json(payload);
   });
 
+  const hasActiveTurnForRepo = (repoName: string): boolean => {
+    for (const activeSessionId of activeTurns.keys()) {
+      const detail = db.getSession(activeSessionId);
+      if (detail?.session.repoName === repoName) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const respondGitError = (c: Context, error: unknown) => {
+    if (error instanceof GitInspectorError) {
+      return c.json(errorBody(error.code, error.message), error.status);
+    }
+    const message = error instanceof Error ? error.message : "Git inspector failed";
+    return c.json(errorBody("git_error", message), 500);
+  };
+
+  app.get("/api/repos/:name/git/status", async (c) => {
+    const repoName = c.req.param("name");
+    try {
+      const status = await getGitStatus(config.reposRoot, repoName);
+      return c.json(status);
+    } catch (error) {
+      return respondGitError(c, error);
+    }
+  });
+
+  app.get("/api/repos/:name/git/diff", async (c) => {
+    const repoName = c.req.param("name");
+    const filePath = c.req.query("path");
+    if (!filePath || filePath.trim().length === 0) {
+      return c.json(errorBody("invalid_path", "Query parameter 'path' is required"), 400);
+    }
+    try {
+      const diff = await getGitFileDiff(config.reposRoot, repoName, filePath);
+      return c.json(diff);
+    } catch (error) {
+      return respondGitError(c, error);
+    }
+  });
+
+  app.post("/api/repos/:name/git/revert", async (c) => {
+    const repoName = c.req.param("name");
+    const body = await c.req.json<GitRevertRequest>().catch(() => null);
+    if (!body || typeof body.path !== "string" || body.path.trim().length === 0) {
+      return c.json(errorBody("invalid_path", "Field 'path' is required"), 400);
+    }
+    if (hasActiveTurnForRepo(repoName)) {
+      return c.json(
+        errorBody("conflict", "Cannot revert file while a turn is active on this repository"),
+        409
+      );
+    }
+    try {
+      const result = await revertGitFile(config.reposRoot, repoName, body.path);
+      return c.json(result, 200);
+    } catch (error) {
+      return respondGitError(c, error);
+    }
+  });
+
+  const githubBrokerOptions: GitHubBrokerOptions = {
+    pat: config.github?.pat,
+    apiBaseUrl: config.github?.apiBaseUrl,
+    authorName: config.github?.authorName,
+    authorEmail: config.github?.authorEmail,
+    transport: githubTransport
+  };
+
+  const respondGitHubBrokerError = (c: Context, error: unknown) => {
+    if (error instanceof GitHubBrokerError) {
+      return c.json(errorBody(error.code, error.message), error.status);
+    }
+    const message = error instanceof Error ? error.message : "GitHub broker failed";
+    return c.json(errorBody("git_error", message), 500);
+  };
+
+  app.get("/api/repos/:name/github/status", async (c) => {
+    const repoName = c.req.param("name");
+    try {
+      const status = await getGitHubBrokerStatus(config.reposRoot, repoName, githubBrokerOptions);
+      return c.json(status);
+    } catch (error) {
+      return respondGitHubBrokerError(c, error);
+    }
+  });
+
+  app.post("/api/repos/:name/github/commit", async (c) => {
+    const repoName = c.req.param("name");
+    const body = await c.req.json<GitCommitRequest>().catch(() => null);
+    if (!body || typeof body.message !== "string") {
+      return c.json(errorBody("bad_request", "Field 'message' is required"), 400);
+    }
+    if (hasActiveTurnForRepo(repoName)) {
+      return c.json(
+        errorBody("conflict", "Cannot commit while a turn is active on this repository"),
+        409
+      );
+    }
+    try {
+      const res = await commitRepoChanges(
+        config.reposRoot,
+        repoName,
+        { message: body.message, confirmTier2: Boolean(body.confirmTier2) },
+        githubBrokerOptions
+      );
+      return c.json(res, 200);
+    } catch (error) {
+      return respondGitHubBrokerError(c, error);
+    }
+  });
+
+  app.post("/api/repos/:name/github/push", async (c) => {
+    const repoName = c.req.param("name");
+    const body = await c.req.json<GitPushRequest>().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json(errorBody("bad_request", "Invalid JSON payload"), 400);
+    }
+    if (hasActiveTurnForRepo(repoName)) {
+      return c.json(
+        errorBody("conflict", "Cannot push while a turn is active on this repository"),
+        409
+      );
+    }
+    try {
+      const res = await pushRepoBranch(
+        config.reposRoot,
+        repoName,
+        {
+          remote: typeof body.remote === "string" ? body.remote : undefined,
+          branch: typeof body.branch === "string" ? body.branch : undefined,
+          setUpstream: body.setUpstream,
+          confirmTier2: Boolean(body.confirmTier2)
+        },
+        githubBrokerOptions
+      );
+      return c.json(res, 200);
+    } catch (error) {
+      return respondGitHubBrokerError(c, error);
+    }
+  });
+
+  app.post("/api/repos/:name/github/pr", async (c) => {
+    const repoName = c.req.param("name");
+    const body = await c.req.json<UpsertPullRequestRequest>().catch(() => null);
+    if (!body || typeof body.title !== "string") {
+      return c.json(errorBody("bad_request", "Field 'title' is required"), 400);
+    }
+    if (hasActiveTurnForRepo(repoName)) {
+      return c.json(
+        errorBody("conflict", "Cannot open Pull Request while a turn is active on this repository"),
+        409
+      );
+    }
+    try {
+      const res = await upsertGitHubPullRequest(
+        config.reposRoot,
+        repoName,
+        {
+          title: body.title,
+          body: typeof body.body === "string" ? body.body : undefined,
+          base: typeof body.base === "string" ? body.base : undefined,
+          head: typeof body.head === "string" ? body.head : undefined,
+          draft: Boolean(body.draft),
+          confirmTier2: Boolean(body.confirmTier2)
+        },
+        githubBrokerOptions
+      );
+      return c.json(res, 200);
+    } catch (error) {
+      return respondGitHubBrokerError(c, error);
+    }
+  });
+
+  app.get("/api/skills", (c) => {
+    const payload: ListSkillsResponse = {
+      skills: discoverSkills(config.sandbox?.skillsRoot)
+    };
+    return c.json(payload);
+  });
+
   app.get("/api/resources", (c) => {
     const zone = c.req.query("zone");
     const subPath = c.req.query("path");
@@ -316,6 +594,273 @@ function createRelayAppWithResolvedRuntime(
       }
       const message = error instanceof Error ? error.message : "Failed to list resources";
       return c.json(errorBody("invalid_resource", message), 400);
+    }
+  });
+
+  const maxFileBytes = config.documents?.maxFileBytes ?? DEFAULT_DOC_MAX_FILE_BYTES;
+  const maxTotalBytes = config.documents?.maxTotalBytes ?? DEFAULT_DOC_MAX_TOTAL_BYTES;
+
+  const respondDocumentError = (c: Context, error: unknown) => {
+    if (error instanceof DocumentLibraryError) {
+      return c.json(errorBody(error.code, error.message), error.status);
+    }
+    const message = error instanceof Error ? error.message : "Document library operation failed";
+    return c.json(errorBody("bad_request", message), 400);
+  };
+
+  app.get("/api/documents", (c) => {
+    const rawQuery = c.req.query("q")?.trim() ?? "";
+    const rawZone = c.req.query("zone")?.trim();
+    let zone: DocumentZone | undefined;
+    if (rawZone) {
+      if (rawZone !== "originals" && rawZone !== "notes") {
+        return c.json(errorBody("bad_request", `Invalid document zone "${rawZone}"`), 400);
+      }
+      zone = rawZone;
+    }
+
+    const documents = rawQuery
+      ? db.searchDocuments(rawQuery, { zone })
+      : db.listDocuments({ zone });
+
+    const payload: ListDocumentsResponse = {
+      documents,
+      totalBytes: db.getTotalDocumentBytes(),
+      maxFileBytes,
+      maxTotalBytes
+    };
+    return c.json(payload);
+  });
+
+  app.post("/api/documents/originals", async (c) => {
+    const contentType = c.req.header("content-type") ?? "";
+    const rawClone = c.req.raw.clone();
+
+    let filename = "";
+    let mimeType = "";
+    let buffer: Buffer | null = null;
+    let folder: string | undefined;
+    let title: string | undefined;
+
+    try {
+      const formData = await c.req.formData();
+      void rawClone.body?.cancel().catch(() => {});
+
+      const fileEntry = formData.get("file");
+      if (!fileEntry || typeof fileEntry === "string") {
+        return c.json(errorBody("bad_request", "Multipart field 'file' is required"), 400);
+      }
+      if (fileEntry.size > maxFileBytes) {
+        return c.json(
+          errorBody(
+            "payload_too_large",
+            `File size (${fileEntry.size} bytes) exceeds limit of ${maxFileBytes} bytes`
+          ),
+          413
+        );
+      }
+      const rawFolder = formData.get("folder");
+      const rawTitle = formData.get("title");
+      folder = typeof rawFolder === "string" ? rawFolder : undefined;
+      title = typeof rawTitle === "string" ? rawTitle : undefined;
+      filename = typeof (fileEntry as File).name === "string" ? (fileEntry as File).name : "";
+      mimeType = fileEntry.type;
+      buffer = Buffer.from(await fileEntry.arrayBuffer());
+    } catch {
+      if (!contentType.toLowerCase().includes("multipart/form-data")) {
+        void rawClone.body?.cancel().catch(() => {});
+        return c.json(errorBody("bad_request", "Expected multipart/form-data upload body"), 400);
+      }
+      try {
+        const rawBuf = Buffer.from(await rawClone.arrayBuffer());
+        const parsed = parseMultipartBuffer(rawBuf, contentType);
+        if (!parsed.file) {
+          return c.json(errorBody("bad_request", "Multipart field 'file' is required"), 400);
+        }
+        filename = parsed.file.name;
+        mimeType = parsed.file.type;
+        buffer = parsed.file.buffer;
+        folder = parsed.fields.folder;
+        title = parsed.fields.title;
+      } catch (fallbackError) {
+        return respondDocumentError(c, fallbackError);
+      }
+    }
+
+    if (!buffer) {
+      return c.json(errorBody("bad_request", "Multipart field 'file' is required"), 400);
+    }
+
+    try {
+      const { document, totalBytes } = uploadOriginalDocument({
+        db,
+        uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+        filename,
+        mimeType,
+        folder,
+        title,
+        buffer,
+        maxFileBytes,
+        maxTotalBytes
+      });
+
+      return c.json(
+        {
+          document,
+          totalBytes,
+          maxFileBytes,
+          maxTotalBytes
+        },
+        201
+      );
+    } catch (error) {
+      return respondDocumentError(c, error);
+    }
+  });
+
+  app.get("/api/documents/:id/content", (c) => {
+    const id = c.req.param("id");
+    const stored = db.getDocumentById(id);
+    if (!stored) {
+      return c.json(errorBody("not_found", "Document not found"), 404);
+    }
+
+    const wantRaw = c.req.query("raw") === "1";
+    if (wantRaw) {
+      try {
+        const hostPath = resolveStoredDocumentHostPath(
+          workspaceRoots.uploadedDocsRoot,
+          stored.document
+        );
+        const bytes = fs.readFileSync(hostPath);
+        return new Response(bytes, {
+          status: 200,
+          headers: {
+            "Content-Type": stored.document.mimeType,
+            "X-Content-Type-Options": "nosniff"
+          }
+        });
+      } catch (error) {
+        return respondDocumentError(c, error);
+      }
+    }
+
+    const preview = buildDocumentPreview(stored.document, stored.extractedText);
+    const payload: GetDocumentContentResponse = {
+      document: stored.document,
+      ...preview
+    };
+    return c.json(payload);
+  });
+
+  app.delete("/api/documents/:id", (c) => {
+    const id = c.req.param("id");
+    try {
+      const result = deleteOriginalDocument(db, workspaceRoots.uploadedDocsRoot, id);
+      const payload: DeleteDocumentResponse = {
+        deleted: true,
+        id: result.id,
+        totalBytes: result.totalBytes
+      };
+      return c.json(payload, 200);
+    } catch (error) {
+      return respondDocumentError(c, error);
+    }
+  });
+
+  const respondNoteError = (c: Context, error: unknown) => {
+    if (error instanceof NoteError) {
+      return c.json(errorBody(error.code, error.message), error.status);
+    }
+    const message = error instanceof Error ? error.message : "Living note operation failed";
+    return c.json(errorBody("bad_request", message), 400);
+  };
+
+  app.get("/api/documents/notes-history", async (c) => {
+    const notePath = c.req.query("path");
+    if (!notePath || notePath.trim().length === 0) {
+      return c.json(errorBody("bad_request", "Query parameter 'path' is required"), 400);
+    }
+    try {
+      const history = await getNoteHistory(workspaceRoots.uploadedDocsRoot, notePath);
+      return c.json(history);
+    } catch (error) {
+      return respondNoteError(c, error);
+    }
+  });
+
+  app.get("/api/documents/notes-diff", async (c) => {
+    const notePath = c.req.query("path");
+    const commitHash = c.req.query("commit")?.trim() || undefined;
+    if (!notePath || notePath.trim().length === 0) {
+      return c.json(errorBody("bad_request", "Query parameter 'path' is required"), 400);
+    }
+    try {
+      const diff = await getNoteDiff(workspaceRoots.uploadedDocsRoot, notePath, commitHash);
+      return c.json(diff);
+    } catch (error) {
+      return respondNoteError(c, error);
+    }
+  });
+
+  app.post("/api/documents/notes-revert", async (c) => {
+    const body = await c.req.json<RevertNoteRequest>().catch(() => null);
+    if (!body || typeof body.path !== "string" || body.path.trim().length === 0) {
+      return c.json(errorBody("bad_request", "Field 'path' is required"), 400);
+    }
+    const commitHash =
+      typeof body.commitHash === "string" && body.commitHash.trim().length > 0
+        ? body.commitHash.trim()
+        : undefined;
+    try {
+      const reverted = await revertLivingNote({
+        db,
+        uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+        notePath: body.path,
+        commitHash
+      });
+      return c.json(reverted, 200);
+    } catch (error) {
+      return respondNoteError(c, error);
+    }
+  });
+
+  const extractNotesRoutePath = (requestPath: string): string => {
+    const prefix = "/api/documents/notes/";
+    if (!requestPath.startsWith(prefix)) {
+      return "";
+    }
+    return decodeURIComponent(requestPath.slice(prefix.length));
+  };
+
+  app.get("/api/documents/notes/*", async (c) => {
+    const notePath = extractNotesRoutePath(c.req.path);
+    try {
+      const note = await getLivingNote(db, workspaceRoots.uploadedDocsRoot, notePath);
+      return c.json(note);
+    } catch (error) {
+      return respondNoteError(c, error);
+    }
+  });
+
+  app.put("/api/documents/notes/*", async (c) => {
+    const notePath = extractNotesRoutePath(c.req.path);
+    const body = await c.req.json<SaveNoteRequest>().catch(() => null);
+    if (!body || typeof body.content !== "string") {
+      return c.json(errorBody("bad_request", "Field 'content' must be a string"), 400);
+    }
+    try {
+      const saved = await saveLivingNote({
+        db,
+        uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+        notePath,
+        content: body.content,
+        title: typeof body.title === "string" ? body.title : undefined,
+        commitMessage: typeof body.commitMessage === "string" ? body.commitMessage : undefined
+      });
+      return c.json(saved, 200);
+    } catch (error) {
+      return respondNoteError(c, error);
     }
   });
 
@@ -387,10 +932,21 @@ function createRelayAppWithResolvedRuntime(
       mode = repoName === null ? "plan" : "execute";
     }
 
+    const parsedModel = parseOptionalModelInput(body.model);
+    if (!parsedModel.ok) {
+      return c.json(errorBody("bad_request", parsedModel.message), 400);
+    }
+    const parsedEffort = parseOptionalEffortInput(body.effort);
+    if (!parsedEffort.ok) {
+      return c.json(errorBody("bad_request", parsedEffort.message), 400);
+    }
+
     const session = db.createSession({
       repoName,
       attachedResources,
       mode,
+      model: parsedModel.value ?? null,
+      effort: parsedEffort.value ?? null,
       title: typeof body.title === "string" ? body.title : undefined
     });
     const payload: CreateSessionResponse = { session };
@@ -412,18 +968,41 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("bad_request", "Invalid JSON payload"), 400);
     }
 
+    let nextRepoName: string | null | undefined;
+    if (body.repoName !== undefined) {
+      if (body.repoName === null) {
+        nextRepoName = null;
+      } else if (typeof body.repoName === "string") {
+        try {
+          resolveRepoPath(config.reposRoot, body.repoName);
+        } catch (error) {
+          const message =
+            error instanceof RepoPathError ? error.message : "Invalid repository selection";
+          return c.json(errorBody("invalid_repo", message), 400);
+        }
+        nextRepoName = body.repoName;
+      } else {
+        return c.json(errorBody("bad_request", "repoName must be a string or null"), 400);
+      }
+    }
+
+    const effectiveRepoName =
+      nextRepoName !== undefined ? nextRepoName : detail.session.repoName;
+
     let nextMode: SessionMode | undefined;
     if (body.mode !== undefined) {
       if (!isValidSessionMode(body.mode)) {
         return c.json(errorBody("bad_request", "Invalid session mode"), 400);
       }
-      if (detail.session.repoName === null && body.mode === "execute") {
+      if (effectiveRepoName === null && body.mode === "execute") {
         return c.json(
           errorBody("bad_request", "Context-only sessions must run in plan mode"),
           400
         );
       }
       nextMode = body.mode;
+    } else if (effectiveRepoName === null && detail.session.mode !== "plan") {
+      nextMode = "plan";
     }
 
     let nextAttachedResources: AttachedResource[] | undefined;
@@ -441,23 +1020,43 @@ function createRelayAppWithResolvedRuntime(
           error instanceof ResourcePathError ? error.message : "Invalid attached resource";
         return c.json(errorBody("invalid_resource", message), 400);
       }
-      if (detail.session.repoName === null && nextAttachedResources.length === 0) {
-        return c.json(
-          errorBody("bad_request", "Context-only sessions require at least one attached resource"),
-          400
-        );
-      }
+    }
+
+    const effectiveAttachments = nextAttachedResources ?? detail.session.attachedResources;
+    if (effectiveRepoName === null && effectiveAttachments.length === 0) {
+      return c.json(
+        errorBody("bad_request", "Context-only sessions require at least one attached resource"),
+        400
+      );
+    }
+
+    const parsedModel = parseOptionalModelInput(body.model);
+    if (!parsedModel.ok) {
+      return c.json(errorBody("bad_request", parsedModel.message), 400);
+    }
+    const parsedEffort = parseOptionalEffortInput(body.effort);
+    if (!parsedEffort.ok) {
+      return c.json(errorBody("bad_request", parsedEffort.message), 400);
     }
 
     const updated = db.updateSession(sessionId, {
+      repoName: nextRepoName,
       mode: nextMode,
-      attachedResources: nextAttachedResources
+      attachedResources: nextAttachedResources,
+      model: parsedModel.value,
+      effort: parsedEffort.value
     });
     if (!updated) {
       return c.json(errorBody("not_found", "Session not found"), 404);
     }
 
-    if (nextMode !== undefined || nextAttachedResources !== undefined) {
+    if (
+      nextRepoName !== undefined ||
+      nextMode !== undefined ||
+      nextAttachedResources !== undefined ||
+      parsedModel.value !== undefined ||
+      parsedEffort.value !== undefined
+    ) {
       await activeRuntime?.invalidateSession?.(sessionId);
     }
 
@@ -737,7 +1336,12 @@ function createRelayAppWithResolvedRuntime(
     const attachedScopePaths = resolvedAttachments.map((item) =>
       config.runtimeMode === "docker-acp" ? item.containerPath : item.hostPath
     );
-    const turnRepoPath = resolvedRepoPath ?? resolvedAttachments[0]!.hostPath;
+    const primaryAttachment = resolvedAttachments[0];
+    const turnRepoPath =
+      resolvedRepoPath ??
+      (primaryAttachment!.resource.kind === "file"
+        ? path.dirname(primaryAttachment!.hostPath)
+        : primaryAttachment!.hostPath);
     const pathScope: SessionPathScope = {
       roots: workspaceRoots,
       repoName: detail.session.repoName,
@@ -753,6 +1357,8 @@ function createRelayAppWithResolvedRuntime(
           attachedResources: detail.session.attachedResources,
           attachedScopePaths,
           mode: detail.session.mode,
+          model: detail.session.model,
+          effort: detail.session.effort,
           prompt: promptContent,
           priorMessages: detail.messages,
           signal: abortController.signal,
@@ -793,6 +1399,42 @@ function createRelayAppWithResolvedRuntime(
               return buildPermissionOutcome(params, "approve_session");
             }
 
+            let notePreview: ProposedNoteDiffPreview | null = null;
+            if (classification.noteProposal) {
+              const proposal = classification.noteProposal;
+              let proposedContent = proposal.proposedContent;
+              if (
+                proposedContent === undefined &&
+                proposal.oldText !== undefined &&
+                proposal.newText !== undefined
+              ) {
+                const currentPath = path.resolve(
+                  workspaceRoots.uploadedDocsRoot,
+                  "notes",
+                  proposal.noteRelPath
+                );
+                const existing = fs.existsSync(currentPath)
+                  ? fs.readFileSync(currentPath, "utf8")
+                  : "";
+                if (!existing.includes(proposal.oldText)) {
+                  return buildPermissionOutcome(params, "deny");
+                }
+                proposedContent = existing.replace(proposal.oldText, proposal.newText);
+              }
+              if (proposedContent === undefined) {
+                return buildPermissionOutcome(params, "deny");
+              }
+              try {
+                notePreview = computeProposedNoteDiff(
+                  workspaceRoots.uploadedDocsRoot,
+                  proposal.noteRelPath,
+                  proposedContent
+                );
+              } catch {
+                return buildPermissionOutcome(params, "deny");
+              }
+            }
+
             const approval = db.createApproval({
               sessionId,
               toolName: classification.toolName,
@@ -808,7 +1450,16 @@ function createRelayAppWithResolvedRuntime(
                 accessMode: classification.accessMode,
                 targetPaths: classification.targetPaths,
                 resolvedPaths: classification.resolvedPaths,
-                ...(classification.command ? { command: classification.command } : {})
+                ...(classification.command ? { command: classification.command } : {}),
+                ...(notePreview
+                  ? {
+                      noteProposal: {
+                        relativePath: notePreview.docRelativePath,
+                        unifiedDiff: notePreview.unifiedDiff,
+                        hunks: notePreview.hunks
+                      }
+                    }
+                  : {})
               }
             });
             safeAppendAndPublish(sessionId, "approval_required", { approval });
@@ -833,6 +1484,16 @@ function createRelayAppWithResolvedRuntime(
               });
               abortController.signal.addEventListener("abort", onAbort, { once: true });
             });
+
+            if (notePreview && (decision === "approve" || decision === "approve_session")) {
+              await saveLivingNote({
+                db,
+                uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+                notePath: notePreview.noteRelPath,
+                content: notePreview.proposedContent,
+                commitMessage: `AI-approved note update: ${notePreview.noteRelPath}`
+              });
+            }
 
             return buildPermissionOutcome(params, decision);
           },
@@ -1069,11 +1730,12 @@ export async function startRelayServer({
   config,
   db,
   runtime,
-  eventBus
+  eventBus,
+  githubTransport
 }: RelayAppDependencies): Promise<RunningRelayServer> {
   const activeRuntime = resolveActiveRuntime(config, runtime);
   const app = createRelayAppWithResolvedRuntime(
-    { config, db, runtime: activeRuntime, eventBus },
+    { config, db, runtime: activeRuntime, eventBus, githubTransport },
     activeRuntime
   );
 

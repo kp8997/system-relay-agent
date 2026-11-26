@@ -72,6 +72,7 @@ export function ToolCallPills({ toolCalls }: ToolCallPillsProps) {
 function readDetailStrings(detail: Record<string, unknown>): {
   command?: string;
   targetPaths: string[];
+  noteProposal?: { relativePath: string; unifiedDiff: string };
 } {
   const command =
     typeof detail.command === "string" && detail.command.trim().length > 0
@@ -80,7 +81,15 @@ function readDetailStrings(detail: Record<string, unknown>): {
   const targetPaths = Array.isArray(detail.targetPaths)
     ? detail.targetPaths.filter((item): item is string => typeof item === "string")
     : [];
-  return { command, targetPaths };
+  let noteProposal: { relativePath: string; unifiedDiff: string } | undefined;
+  const rawProposal = detail.noteProposal;
+  if (rawProposal && typeof rawProposal === "object" && !Array.isArray(rawProposal)) {
+    const p = rawProposal as Record<string, unknown>;
+    if (typeof p.relativePath === "string" && typeof p.unifiedDiff === "string") {
+      noteProposal = { relativePath: p.relativePath, unifiedDiff: p.unifiedDiff };
+    }
+  }
+  return { command, targetPaths, noteProposal };
 }
 
 export interface PermissionCardProps {
@@ -94,7 +103,7 @@ export function PermissionCard({
   busy = false,
   onResolve
 }: PermissionCardProps) {
-  const { command, targetPaths } = readDetailStrings(approval.detail);
+  const { command, targetPaths, noteProposal } = readDetailStrings(approval.detail);
 
   return (
     <section
@@ -119,6 +128,33 @@ export function PermissionCard({
       {targetPaths.length > 0 && (
         <div className="font-mono text-xs text-amber-200/90">
           Paths: {targetPaths.join(", ")}
+        </div>
+      )}
+
+      {noteProposal && (
+        <div
+          aria-label="Proposed note diff"
+          className="flex flex-col gap-1.5 rounded-lg border border-amber-500/35 bg-slate-950/90 p-2.5 text-xs"
+        >
+          <div className="font-mono text-[11px] text-amber-200">{noteProposal.relativePath}</div>
+          <div className="max-h-48 overflow-auto font-mono text-[11px]">
+            {(noteProposal.unifiedDiff || "(no textual diff)")
+              .split("\n")
+              .map((line, idx) => {
+                const tone = line.startsWith("+")
+                  ? "bg-emerald-950/50 text-emerald-200"
+                  : line.startsWith("-")
+                    ? "bg-rose-950/50 text-rose-200"
+                    : line.startsWith("@@")
+                      ? "text-sky-300"
+                      : "text-slate-300";
+                return (
+                  <div key={idx} className={`whitespace-pre-wrap break-all px-1 ${tone}`}>
+                    {line || " "}
+                  </div>
+                );
+              })}
+          </div>
         </div>
       )}
 

@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRelayApp } from "../../server/app.js";
@@ -153,6 +154,48 @@ function createTestConfig(
   };
 }
 
+async function serializeFormData(
+  form: FormData
+): Promise<{ body: ArrayBuffer; contentType: string }> {
+  const boundary = `----RelayTestBoundary${Math.random().toString(16).slice(2)}`;
+  const chunks: Buffer[] = [];
+  for (const [key, value] of form.entries()) {
+    if (typeof value === "string") {
+      chunks.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`,
+          "utf8"
+        )
+      );
+    } else {
+      const filename = typeof value.name === "string" && value.name ? value.name : "upload.bin";
+      const mime = value.type || "application/octet-stream";
+      const bytes = await new Promise<Buffer>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(Buffer.from(reader.result as ArrayBuffer));
+        reader.onerror = () => reject(reader.error ?? new Error("FileReader failed"));
+        reader.readAsArrayBuffer(value);
+      });
+      chunks.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${key}"; filename="${filename}"\r\nContent-Type: ${mime}\r\n\r\n`,
+          "utf8"
+        ),
+        bytes,
+        Buffer.from("\r\n", "utf8")
+      );
+    }
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`, "utf8"));
+  const merged = Buffer.concat(chunks);
+  const copy = new ArrayBuffer(merged.byteLength);
+  new Uint8Array(copy).set(merged);
+  return {
+    body: copy,
+    contentType: `multipart/form-data; boundary=${boundary}`
+  };
+}
+
 function attachAppFetch(
   app: ReturnType<typeof createRelayApp>,
   tailscaleUser = "owner@example.com"
@@ -164,10 +207,22 @@ function attachAppFetch(
     if (tailscaleUser) {
       headers.set("Tailscale-User-Login", tailscaleUser);
     }
+    let body = init?.body;
+    if (
+      body &&
+      typeof body === "object" &&
+      "entries" in body &&
+      typeof (body as FormData).entries === "function" &&
+      body.constructor?.name === "FormData"
+    ) {
+      const serialized = await serializeFormData(body as FormData);
+      headers.set("Content-Type", serialized.contentType);
+      body = serialized.body;
+    }
     return app.request(url, {
       method: init?.method ?? "GET",
-      headers,
-      body: init?.body,
+      headers: Object.fromEntries(headers.entries()),
+      body,
       signal: init?.signal
     });
   });
@@ -969,6 +1024,445 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
         expect(screen.getByText(/Tier2=selected:allow_once/)).toBeInTheDocument();
         expect(screen.getByText(/Include tests/)).toBeInTheDocument();
       });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("displays mounted read-only skills, selects model/effort on create, and switches repo/model/effort mid-session", async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-switch-"));
+    tempDirs.push(baseDir);
+    const reposRoot = path.join(baseDir, "repos");
+    const contextRoot = path.join(baseDir, "context");
+    const uploadedDocsRoot = path.join(baseDir, "uploaded_documents");
+    const skillsRoot = path.join(baseDir, "skills");
+
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(reposRoot, "beta", ".git"), { recursive: true });
+    fs.mkdirSync(contextRoot, { recursive: true });
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+    fs.mkdirSync(path.join(skillsRoot, "tdd"), { recursive: true });
+    fs.writeFileSync(
+      path.join(skillsRoot, "tdd", "SKILL.md"),
+      "---\nname: tdd\ndescription: Test first workflow\n---\n"
+    );
+
+    const db = createDatabase(":memory:");
+    const config = createTestConfig(reposRoot, { contextRoot, uploadedDocsRoot });
+    config.sandbox = {
+      ...loadSandboxConfig({}),
+      contextRoot,
+      uploadedDocsRoot,
+      skillsRoot
+    };
+    const app = createRelayApp({ config, db });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      // Skills pill strip appears once loaded
+      expect(await screen.findByLabelText("Mounted read-only skills")).toHaveTextContent("tdd");
+
+      await user.selectOptions(screen.getByLabelText("Model"), "gemini-4-neon");
+      await user.selectOptions(screen.getByLabelText("Effort"), "high");
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+
+      expect(await screen.findByLabelText("Switch target repo")).toHaveValue("alpha");
+      expect(screen.getByLabelText("Session model")).toHaveValue("gemini-4-neon");
+      expect(screen.getByLabelText("Reasoning effort")).toHaveValue("high");
+
+      // Switch target repo from alpha -> beta and lower effort -> low mid-session
+      await user.selectOptions(screen.getByLabelText("Switch target repo"), "beta");
+      await waitFor(() => {
+        expect(screen.getByLabelText("Switch target repo")).toHaveValue("beta");
+      });
+
+      await user.selectOptions(screen.getByLabelText("Reasoning effort"), "low");
+      await waitFor(() => {
+        expect(screen.getByLabelText("Reasoning effort")).toHaveValue("low");
+      });
+
+      await user.type(screen.getByLabelText(/prompt/i), "[[MODEL_INFO] Check beta");
+      await user.click(screen.getByRole("button", { name: /^send$/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/\[beta\]/)).toBeInTheDocument();
+        expect(screen.getByText(/MODEL_INFO\(model=gemini-4-neon,effort=low\)/)).toBeInTheDocument();
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("opens Git Inspector, displays unified & split diffs, and executes 1-tap per-file revert behind confirmation", async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-git-"));
+    tempDirs.push(baseDir);
+    const reposRoot = path.join(baseDir, "repos");
+    const repoDir = path.join(reposRoot, "alpha");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const runGit = (args: string[]) =>
+      execFileSync("git", args, {
+        cwd: repoDir,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Relay Test",
+          GIT_AUTHOR_EMAIL: "relay@example.com",
+          GIT_COMMITTER_NAME: "Relay Test",
+          GIT_COMMITTER_EMAIL: "relay@example.com",
+          GIT_TERMINAL_PROMPT: "0"
+        }
+      });
+
+    runGit(["init", "-b", "main"]);
+    fs.writeFileSync(path.join(repoDir, "hello.ts"), "export const greeting = 'old';\n", "utf8");
+    runGit(["add", "hello.ts"]);
+    runGit(["commit", "-m", "init"]);
+
+    fs.writeFileSync(path.join(repoDir, "hello.ts"), "export const greeting = 'new';\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "extra.txt"), "temporary note\n", "utf8");
+
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
+      });
+
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+      const openGitBtn = await screen.findByRole("button", { name: "Git Inspector" });
+      await user.click(openGitBtn);
+
+      const dialog = await screen.findByRole("dialog", { name: "Git Inspector" });
+      await waitFor(() => {
+        expect(dialog).toHaveTextContent("main");
+      });
+      // Alphabetically extra.txt is first; verify untracked diff loads first
+      expect(await screen.findByText(/temporary note/)).toBeInTheDocument();
+
+      // Select tracked modified hello.ts, check unified diff, then toggle Split View
+      await user.click(screen.getByRole("button", { name: /hello\.ts/ }));
+      expect(await screen.findByText(/export const greeting = 'new';/)).toBeInTheDocument();
+      expect(screen.getByText(/export const greeting = 'old';/)).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Split View" }));
+      expect(await screen.findByTestId("split-diff-view")).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Revert File" }));
+      await user.click(screen.getByRole("button", { name: "Confirm Revert" }));
+
+      await waitFor(() => {
+        expect(fs.readFileSync(path.join(repoDir, "hello.ts"), "utf8")).toBe(
+          "export const greeting = 'old';\n"
+        );
+      });
+      expect(fs.existsSync(path.join(repoDir, "extra.txt"))).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("uploads documents to originals/, searches via FTS5, previews text, attaches to chat, and deletes originals", async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-docs-"));
+    tempDirs.push(baseDir);
+    const reposRoot = path.join(baseDir, "repos");
+    const contextRoot = path.join(baseDir, "context");
+    const uploadedDocsRoot = path.join(baseDir, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(contextRoot, { recursive: true });
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({
+      config: createTestConfig(reposRoot, { contextRoot, uploadedDocsRoot }),
+      db
+    });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
+      });
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+      await screen.findByLabelText(/prompt/i);
+
+      // Open Document Library drawer
+      await user.click(screen.getByRole("button", { name: "Documents" }));
+      const libraryDialog = await screen.findByRole("dialog", { name: "Document Library" });
+      expect(libraryDialog).toBeInTheDocument();
+
+      const fileInput = screen.getByLabelText("Upload document") as HTMLInputElement;
+      const specFile = new File(["# API Spec\nSupports FTS5 full text lookup.\n"], "api-spec.md", {
+        type: "text/markdown"
+      });
+      await user.upload(fileInput, specFile);
+      await user.type(screen.getByLabelText("Document title"), "API Spec");
+      await user.click(screen.getByRole("button", { name: /^Upload$/i }));
+
+      expect(await screen.findByText(/originals\/api-spec\.md/)).toBeInTheDocument();
+
+      // FTS5 Search filter
+      await user.type(screen.getByLabelText("Search documents"), "FTS5");
+      await waitFor(() => {
+        expect(screen.getByText("API Spec")).toBeInTheDocument();
+      });
+
+      // Preview document
+      await user.click(screen.getByRole("button", { name: "Preview" }));
+      expect(
+        await screen.findByText(/Supports FTS5 full text lookup\./, { selector: "pre" })
+      ).toBeInTheDocument();
+
+      // Attach to Chat closes drawer and attaches originals/api-spec.md to active session
+      await user.click(screen.getByRole("button", { name: "Attach to Chat" }));
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog", { name: "Document Library" })).not.toBeInTheDocument();
+      });
+      expect(await screen.findByText("uploaded_documents/originals/api-spec.md")).toBeInTheDocument();
+
+      // Reopen library and delete original behind confirmation
+      await user.click(screen.getByRole("button", { name: "Documents" }));
+      const reopenedLibrary = await screen.findByRole("dialog", { name: "Document Library" });
+      await user.click(await within(reopenedLibrary).findByRole("button", { name: /^Delete$/i }));
+      await user.click(within(reopenedLibrary).getByRole("button", { name: "Confirm Delete" }));
+
+      await waitFor(() => {
+        expect(
+          within(reopenedLibrary).queryByText(/originals\/api-spec\.md/)
+        ).not.toBeInTheDocument();
+      });
+      expect(fs.existsSync(path.join(uploadedDocsRoot, "originals", "api-spec.md"))).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("authors living Markdown notes with Git snapshots & history revert, and approves Tier-2 AI note diffs inline", async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-notes-"));
+    tempDirs.push(baseDir);
+    const reposRoot = path.join(baseDir, "repos");
+    const contextRoot = path.join(baseDir, "context");
+    const uploadedDocsRoot = path.join(baseDir, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(contextRoot, { recursive: true });
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({
+      config: createTestConfig(reposRoot, { contextRoot, uploadedDocsRoot }),
+      db
+    });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
+      });
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+      await screen.findByLabelText(/prompt/i);
+
+      // Open Document Library and create a new living note
+      await user.click(screen.getByRole("button", { name: "Documents" }));
+      const dialog = await screen.findByRole("dialog", { name: "Document Library" });
+      await user.click(within(dialog).getByRole("button", { name: "+ New Note" }));
+      await user.type(within(dialog).getByLabelText("New note filename"), "career-log.md");
+      await user.click(within(dialog).getByRole("button", { name: "Create Note" }));
+
+      const editor = await within(dialog).findByLabelText("Note markdown editor");
+      await user.clear(editor);
+      await user.type(editor, "# Career Log\n- Initial entry\n");
+      await user.type(within(dialog).getByLabelText("Snapshot commit message"), "Seed career log");
+      await user.click(within(dialog).getByRole("button", { name: "Save Snapshot" }));
+
+      expect(await within(dialog).findByText(/notes\/career-log\.md ·/)).toBeInTheDocument();
+
+      // Save second snapshot & verify Rendered Preview tab
+      await user.type(editor, "- Temporary draft line\n");
+      await user.type(within(dialog).getByLabelText("Snapshot commit message"), "Second snapshot");
+      await user.click(within(dialog).getByRole("button", { name: "Save Snapshot" }));
+      await user.click(within(dialog).getByRole("button", { name: "Rendered Preview" }));
+      expect(await within(dialog).findByLabelText("Markdown note preview")).toHaveTextContent(
+        "Temporary draft line"
+      );
+
+      // Inspect History & Revert to first snapshot ("Seed career log")
+      await user.click(within(dialog).getByRole("button", { name: "History" }));
+      expect(await within(dialog).findByText("Seed career log")).toBeInTheDocument();
+
+      const revertButtons = await within(dialog).findAllByRole("button", {
+        name: "Revert to Snapshot"
+      });
+      // Commits ordered newest-first; second button reverts to "Seed career log"
+      await user.click(revertButtons[1]!);
+      await user.click(within(dialog).getByRole("button", { name: "Confirm Revert" }));
+
+      await waitFor(() => {
+        expect(fs.readFileSync(path.join(uploadedDocsRoot, "notes", "career-log.md"), "utf8")).toBe(
+          "# Career Log\n- Initial entry\n"
+        );
+      });
+
+      await user.click(within(dialog).getByRole("button", { name: "Close" }));
+
+      // Run AI turn proposing a diff on notes/career-log.md -> Tier-2 Approval Card renders diff
+      await user.type(screen.getByLabelText(/prompt/i), "[[PROPOSE_NOTE_DIFF]");
+      await user.click(screen.getByRole("button", { name: /^send$/i }));
+
+      expect(await screen.findByText("Tier 2 Approval")).toBeInTheDocument();
+      const diffPreview = await screen.findByLabelText("Proposed note diff");
+      expect(diffPreview).toHaveTextContent("notes/career-log.md");
+      expect(diffPreview).toHaveTextContent("Shipped Phase 3 Living Notes");
+
+      await user.click(screen.getByRole("button", { name: /^Approve$/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText(/NoteProposal=selected:allow_once/)).toBeInTheDocument();
+      });
+      expect(fs.readFileSync(path.join(uploadedDocsRoot, "notes", "career-log.md"), "utf8")).toContain(
+        "Shipped Phase 3 Living Notes"
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it("commits changes, pushes branch, and opens a GitHub Pull Request behind Tier-2 confirmations", async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-gh-"));
+    tempDirs.push(baseDir);
+    const reposRoot = path.join(baseDir, "repos");
+    const repoDir = path.join(reposRoot, "alpha");
+    const bareRemoteDir = path.join(baseDir, "origin.git");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const runGit = (cwd: string, args: string[]) =>
+      execFileSync("git", args, {
+        cwd,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Relay Test",
+          GIT_AUTHOR_EMAIL: "relay@example.com",
+          GIT_COMMITTER_NAME: "Relay Test",
+          GIT_COMMITTER_EMAIL: "relay@example.com",
+          GIT_TERMINAL_PROMPT: "0"
+        },
+        encoding: "utf8"
+      });
+
+    runGit(repoDir, ["init", "-b", "main"]);
+    fs.writeFileSync(path.join(repoDir, "app.ts"), "export const v = 1;\n", "utf8");
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "Init"]);
+    runGit(baseDir, ["init", "--bare", bareRemoteDir]);
+    runGit(repoDir, ["remote", "add", "origin", bareRemoteDir]);
+    runGit(repoDir, ["push", "-u", "origin", "main"]);
+
+    runGit(repoDir, ["checkout", "-b", "feat/ui-broker"]);
+    fs.writeFileSync(path.join(repoDir, "app.ts"), "export const v = 2;\n", "utf8");
+
+    const db = createDatabase(":memory:");
+    const config: ServerConfig = {
+      ...createTestConfig(reposRoot),
+      github: {
+        pat: "github_pat_pwa_test_secret_1234",
+        apiBaseUrl: "https://api.github.com",
+        authorName: "System Relay Agent",
+        authorEmail: "relay@local"
+      }
+    };
+
+    const app = createRelayApp({
+      config,
+      db,
+      githubTransport: async (_url, init) => {
+        if (init.method === "GET") {
+          return {
+            status: 200,
+            json: async () => [] as unknown as never,
+            text: async () => "[]"
+          };
+        }
+        const created = {
+          number: 77,
+          title: "Ship GitHub Broker",
+          body: "Tested end-to-end",
+          state: "open",
+          html_url: "https://github.com/kp8997/alpha/pull/77",
+          head: { ref: "feat/ui-broker" },
+          base: { ref: "main" },
+          draft: false
+        };
+        return {
+          status: 201,
+          json: async () => created as unknown as never,
+          text: async () => JSON.stringify(created)
+        };
+      }
+    });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
+      });
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+      await user.click(await screen.findByRole("button", { name: "Git Inspector" }));
+
+      const dialog = await screen.findByRole("dialog", { name: "Git Inspector" });
+      await user.click(within(dialog).getByRole("button", { name: "Commit / Push / PR" }));
+
+      expect(await within(dialog).findByText("Host GITHUB_PAT configured")).toBeInTheDocument();
+
+      // 1. Tier-2 Commit
+      await user.type(within(dialog).getByLabelText("Commit message"), "feat: bump v to 2");
+      await user.click(within(dialog).getByRole("button", { name: "Commit Changes" }));
+      await user.click(within(dialog).getByRole("button", { name: "Confirm Tier-2 Commit" }));
+      expect(await within(dialog).findByText(/Committed [0-9a-f]{7}: feat: bump v to 2/)).toBeInTheDocument();
+
+      // 2. Tier-2 Push to local bare remote
+      const pushBranchBtn = within(dialog).getByRole("button", { name: "Push Branch" });
+      await waitFor(() => {
+        expect(pushBranchBtn).toBeEnabled();
+      });
+      await user.click(pushBranchBtn);
+      await user.click(within(dialog).getByRole("button", { name: "Confirm Tier-2 Push" }));
+      expect(await within(dialog).findByText(/Pushed feat\/ui-broker → origin/)).toBeInTheDocument();
+      expect(runGit(bareRemoteDir, ["branch", "--list"])).toContain("feat/ui-broker");
+
+      // 3. Configure GitHub HTTPS origin and open PR behind Tier-2 confirmation
+      runGit(repoDir, ["remote", "set-url", "origin", "https://github.com/kp8997/alpha.git"]);
+      await user.click(within(dialog).getByRole("button", { name: "Diffs" }));
+      await user.click(within(dialog).getByRole("button", { name: "Commit / Push / PR" }));
+      expect(await within(dialog).findByText("kp8997/alpha")).toBeInTheDocument();
+
+      const openPrBtn = within(dialog).getByRole("button", { name: "Open / Update PR" });
+      await user.type(within(dialog).getByLabelText("Pull Request title"), "Ship GitHub Broker");
+      await waitFor(() => {
+        expect(openPrBtn).toBeEnabled();
+      });
+      await user.click(openPrBtn);
+      await user.click(within(dialog).getByRole("button", { name: "Confirm Tier-2 PR" }));
+
+      expect(await within(dialog).findByText(/Pull Request #77 \(created\)/)).toBeInTheDocument();
+      expect(within(dialog).getByRole("link", { name: "Ship GitHub Broker" })).toHaveAttribute(
+        "href",
+        "https://github.com/kp8997/alpha/pull/77"
+      );
     } finally {
       db.close();
     }

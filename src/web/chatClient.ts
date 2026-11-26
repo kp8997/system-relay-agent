@@ -7,20 +7,43 @@ import type {
   ChatApiErrorResponse,
   CreateSessionRequest,
   CreateSessionResponse,
+  DeleteDocumentResponse,
+  DocumentZone,
+  GetDocumentContentResponse,
   GetSessionResponse,
+  GitCommitRequest,
+  GitCommitResponse,
+  GitFileDiffResponse,
+  GitHubBrokerStatusResponse,
+  GitPushRequest,
+  GitPushResponse,
+  GitRepoStatusResponse,
+  GitRevertResponse,
+  ListDocumentsResponse,
   ListReposResponse,
   ListResourcesResponse,
   ListSessionsResponse,
+  ListSkillsResponse,
+  NoteDiffResponse,
+  NoteHistoryResponse,
+  NoteRecordResponse,
   QuestionRecord,
   RepoSummary,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
   ResourceZone,
+  RevertNoteResponse,
+  SaveNoteRequest,
+  SaveNoteResponse,
   SendMessageResponse,
   SessionEvent,
   SessionRecord,
+  SkillSummary,
   UpdateSessionRequest,
-  UpdateSessionResponse
+  UpdateSessionResponse,
+  UploadDocumentResponse,
+  UpsertPullRequestRequest,
+  UpsertPullRequestResponse
 } from "../shared/chat.js";
 
 async function readErrorMessage(response: Response, fallback: string): Promise<string> {
@@ -61,6 +84,243 @@ export async function fetchRepos(signal?: AbortSignal): Promise<RepoSummary[]> {
     "Failed to load repositories"
   );
   return data.repos;
+}
+
+export async function fetchSkills(signal?: AbortSignal): Promise<SkillSummary[]> {
+  const data = await requestJson<ListSkillsResponse>(
+    "/api/skills",
+    { signal },
+    "Failed to load skills"
+  );
+  return data.skills;
+}
+
+export async function fetchGitStatus(
+  repoName: string,
+  signal?: AbortSignal
+): Promise<GitRepoStatusResponse> {
+  return requestJson<GitRepoStatusResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/git/status`,
+    { signal },
+    "Failed to load Git status"
+  );
+}
+
+export async function fetchGitFileDiff(
+  repoName: string,
+  filePath: string,
+  signal?: AbortSignal
+): Promise<GitFileDiffResponse> {
+  const query = new URLSearchParams({ path: filePath });
+  return requestJson<GitFileDiffResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/git/diff?${query.toString()}`,
+    { signal },
+    "Failed to load file diff"
+  );
+}
+
+export async function revertGitFile(
+  repoName: string,
+  filePath: string
+): Promise<GitRevertResponse> {
+  return requestJson<GitRevertResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/git/revert`,
+    {
+      method: "POST",
+      body: JSON.stringify({ path: filePath })
+    },
+    "Failed to revert file"
+  );
+}
+
+export async function fetchGitHubBrokerStatus(
+  repoName: string,
+  signal?: AbortSignal
+): Promise<GitHubBrokerStatusResponse> {
+  return requestJson<GitHubBrokerStatusResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/github/status`,
+    { signal },
+    "Failed to load GitHub broker status"
+  );
+}
+
+export async function commitRepoChanges(
+  repoName: string,
+  input: GitCommitRequest
+): Promise<GitCommitResponse> {
+  return requestJson<GitCommitResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/github/commit`,
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to commit changes"
+  );
+}
+
+export async function pushRepoBranch(
+  repoName: string,
+  input: GitPushRequest
+): Promise<GitPushResponse> {
+  return requestJson<GitPushResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/github/push`,
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to push branch"
+  );
+}
+
+export async function upsertRepoPullRequest(
+  repoName: string,
+  input: UpsertPullRequestRequest
+): Promise<UpsertPullRequestResponse> {
+  return requestJson<UpsertPullRequestResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/github/pr`,
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to open or update Pull Request"
+  );
+}
+
+export async function fetchDocuments(
+  params: { query?: string; zone?: DocumentZone } = {},
+  signal?: AbortSignal
+): Promise<ListDocumentsResponse> {
+  const searchParams = new URLSearchParams();
+  if (params.query?.trim()) {
+    searchParams.set("q", params.query.trim());
+  }
+  if (params.zone) {
+    searchParams.set("zone", params.zone);
+  }
+  const suffix = searchParams.toString();
+  return requestJson<ListDocumentsResponse>(
+    `/api/documents${suffix ? `?${suffix}` : ""}`,
+    { signal },
+    "Failed to load documents"
+  );
+}
+
+export async function uploadOriginalDocumentFile(input: {
+  file: File;
+  folder?: string;
+  title?: string;
+}): Promise<UploadDocumentResponse> {
+  const form = new FormData();
+  form.set("file", input.file);
+  if (input.folder?.trim()) {
+    form.set("folder", input.folder.trim());
+  }
+  if (input.title?.trim()) {
+    form.set("title", input.title.trim());
+  }
+
+  const response = await fetch("/api/documents/originals", {
+    method: "POST",
+    headers: { Accept: "application/json" },
+    body: form
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "Failed to upload document"));
+  }
+  return (await response.json()) as UploadDocumentResponse;
+}
+
+export async function fetchDocumentContent(
+  documentId: string,
+  signal?: AbortSignal
+): Promise<GetDocumentContentResponse> {
+  return requestJson<GetDocumentContentResponse>(
+    `/api/documents/${encodeURIComponent(documentId)}/content`,
+    { signal },
+    "Failed to load document preview"
+  );
+}
+
+export async function deleteOriginalDocumentById(
+  documentId: string
+): Promise<DeleteDocumentResponse> {
+  return requestJson<DeleteDocumentResponse>(
+    `/api/documents/${encodeURIComponent(documentId)}`,
+    { method: "DELETE" },
+    "Failed to delete document"
+  );
+}
+
+function encodeNotePathSegments(notePath: string): string {
+  const cleaned = notePath.startsWith("notes/") ? notePath.slice("notes/".length) : notePath;
+  return cleaned.split("/").map((segment) => encodeURIComponent(segment)).join("/");
+}
+
+export async function fetchLivingNote(
+  notePath: string,
+  signal?: AbortSignal
+): Promise<NoteRecordResponse> {
+  return requestJson<NoteRecordResponse>(
+    `/api/documents/notes/${encodeNotePathSegments(notePath)}`,
+    { signal },
+    "Failed to load living note"
+  );
+}
+
+export async function saveLivingNote(
+  notePath: string,
+  input: SaveNoteRequest
+): Promise<SaveNoteResponse> {
+  return requestJson<SaveNoteResponse>(
+    `/api/documents/notes/${encodeNotePathSegments(notePath)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify(input)
+    },
+    "Failed to save living note"
+  );
+}
+
+export async function fetchNoteHistory(
+  notePath: string,
+  signal?: AbortSignal
+): Promise<NoteHistoryResponse> {
+  const query = new URLSearchParams({ path: notePath });
+  return requestJson<NoteHistoryResponse>(
+    `/api/documents/notes-history?${query.toString()}`,
+    { signal },
+    "Failed to load note history"
+  );
+}
+
+export async function fetchNoteDiff(
+  notePath: string,
+  commitHash?: string,
+  signal?: AbortSignal
+): Promise<NoteDiffResponse> {
+  const query = new URLSearchParams({ path: notePath });
+  if (commitHash) {
+    query.set("commit", commitHash);
+  }
+  return requestJson<NoteDiffResponse>(
+    `/api/documents/notes-diff?${query.toString()}`,
+    { signal },
+    "Failed to load note diff"
+  );
+}
+
+export async function revertLivingNote(
+  notePath: string,
+  commitHash?: string
+): Promise<RevertNoteResponse> {
+  return requestJson<RevertNoteResponse>(
+    "/api/documents/notes-revert",
+    {
+      method: "POST",
+      body: JSON.stringify({ path: notePath, ...(commitHash ? { commitHash } : {}) })
+    },
+    "Failed to revert living note"
+  );
 }
 
 export async function fetchSessions(signal?: AbortSignal): Promise<SessionRecord[]> {

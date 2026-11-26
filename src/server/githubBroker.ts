@@ -1,0 +1,555 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+import type {
+  GitCommitRequest,
+  GitCommitResponse,
+  GitHubBrokerStatusResponse,
+  GitHubPullRequestSummary,
+  GitPushRequest,
+  GitPushResponse,
+  UpsertPullRequestRequest,
+  UpsertPullRequestResponse
+} from "../shared/chat.js";
+import { getGitStatus } from "./gitInspector.js";
+import { RepoPathError, resolveRepoPath } from "./repos.js";
+
+const execFileAsync = promisify(execFile);
+
+const GIT_TIMEOUT_MS = 20_000;
+const GIT_MAX_BUFFER = 4 * 1024 * 1024;
+const REMOTE_NAME_REGEX = /^[a-zA-Z0-9._-]+$/;
+const BRANCH_NAME_REGEX = /^[a-zA-Z0-9._/-]+$/;
+
+export interface GitHubHttpResponse {
+  status: number;
+  json<T = unknown>(): Promise<T>;
+  text(): Promise<string>;
+}
+
+export type GitHubFetchTransport = (
+  url: string,
+  init: {
+    method: string;
+    headers: Record<string, string>;
+    body?: string;
+  }
+) => Promise<GitHubHttpResponse>;
+
+export interface GitHubBrokerOptions {
+  pat?: string;
+  apiBaseUrl?: string;
+  authorName?: string;
+  authorEmail?: string;
+  transport?: GitHubFetchTransport;
+}
+
+export type GitHubBrokerErrorCode =
+  | "bad_request"
+  | "tier2_confirmation_required"
+  | "not_found"
+  | "conflict"
+  | "invalid_remote"
+  | "github_not_configured"
+  | "github_api_error"
+  | "git_error";
+
+export function redactCredentials(text: string, pat?: string): string {
+  let cleaned = text;
+  if (pat && pat.trim().length > 0) {
+    const token = pat.trim();
+    const basicToken = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
+    cleaned = cleaned.split(token).join("[REDACTED_PAT]");
+    cleaned = cleaned.split(basicToken).join("[REDACTED_AUTH]");
+  }
+  cleaned = cleaned
+    .replace(/github_pat_[A-Za-z0-9_]+/g, "[REDACTED_PAT]")
+    .replace(/gh[pousr]_[A-Za-z0-9_]+/g, "[REDACTED_PAT]")
+    .replace(/Authorization:\s*(?:Basic|Bearer)\s+[^\s"']+/gi, "Authorization: [REDACTED]");
+  return cleaned;
+}
+
+export class GitHubBrokerError extends Error {
+  readonly code: GitHubBrokerErrorCode;
+  readonly status: 400 | 403 | 404 | 409 | 500 | 502 | 503;
+
+  constructor(
+    code: GitHubBrokerErrorCode,
+    message: string,
+    status: 400 | 403 | 404 | 409 | 500 | 502 | 503,
+    pat?: string
+  ) {
+    super(redactCredentials(message, pat));
+    this.name = "GitHubBrokerError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+function defaultTransport(): GitHubFetchTransport {
+  return async (url, init) => {
+    const res = await fetch(url, init);
+    return {
+      status: res.status,
+      json: <T>() => res.json() as Promise<T>,
+      text: () => res.text()
+    };
+  };
+}
+
+interface GitExecOutput {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+}
+
+async function execGit(repoReal: string, args: string[], pat?: string): Promise<GitExecOutput> {
+  try {
+    const { stdout, stderr } = await execFileAsync("git", args, {
+      cwd: repoReal,
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_ASKPASS: "",
+        SSH_ASKPASS: "",
+        LC_ALL: "C"
+      },
+      encoding: "utf8",
+      timeout: GIT_TIMEOUT_MS,
+      maxBuffer: GIT_MAX_BUFFER
+    });
+    return {
+      stdout: redactCredentials(stdout, pat),
+      stderr: redactCredentials(stderr, pat),
+      exitCode: 0
+    };
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException & {
+      stdout?: string;
+      stderr?: string;
+      status?: number;
+      code?: number | string;
+    };
+    const exitCode =
+      typeof err.code === "number"
+        ? err.code
+        : typeof err.status === "number"
+          ? err.status
+          : 1;
+    if (typeof err.stdout === "string" || typeof err.stderr === "string") {
+      return {
+        stdout: redactCredentials(err.stdout ?? "", pat),
+        stderr: redactCredentials(err.stderr ?? "", pat),
+        exitCode
+      };
+    }
+    throw new GitHubBrokerError("git_error", err.message, 500, pat);
+  }
+}
+
+function resolveValidatedRepo(reposRoot: string, repoName: string, pat?: string): string {
+  try {
+    return resolveRepoPath(reposRoot, repoName);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Invalid repository";
+    if (error instanceof RepoPathError && message.startsWith("Repository not found:")) {
+      throw new GitHubBrokerError("not_found", message, 404, pat);
+    }
+    throw new GitHubBrokerError("bad_request", message, 400, pat);
+  }
+}
+
+export function parseGitHubRemoteUrl(
+  remoteUrl: string
+): { owner: string; repo: string } | null {
+  const trimmed = remoteUrl.trim();
+  const httpsMatch = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(trimmed);
+  if (httpsMatch && httpsMatch[1] && httpsMatch[2]) {
+    return { owner: httpsMatch[1], repo: httpsMatch[2] };
+  }
+  const sshMatch = /^git@github\.com:([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i.exec(trimmed);
+  if (sshMatch && sshMatch[1] && sshMatch[2]) {
+    return { owner: sshMatch[1], repo: sshMatch[2] };
+  }
+  return null;
+}
+
+function isLocalBareRemoteUrl(remoteUrl: string): boolean {
+  if (remoteUrl.startsWith("file://")) {
+    const localPath = remoteUrl.slice("file://".length);
+    return path.isAbsolute(localPath) && fs.existsSync(localPath);
+  }
+  return path.isAbsolute(remoteUrl) && fs.existsSync(remoteUrl);
+}
+
+async function readRemoteUrl(repoReal: string, remoteName: string, pat?: string): Promise<string | null> {
+  const res = await execGit(repoReal, ["remote", "get-url", remoteName], pat);
+  if (res.exitCode !== 0) {
+    return null;
+  }
+  return res.stdout.trim() || null;
+}
+
+export async function getGitHubBrokerStatus(
+  reposRoot: string,
+  repoName: string,
+  options: GitHubBrokerOptions = {}
+): Promise<GitHubBrokerStatusResponse> {
+  resolveValidatedRepo(reposRoot, repoName, options.pat);
+  const status = await getGitStatus(reposRoot, repoName);
+  const repoReal = resolveRepoPath(reposRoot, repoName);
+  const remoteUrl = await readRemoteUrl(repoReal, "origin", options.pat);
+  const githubRepo = remoteUrl ? parseGitHubRemoteUrl(remoteUrl) : null;
+  const configured = Boolean(options.pat && options.pat.trim().length > 0);
+
+  return {
+    configured,
+    repoName,
+    branch: status.branch,
+    remoteUrl: remoteUrl ? redactCredentials(remoteUrl, options.pat) : null,
+    githubRepo,
+    canCommit: !status.clean,
+    canPush: Boolean(status.branch && remoteUrl && (isLocalBareRemoteUrl(remoteUrl) || (githubRepo && configured))),
+    canCreatePr: Boolean(status.branch && githubRepo && configured)
+  };
+}
+
+export async function commitRepoChanges(
+  reposRoot: string,
+  repoName: string,
+  input: GitCommitRequest,
+  options: GitHubBrokerOptions = {}
+): Promise<GitCommitResponse> {
+  if (input.confirmTier2 !== true) {
+    throw new GitHubBrokerError(
+      "tier2_confirmation_required",
+      "Tier-2 user confirmation is required to commit changes",
+      403,
+      options.pat
+    );
+  }
+  const message = typeof input.message === "string" ? input.message.trim() : "";
+  if (!message) {
+    throw new GitHubBrokerError("bad_request", "Commit message must not be empty", 400, options.pat);
+  }
+
+  const repoReal = resolveValidatedRepo(reposRoot, repoName, options.pat);
+  const statusBefore = await getGitStatus(reposRoot, repoName);
+  if (statusBefore.files.length === 0) {
+    throw new GitHubBrokerError("conflict", "No repository changes to commit", 409, options.pat);
+  }
+
+  // Stage only non-dotfile paths discovered by getGitStatus (protects .env secrets).
+  const safePaths: string[] = [];
+  for (const file of statusBefore.files) {
+    safePaths.push(file.path);
+    if (file.oldPath) {
+      safePaths.push(file.oldPath);
+    }
+  }
+  const addRes = await execGit(repoReal, ["add", "-A", "--", ...safePaths], options.pat);
+  if (addRes.exitCode !== 0) {
+    throw new GitHubBrokerError("git_error", addRes.stderr.trim() || "git add failed", 500, options.pat);
+  }
+
+  const authorName = options.authorName?.trim() || "System Relay Agent";
+  const authorEmail = options.authorEmail?.trim() || "relay@local";
+  const commitRes = await execGit(
+    repoReal,
+    ["-c", `user.name=${authorName}`, "-c", `user.email=${authorEmail}`, "commit", "-m", message],
+    options.pat
+  );
+  if (commitRes.exitCode !== 0) {
+    const reason = (commitRes.stderr || commitRes.stdout).trim();
+    throw new GitHubBrokerError("git_error", reason || "git commit failed", 500, options.pat);
+  }
+
+  const hashRes = await execGit(repoReal, ["rev-parse", "HEAD"], options.pat);
+  const commitHash = hashRes.stdout.trim();
+  const updatedStatus = await getGitStatus(reposRoot, repoName);
+
+  return {
+    repoName,
+    branch: updatedStatus.branch,
+    commitHash,
+    shortHash: commitHash.slice(0, 7),
+    message,
+    status: updatedStatus
+  };
+}
+
+export async function pushRepoBranch(
+  reposRoot: string,
+  repoName: string,
+  input: GitPushRequest,
+  options: GitHubBrokerOptions = {}
+): Promise<GitPushResponse> {
+  if (input.confirmTier2 !== true) {
+    throw new GitHubBrokerError(
+      "tier2_confirmation_required",
+      "Tier-2 user confirmation is required to push branch changes",
+      403,
+      options.pat
+    );
+  }
+
+  const remote = (input.remote?.trim() || "origin");
+  if (!REMOTE_NAME_REGEX.test(remote)) {
+    throw new GitHubBrokerError("bad_request", `Invalid remote name "${remote}"`, 400, options.pat);
+  }
+
+  const repoReal = resolveValidatedRepo(reposRoot, repoName, options.pat);
+  const statusBefore = await getGitStatus(reposRoot, repoName);
+  const targetBranch = input.branch?.trim() || statusBefore.branch;
+  if (!targetBranch) {
+    throw new GitHubBrokerError(
+      "conflict",
+      "Cannot push while repository is on detached HEAD",
+      409,
+      options.pat
+    );
+  }
+  if (!BRANCH_NAME_REGEX.test(targetBranch) || targetBranch.startsWith("-")) {
+    throw new GitHubBrokerError("bad_request", `Invalid branch name "${targetBranch}"`, 400, options.pat);
+  }
+
+  const remoteUrl = await readRemoteUrl(repoReal, remote, options.pat);
+  if (!remoteUrl) {
+    throw new GitHubBrokerError(
+      "invalid_remote",
+      `Remote "${remote}" is not configured for repository "${repoName}"`,
+      400,
+      options.pat
+    );
+  }
+
+  const isLocalBare = isLocalBareRemoteUrl(remoteUrl);
+  const githubRepo = parseGitHubRemoteUrl(remoteUrl);
+  if (!isLocalBare && !githubRepo) {
+    throw new GitHubBrokerError(
+      "invalid_remote",
+      `Remote "${remote}" must target github.com or an approved local bare repo`,
+      400,
+      options.pat
+    );
+  }
+
+  const pushConfigArgs: string[] = [];
+  if (!isLocalBare) {
+    if (!options.pat || !options.pat.trim()) {
+      throw new GitHubBrokerError(
+        "github_not_configured",
+        "Host GITHUB_PAT is not configured for remote push",
+        503,
+        options.pat
+      );
+    }
+    if (!remoteUrl.startsWith("https://")) {
+      throw new GitHubBrokerError(
+        "invalid_remote",
+        `GitHub PAT broker pushes require HTTPS remote URL, got "${remoteUrl}"`,
+        400,
+        options.pat
+      );
+    }
+    const basicAuth = Buffer.from(`x-access-token:${options.pat.trim()}`, "utf8").toString("base64");
+    pushConfigArgs.push(
+      "-c",
+      "credential.helper=",
+      "-c",
+      `http.extraheader=Authorization: Basic ${basicAuth}`
+    );
+  }
+
+  const pushArgs = [...pushConfigArgs, "push"];
+  if (input.setUpstream !== false) {
+    pushArgs.push("-u");
+  }
+  pushArgs.push(remote, targetBranch);
+
+  const pushRes = await execGit(repoReal, pushArgs, options.pat);
+  if (pushRes.exitCode !== 0) {
+    const detail = (pushRes.stderr || pushRes.stdout).trim() || "git push failed";
+    throw new GitHubBrokerError("git_error", detail, 502, options.pat);
+  }
+
+  const updatedStatus = await getGitStatus(reposRoot, repoName);
+  return {
+    repoName,
+    remote,
+    branch: targetBranch,
+    output: (pushRes.stderr || pushRes.stdout).trim() || `Pushed ${targetBranch} to ${remote}`,
+    status: updatedStatus
+  };
+}
+
+interface RawGitHubPr {
+  number: number;
+  title: string;
+  body: string | null;
+  state: string;
+  html_url: string;
+  head?: { ref?: string };
+  base?: { ref?: string };
+  draft?: boolean;
+}
+
+function mapPullRequestSummary(raw: RawGitHubPr): GitHubPullRequestSummary {
+  return {
+    number: raw.number,
+    title: raw.title,
+    body: raw.body ?? "",
+    state: raw.state,
+    htmlUrl: raw.html_url,
+    head: raw.head?.ref ?? "",
+    base: raw.base?.ref ?? "",
+    draft: Boolean(raw.draft)
+  };
+}
+
+export async function upsertGitHubPullRequest(
+  reposRoot: string,
+  repoName: string,
+  input: UpsertPullRequestRequest,
+  options: GitHubBrokerOptions = {}
+): Promise<UpsertPullRequestResponse> {
+  if (input.confirmTier2 !== true) {
+    throw new GitHubBrokerError(
+      "tier2_confirmation_required",
+      "Tier-2 user confirmation is required to create or update a Pull Request",
+      403,
+      options.pat
+    );
+  }
+  const pat = options.pat?.trim();
+  if (!pat) {
+    throw new GitHubBrokerError(
+      "github_not_configured",
+      "Host GITHUB_PAT is not configured",
+      503,
+      options.pat
+    );
+  }
+
+  const title = typeof input.title === "string" ? input.title.trim() : "";
+  if (!title) {
+    throw new GitHubBrokerError("bad_request", "Pull Request title is required", 400, pat);
+  }
+
+  const repoReal = resolveValidatedRepo(reposRoot, repoName, pat);
+  const status = await getGitStatus(reposRoot, repoName);
+  const head = input.head?.trim() || status.branch;
+  const base = input.base?.trim() || "main";
+  if (!head) {
+    throw new GitHubBrokerError(
+      "conflict",
+      "Cannot create Pull Request from detached HEAD",
+      409,
+      pat
+    );
+  }
+  if (head === base) {
+    throw new GitHubBrokerError(
+      "bad_request",
+      `Pull Request head branch "${head}" must differ from base branch "${base}"`,
+      400,
+      pat
+    );
+  }
+
+  const remoteUrl = await readRemoteUrl(repoReal, "origin", pat);
+  const githubRepo = remoteUrl ? parseGitHubRemoteUrl(remoteUrl) : null;
+  if (!githubRepo) {
+    throw new GitHubBrokerError(
+      "invalid_remote",
+      "Repository 'origin' remote is missing or is not a github.com repository",
+      400,
+      pat
+    );
+  }
+
+  const apiBase = (options.apiBaseUrl?.trim() || "https://api.github.com").replace(/\/+$/, "");
+  const transport = options.transport ?? defaultTransport();
+  const headers = {
+    Authorization: `Bearer ${pat}`,
+    Accept: "application/vnd.github+json",
+    "Content-Type": "application/json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "system-relay-agent"
+  };
+
+  const listQuery = new URLSearchParams({
+    state: "open",
+    head: `${githubRepo.owner}:${head}`
+  });
+  const listUrl = `${apiBase}/repos/${encodeURIComponent(githubRepo.owner)}/${encodeURIComponent(githubRepo.repo)}/pulls?${listQuery.toString()}`;
+  const listRes = await transport(listUrl, { method: "GET", headers });
+  if (listRes.status < 200 || listRes.status >= 300) {
+    const errText = await listRes.text().catch(() => "");
+    throw new GitHubBrokerError(
+      "github_api_error",
+      `GitHub API error (${listRes.status}) while checking open PRs: ${errText}`,
+      502,
+      pat
+    );
+  }
+
+  const openPrs = (await listRes.json<RawGitHubPr[]>()) ?? [];
+  const existing = openPrs[0];
+  const prBody = typeof input.body === "string" ? input.body : "";
+
+  if (existing) {
+    const updateUrl = `${apiBase}/repos/${encodeURIComponent(githubRepo.owner)}/${encodeURIComponent(githubRepo.repo)}/pulls/${existing.number}`;
+    const patchRes = await transport(updateUrl, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        title,
+        body: prBody,
+        base
+      })
+    });
+    if (patchRes.status < 200 || patchRes.status >= 300) {
+      const errText = await patchRes.text().catch(() => "");
+      throw new GitHubBrokerError(
+        "github_api_error",
+        `GitHub API error (${patchRes.status}) updating PR #${existing.number}: ${errText}`,
+        502,
+        pat
+      );
+    }
+    const updated = await patchRes.json<RawGitHubPr>();
+    return {
+      action: "updated",
+      pullRequest: mapPullRequestSummary(updated)
+    };
+  }
+
+  const createUrl = `${apiBase}/repos/${encodeURIComponent(githubRepo.owner)}/${encodeURIComponent(githubRepo.repo)}/pulls`;
+  const createRes = await transport(createUrl, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      title,
+      body: prBody,
+      head,
+      base,
+      draft: Boolean(input.draft)
+    })
+  });
+  if (createRes.status < 200 || createRes.status >= 300) {
+    const errText = await createRes.text().catch(() => "");
+    throw new GitHubBrokerError(
+      "github_api_error",
+      `GitHub API error (${createRes.status}) creating PR: ${errText}`,
+      502,
+      pat
+    );
+  }
+  const created = await createRes.json<RawGitHubPr>();
+  return {
+    action: "created",
+    pullRequest: mapPullRequestSummary(created)
+  };
+}
