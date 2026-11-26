@@ -59,6 +59,7 @@ services:
       PROXY_HOST: "0.0.0.0"
       PROXY_PORT: "3128"
       ALLOWED_PROXY_HOSTS: ${ALLOWED_PROXY_HOSTS:-}
+      EXTRA_ALLOWED_PROXY_HOSTS: ${EXTRA_ALLOWED_PROXY_HOSTS:-}
     networks:
       system-relay-internal:
         aliases:
@@ -111,6 +112,7 @@ services:
       DOC_MAX_FILE_BYTES: "${DOC_MAX_FILE_BYTES:-26214400}"
       DOC_MAX_TOTAL_BYTES: "${DOC_MAX_TOTAL_BYTES:-524288000}"
       GITHUB_PAT: ${GITHUB_PAT:-}
+      SANDBOX_GH_TOKEN: ${SANDBOX_GH_TOKEN:-}
       GITHUB_API_BASE_URL: ${GITHUB_API_BASE_URL:-https://api.github.com}
       GIT_AUTHOR_NAME: ${GIT_AUTHOR_NAME:-System Relay Agent}
       GIT_AUTHOR_EMAIL: ${GIT_AUTHOR_EMAIL:-relay@local}

@@ -19,7 +19,7 @@ function makeTempDir(prefix: string): string {
 function createFakeDockerBinary(
   dir: string,
   argsLogPath: string,
-  options: { failStderr?: string; exitCode?: number } = {}
+  options: { failStderr?: string; exitCode?: number; envLogPath?: string } = {}
 ): string {
   const fakeAcpPath = path.resolve(process.cwd(), "scripts/fake-acp-agent.mjs");
   const scriptPath = path.join(dir, "fake-docker");
@@ -28,7 +28,12 @@ function createFakeDockerBinary(
     `import fs from "node:fs";`,
     `import { spawn } from "node:child_process";`,
     `const args = process.argv.slice(2);`,
-    `fs.writeFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(args));`
+    `fs.writeFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(args));`,
+    ...(options.envLogPath
+      ? [
+          `fs.writeFileSync(${JSON.stringify(options.envLogPath)}, JSON.stringify({ GH_TOKEN: process.env.GH_TOKEN ?? null }));`
+        ]
+      : [])
   ];
   if (options.failStderr) {
     lines.push(
@@ -628,5 +633,71 @@ describe("Docker Sandbox Launcher", () => {
         process.env.GITHUB_PAT = priorPat;
       }
     }
+  });
+
+  it("injects SANDBOX_GH_TOKEN into child env as GH_TOKEN without placing the secret in docker args or reusing GITHUB_PAT", async () => {
+    const baseDir = makeTempDir("relay-gh-sandbox-");
+    const reposRoot = path.join(baseDir, "repos");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+
+    const hostOnlyConfig = loadServerConfig({ GITHUB_PAT: "host_pat_should_not_leak" });
+    expect(hostOnlyConfig.sandbox.ghToken).toBeUndefined();
+
+    const argsWithoutGh = buildDockerSandboxArgs(
+      { ...hostOnlyConfig.sandbox, reposRoot },
+      "alpha"
+    );
+    expect(argsWithoutGh).not.toContain("GH_TOKEN");
+
+    const sandboxCfg = loadServerConfig({
+      GITHUB_PAT: "host_pat_should_not_leak",
+      SANDBOX_GH_TOKEN: "sandbox_pat_secret_123"
+    });
+    expect(sandboxCfg.sandbox.ghToken).toBe("sandbox_pat_secret_123");
+
+    const argsWithGh = buildDockerSandboxArgs({ ...sandboxCfg.sandbox, reposRoot }, "alpha");
+    expect(argsWithGh).toEqual(
+      expect.arrayContaining([
+        "-e",
+        "GH_TOKEN",
+        "GH_PROMPT_DISABLED=1",
+        "GH_NO_UPDATE_NOTIFIER=1"
+      ])
+    );
+    expect(argsWithGh.join(" ")).not.toContain("sandbox_pat_secret_123");
+    expect(argsWithGh.join(" ")).not.toContain("host_pat_should_not_leak");
+
+    const argsLogPath = path.join(baseDir, "gh-docker-args.json");
+    const envLogPath = path.join(baseDir, "gh-docker-env.json");
+    const fakeDockerBin = createFakeDockerBinary(baseDir, argsLogPath, { envLogPath });
+
+    const runtime = createDockerAcpRuntime({
+      dockerBin: fakeDockerBin,
+      reposRoot,
+      contextRoot: path.join(baseDir, "context"),
+      uploadedDocsRoot: path.join(baseDir, "uploaded_documents"),
+      ghToken: "sandbox_pat_secret_123",
+      warmIdleMs: 0
+    });
+
+    await runtime.runTurn({
+      sessionId: "sess-gh-1",
+      repoPath: path.join(reposRoot, "alpha"),
+      repoName: "alpha",
+      prompt: "Check gh",
+      mode: "plan",
+      attachedResources: [],
+      priorMessages: [],
+      onDelta() {}
+    });
+
+    const recordedArgs = JSON.parse(fs.readFileSync(argsLogPath, "utf8")) as string[];
+    expect(recordedArgs).toContain("GH_TOKEN");
+    expect(recordedArgs.join(" ")).not.toContain("sandbox_pat_secret_123");
+
+    const recordedEnv = JSON.parse(fs.readFileSync(envLogPath, "utf8")) as {
+      GH_TOKEN: string | null;
+    };
+    expect(recordedEnv.GH_TOKEN).toBe("sandbox_pat_secret_123");
   });
 });
