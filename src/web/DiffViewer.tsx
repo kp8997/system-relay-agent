@@ -8,6 +8,7 @@ import type {
   GitRepoStatusResponse
 } from "../shared/chat.js";
 import { fetchGitFileDiff, fetchGitStatus, revertGitFile } from "./chatClient.js";
+import { DrawerSheet } from "./DrawerSheet.js";
 import { GitHubActionSheet } from "./GitHubActionSheet.js";
 
 export interface DiffViewerProps {
@@ -78,7 +79,7 @@ function buildSplitRows(hunk: GitDiffHunk): SplitDiffRow[] {
 
 function lineToneClass(line: GitDiffLine | null): string {
   if (!line) {
-    return "bg-slate-950/60 text-slate-600";
+    return "bg-zinc-950/60 text-zinc-400";
   }
   switch (line.type) {
     case "add":
@@ -86,9 +87,9 @@ function lineToneClass(line: GitDiffLine | null): string {
     case "del":
       return "bg-rose-950/50 text-rose-200";
     case "meta":
-      return "bg-slate-900/70 text-slate-400 italic";
+      return "bg-zinc-900/70 text-zinc-400 italic";
     default:
-      return "text-slate-300";
+      return "text-zinc-300";
   }
 }
 
@@ -108,6 +109,7 @@ export function DiffViewer({
   const [loadingDiff, setLoadingDiff] = useState<boolean>(false);
   const [confirmingRevertPath, setConfirmingRevertPath] = useState<string | null>(null);
   const [isReverting, setIsReverting] = useState<boolean>(false);
+  const [revertNotice, setRevertNotice] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const loadStatus = useCallback(
@@ -148,6 +150,7 @@ export function DiffViewer({
       return;
     }
     setConfirmingRevertPath(null);
+    setRevertNotice(null);
     const controller = new AbortController();
     void loadStatus(controller.signal);
     return () => {
@@ -201,10 +204,12 @@ export function DiffViewer({
     }
     setIsReverting(true);
     setErrorMessage(null);
+    setRevertNotice(null);
     try {
       const res = await revertGitFile(repoName, targetPath);
       setStatus(res.status);
       setConfirmingRevertPath(null);
+      setRevertNotice(`Reverted ${targetPath}.`);
       const nextSelected = res.status.files[0]?.path ?? null;
       setSelectedPath(nextSelected);
       if (!nextSelected) {
@@ -217,126 +222,119 @@ export function DiffViewer({
     }
   };
 
-  if (!open) {
-    return null;
-  }
-
   return (
-    <div
-      className="fixed inset-0 z-40 flex items-end justify-center bg-slate-950/70 lg:items-stretch lg:justify-end"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) {
-          onClose();
-        }
-      }}
-    >
-      <section
-        role="dialog"
-        aria-modal="true"
-        aria-label="Git Inspector"
-        className="flex h-[85vh] w-full flex-col gap-3 rounded-t-2xl border border-slate-700 bg-slate-900 p-4 text-slate-100 shadow-2xl lg:h-full lg:max-w-3xl lg:rounded-l-2xl lg:rounded-tr-none lg:p-5"
-      >
-        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-sm font-semibold text-slate-100">Git Inspector</h2>
-            <span className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-0.5 font-mono text-xs text-slate-300">
-              {repoName}
+    <DrawerSheet open={open} onClose={onClose} ariaLabel="Git Inspector" maxWidthClass="lg:max-w-4xl">
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-sm font-semibold text-zinc-100">Git Inspector</h2>
+          <span className="rounded-full border border-zinc-700 bg-zinc-950 px-2.5 py-0.5 font-mono text-xs text-zinc-300">
+            {repoName}
+          </span>
+          {status && (
+            <span className="rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-xs text-emerald-200">
+              {status.branch ?? "Detached HEAD"}
             </span>
-            {status && (
-              <span className="rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-xs text-emerald-200">
-                {status.branch ?? "Detached HEAD"}
-              </span>
-            )}
-            {status && status.ahead > 0 && (
-              <span className="font-mono text-xs text-sky-300">↑{status.ahead}</span>
-            )}
-            {status && status.behind > 0 && (
-              <span className="font-mono text-xs text-amber-300">↓{status.behind}</span>
-            )}
-          </div>
+          )}
+          {status && status.ahead > 0 && (
+            <span className="font-mono text-xs text-sky-300 tabular-nums">↑{status.ahead}</span>
+          )}
+          {status && status.behind > 0 && (
+            <span className="font-mono text-xs text-amber-300 tabular-nums">↓{status.behind}</span>
+          )}
+        </div>
 
-          <div className="flex items-center gap-2">
-            <div
-              className="inline-flex rounded-xl border border-slate-700 bg-slate-950 p-0.5"
-              role="group"
-              aria-label="Git inspector section"
-            >
-              <button
-                type="button"
-                aria-pressed={activeTab === "diffs"}
-                onClick={() => setActiveTab("diffs")}
-                className={`min-h-8 rounded-lg px-2.5 py-1 text-xs font-medium ${
-                  activeTab === "diffs"
-                    ? "bg-slate-700 text-slate-100"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                Diffs
-              </button>
-              <button
-                type="button"
-                aria-pressed={activeTab === "github"}
-                onClick={() => setActiveTab("github")}
-                className={`min-h-8 rounded-lg px-2.5 py-1 text-xs font-medium ${
-                  activeTab === "github"
-                    ? "bg-slate-700 text-slate-100"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                Commit / Push / PR
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={() => void loadStatus()}
-              disabled={loadingStatus}
-              className="min-h-9 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-500 disabled:opacity-50"
-            >
-              {loadingStatus ? "Refreshing…" : "Refresh"}
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="min-h-9 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-500"
-            >
-              Close
-            </button>
-          </div>
-        </header>
-
-        {errorMessage && (
+        <div className="flex flex-wrap items-center gap-2">
           <div
-            role="alert"
-            className="rounded-xl border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200"
+            className="inline-flex rounded-xl border border-zinc-700 bg-zinc-950 p-0.5"
+            role="group"
+            aria-label="Git inspector section"
           >
-            {errorMessage}
+            <button
+              type="button"
+              aria-pressed={activeTab === "diffs"}
+              onClick={() => setActiveTab("diffs")}
+              className={`min-h-10 rounded-lg px-2.5 py-1 text-xs font-medium transition focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8 ${
+                activeTab === "diffs"
+                  ? "bg-zinc-800 text-zinc-100"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              Diffs
+            </button>
+            <button
+              type="button"
+              aria-pressed={activeTab === "github"}
+              onClick={() => setActiveTab("github")}
+              className={`min-h-10 rounded-lg px-2.5 py-1 text-xs font-medium transition focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8 ${
+                activeTab === "github"
+                  ? "bg-zinc-800 text-zinc-100"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              Commit / Push / PR
+            </button>
           </div>
-        )}
+          <button
+            type="button"
+            onClick={() => void loadStatus()}
+            disabled={loadingStatus}
+            className="min-h-11 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-50 sm:min-h-9"
+          >
+            {loadingStatus ? "Refreshing…" : "Refresh"}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-11 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9"
+          >
+            Close
+          </button>
+        </div>
+      </header>
 
-        {activeTab === "github" ? (
-          <GitHubActionSheet
-            repoName={repoName}
-            isTurnActive={isTurnActive}
-            hasLocalChanges={Boolean(status && status.files.length > 0)}
-            onStatusUpdated={(nextStatus) => {
-              setStatus(nextStatus);
-              const nextSelected = nextStatus.files[0]?.path ?? null;
-              setSelectedPath(nextSelected);
-              if (!nextSelected) {
-                setDiff(null);
-              }
-            }}
-          />
-        ) : (
+      {errorMessage && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200"
+        >
+          {errorMessage}
+        </div>
+      )}
+
+      {revertNotice && (
+        <div
+          role="status"
+          className="rounded-xl border border-emerald-500/40 bg-emerald-950/35 px-3 py-2 text-xs text-emerald-200"
+        >
+          {revertNotice}
+        </div>
+      )}
+
+      {activeTab === "github" ? (
+        <GitHubActionSheet
+          repoName={repoName}
+          isTurnActive={isTurnActive}
+          hasLocalChanges={Boolean(status && status.files.length > 0)}
+          changedFiles={status?.files ?? []}
+          onStatusUpdated={(nextStatus) => {
+            setStatus(nextStatus);
+            const nextSelected = nextStatus.files[0]?.path ?? null;
+            setSelectedPath(nextSelected);
+            if (!nextSelected) {
+              setDiff(null);
+            }
+          }}
+        />
+      ) : (
         <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-[15rem_1fr]">
-          <div className="flex max-h-44 flex-col gap-2 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/60 p-2 lg:max-h-none">
-            <div className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+          <div className="flex max-h-44 flex-col gap-2 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950/60 p-2 lg:max-h-none">
+            <div className="px-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400 tabular-nums">
               Changed Files ({status?.files.length ?? 0})
             </div>
             {loadingStatus && !status ? (
-              <p className="px-1 py-2 text-xs text-slate-400">Loading repository status…</p>
+              <p className="px-1 py-2 text-xs text-zinc-400">Loading repository status…</p>
             ) : !status || status.files.length === 0 ? (
-              <p className="px-1 py-2 text-xs text-slate-400">Working tree clean.</p>
+              <p className="px-1 py-2 text-xs text-zinc-400">Working tree clean.</p>
             ) : (
               status.files.map((file) => {
                 const isSelected = file.path === selectedPath;
@@ -347,12 +345,13 @@ export function DiffViewer({
                     aria-pressed={isSelected}
                     onClick={() => {
                       setConfirmingRevertPath(null);
+                      setRevertNotice(null);
                       setSelectedPath(file.path);
                     }}
-                    className={`flex min-h-10 w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition ${
+                    className={`flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-10 ${
                       isSelected
-                        ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-100"
-                        : "border-transparent bg-slate-900/70 text-slate-300 hover:border-slate-700"
+                        ? "border-sky-500/50 bg-sky-500/15 text-sky-100"
+                        : "border-transparent bg-zinc-900/70 text-zinc-300 hover:border-zinc-700"
                     }`}
                   >
                     <span className="truncate font-mono">{file.path}</span>
@@ -367,16 +366,16 @@ export function DiffViewer({
             )}
           </div>
 
-          <div className="flex min-h-0 flex-col gap-2 rounded-xl border border-slate-800 bg-slate-950 p-3">
+          <div className="flex min-h-0 flex-col gap-2 rounded-xl border border-zinc-800 bg-zinc-950 p-3">
             {selectedFile ? (
               <>
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2">
                   <div className="min-w-0">
-                    <div className="truncate font-mono text-xs text-slate-100">
+                    <div className="truncate font-mono text-xs text-zinc-100">
                       {selectedFile.path}
                     </div>
                     {selectedFile.oldPath && (
-                      <div className="truncate font-mono text-[11px] text-slate-400">
+                      <div className="truncate font-mono text-[11px] text-zinc-400">
                         from {selectedFile.oldPath}
                       </div>
                     )}
@@ -384,7 +383,7 @@ export function DiffViewer({
 
                   <div className="flex flex-wrap items-center gap-2">
                     <div
-                      className="inline-flex rounded-lg border border-slate-700 bg-slate-900 p-0.5"
+                      className="inline-flex rounded-lg border border-zinc-700 bg-zinc-900 p-0.5"
                       role="group"
                       aria-label="Diff view layout"
                     >
@@ -392,10 +391,10 @@ export function DiffViewer({
                         type="button"
                         aria-pressed={layoutMode === "unified"}
                         onClick={() => setLayoutMode("unified")}
-                        className={`min-h-8 rounded-md px-2.5 py-1 text-xs font-medium ${
+                        className={`min-h-10 rounded-md px-2.5 py-1 text-xs font-medium transition focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8 ${
                           layoutMode === "unified"
-                            ? "bg-slate-700 text-slate-100"
-                            : "text-slate-400 hover:text-slate-200"
+                            ? "bg-zinc-800 text-zinc-100"
+                            : "text-zinc-400 hover:text-zinc-200"
                         }`}
                       >
                         Unified View
@@ -404,10 +403,10 @@ export function DiffViewer({
                         type="button"
                         aria-pressed={layoutMode === "split"}
                         onClick={() => setLayoutMode("split")}
-                        className={`min-h-8 rounded-md px-2.5 py-1 text-xs font-medium ${
+                        className={`min-h-10 rounded-md px-2.5 py-1 text-xs font-medium transition focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8 ${
                           layoutMode === "split"
-                            ? "bg-slate-700 text-slate-100"
-                            : "text-slate-400 hover:text-slate-200"
+                            ? "bg-zinc-800 text-zinc-100"
+                            : "text-zinc-400 hover:text-zinc-200"
                         }`}
                       >
                         Split View
@@ -420,7 +419,7 @@ export function DiffViewer({
                           type="button"
                           disabled={isTurnActive || isReverting}
                           onClick={() => void handleConfirmRevert(selectedFile.path)}
-                          className="min-h-9 rounded-lg bg-rose-500 px-3 py-1 text-xs font-semibold text-slate-950 transition hover:bg-rose-400 disabled:opacity-50"
+                          className="min-h-11 rounded-lg bg-rose-500 px-3 py-1 text-xs font-semibold text-zinc-950 transition hover:bg-rose-400 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-50 sm:min-h-9"
                         >
                           {isReverting ? "Reverting…" : "Confirm Revert"}
                         </button>
@@ -428,7 +427,7 @@ export function DiffViewer({
                           type="button"
                           disabled={isReverting}
                           onClick={() => setConfirmingRevertPath(null)}
-                          className="min-h-9 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:border-slate-500"
+                          className="min-h-11 rounded-lg border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9"
                         >
                           Cancel
                         </button>
@@ -438,13 +437,19 @@ export function DiffViewer({
                         type="button"
                         disabled={isTurnActive || isReverting}
                         onClick={() => setConfirmingRevertPath(selectedFile.path)}
-                        className="min-h-9 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1 text-xs font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="min-h-11 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1 text-xs font-medium text-rose-200 transition hover:bg-rose-500/25 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-9"
                       >
                         Revert File
                       </button>
                     )}
                   </div>
                 </div>
+
+                {isTurnActive && (
+                  <p className="text-[11px] text-zinc-400">
+                    Revert disabled while a turn is running.
+                  </p>
+                )}
 
                 {confirmingRevertPath === selectedFile.path && (
                   <p className="rounded-lg border border-amber-500/30 bg-amber-950/30 px-2.5 py-1.5 text-xs text-amber-200">
@@ -456,13 +461,15 @@ export function DiffViewer({
 
                 <div className="min-h-0 flex-1 overflow-auto font-mono text-xs">
                   {loadingDiff ? (
-                    <p className="py-4 text-slate-400">Loading diff…</p>
+                    <p className="py-4 text-zinc-400">Loading diff…</p>
                   ) : !diff ? (
-                    <p className="py-4 text-slate-400">Select a file to inspect its diff.</p>
+                    <p className="py-4 text-zinc-400">Select a file to inspect its diff.</p>
                   ) : diff.isBinary ? (
-                    <p className="py-4 text-slate-400">Binary file change ({diff.unifiedDiff || "no preview"}).</p>
+                    <p className="py-4 text-zinc-400">
+                      Binary file change ({diff.unifiedDiff || "no preview"}).
+                    </p>
                   ) : diff.hunks.length === 0 ? (
-                    <p className="py-4 text-slate-400">No textual hunks to display.</p>
+                    <p className="py-4 text-zinc-400">No textual hunks to display.</p>
                   ) : (
                     <div className="flex flex-col gap-3">
                       {diff.truncated && (
@@ -473,14 +480,14 @@ export function DiffViewer({
                       {diff.hunks.map((hunk, hunkIdx) => (
                         <div
                           key={`${hunk.header}-${hunkIdx}`}
-                          className="overflow-hidden rounded-lg border border-slate-800"
+                          className="overflow-hidden rounded-lg border border-zinc-800"
                         >
-                          <div className="bg-slate-900 px-2.5 py-1 text-[11px] text-sky-300">
+                          <div className="bg-zinc-900 px-2.5 py-1 text-[11px] text-sky-300">
                             {hunk.header}
                           </div>
 
                           {layoutMode === "unified" ? (
-                            <div className="divide-y divide-slate-900/60">
+                            <div className="overflow-x-auto divide-y divide-zinc-900/60">
                               {hunk.lines.map((line, lineIdx) => {
                                 const prefix =
                                   line.type === "add"
@@ -493,43 +500,47 @@ export function DiffViewer({
                                 return (
                                   <div
                                     key={lineIdx}
-                                    className={`grid grid-cols-[2.5rem_2.5rem_1rem_1fr] items-baseline px-1.5 py-0.5 ${lineToneClass(line)}`}
+                                    className={`grid min-w-max grid-cols-[2.25rem_1rem_1fr] items-baseline px-1.5 py-0.5 sm:grid-cols-[2.75rem_2.75rem_1rem_1fr] ${lineToneClass(line)}`}
                                   >
-                                    <span className="select-none pr-1 text-right text-[11px] text-slate-500">
+                                    <span className="hidden select-none pr-1.5 text-right text-[11px] text-zinc-400 tabular-nums sm:block">
                                       {line.oldLineNumber ?? ""}
                                     </span>
-                                    <span className="select-none pr-1 text-right text-[11px] text-slate-500">
-                                      {line.newLineNumber ?? ""}
+                                    <span className="select-none pr-1.5 text-right text-[11px] text-zinc-400 tabular-nums">
+                                      {line.newLineNumber ?? line.oldLineNumber ?? ""}
                                     </span>
                                     <span className="select-none">{prefix}</span>
-                                    <span className="whitespace-pre-wrap break-all">
-                                      {line.content}
-                                    </span>
+                                    <span className="whitespace-pre pr-3">{line.content}</span>
                                   </div>
                                 );
                               })}
                             </div>
                           ) : (
-                            <div className="divide-y divide-slate-900/60" data-testid="split-diff-view">
+                            <div
+                              className="overflow-x-auto divide-y divide-zinc-900/60"
+                              data-testid="split-diff-view"
+                            >
                               {buildSplitRows(hunk).map((row, rowIdx) => (
-                                <div key={rowIdx} className="grid grid-cols-2 divide-x divide-slate-800">
+                                <div
+                                  key={rowIdx}
+                                  className="grid min-w-[600px] grid-cols-2 divide-x divide-zinc-800"
+                                >
                                   <div
                                     className={`grid grid-cols-[2.5rem_1fr] px-1.5 py-0.5 ${lineToneClass(row.left)}`}
                                   >
-                                    <span className="select-none pr-1 text-right text-[11px] text-slate-500">
+                                    <span className="select-none pr-1.5 text-right text-[11px] text-zinc-400 tabular-nums">
                                       {row.left?.oldLineNumber ?? ""}
                                     </span>
-                                    <span className="whitespace-pre-wrap break-all">
+                                    <span className="whitespace-pre pr-2">
                                       {row.left?.content ?? ""}
                                     </span>
                                   </div>
                                   <div
                                     className={`grid grid-cols-[2.5rem_1fr] px-1.5 py-0.5 ${lineToneClass(row.right)}`}
                                   >
-                                    <span className="select-none pr-1 text-right text-[11px] text-slate-500">
+                                    <span className="select-none pr-1.5 text-right text-[11px] text-zinc-400 tabular-nums">
                                       {row.right?.newLineNumber ?? ""}
                                     </span>
-                                    <span className="whitespace-pre-wrap break-all">
+                                    <span className="whitespace-pre pr-2">
                                       {row.right?.content ?? ""}
                                     </span>
                                   </div>
@@ -544,14 +555,13 @@ export function DiffViewer({
                 </div>
               </>
             ) : (
-              <p className="py-6 text-center text-xs text-slate-400">
+              <p className="py-6 text-center text-xs text-zinc-400">
                 No pending file changes in this repository.
               </p>
             )}
           </div>
         </div>
-        )}
-      </section>
-    </div>
+      )}
+    </DrawerSheet>
   );
 }

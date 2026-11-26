@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AttachedResource, ResourceEntry, ResourceZone } from "../shared/chat.js";
 import { fetchResources } from "./chatClient.js";
 
@@ -30,15 +30,15 @@ export function ResourceChips({ resources, onRemove, disabled = false }: Resourc
         return (
           <span
             key={`${resource.zone}:${resource.path}`}
-            className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-950/80 px-2.5 py-1 font-mono text-xs text-slate-200"
+            className="inline-flex items-center gap-1 rounded-full border border-zinc-700 bg-zinc-900/90 py-0.5 pr-1 pl-2.5 font-mono text-xs text-zinc-200"
           >
-            <span>{displayPath}</span>
+            <span className="max-w-64 truncate">{displayPath}</span>
             <button
               type="button"
               aria-label={`Remove ${displayPath}`}
               disabled={disabled}
               onClick={() => onRemove(resource)}
-              className="rounded-full px-1 text-slate-400 transition hover:bg-slate-800 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-40"
+              className="inline-flex min-h-8 min-w-8 items-center justify-center rounded-full text-zinc-300 transition hover:bg-zinc-800 hover:text-rose-300 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-6 sm:min-w-6"
             >
               ×
             </button>
@@ -67,6 +67,21 @@ export function ResourcePicker({
   const [entries, setEntries] = useState<ResourceEntry[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -125,7 +140,7 @@ export function ResourcePicker({
     <div
       role="region"
       aria-label="Resource browser"
-      className="flex flex-col gap-3 rounded-xl border border-slate-700 bg-slate-950/90 p-3.5"
+      className="flex flex-col gap-3 rounded-xl border border-zinc-700 bg-zinc-950/95 p-3.5"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-1.5" role="group" aria-label="Workspace zones">
@@ -137,10 +152,10 @@ export function ResourcePicker({
                 type="button"
                 aria-pressed={active}
                 onClick={() => handleZoneChange(opt.zone)}
-                className={`min-h-9 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                className={`min-h-11 rounded-lg border px-2.5 py-1 text-xs font-medium transition focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 ${
                   active
-                    ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-200"
-                    : "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-600"
+                    ? "border-sky-500/60 bg-sky-500/20 text-sky-200"
+                    : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600"
                 }`}
               >
                 {opt.label}
@@ -152,24 +167,24 @@ export function ResourcePicker({
         <button
           type="button"
           onClick={onClose}
-          className="min-h-9 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
+          className="min-h-11 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9"
         >
           Close
         </button>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2 text-xs">
-        <div className="flex items-center gap-2 font-mono text-slate-300">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2 text-xs">
+        <div className="flex items-center gap-2 font-mono text-zinc-300">
           {currentPath.length > 0 && (
             <button
               type="button"
               onClick={handleNavigateUp}
-              className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-sans text-slate-200 hover:bg-slate-800"
+              className="min-h-10 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-sans text-zinc-200 transition hover:bg-zinc-800 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
             >
               Up
             </button>
           )}
-          <span>/{zone}{currentPath ? `/${currentPath}` : ""}</span>
+          <span className="break-all">/{zone}{currentPath ? `/${currentPath}` : ""}</span>
         </div>
 
         {canAttachCurrentFolder && (
@@ -177,7 +192,7 @@ export function ResourcePicker({
             type="button"
             disabled={disabled || isCurrentFolderAttached}
             onClick={() => onAttach(currentFolderResource)}
-            className="min-h-9 rounded-lg border border-emerald-500/50 bg-emerald-500/15 px-2.5 py-1 font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+            className="min-h-11 rounded-lg border border-sky-500/50 bg-sky-500/15 px-3 py-1 font-medium text-sky-200 transition hover:bg-sky-500/25 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-9"
           >
             {isCurrentFolderAttached ? "Folder Attached" : "Attach Current Folder"}
           </button>
@@ -191,9 +206,9 @@ export function ResourcePicker({
       )}
 
       {isLoading ? (
-        <p className="text-xs text-slate-400">Loading workspace entries…</p>
+        <p className="text-xs text-zinc-400">Loading workspace entries…</p>
       ) : entries.length === 0 ? (
-        <p className="text-xs text-slate-500">No folders or files found here.</p>
+        <p className="text-xs text-zinc-400">No folders or files found here.</p>
       ) : (
         <ul className="flex max-h-56 flex-col gap-1.5 overflow-y-auto">
           {entries.map((entry) => {
@@ -208,24 +223,24 @@ export function ResourcePicker({
             return (
               <li
                 key={`${entry.zone}:${entry.path}`}
-                className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-xs"
+                className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-1.5 text-xs"
               >
                 {entry.kind === "directory" ? (
                   <button
                     type="button"
                     onClick={() => setCurrentPath(entry.path)}
-                    className="flex min-h-8 flex-1 items-center gap-1.5 text-left font-mono text-sky-300 hover:underline"
+                    className="flex min-h-10 flex-1 items-center gap-1.5 text-left font-mono text-sky-300 hover:underline focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
                   >
                     <span>{entry.name}/</span>
                   </button>
                 ) : (
-                  <span className="flex-1 truncate font-mono text-slate-300">{entry.name}</span>
+                  <span className="flex-1 truncate font-mono text-zinc-300">{entry.name}</span>
                 )}
                 <button
                   type="button"
                   disabled={disabled || alreadyAttached}
                   onClick={() => onAttach(candidate)}
-                  className="min-h-8 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 font-medium text-slate-200 transition hover:border-emerald-500/60 hover:text-emerald-200 disabled:cursor-not-allowed disabled:opacity-45"
+                  className="min-h-10 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1 font-medium text-zinc-200 transition hover:border-sky-500/60 hover:text-sky-200 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-8"
                 >
                   {alreadyAttached ? "Attached" : "Attach"}
                 </button>

@@ -1,9 +1,9 @@
 {
   "name": "System Relay Agent",
   "short_name": "Relay Agent",
-  "description": "Private Tailscale PWA control surface for your workspace Gemini agent",
+  "description": "Private Tailscale PWA control surface for remote ACP coding agents",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#020617",
-  "theme_color": "#0f172a"
+  "background_color": "#141416",
+  "theme_color": "#141416"
 }

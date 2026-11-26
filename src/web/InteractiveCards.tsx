@@ -25,7 +25,7 @@ export function ThoughtBlock({ thoughtText, isStreaming = false }: ThoughtBlockP
 
   return (
     <details className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 px-3.5 py-2 text-xs text-zinc-400">
-      <summary className="cursor-pointer select-none font-medium text-zinc-300 transition hover:text-zinc-100">
+      <summary className="flex min-h-10 cursor-pointer select-none items-center font-medium text-zinc-300 transition hover:text-zinc-100">
         {isStreaming ? "Reasoning (Streaming…)" : "Reasoning"}
       </summary>
       <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-zinc-300">
@@ -104,29 +104,58 @@ export function PermissionCard({
   onResolve
 }: PermissionCardProps) {
   const { command, targetPaths, noteProposal } = readDetailStrings(approval.detail);
+  const isHighRisk = approval.tier >= 2;
 
   return (
     <section
       aria-label={`Permission request: ${approval.title}`}
-      className="flex flex-col gap-3 rounded-xl border border-amber-500/50 bg-amber-950/25 p-4 text-sm text-amber-50"
+      className={`flex flex-col gap-3 rounded-xl border p-4 text-sm ${
+        isHighRisk
+          ? "border-rose-500/55 bg-rose-950/25 text-rose-50"
+          : "border-amber-500/45 bg-amber-950/20 text-amber-50"
+      }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="rounded-full border border-amber-400/50 bg-amber-500/20 px-2.5 py-0.5 text-xs font-semibold text-amber-200">
+        <span
+          className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
+            isHighRisk
+              ? "border-rose-400/50 bg-rose-500/20 text-rose-200"
+              : "border-amber-400/50 bg-amber-500/20 text-amber-200"
+          }`}
+        >
           Tier {approval.tier} Approval
         </span>
-        <span className="font-mono text-xs text-amber-200/80">{approval.toolName}</span>
+        <span
+          className={`font-mono text-xs ${
+            isHighRisk ? "text-rose-200/90" : "text-amber-200/90"
+          }`}
+        >
+          {approval.toolName}
+        </span>
       </div>
 
-      <p className="font-medium text-amber-100">{approval.title}</p>
+      <p className={`font-medium ${isHighRisk ? "text-rose-100" : "text-amber-100"}`}>
+        {approval.title}
+      </p>
 
       {command && (
-        <pre className="overflow-x-auto rounded-lg border border-amber-500/30 bg-slate-950/80 p-2.5 font-mono text-xs text-amber-100">
+        <pre
+          className={`overflow-x-auto rounded-lg border bg-zinc-950/85 p-2.5 font-mono text-xs ${
+            isHighRisk
+              ? "border-rose-500/30 text-rose-100"
+              : "border-amber-500/30 text-amber-100"
+          }`}
+        >
           {command}
         </pre>
       )}
 
       {targetPaths.length > 0 && (
-        <div className="font-mono text-xs text-amber-200/90">
+        <div
+          className={`font-mono text-xs ${
+            isHighRisk ? "text-rose-200/90" : "text-amber-200/90"
+          }`}
+        >
           Paths: {targetPaths.join(", ")}
         </div>
       )}
@@ -134,9 +163,13 @@ export function PermissionCard({
       {noteProposal && (
         <div
           aria-label="Proposed note diff"
-          className="flex flex-col gap-1.5 rounded-lg border border-amber-500/35 bg-slate-950/90 p-2.5 text-xs"
+          className={`flex flex-col gap-1.5 rounded-lg border bg-zinc-950/90 p-2.5 text-xs ${
+            isHighRisk ? "border-rose-500/35" : "border-amber-500/35"
+          }`}
         >
-          <div className="font-mono text-[11px] text-amber-200">{noteProposal.relativePath}</div>
+          <div className={`font-mono text-[11px] ${isHighRisk ? "text-rose-200" : "text-amber-200"}`}>
+            {noteProposal.relativePath}
+          </div>
           <div className="max-h-48 overflow-auto font-mono text-[11px]">
             {(noteProposal.unifiedDiff || "(no textual diff)")
               .split("\n")
@@ -147,9 +180,9 @@ export function PermissionCard({
                     ? "bg-rose-950/50 text-rose-200"
                     : line.startsWith("@@")
                       ? "text-sky-300"
-                      : "text-slate-300";
+                      : "text-zinc-300";
                 return (
-                  <div key={idx} className={`whitespace-pre-wrap break-all px-1 ${tone}`}>
+                  <div key={idx} className={`whitespace-pre-wrap break-words px-1 ${tone}`}>
                     {line || " "}
                   </div>
                 );
@@ -158,12 +191,12 @@ export function PermissionCard({
         </div>
       )}
 
-      <div className="flex flex-wrap gap-2 pt-1">
+      <div className="flex flex-wrap items-center gap-2 pt-1">
         <button
           type="button"
           disabled={busy}
           onClick={() => onResolve(approval.id, "approve")}
-          className="min-h-11 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+          className="min-h-11 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
         >
           Approve
         </button>
@@ -173,7 +206,7 @@ export function PermissionCard({
             type="button"
             disabled={busy}
             onClick={() => onResolve(approval.id, "approve_session")}
-            className="min-h-11 rounded-xl border border-emerald-500/50 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+            className="min-h-11 rounded-xl border border-emerald-500/50 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
           >
             Approve for Session
           </button>
@@ -183,11 +216,19 @@ export function PermissionCard({
           type="button"
           disabled={busy}
           onClick={() => onResolve(approval.id, "deny")}
-          className="min-h-11 rounded-xl border border-rose-500/50 bg-rose-500/15 px-3.5 py-2 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+          className={`min-h-11 rounded-xl border border-rose-500/50 bg-rose-500/15 px-3.5 py-2 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/25 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 ${
+            isHighRisk ? "sm:ml-auto" : ""
+          }`}
         >
           Deny
         </button>
       </div>
+
+      <p className={`text-[11px] ${isHighRisk ? "text-rose-200/80" : "text-amber-200/80"}`}>
+        {isHighRisk
+          ? "High-impact action — requires explicit approval."
+          : "Session approval allows this tool for the current session."}
+      </p>
     </section>
   );
 }
@@ -246,15 +287,15 @@ export function QuestionCard({ question, busy = false, onSubmit }: QuestionCardP
                 disabled={busy}
                 aria-pressed={selected}
                 onClick={() => toggleOption(option.id)}
-                className={`min-h-11 rounded-xl border px-3 py-2 text-left text-xs transition ${
+                className={`min-h-11 rounded-xl border px-3 py-2 text-left text-xs transition focus-visible:ring-2 focus-visible:ring-sky-400 ${
                   selected
                     ? "border-sky-400 bg-sky-500/25 text-sky-100"
-                    : "border-slate-700 bg-slate-950/80 text-slate-200 hover:border-sky-500/60"
+                    : "border-zinc-700 bg-zinc-950/80 text-zinc-200 hover:border-sky-500/60"
                 }`}
               >
                 <div className="font-medium">{option.label}</div>
                 {option.description && (
-                  <div className="mt-0.5 text-[11px] text-slate-400">{option.description}</div>
+                  <div className="mt-0.5 text-[11px] text-zinc-400">{option.description}</div>
                 )}
               </button>
             );
@@ -274,7 +315,7 @@ export function QuestionCard({ question, busy = false, onSubmit }: QuestionCardP
             disabled={busy}
             onChange={(e) => setFreeText(e.target.value)}
             placeholder="Optional custom answer…"
-            className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+            className="min-h-11 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-base text-zinc-100 placeholder:text-zinc-400 focus:border-sky-400 focus-visible:ring-2 focus-visible:ring-sky-400 sm:text-sm"
           />
         </div>
       )}
@@ -284,7 +325,7 @@ export function QuestionCard({ question, busy = false, onSubmit }: QuestionCardP
           type="button"
           disabled={!canSubmit}
           onClick={handleSubmit}
-          className="min-h-11 rounded-xl bg-sky-400 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
+          className="min-h-11 rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
         >
           Submit Answer
         </button>

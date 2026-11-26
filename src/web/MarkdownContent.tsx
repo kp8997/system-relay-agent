@@ -56,10 +56,13 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
           type="button"
           onClick={handleCopy}
           aria-label={`Copy ${language} code`}
-          className="rounded-md px-2 py-0.5 text-[11px] font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-zinc-100"
+          className="min-h-8 rounded-md px-2.5 py-0.5 text-[11px] font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400"
         >
           {copied ? "Copied" : "Copy"}
         </button>
+        <span role="status" aria-live="polite" className="sr-only">
+          {copied ? `Copied ${language} code to clipboard` : ""}
+        </span>
       </div>
       <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed text-zinc-200">
         <code>{code.replace(/\n$/, "")}</code>
@@ -70,9 +73,9 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
 
 const markdownComponents: Components = {
   h1: ({ children }) => (
-    <h1 className="mt-4 mb-2 text-lg font-semibold tracking-tight text-zinc-50 first:mt-0">
+    <h2 className="mt-4 mb-2 text-lg font-semibold tracking-tight text-zinc-50 first:mt-0">
       {children}
-    </h1>
+    </h2>
   ),
   h2: ({ children }) => (
     <h2 className="mt-4 mb-2 text-base font-semibold tracking-tight text-zinc-100 first:mt-0">

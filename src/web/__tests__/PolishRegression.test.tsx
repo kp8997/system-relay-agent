@@ -1,0 +1,427 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ChatWorkspace } from "../ChatWorkspace.js";
+import { resetCursorStoreForTests } from "../cursorStore.js";
+import { DocumentLibrary } from "../DocumentLibrary.js";
+import { DrawerSheet } from "../DrawerSheet.js";
+import { ProviderInspector } from "../ProviderInspector.js";
+
+const originalInnerWidth = window.innerWidth;
+
+function setViewportWidth(width: number) {
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    writable: true,
+    value: width
+  });
+}
+
+function jsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json" }
+  });
+}
+
+afterEach(() => {
+  cleanup();
+  resetCursorStoreForTests();
+  setViewportWidth(originalInnerWidth);
+  window.localStorage?.clear();
+  vi.restoreAllMocks();
+});
+
+describe("Polish regression checks", () => {
+  it("closes DrawerSheet on Escape and backdrop click", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+
+    render(
+      <DrawerSheet open onClose={onClose} ariaLabel="Test Drawer">
+        <button type="button">Inside Action</button>
+      </DrawerSheet>
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "Test Drawer" });
+    expect(dialog).toBeInTheDocument();
+
+    await user.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(dialog.parentElement!);
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it("supports ProviderInspector Escape/backdrop close, tablist arrow nav, busy-pool confirmation, and clearing a setting", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+
+    let savedSettingsPayload: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/providers/agy/status")) {
+        return jsonResponse({
+          providerId: "agy",
+          displayName: "Antigravity CLI",
+          cliVersion: "1.5.16",
+          supportsSettings: true,
+          checkedAt: "2026-11-26T00:00:00.000Z",
+          auth: {
+            configured: true,
+            activeAccount: "owner@example.com",
+            tier: { id: "g1-pro-tier", name: "Google AI Pro" },
+            credentialFiles: [],
+            configDirConfigured: true
+          },
+          proxy: { proxyUrl: "http://relay-proxy:3128", healthy: true, latencyMs: 3, error: null },
+          image: {
+            image: "system-relay-sandbox:latest",
+            available: true,
+            imageId: null,
+            createdAt: null,
+            error: null
+          },
+          skillsCount: 2,
+          warmPool: {
+            activeCount: 1,
+            maxWarmSessions: 4,
+            warmIdleMs: 600_000,
+            entries: [
+              {
+                sessionId: "sess-busy",
+                sessionTitle: "Busy Session",
+                providerId: "agy",
+                busy: true,
+                turnCount: 1,
+                lastUsedSeq: 2,
+                createdAt: "2026-11-26T00:00:00.000Z",
+                lastUsedAt: "2026-11-26T00:00:00.000Z"
+              }
+            ]
+          },
+          capabilitiesCachedAt: "2026-11-26T00:00:00.000Z"
+        });
+      }
+      if (url.includes("/api/providers/agy/settings") && (!init?.method || init.method === "GET")) {
+        return jsonResponse({
+          providerId: "agy",
+          supportsSettings: true,
+          settingsPath: "/home/relay-agent/.gemini/settings.json",
+          allowedKeys: ["agentMode"],
+          schema: [
+            {
+              key: "agentMode",
+              label: "Default Agent Mode",
+              description: "Mode used for new sessions",
+              type: "select",
+              options: [
+                { value: "plan", label: "Plan" },
+                { value: "auto", label: "Auto" }
+              ]
+            }
+          ],
+          settings: { agentMode: "plan" }
+        });
+      }
+      if (url.includes("/api/providers/agy/settings") && init?.method === "PATCH") {
+        savedSettingsPayload = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return jsonResponse({
+          providerId: "agy",
+          supportsSettings: true,
+          settingsPath: "/home/relay-agent/.gemini/settings.json",
+          allowedKeys: ["agentMode"],
+          schema: [
+            {
+              key: "agentMode",
+              label: "Default Agent Mode",
+              description: "Mode used for new sessions",
+              type: "select",
+              options: [
+                { value: "plan", label: "Plan" },
+                { value: "auto", label: "Auto" }
+              ]
+            }
+          ],
+          settings: savedSettingsPayload.settings ?? {},
+          recycledCount: 0
+        });
+      }
+      if (url.includes("/api/providers/agy/pool/recycle")) {
+        return jsonResponse({
+          providerId: "agy",
+          recycledCount: 1,
+          recycledSessionIds: ["sess-busy"],
+          warmPool: { activeCount: 0, maxWarmSessions: 4, warmIdleMs: 600_000, entries: [] }
+        });
+      }
+      return jsonResponse({ error: "not_found", message: `Unhandled ${url}` }, 404);
+    });
+
+    render(
+      <ProviderInspector
+        open
+        providers={[
+          {
+            id: "agy",
+            displayName: "Antigravity CLI",
+            transport: "acp",
+            isDefault: true,
+            supportsSettings: true,
+            supportsSlashCommands: true
+          }
+        ]}
+        initialProviderId="agy"
+        activeSessionId={null}
+        onClose={onClose}
+      />
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Provider Inspector" });
+    expect(await within(dialog).findByText("Auth Status (Metadata Only)")).toBeInTheDocument();
+    expect(within(dialog).getByRole("tabpanel")).toBeInTheDocument();
+
+    // Navigate tablist with ArrowRight -> Warm Pool
+    const overviewTab = within(dialog).getByRole("tab", { name: "Overview" });
+    overviewTab.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(within(dialog).getByRole("tab", { name: "Warm Pool" })).toHaveAttribute(
+      "aria-selected",
+      "true"
+    );
+
+    // Busy warm container requires explicit confirmation on Recycle All
+    await user.click(within(dialog).getByRole("button", { name: "Recycle All" }));
+    expect(
+      await within(dialog).findByText(/Active sessions are running\. Confirm Recycle All\?/i)
+    ).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Confirm Recycle All" }));
+    expect(await within(dialog).findByText(/Recycled 1 warm session/i)).toBeInTheDocument();
+
+    // Clear a setting to unset and verify Save Settings enables
+    await user.click(within(dialog).getByRole("tab", { name: "Settings" }));
+    const modeSelect = await within(dialog).findByLabelText("Default Agent Mode");
+    const saveBtn = within(dialog).getByRole("button", { name: "Save Settings" });
+    expect(saveBtn).toBeDisabled();
+
+    await user.selectOptions(modeSelect, "");
+    expect(saveBtn).toBeEnabled();
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(savedSettingsPayload).toEqual({ settings: {} });
+    });
+
+    // Escape & backdrop close
+    await user.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+    fireEvent.click(dialog.parentElement!);
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders rich Markdown in DocumentLibrary note preview via MarkdownContent with no orphan li", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("/api/documents")) {
+        return jsonResponse({
+          documents: [],
+          totalBytes: 0,
+          maxFileBytes: 10_000,
+          maxTotalBytes: 100_000
+        });
+      }
+      return jsonResponse({ error: "not_found", message: url }, 404);
+    });
+
+    render(
+      <DocumentLibrary
+        open
+        hasActiveSession={false}
+        onClose={vi.fn()}
+        onAttachToChat={vi.fn()}
+      />
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Document Library" });
+    await user.click(within(dialog).getByRole("button", { name: "+ New Note" }));
+    await user.type(within(dialog).getByLabelText("New note filename"), "roadmap.md");
+    await user.click(within(dialog).getByRole("button", { name: "Create Note" }));
+
+    const editor = await within(dialog).findByLabelText("Note markdown editor");
+    await user.clear(editor);
+    fireEvent.change(editor, {
+      target: {
+        value: [
+          "## Roadmap",
+          "",
+          "| Area | Status |",
+          "| --- | --- |",
+          "| Mobile | Ready |",
+          "",
+          "- Item one",
+          "- Item two",
+          "",
+          "```ts",
+          "const ok = true;",
+          "```"
+        ].join("\n")
+      }
+    });
+
+    await user.click(within(dialog).getByRole("button", { name: "Rendered Preview" }));
+    const preview = await within(dialog).findByLabelText("Markdown note preview");
+    expect(within(preview).getByRole("table")).toBeInTheDocument();
+    expect(within(preview).getByText("const ok = true;")).toBeInTheDocument();
+
+    const listItems = Array.from(preview.querySelectorAll("li"));
+    expect(listItems).toHaveLength(2);
+    for (const li of listItems) {
+      expect(li.parentElement?.tagName).toBe("UL");
+    }
+  });
+
+  it("collapses sidebar on mobile, restores prompt on send failure, shows calm Reconnecting status on SSE drop, and navigates slash commands via keyboard", async () => {
+    setViewportWidth(390);
+    const user = userEvent.setup();
+    const encoder = new TextEncoder();
+
+    const now = "2026-11-26T00:00:00.000Z";
+    const session = {
+      id: "sess-mobile",
+      repoName: "alpha",
+      attachedResources: [],
+      providerId: "agy",
+      acpConfig: {},
+      mode: "plan",
+      model: "gemini-4-neon",
+      effort: "high",
+      title: "Mobile Session",
+      createdAt: now,
+      updatedAt: now
+    };
+
+    let eventsAttempt = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/repos") {
+        return jsonResponse({ repos: [{ name: "alpha" }] });
+      }
+      if (url === "/api/sessions") {
+        return jsonResponse({ sessions: [session] });
+      }
+      if (url === "/api/skills") {
+        return jsonResponse({ skills: [] });
+      }
+      if (url === "/api/providers") {
+        return jsonResponse({
+          defaultProviderId: "agy",
+          providers: [
+            {
+              id: "agy",
+              displayName: "Antigravity CLI",
+              transport: "acp",
+              isDefault: true,
+              supportsSettings: true,
+              supportsSlashCommands: true
+            }
+          ]
+        });
+      }
+      if (url.includes("/api/providers/agy/capabilities")) {
+        return jsonResponse({
+          providerId: "agy",
+          agentInfo: { name: "Antigravity ACP Server", version: "1.5.16" },
+          agentCapabilities: {},
+          authMethods: [],
+          configOptions: [],
+          modes: [],
+          currentModeId: null,
+          availableCommands: [
+            { name: "compact", description: "Compact context" },
+            { name: "plan", description: "Switch to plan" }
+          ],
+          providerMeta: null,
+          fetchedAt: now,
+          cached: true
+        });
+      }
+      if (url === "/api/sessions/sess-mobile") {
+        return jsonResponse({
+          session,
+          messages: [],
+          latestEventId: 0,
+          activeTurn: false,
+          pendingApprovals: [],
+          pendingQuestions: []
+        });
+      }
+      if (url.includes("/api/sessions/sess-mobile/events")) {
+        eventsAttempt += 1;
+        if (eventsAttempt === 1) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(encoder.encode(": connected\n\n"));
+                controller.error(new Error("Transient cellular handoff"));
+              }
+            }),
+            { status: 200, headers: { "Content-Type": "text/event-stream" } }
+          );
+        }
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              init?.signal?.addEventListener("abort", () => {
+                try {
+                  controller.close();
+                } catch {
+                  // Ignore
+                }
+              });
+            }
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } }
+        );
+      }
+      if (url === "/api/sessions/sess-mobile/messages" && init?.method === "POST") {
+        return jsonResponse({ error: "network", message: "Gateway offline" }, 502);
+      }
+      return jsonResponse({ error: "not_found", message: url }, 404);
+    });
+
+    render(<ChatWorkspace />);
+
+    // Mobile 390px starts with sidebar closed
+    expect(screen.queryByLabelText("Workspace sidebar")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Toggle sidebar" }));
+    expect(screen.getByLabelText("Workspace sidebar")).toBeInTheDocument();
+
+    // Selecting a session auto-closes the mobile sidebar
+    const sessionBtn = await screen.findByRole("button", { name: /Mobile Session/i });
+    await user.click(sessionBtn);
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Workspace sidebar")).not.toBeInTheDocument();
+    });
+
+    // Transient SSE drop shows calm Reconnecting status rather than Turn Error
+    expect(await screen.findByText(/Reconnecting/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Turn Error:/i)).not.toBeInTheDocument();
+
+    // Slash menu ArrowDown + Enter selects second command (/plan)
+    const promptInput = await screen.findByLabelText("Prompt");
+    await user.type(promptInput, "/");
+    expect(await screen.findByRole("listbox", { name: "Slash commands menu" })).toBeInTheDocument();
+    await user.keyboard("{ArrowDown}{Enter}");
+    expect(promptInput).toHaveValue("/plan ");
+
+    // Failed send restores promptInput
+    await user.clear(promptInput);
+    await user.type(promptInput, "Keep my prompt safe");
+    await user.click(screen.getByRole("button", { name: /^Send$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(/Gateway offline/i);
+      expect(promptInput).toHaveValue("Keep my prompt safe");
+    });
+  });
+});

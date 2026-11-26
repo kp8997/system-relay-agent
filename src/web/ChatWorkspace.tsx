@@ -61,6 +61,39 @@ const REASONING_EFFORT_OPTIONS: readonly ReasoningEffort[] = [
   "max"
 ];
 
+function readSessionDraft(sessionId: string): string {
+  try {
+    return window.localStorage?.getItem(`relay:draft:${sessionId}`) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeSessionDraft(sessionId: string, content: string): void {
+  try {
+    if (!window.localStorage) {
+      return;
+    }
+    if (content.length > 0) {
+      window.localStorage.setItem(`relay:draft:${sessionId}`, content);
+    } else {
+      window.localStorage.removeItem(`relay:draft:${sessionId}`);
+    }
+  } catch {
+    // Ignore storage quota or privacy-mode errors
+  }
+}
+
+function formatApprovalReceiptLabel(approval: ApprovalRecord): string {
+  if (approval.decision === "approve_session") {
+    return `Approved for session · ${approval.toolName}`;
+  }
+  if (approval.decision === "deny") {
+    return `Denied · ${approval.toolName}`;
+  }
+  return `Approved · ${approval.toolName}`;
+}
+
 function formatCompactTokens(value: number): string {
   if (value >= 1_000_000) {
     return `${(value / 1_000_000).toFixed(1)}M`;
@@ -201,7 +234,10 @@ export function ChatWorkspace() {
   const [gitInspectorOpen, setGitInspectorOpen] = useState<boolean>(false);
   const [documentLibraryOpen, setDocumentLibraryOpen] = useState<boolean>(false);
   const [providerInspectorOpen, setProviderInspectorOpen] = useState<boolean>(false);
-  const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
+    typeof window === "undefined" ? true : window.innerWidth >= 1024
+  );
+  const [selectedSkillName, setSelectedSkillName] = useState<string | null>(null);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [gitRefreshToken, setGitRefreshToken] = useState<number>(0);
   const [isUpdatingSession, setIsUpdatingSession] = useState<boolean>(false);
@@ -212,11 +248,18 @@ export function ChatWorkspace() {
   const [streamingText, setStreamingText] = useState<string>("");
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalRecord[]>([]);
   const [pendingQuestions, setPendingQuestions] = useState<QuestionRecord[]>([]);
+  const [resolvedReceipts, setResolvedReceipts] = useState<Array<{ id: string; label: string }>>(
+    []
+  );
   const [contextUsage, setContextUsage] = useState<SessionUsageContext | null>(null);
   const [turnUsages, setTurnUsages] = useState<TurnUsageRecord[]>([]);
   const [resolvingPromptIds, setResolvingPromptIds] = useState<Record<string, boolean>>({});
 
   const [promptInput, setPromptInput] = useState<string>("");
+  const [activeSlashIndex, setActiveSlashIndex] = useState<number>(0);
+  const [streamStatus, setStreamStatus] = useState<"idle" | "live" | "reconnecting">("idle");
+  const [reconnectingAfterId, setReconnectingAfterId] = useState<number | null>(null);
+  const [showJumpToLatest, setShowJumpToLatest] = useState<boolean>(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [turnError, setTurnError] = useState<string | null>(null);
   const [isCreatingSession, setIsCreatingSession] = useState<boolean>(false);
@@ -226,14 +269,34 @@ export function ChatWorkspace() {
   const lastEventIdRef = useRef<number>(0);
   const activeSessionIdRef = useRef<string | null>(null);
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef<boolean>(true);
   activeSessionIdRef.current = activeSessionId;
 
   const selectSession = useCallback((nextId: string | null) => {
     setActiveSessionId(nextId);
     setShowActivePicker(false);
     setSlashMenuOpen(false);
+    if (typeof window !== "undefined" && window.innerWidth < 1024) {
+      setSidebarOpen(false);
+    }
     void getCursorStore().setActiveSessionId(nextId);
   }, []);
+
+  useEffect(() => {
+    if (!sidebarOpen) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && typeof window !== "undefined" && window.innerWidth < 1024) {
+        setSidebarOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [sidebarOpen]);
 
   const loadWorkspaceLists = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -297,9 +360,13 @@ export function ChatWorkspace() {
       setStreamingText("");
       setPendingApprovals([]);
       setPendingQuestions([]);
+      setResolvedReceipts([]);
       setContextUsage(null);
       setTurnUsages([]);
       setTurnError(null);
+      setStreamStatus("idle");
+      setReconnectingAfterId(null);
+      setPromptInput("");
       setIsSending(false);
       setIsCancelling(false);
       lastEventIdRef.current = 0;
@@ -321,15 +388,21 @@ export function ChatWorkspace() {
     let wakeRequested = false;
 
     lastEventIdRef.current = 0;
+    isNearBottomRef.current = true;
+    setShowJumpToLatest(false);
     setMessages([]);
     setThoughtText("");
     setToolCalls([]);
     setPendingApprovals([]);
     setPendingQuestions([]);
+    setResolvedReceipts([]);
     setContextUsage(null);
     setTurnUsages([]);
     setResolvingPromptIds({});
     setTurnError(null);
+    setStreamStatus("idle");
+    setReconnectingAfterId(null);
+    setPromptInput(readSessionDraft(sessionId));
     setStreamingText("");
     setIsSending(false);
     setIsCancelling(false);
@@ -379,6 +452,12 @@ export function ChatWorkspace() {
         const approval = event.payload.approval;
         resolvedApprovalIds.add(approval.id);
         setPendingApprovals((prev) => prev.filter((item) => item.id !== approval.id));
+        if (!isHistoricalAlreadyLoaded) {
+          const label = formatApprovalReceiptLabel(approval);
+          setResolvedReceipts((prev) =>
+            prev.some((r) => r.id === approval.id) ? prev : [...prev, { id: approval.id, label }]
+          );
+        }
       } else if (event.type === "question_required") {
         const question = event.payload.question;
         if (!isHistoricalAlreadyLoaded && !resolvedQuestionIds.has(question.id)) {
@@ -388,6 +467,13 @@ export function ChatWorkspace() {
         const question = event.payload.question;
         resolvedQuestionIds.add(question.id);
         setPendingQuestions((prev) => prev.filter((item) => item.id !== question.id));
+        if (!isHistoricalAlreadyLoaded) {
+          setResolvedReceipts((prev) =>
+            prev.some((r) => r.id === question.id)
+              ? prev
+              : [...prev, { id: question.id, label: "Answered clarification" }]
+          );
+        }
       } else if (event.type === "config_option_update") {
         const { configOptions, configValues } = event.payload;
         setSessions((prev) =>
@@ -604,9 +690,10 @@ export function ChatWorkspace() {
           signal: perAttemptController.signal,
           onEvent: (event) => {
             reconnectAttempt = 0;
+            setStreamStatus("live");
+            setReconnectingAfterId(null);
             if (hadStreamConnectionError) {
               hadStreamConnectionError = false;
-              setTurnError(null);
             }
             handleSessionEvent(event);
           },
@@ -626,7 +713,8 @@ export function ChatWorkspace() {
 
         if (streamError && !perAttemptController.signal.aborted) {
           hadStreamConnectionError = true;
-          setTurnError((current) => current ?? streamError!.message);
+          setStreamStatus("reconnecting");
+          setReconnectingAfterId(lastEventIdRef.current);
         }
 
         if (wakeRequested) {
@@ -713,6 +801,7 @@ export function ChatWorkspace() {
 
     try {
       const result = await sendSessionMessage(targetSessionId, content);
+      writeSessionDraft(targetSessionId, "");
       if (activeSessionIdRef.current !== targetSessionId) {
         return;
       }
@@ -720,6 +809,10 @@ export function ChatWorkspace() {
     } catch (error) {
       if (activeSessionIdRef.current !== targetSessionId) {
         return;
+      }
+      if (clearComposer) {
+        setPromptInput(rawContent);
+        writeSessionDraft(targetSessionId, rawContent);
       }
       const message = error instanceof Error ? error.message : "Failed to run turn";
       setTurnError((current) => current ?? message);
@@ -827,6 +920,20 @@ export function ChatWorkspace() {
           (cmd.description?.toLowerCase().includes(slashQuery) ?? false)
       )
     : availableCommands;
+  const safeSlashIndex =
+    filteredCommands.length > 0 ? Math.min(activeSlashIndex, filteredCommands.length - 1) : 0;
+
+  useEffect(() => {
+    setActiveSlashIndex(0);
+  }, [slashQuery, isSlashMenuVisible]);
+
+  useEffect(() => {
+    const el = timelineRef.current;
+    if (!el || !isNearBottomRef.current) {
+      return;
+    }
+    el.scrollTop = el.scrollHeight;
+  }, [messages.length, streamingText, thoughtText, pendingApprovals.length, pendingQuestions.length]);
 
   const handleUpdateActiveSession = async (patch: {
     repoName?: string | null;
@@ -921,6 +1028,10 @@ export function ChatWorkspace() {
     try {
       const updated = await resolveSessionApproval(activeSession.id, approvalId, decision);
       setPendingApprovals((prev) => prev.filter((item) => item.id !== updated.id));
+      const label = formatApprovalReceiptLabel(updated);
+      setResolvedReceipts((prev) =>
+        prev.some((r) => r.id === updated.id) ? prev : [...prev, { id: updated.id, label }]
+      );
     } catch (error) {
       setTurnError(error instanceof Error ? error.message : "Failed to submit approval");
     } finally {
@@ -936,6 +1047,11 @@ export function ChatWorkspace() {
     try {
       const updated = await answerSessionQuestion(activeSession.id, questionId, answer);
       setPendingQuestions((prev) => prev.filter((item) => item.id !== updated.id));
+      setResolvedReceipts((prev) =>
+        prev.some((r) => r.id === updated.id)
+          ? prev
+          : [...prev, { id: updated.id, label: "Answered clarification" }]
+      );
     } catch (error) {
       setTurnError(error instanceof Error ? error.message : "Failed to submit answer");
     } finally {
@@ -974,17 +1090,33 @@ export function ChatWorkspace() {
   };
 
   return (
-    <section className="flex flex-1 flex-col gap-3 overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/60 lg:flex-row">
+    <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/60 lg:flex-row">
+      {sidebarOpen && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-30 bg-black/60 backdrop-blur-[1px] lg:hidden"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
+
       {sidebarOpen && (
         <aside
           aria-label="Workspace sidebar"
-          className="flex w-full shrink-0 flex-col gap-4 border-b border-zinc-800/80 bg-zinc-900/40 p-3.5 lg:w-80 lg:border-r lg:border-b-0"
+          className="fixed inset-y-0 left-0 z-40 flex w-[min(22rem,88vw)] shrink-0 flex-col gap-4 overflow-y-auto border-r border-zinc-800/80 bg-[#18181b] p-3.5 pt-[max(0.875rem,env(safe-area-inset-top))] pb-[max(0.875rem,env(safe-area-inset-bottom))] shadow-2xl lg:static lg:z-auto lg:w-80 lg:bg-zinc-900/40 lg:pt-3.5 lg:pb-3.5 lg:shadow-none"
         >
-          <div className="flex flex-col gap-2.5 rounded-xl border border-zinc-800/80 bg-zinc-950/60 p-3">
-            <div className="flex items-center justify-between">
+          <div className="flex flex-col gap-2.5 rounded-xl border border-zinc-800/80 bg-zinc-950/70 p-3">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                 New Conversation
               </h2>
+              <button
+                type="button"
+                aria-label="Close sidebar"
+                onClick={() => setSidebarOpen(false)}
+                className="min-h-10 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 lg:hidden"
+              >
+                Close
+              </button>
             </div>
 
             <div className="flex flex-col gap-1">
@@ -1001,7 +1133,7 @@ export function ChatWorkspace() {
                     setDraftMode("plan");
                   }
                 }}
-                className="min-h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
               >
                 <option value="">None (Read-Only Context/Docs)</option>
                 {repos.map((repo) => (
@@ -1022,7 +1154,7 @@ export function ChatWorkspace() {
                 value={sessionTitleInput}
                 onChange={(e) => setSessionTitleInput(e.target.value)}
                 placeholder="Optional session title"
-                className="min-h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+                className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-base text-zinc-100 placeholder:text-zinc-400 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
               />
             </div>
 
@@ -1035,7 +1167,7 @@ export function ChatWorkspace() {
                   id="new-model-select"
                   value={draftModel}
                   onChange={(e) => setDraftModel(e.target.value)}
-                  className="min-h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                  className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
                 >
                   <option value="">Default Model</option>
                   {draftModelChoices.map((choice) => (
@@ -1054,7 +1186,7 @@ export function ChatWorkspace() {
                   id="new-effort-select"
                   value={draftEffort}
                   onChange={(e) => setDraftEffort(e.target.value as ReasoningEffort | "")}
-                  className="min-h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                  className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
                 >
                   <option value="">Default Effort</option>
                   {draftEffortChoices.map((choice) => (
@@ -1075,7 +1207,7 @@ export function ChatWorkspace() {
                   id="provider-select"
                   value={selectedProviderId}
                   onChange={(e) => setSelectedProviderId(e.target.value)}
-                  className="min-h-9 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                  className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
                 >
                   {providers.map((provider) => (
                     <option key={provider.id} value={provider.id}>
@@ -1086,7 +1218,7 @@ export function ChatWorkspace() {
               </div>
             )}
 
-            <div className="flex items-center justify-between gap-2 pt-0.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
               <div
                 className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5"
                 role="group"
@@ -1096,7 +1228,7 @@ export function ChatWorkspace() {
                   type="button"
                   aria-pressed={effectiveDraftMode === "plan"}
                   onClick={() => setDraftMode("plan")}
-                  className={`min-h-8 rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                  className={`min-h-10 rounded-md px-2.5 py-1 text-[11px] font-medium transition focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8 ${
                     effectiveDraftMode === "plan"
                       ? "bg-sky-500/20 text-sky-200"
                       : "text-zinc-400 hover:text-zinc-200"
@@ -1109,7 +1241,7 @@ export function ChatWorkspace() {
                   aria-pressed={effectiveDraftMode === "execute"}
                   disabled={selectedRepo === ""}
                   onClick={() => setDraftMode("execute")}
-                  className={`min-h-8 rounded-md px-2.5 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                  className={`min-h-10 rounded-md px-2.5 py-1 text-[11px] font-medium transition focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-8 ${
                     effectiveDraftMode === "execute"
                       ? "bg-emerald-500/20 text-emerald-200"
                       : "text-zinc-400 hover:text-zinc-200"
@@ -1122,7 +1254,7 @@ export function ChatWorkspace() {
               <button
                 type="button"
                 onClick={() => setShowDraftPicker((prev) => !prev)}
-                className="min-h-9 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100"
+                className="min-h-10 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9"
               >
                 + Attach Folder / File
               </button>
@@ -1142,26 +1274,45 @@ export function ChatWorkspace() {
               type="button"
               onClick={() => void handleCreateSession()}
               disabled={!canCreateSession}
-              className="min-h-10 w-full rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+              className="min-h-11 w-full rounded-xl bg-sky-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {isCreatingSession ? "Creating…" : "New Session"}
             </button>
 
             {skills.length > 0 && (
-              <div
-                aria-label="Mounted read-only skills"
-                className="flex flex-wrap items-center gap-1 pt-1 text-[11px] text-zinc-400"
-              >
-                <span className="font-medium text-zinc-300">Skills ({skills.length}):</span>
-                {skills.map((skill) => (
-                  <span
-                    key={skill.name}
-                    title={skill.description}
-                    className="rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-300"
-                  >
-                    {skill.name}
-                  </span>
-                ))}
+              <div className="flex flex-col gap-1.5 pt-1">
+                <div
+                  aria-label="Mounted read-only skills"
+                  className="flex flex-wrap items-center gap-1 text-[11px] text-zinc-400"
+                >
+                  <span className="font-medium text-zinc-300">Skills ({skills.length}):</span>
+                  {skills.map((skill) => {
+                    const selected = selectedSkillName === skill.name;
+                    return (
+                      <button
+                        key={skill.name}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() =>
+                          setSelectedSkillName((cur) => (cur === skill.name ? null : skill.name))
+                        }
+                        className={`min-h-7 rounded-full border px-2 py-0.5 font-mono text-[10px] transition focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                          selected
+                            ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
+                            : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700"
+                        }`}
+                      >
+                        {skill.name}
+                      </button>
+                    );
+                  })}
+                </div>
+                {selectedSkillName && (
+                  <p className="rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-1.5 text-[11px] text-zinc-300">
+                    {skills.find((s) => s.name === selectedSkillName)?.description ||
+                      "Read-only workspace skill"}
+                  </p>
+                )}
               </div>
             )}
           </div>
@@ -1171,7 +1322,7 @@ export function ChatWorkspace() {
               Sessions
             </h2>
             {sessions.length === 0 ? (
-              <p className="px-1 text-xs text-zinc-500">
+              <p className="px-1 text-xs text-zinc-400">
                 No sessions yet. Select a repository or attach a workspace folder and create a session.
               </p>
             ) : (
@@ -1184,14 +1335,14 @@ export function ChatWorkspace() {
                       type="button"
                       aria-pressed={isSelected}
                       onClick={() => selectSession(session.id)}
-                      className={`flex w-full flex-col gap-0.5 rounded-xl border px-3 py-2 text-left text-xs transition ${
+                      className={`flex min-h-11 w-full flex-col gap-0.5 rounded-xl border px-3 py-2 text-left text-xs transition focus-visible:ring-2 focus-visible:ring-sky-400 ${
                         isSelected
-                          ? "border-zinc-700 bg-zinc-800/80 text-zinc-50"
+                          ? "border-zinc-700 bg-zinc-800/85 text-zinc-50"
                           : "border-transparent bg-transparent text-zinc-400 hover:bg-zinc-900/80 hover:text-zinc-200"
                       }`}
                     >
                       <span className="truncate font-medium">{session.title}</span>
-                      <span className="font-mono text-[10px] text-zinc-500">
+                      <span className="font-mono text-[10px] text-zinc-400">
                         {session.repoName ?? "read-only"} · {session.mode}
                       </span>
                     </button>
@@ -1203,24 +1354,24 @@ export function ChatWorkspace() {
         </aside>
       )}
 
-      <div className="flex min-w-0 flex-1 flex-col">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/80 px-3.5 py-2.5">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/80 px-3 py-2 sm:px-3.5 sm:py-2.5">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <button
               type="button"
               aria-label="Toggle sidebar"
               aria-expanded={sidebarOpen}
               onClick={() => setSidebarOpen((prev) => !prev)}
-              className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+              className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
             >
               {sidebarOpen ? "Hide Sidebar" : "Show Sidebar"}
             </button>
 
             {activeSession ? (
               <>
-                <h3 className="truncate text-sm font-semibold text-zinc-100">
+                <h2 className="truncate text-sm font-semibold text-zinc-100">
                   {activeSession.title}
-                </h3>
+                </h2>
                 <select
                   aria-label="Switch target repo"
                   value={activeSession.repoName ?? ""}
@@ -1231,7 +1382,7 @@ export function ChatWorkspace() {
                       void handleUpdateActiveSession({ repoName: nextRepo });
                     }
                   }}
-                  className="min-h-8 rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-0.5 font-mono text-[11px] text-zinc-300 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                  className="min-h-11 rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-0.5 font-mono text-base text-zinc-300 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:text-[11px]"
                 >
                   <option value="" disabled={activeSession.attachedResources.length === 0}>
                     read-only
@@ -1242,6 +1393,15 @@ export function ChatWorkspace() {
                     </option>
                   ))}
                 </select>
+                {streamStatus === "reconnecting" && (
+                  <span
+                    role="status"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-950/40 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 tabular-nums"
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-amber-400 motion-safe:animate-pulse" />
+                    Reconnecting{reconnectingAfterId ? ` from #${reconnectingAfterId}` : "…"}
+                  </span>
+                )}
               </>
             ) : (
               <span className="text-xs text-zinc-400">Select or create a session to begin</span>
@@ -1253,7 +1413,7 @@ export function ChatWorkspace() {
               <div
                 aria-label="Context window usage"
                 data-threshold={contextThreshold}
-                className={`inline-flex min-h-8 items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] ${
+                className={`inline-flex min-h-10 items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] tabular-nums sm:min-h-8 ${
                   contextThreshold === "critical"
                     ? "border-rose-500/50 bg-rose-950/40 text-rose-200"
                     : contextThreshold === "warning"
@@ -1271,7 +1431,7 @@ export function ChatWorkspace() {
                     aria-label="Compact context"
                     disabled={isSending}
                     onClick={() => void sendPromptText("/compact")}
-                    className="rounded border border-current/40 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="min-h-8 rounded border border-current/40 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide transition hover:bg-white/10 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-6"
                   >
                     Compact
                   </button>
@@ -1283,7 +1443,7 @@ export function ChatWorkspace() {
               <button
                 type="button"
                 onClick={() => setGitInspectorOpen(true)}
-                className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+                className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
               >
                 Git Inspector
               </button>
@@ -1292,7 +1452,7 @@ export function ChatWorkspace() {
             <button
               type="button"
               onClick={() => setDocumentLibraryOpen(true)}
-              className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+              className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
             >
               Documents
             </button>
@@ -1300,7 +1460,7 @@ export function ChatWorkspace() {
             <button
               type="button"
               onClick={() => setProviderInspectorOpen(true)}
-              className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+              className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
             >
               Provider
             </button>
@@ -1310,15 +1470,35 @@ export function ChatWorkspace() {
         {workspaceError && (
           <div
             role="alert"
-            className="mx-3.5 mt-3 rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200"
+            className="mx-3.5 mt-3 flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200"
           >
-            {workspaceError}
+            <span>{workspaceError}</span>
+            <button
+              type="button"
+              aria-label="Dismiss workspace error"
+              onClick={() => setWorkspaceError(null)}
+              className="min-h-8 shrink-0 rounded-md border border-rose-400/40 px-2 py-0.5 text-[11px] font-medium text-rose-100 hover:bg-rose-500/20"
+            >
+              Dismiss
+            </button>
           </div>
         )}
 
         {activeSession ? (
-          <div className="flex flex-1 flex-col justify-between gap-3 p-3.5 sm:p-4">
-            <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 overflow-y-auto pr-1">
+          <div className="relative flex min-h-0 flex-1 flex-col justify-between gap-2.5 p-2.5 sm:gap-3 sm:p-4">
+            <div
+              ref={timelineRef}
+              onScroll={() => {
+                const el = timelineRef.current;
+                if (!el) {
+                  return;
+                }
+                const near = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+                isNearBottomRef.current = near;
+                setShowJumpToLatest(!near);
+              }}
+              className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-4 overflow-y-auto pr-1"
+            >
               <ResourceChips
                 resources={activeSession.attachedResources}
                 disabled={
@@ -1339,7 +1519,7 @@ export function ChatWorkspace() {
               )}
 
               {messages.length === 0 && !thoughtText && toolCalls.length === 0 && !streamingText ? (
-                <div className="my-auto py-12 text-center text-sm text-zinc-500">
+                <div className="my-auto py-12 text-center text-sm text-zinc-400">
                   Send a prompt to start this session.
                 </div>
               ) : (
@@ -1363,22 +1543,22 @@ export function ChatWorkspace() {
                     return (
                       <article key={msg.id} className="w-full py-1 text-sm text-zinc-200">
                         <MarkdownContent content={msg.content} />
-                        <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-zinc-500">
+                        <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
                           <button
                             type="button"
                             onClick={() => handleCopyMessage(msg.id, msg.content)}
                             aria-label="Copy response"
-                            className="rounded-md px-1.5 py-0.5 text-[11px] text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-200"
+                            className="min-h-8 rounded-md px-2 py-0.5 text-[11px] text-zinc-300 transition hover:bg-zinc-800 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400"
                           >
                             {copiedMessageId === msg.id ? "Copied" : "Copy"}
                           </button>
                           {turnUsage && (
                             <details className="inline-block">
-                              <summary className="cursor-pointer select-none font-mono text-zinc-400 transition hover:text-zinc-200">
+                              <summary className="cursor-pointer select-none font-mono text-zinc-400 tabular-nums transition hover:text-zinc-200">
                                 {turnUsage.totalTokens.toLocaleString()} tok · {turnUsage.durationMs}ms
                                 {turnUsage.stopReason ? ` · ${turnUsage.stopReason}` : ""}
                               </summary>
-                              <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-zinc-400">
+                              <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-zinc-400 tabular-nums">
                                 <span>In: {turnUsage.inputTokens.toLocaleString()}</span>
                                 <span>Cached: {turnUsage.cachedReadTokens.toLocaleString()}</span>
                                 <span>Thought: {turnUsage.thoughtTokens.toLocaleString()}</span>
@@ -1395,6 +1575,20 @@ export function ChatWorkspace() {
 
               <ThoughtBlock thoughtText={thoughtText} isStreaming={isSending} />
               <ToolCallPills toolCalls={toolCalls} />
+
+              {resolvedReceipts.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {resolvedReceipts.map((receipt) => (
+                    <span
+                      key={receipt.id}
+                      role="status"
+                      className="inline-flex items-center rounded-full border border-zinc-800 bg-zinc-900/70 px-2.5 py-0.5 text-[11px] text-zinc-300"
+                    >
+                      {receipt.label}
+                    </span>
+                  ))}
+                </div>
+              )}
 
               {pendingApprovals.map((approval) => (
                 <PermissionCard
@@ -1420,7 +1614,7 @@ export function ChatWorkspace() {
                   className="w-full rounded-xl border border-zinc-800/80 bg-zinc-900/40 px-3.5 py-3 text-sm text-zinc-100"
                 >
                   <div className="mb-1.5 flex items-center gap-2 text-[11px] font-medium uppercase tracking-wider text-sky-400">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
+                    <span className="h-1.5 w-1.5 rounded-full bg-sky-400 motion-safe:animate-pulse" />
                     Streaming
                   </div>
                   <MarkdownContent content={streamingText} />
@@ -1428,7 +1622,26 @@ export function ChatWorkspace() {
               )}
             </div>
 
-            <div className="mx-auto flex w-full max-w-3xl flex-col gap-2.5">
+            {showJumpToLatest && (
+              <div className="pointer-events-none mx-auto flex w-full max-w-3xl justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const el = timelineRef.current;
+                    if (el) {
+                      el.scrollTop = el.scrollHeight;
+                    }
+                    isNearBottomRef.current = true;
+                    setShowJumpToLatest(false);
+                  }}
+                  className="pointer-events-auto min-h-9 rounded-full border border-zinc-700 bg-zinc-900/95 px-3 py-1 text-xs font-medium text-sky-300 shadow-lg transition hover:border-sky-500/60 hover:text-sky-200 focus-visible:ring-2 focus-visible:ring-sky-400"
+                >
+                  Jump to latest
+                </button>
+              </div>
+            )}
+
+            <div className="mx-auto flex w-full max-w-3xl shrink-0 flex-col gap-2.5 pb-[max(0.25rem,env(safe-area-inset-bottom))]">
               {showApprovePlanCta && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-950/25 px-4 py-2.5">
                   <span className="text-xs text-emerald-200">
@@ -1437,7 +1650,7 @@ export function ChatWorkspace() {
                   <button
                     type="button"
                     onClick={() => void handleApprovePlanAndExecute()}
-                    className="min-h-9 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400"
+                    className="min-h-11 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9"
                   >
                     Approve Plan & Execute
                   </button>
@@ -1447,9 +1660,19 @@ export function ChatWorkspace() {
               {turnError && (
                 <div
                   role="alert"
-                  className="rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200"
+                  className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200"
                 >
-                  <strong className="font-semibold">Turn Error:</strong> {turnError}
+                  <span>
+                    <strong className="font-semibold">Turn Error:</strong> {turnError}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Dismiss turn error"
+                    onClick={() => setTurnError(null)}
+                    className="min-h-8 shrink-0 rounded-md border border-rose-400/40 px-2 py-0.5 text-[11px] font-medium text-rose-100 hover:bg-rose-500/20"
+                  >
+                    Dismiss
+                  </button>
                 </div>
               )}
 
@@ -1460,29 +1683,39 @@ export function ChatWorkspace() {
                     aria-label="Slash commands menu"
                     className="flex max-h-48 flex-col gap-0.5 overflow-y-auto rounded-xl border border-zinc-700 bg-zinc-900 p-1.5 shadow-xl"
                   >
-                    {filteredCommands.map((cmd) => (
-                      <button
-                        key={cmd.name}
-                        type="button"
-                        role="option"
-                        aria-selected={false}
-                        onClick={() => {
-                          setPromptInput(`/${cmd.name} `);
-                          setSlashMenuOpen(false);
-                          promptTextareaRef.current?.focus();
-                        }}
-                        className="flex min-h-9 items-center justify-between gap-3 rounded-lg px-3 py-1.5 text-left text-xs text-zinc-200 transition hover:bg-zinc-800"
-                      >
-                        <span className="font-mono font-semibold text-sky-400">/{cmd.name}</span>
-                        {cmd.description && (
-                          <span className="truncate text-zinc-400">{cmd.description}</span>
-                        )}
-                      </button>
-                    ))}
+                    {filteredCommands.map((cmd, idx) => {
+                      const isOptionActive = idx === safeSlashIndex;
+                      return (
+                        <button
+                          key={cmd.name}
+                          id={`slash-option-${cmd.name}`}
+                          type="button"
+                          role="option"
+                          aria-selected={isOptionActive}
+                          onClick={() => {
+                            const nextVal = `/${cmd.name} `;
+                            setPromptInput(nextVal);
+                            if (activeSessionId) {
+                              writeSessionDraft(activeSessionId, nextVal);
+                            }
+                            setSlashMenuOpen(false);
+                            promptTextareaRef.current?.focus();
+                          }}
+                          className={`flex min-h-11 items-center justify-between gap-3 rounded-lg px-3 py-1.5 text-left text-xs text-zinc-200 transition hover:bg-zinc-800 sm:min-h-9 ${
+                            isOptionActive ? "bg-zinc-800 text-zinc-50" : ""
+                          }`}
+                        >
+                          <span className="font-mono font-semibold text-sky-400">/{cmd.name}</span>
+                          {cmd.description && (
+                            <span className="truncate text-zinc-400">{cmd.description}</span>
+                          )}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
 
-                <div className="flex flex-col gap-2 rounded-2xl border border-zinc-700/80 bg-zinc-900/90 p-3 shadow-lg focus-within:border-zinc-500">
+                <div className="flex flex-col gap-2 rounded-2xl border border-zinc-700/80 bg-zinc-900/90 p-3 shadow-lg focus-within:border-sky-500/70">
                   <label htmlFor="prompt-input" className="sr-only">
                     Prompt
                   </label>
@@ -1491,8 +1724,55 @@ export function ChatWorkspace() {
                     id="prompt-input"
                     rows={3}
                     value={promptInput}
-                    onChange={(e) => setPromptInput(e.target.value)}
+                    aria-activedescendant={
+                      isSlashMenuVisible && filteredCommands[safeSlashIndex]
+                        ? `slash-option-${filteredCommands[safeSlashIndex]!.name}`
+                        : undefined
+                    }
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setPromptInput(next);
+                      if (activeSessionId) {
+                        writeSessionDraft(activeSessionId, next);
+                      }
+                    }}
                     onKeyDown={(e) => {
+                      if (isSlashMenuVisible && filteredCommands.length > 0) {
+                        if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          setActiveSlashIndex((prev) => (prev + 1) % filteredCommands.length);
+                          return;
+                        }
+                        if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          setActiveSlashIndex(
+                            (prev) => (prev - 1 + filteredCommands.length) % filteredCommands.length
+                          );
+                          return;
+                        }
+                        if (
+                          (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.shiftKey) ||
+                          e.key === "Tab"
+                        ) {
+                          const chosen = filteredCommands[safeSlashIndex];
+                          if (chosen) {
+                            e.preventDefault();
+                            const nextVal = `/${chosen.name} `;
+                            setPromptInput(nextVal);
+                            if (activeSessionId) {
+                              writeSessionDraft(activeSessionId, nextVal);
+                            }
+                            setSlashMenuOpen(false);
+                            return;
+                          }
+                        }
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          setSlashMenuOpen(false);
+                          return;
+                        }
+                      }
+
                       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                         e.preventDefault();
                         if (!isSending && promptInput.trim().length > 0) {
@@ -1502,7 +1782,7 @@ export function ChatWorkspace() {
                     }}
                     placeholder={`Ask about ${activeSession.repoName ?? "this workspace"}…`}
                     disabled={isSending}
-                    className="w-full resize-none bg-transparent text-sm leading-relaxed text-zinc-100 placeholder:text-zinc-500 focus:outline-none disabled:opacity-60"
+                    className="w-full resize-none bg-transparent text-base leading-relaxed text-zinc-100 placeholder:text-zinc-400 focus:outline-none disabled:opacity-60 sm:text-sm"
                   />
 
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-2">
@@ -1511,7 +1791,7 @@ export function ChatWorkspace() {
                         type="button"
                         disabled={isSending || isUpdatingSession}
                         onClick={() => setShowActivePicker((prev) => !prev)}
-                        className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-50"
+                        className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
                       >
                         + Attach
                       </button>
@@ -1522,7 +1802,7 @@ export function ChatWorkspace() {
                           aria-label="Slash commands"
                           aria-expanded={isSlashMenuVisible}
                           onClick={() => setSlashMenuOpen((prev) => !prev)}
-                          className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 font-mono text-xs font-semibold text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100"
+                          className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-1 font-mono text-xs font-semibold text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8 sm:px-2.5"
                         >
                           /
                         </button>
@@ -1542,7 +1822,7 @@ export function ChatWorkspace() {
                               void handleUpdateActiveSession({ mode: "plan" });
                             }
                           }}
-                          className={`min-h-7 rounded-md px-2 py-0.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                          className={`min-h-10 rounded-md px-2.5 py-0.5 text-[11px] font-medium transition focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-7 sm:px-2 ${
                             activeSession.mode === "plan"
                               ? "bg-sky-500/20 text-sky-200"
                               : "text-zinc-400 hover:text-zinc-200"
@@ -1559,7 +1839,12 @@ export function ChatWorkspace() {
                               void handleUpdateActiveSession({ mode: "execute" });
                             }
                           }}
-                          className={`min-h-7 rounded-md px-2 py-0.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                          title={
+                            activeSession.repoName === null
+                              ? "Select a repository to enable Execute mode"
+                              : undefined
+                          }
+                          className={`min-h-10 rounded-md px-2.5 py-0.5 text-[11px] font-medium transition focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-7 sm:px-2 ${
                             activeSession.mode === "execute"
                               ? "bg-emerald-500/20 text-emerald-200"
                               : "text-zinc-400 hover:text-zinc-200"
@@ -1579,7 +1864,7 @@ export function ChatWorkspace() {
                             void handleUpdateActiveSession({ model: nextModel });
                           }
                         }}
-                        className="min-h-8 max-w-44 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                        className="min-h-11 max-w-44 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-base text-zinc-200 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:text-xs"
                       >
                         <option value="">Default Model</option>
                         {activeSession.model &&
@@ -1603,7 +1888,7 @@ export function ChatWorkspace() {
                             void handleUpdateActiveSession({ effort: nextEffort });
                           }
                         }}
-                        className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                        className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-base text-zinc-200 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:text-xs"
                       >
                         <option value="">Default Effort</option>
                         {activeSession.effort &&
@@ -1632,7 +1917,7 @@ export function ChatWorkspace() {
                               }
                             });
                           }}
-                          className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                          className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-base text-zinc-200 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:text-xs"
                         >
                           {opt.options.map((choice) => (
                             <option key={choice.value} value={choice.value}>
@@ -1649,7 +1934,7 @@ export function ChatWorkspace() {
                           type="button"
                           disabled={isCancelling}
                           onClick={() => void handleCancelTurn()}
-                          className="min-h-8 rounded-lg border border-rose-500/50 bg-rose-500/15 px-3 py-1 text-xs font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                          className="min-h-11 rounded-lg border border-rose-500/50 bg-rose-500/15 px-3 py-1 text-xs font-medium text-rose-200 transition hover:bg-rose-500/25 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
                         >
                           {isCancelling ? "Cancelling…" : "Cancel"}
                         </button>
@@ -1657,7 +1942,7 @@ export function ChatWorkspace() {
                       <button
                         type="submit"
                         disabled={isSending || promptInput.trim().length === 0}
-                        className="min-h-8 rounded-lg bg-sky-500 px-3.5 py-1 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+                        className="min-h-11 rounded-lg bg-sky-500 px-4 py-1 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:px-3.5"
                       >
                         {isSending ? "Running…" : "Send"}
                       </button>
@@ -1668,7 +1953,7 @@ export function ChatWorkspace() {
             </div>
           </div>
         ) : (
-          <div className="flex flex-1 items-center justify-center p-8 text-center text-sm text-zinc-500">
+          <div className="flex flex-1 items-center justify-center p-8 text-center text-sm text-zinc-400">
             Select a session from the sidebar or create a new conversation to start chatting.
           </div>
         )}

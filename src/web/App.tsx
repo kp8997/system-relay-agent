@@ -66,7 +66,7 @@ function StatusAlert({ tone, title, message, hint, onRetry }: StatusAlertProps) 
         <button
           type="button"
           onClick={onRetry}
-          className={`rounded-xl px-4 py-2 text-sm font-medium text-zinc-950 transition active:scale-[0.99] ${styles.button}`}
+          className={`min-h-11 rounded-xl px-4 py-2 text-sm font-medium text-zinc-950 transition focus-visible:ring-2 focus-visible:ring-sky-400 motion-safe:active:scale-[0.99] ${styles.button}`}
         >
           Retry
         </button>
@@ -101,8 +101,8 @@ export function App() {
   const badge = STATUS_BADGE[state.kind];
 
   return (
-    <div className="flex min-h-dvh flex-col bg-[#141416] text-zinc-100">
-      <header className="sticky top-0 z-20 border-b border-zinc-800/80 bg-[#141416]/95 px-4 py-2.5 backdrop-blur-md">
+    <div className="flex h-dvh flex-col overflow-hidden bg-[#141416] text-zinc-100">
+      <header className="sticky top-0 z-20 shrink-0 border-b border-zinc-800/80 bg-[#141416]/95 px-3 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 backdrop-blur-md sm:px-5">
         <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
             <h1 className="text-sm font-semibold tracking-tight text-zinc-100">
@@ -120,17 +120,19 @@ export function App() {
               <span className="hidden font-mono text-[11px] text-emerald-300/90 sm:inline">
                 {state.data.database}
               </span>
-              <span className="hidden text-zinc-700 sm:inline">·</span>
-              <span className="rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
+              <span aria-hidden="true" className="hidden text-zinc-600 sm:inline">
+                ·
+              </span>
+              <span className="hidden rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-300 sm:inline">
                 {state.data.runtimeMode}
               </span>
-              <span className="max-w-44 truncate font-mono text-[11px] text-zinc-400">
+              <span className="max-w-36 truncate font-mono text-[11px] text-zinc-400 sm:max-w-44">
                 {state.data.user}
               </span>
               <button
                 type="button"
                 onClick={() => void loadHealth()}
-                className="min-h-8 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100"
+                className="min-h-10 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
               >
                 Refresh
               </button>
@@ -139,7 +141,7 @@ export function App() {
         </div>
       </header>
 
-      <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col px-3 py-3 sm:px-5 sm:py-4">
+      <main className="mx-auto flex min-h-0 w-full max-w-7xl flex-1 flex-col overflow-y-auto px-2 py-2 sm:px-4 sm:py-3">
         {state.kind === "loading" && (
           <section className="mx-auto mt-6 w-full max-w-xl rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-300">
             Checking Relay server and SQLite status…
