@@ -4,7 +4,7 @@ ARG AGENT_UID=1001
 ARG AGENT_GID=1001
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends git ca-certificates curl \
+  && apt-get install -y --no-install-recommends git ca-certificates curl gh \
   && rm -rf /var/lib/apt/lists/*
 
 RUN curl -fsSL https://antigravity.google/cli/install.sh | bash \

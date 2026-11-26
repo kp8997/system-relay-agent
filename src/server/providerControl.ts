@@ -298,6 +298,7 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
         const args = buildDockerSandboxArgs(
           {
             ...sandbox,
+            ghToken: undefined,
             reposRoot: config.reposRoot,
             provider: adapter
           },

@@ -128,6 +128,7 @@ function parseNonNegativeIntEnv(
 export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): SandboxConfig {
   const skillsRoot = env.SANDBOX_SKILLS_ROOT?.trim();
   const agyConfigDir = env.AGY_CONFIG_DIR?.trim();
+  const ghToken = env.SANDBOX_GH_TOKEN?.trim();
 
   return {
     dockerBin: env.DOCKER_BIN?.trim() || DEFAULT_DOCKER_BIN,
@@ -142,6 +143,7 @@ export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): Sandbox
     uploadedDocsRoot: env.UPLOADED_DOCS_ROOT?.trim() || DEFAULT_UPLOADED_DOCS_ROOT,
     ...(skillsRoot ? { skillsRoot } : {}),
     ...(agyConfigDir ? { agyConfigDir } : {}),
+    ...(ghToken ? { ghToken } : {}),
     uid: parsePositiveIntEnv(env.SANDBOX_UID, DEFAULT_SANDBOX_UID, "SANDBOX_UID"),
     gid: parsePositiveIntEnv(env.SANDBOX_GID, DEFAULT_SANDBOX_GID, "SANDBOX_GID"),
     memoryLimit: assertValidMemoryLimit(

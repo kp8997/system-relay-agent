@@ -599,6 +599,15 @@ export function loadProxyConfig(env: NodeJS.ProcessEnv = process.env): ProxyConf
     allowedHosts = parsedHosts;
   }
 
+  const rawExtraHosts = env.EXTRA_ALLOWED_PROXY_HOSTS;
+  if (rawExtraHosts !== undefined && rawExtraHosts.trim() !== "") {
+    const parsedExtraHosts = parseAllowedProxyHosts(rawExtraHosts);
+    if (parsedExtraHosts.length === 0) {
+      throw new Error("EXTRA_ALLOWED_PROXY_HOSTS must include at least one valid hostname");
+    }
+    allowedHosts = Array.from(new Set([...allowedHosts, ...parsedExtraHosts]));
+  }
+
   return {
     host,
     port,

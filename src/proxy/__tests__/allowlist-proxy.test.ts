@@ -852,6 +852,20 @@ describe("OutboundAllowlistProxy configuration and lifecycle", () => {
     expect(() => loadProxyConfig({ ALLOWED_PROXY_HOSTS: " , , " })).toThrow(
       /ALLOWED_PROXY_HOSTS/
     );
+
+    expect(
+      loadProxyConfig({
+        EXTRA_ALLOWED_PROXY_HOSTS: " api.github.com , github.com, generativelanguage.googleapis.com "
+      })
+    ).toEqual({
+      host: "127.0.0.1",
+      port: 3128,
+      allowedHosts: [...DEFAULT_ALLOWED_PROXY_HOSTS, "api.github.com", "github.com"]
+    });
+
+    expect(() => loadProxyConfig({ EXTRA_ALLOWED_PROXY_HOSTS: " , , " })).toThrow(
+      /EXTRA_ALLOWED_PROXY_HOSTS/
+    );
   });
 
   it("starts listening on configured host/port and shuts down cleanly", async () => {

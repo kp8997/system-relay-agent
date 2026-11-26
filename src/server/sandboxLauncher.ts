@@ -43,6 +43,7 @@ export interface SandboxConfig {
   uploadedDocsRoot: string;
   skillsRoot?: string;
   agyConfigDir?: string;
+  ghToken?: string;
   uid: number;
   gid: number;
   memoryLimit: string;
@@ -292,6 +293,18 @@ export function buildDockerSandboxArgs(
     }
   }
 
+  const ghToken = options.ghToken?.trim();
+  const ghEnvArgs = ghToken
+    ? [
+        "-e",
+        "GH_TOKEN",
+        "-e",
+        "GH_PROMPT_DISABLED=1",
+        "-e",
+        "GH_NO_UPDATE_NOTIFIER=1"
+      ]
+    : [];
+
   return [
     "run",
     "--rm",
@@ -329,6 +342,7 @@ export function buildDockerSandboxArgs(
     "XDG_STATE_HOME=/tmp/.local/state",
     "-e",
     "npm_config_cache=/tmp/.npm",
+    ...ghEnvArgs,
     ...adapterEnvArgs,
     ...volumeArgs,
     "-w",
@@ -360,8 +374,10 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
       defaultOAuthVolume: options.oauthVolume
     });
 
+  const normalizedGhToken = options.ghToken?.trim() || undefined;
   const effectiveOptions: DockerSandboxOptions = {
     ...options,
+    ghToken: normalizedGhToken,
     skillsRoot:
       options.skillsRoot && fs.existsSync(options.skillsRoot) ? options.skillsRoot : undefined
   };
@@ -378,6 +394,7 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
     return {
       command: dockerBin,
       args,
+      ...(normalizedGhToken ? { env: { ...process.env, GH_TOKEN: normalizedGhToken } } : {}),
       sessionCwd: resolveSandboxWorkdir(target)
     };
   };
