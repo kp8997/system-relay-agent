@@ -1,11 +1,12 @@
 FROM --platform=$BUILDPLATFORM node:22-alpine AS builder
 
 WORKDIR /app
-COPY package.json ./
+RUN printf '{"name":"system-relay-proxy","private":true,"type":"module"}\n' > package.json \
+  && npm install --no-save typescript@5.8.3 @types/node@22.15.17
+
 COPY src/proxy ./src/proxy
 
-RUN npm install --no-save typescript@5.8.3 @types/node@22.15.17 \
-  && ./node_modules/.bin/tsc \
+RUN ./node_modules/.bin/tsc \
     --target ES2022 \
     --lib ES2022 \
     --module NodeNext \
