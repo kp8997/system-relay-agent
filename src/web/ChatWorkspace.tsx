@@ -46,6 +46,7 @@ import {
 import { getCursorStore } from "./cursorStore.js";
 import { PermissionCard, QuestionCard } from "./InteractiveCards.js";
 import { LiveTurnView, MessageTurnItem } from "./MessageTurnItem.js";
+import type { ExplorerTargetRequest } from "./ExplorerPanel.js";
 import type { ProviderInspectorTab } from "./ProviderInspector.js";
 import { isSameResource, ResourceChips } from "./ResourceChips.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
@@ -58,6 +59,9 @@ const DocumentLibrary = lazy(() =>
 );
 const ArtifactsDrawer = lazy(() =>
   import("./ArtifactsDrawer.js").then((mod) => ({ default: mod.ArtifactsDrawer }))
+);
+const ExplorerPanel = lazy(() =>
+  import("./ExplorerPanel.js").then((mod) => ({ default: mod.ExplorerPanel }))
 );
 const ProviderInspector = lazy(() =>
   import("./ProviderInspector.js").then((mod) => ({ default: mod.ProviderInspector }))
@@ -278,6 +282,8 @@ export function ChatWorkspace() {
   const [gitInspectorOpen, setGitInspectorOpen] = useState<boolean>(false);
   const [documentLibraryOpen, setDocumentLibraryOpen] = useState<boolean>(false);
   const [artifactsOpen, setArtifactsOpen] = useState<boolean>(false);
+  const [explorerOpen, setExplorerOpen] = useState<boolean>(false);
+  const [explorerTarget, setExplorerTarget] = useState<ExplorerTargetRequest | null>(null);
   const [sessionArtifactCount, setSessionArtifactCount] = useState<number>(0);
   const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null);
   const [providerInspectorOpen, setProviderInspectorOpen] = useState<boolean>(false);
@@ -1922,13 +1928,27 @@ export function ChatWorkspace() {
             </button>
 
             {activeSession && (
-              <button
-                type="button"
-                onClick={() => setArtifactsOpen(true)}
-                className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
-              >
-                {sessionArtifactCount > 0 ? `Artifacts (${sessionArtifactCount})` : "Artifacts"}
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setArtifactsOpen(true)}
+                  className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
+                >
+                  {sessionArtifactCount > 0 ? `Artifacts (${sessionArtifactCount})` : "Artifacts"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExplorerOpen(true);
+                    if (activeSession.repoName) {
+                      void syncRepository(activeSession.repoName, { allowAutoPull: false });
+                    }
+                  }}
+                  className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
+                >
+                  Explorer
+                </button>
+              </>
             )}
 
             <button
@@ -2458,11 +2478,36 @@ export function ChatWorkspace() {
                 setPendingJumpMessageId(targetMessageId);
               }
             }}
+            onOpenRepoFile={(filePath) => {
+              if (!activeSession.repoName) {
+                return;
+              }
+              setExplorerTarget({
+                zone: "repos",
+                repoName: activeSession.repoName,
+                path: filePath,
+                requestId: Date.now()
+              });
+              setExplorerOpen(true);
+            }}
             onArtifactDeleted={(deletedArtifact: ArtifactRecord) => {
               if (deletedArtifact.sessionId === activeSession.id) {
                 setSessionArtifactCount((prev) => Math.max(0, prev - 1));
               }
             }}
+          />
+        </Suspense>
+      )}
+
+      {activeSession && explorerOpen && (
+        <Suspense fallback={null}>
+          <ExplorerPanel
+            open={explorerOpen}
+            repoName={activeSession.repoName}
+            attachedResources={activeSession.attachedResources}
+            initialTarget={explorerTarget}
+            onClose={() => setExplorerOpen(false)}
+            onAttachToChat={handleAttachActive}
           />
         </Suspense>
       )}

@@ -12,6 +12,7 @@ import type {
   DeleteDocumentResponse,
   DeleteSkillResponse,
   DocumentZone,
+  ExplorerFileResponse,
   GetDocumentContentResponse,
   GetSessionResponse,
   GetSessionUsageResponse,
@@ -50,6 +51,7 @@ import type {
   RecyclePoolRequest,
   RecyclePoolResponse,
   RepoSummary,
+  RepoTreeResponse,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
   ResourceZone,
@@ -836,5 +838,58 @@ export async function deleteArtifact(artifactId: string): Promise<DeleteArtifact
       headers: { Accept: "application/json" }
     },
     "Failed to delete artifact"
+  );
+}
+
+export async function fetchRepoTree(
+  repoName: string,
+  dirPath = "",
+  signal?: AbortSignal
+): Promise<RepoTreeResponse> {
+  const params = new URLSearchParams();
+  if (dirPath) {
+    params.set("path", dirPath);
+  }
+  const qs = params.toString();
+  const base = `/api/repos/${encodeURIComponent(repoName)}/tree`;
+  return requestJson<RepoTreeResponse>(
+    qs ? `${base}?${qs}` : base,
+    {
+      headers: { Accept: "application/json" },
+      signal
+    },
+    "Failed to list repository tree"
+  );
+}
+
+export async function fetchRepoFile(
+  repoName: string,
+  filePath: string,
+  signal?: AbortSignal
+): Promise<ExplorerFileResponse> {
+  const params = new URLSearchParams({ path: filePath });
+  return requestJson<ExplorerFileResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/file?${params.toString()}`,
+    {
+      headers: { Accept: "application/json" },
+      signal
+    },
+    "Failed to read repository file"
+  );
+}
+
+export async function fetchResourceFile(
+  zone: ResourceZone,
+  filePath: string,
+  signal?: AbortSignal
+): Promise<ExplorerFileResponse> {
+  const params = new URLSearchParams({ zone, path: filePath });
+  return requestJson<ExplorerFileResponse>(
+    `/api/resources/file?${params.toString()}`,
+    {
+      headers: { Accept: "application/json" },
+      signal
+    },
+    "Failed to read workspace resource file"
   );
 }

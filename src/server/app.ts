@@ -87,6 +87,12 @@ import {
 import { createSessionEventBus, type SessionEventBus } from "./eventBus.js";
 import { extractMarkdownPathsFromToolText, extractTurnArtifacts } from "./artifacts.js";
 import { classifyPermissionRequest, type SessionPathScope } from "./pathGuard.js";
+import {
+  listRepoTree,
+  readRepoFile,
+  readWorkspaceResourceFile,
+  RepoExplorerError
+} from "./repoExplorer.js";
 import { discoverRepos, RepoPathError, resolveRepoPath } from "./repos.js";
 import {
   getGitFileDiff,
@@ -609,6 +615,50 @@ function createRelayAppWithResolvedRuntime(
     const message = error instanceof Error ? error.message : "Git inspector failed";
     return c.json(errorBody("git_error", message), 500);
   };
+
+  const respondExplorerError = (c: Context, error: unknown) => {
+    if (error instanceof RepoExplorerError) {
+      return c.json(errorBody(error.code, error.message), error.status);
+    }
+    const message = error instanceof Error ? error.message : "Explorer operation failed";
+    return c.json(errorBody("explorer_error", message), 500);
+  };
+
+  app.get("/api/repos/:name/tree", (c) => {
+    const repoName = c.req.param("name");
+    const relDir = c.req.query("path") ?? "";
+    try {
+      return c.json(listRepoTree(config.reposRoot, repoName, relDir));
+    } catch (error) {
+      return respondExplorerError(c, error);
+    }
+  });
+
+  app.get("/api/repos/:name/file", (c) => {
+    const repoName = c.req.param("name");
+    const relPath = c.req.query("path") ?? "";
+    try {
+      return c.json(readRepoFile(config.reposRoot, repoName, relPath));
+    } catch (error) {
+      return respondExplorerError(c, error);
+    }
+  });
+
+  app.get("/api/resources/file", (c) => {
+    const rawZone = c.req.query("zone")?.trim() ?? "";
+    const relPath = c.req.query("path") ?? "";
+    if (rawZone !== "repos" && rawZone !== "context" && rawZone !== "uploaded_documents") {
+      return c.json(
+        errorBody("bad_request", 'Query parameter \'zone\' must be "repos", "context", or "uploaded_documents"'),
+        400
+      );
+    }
+    try {
+      return c.json(readWorkspaceResourceFile(workspaceRoots, rawZone, relPath));
+    } catch (error) {
+      return respondExplorerError(c, error);
+    }
+  });
 
   app.get("/api/repos/:name/git/status", async (c) => {
     const repoName = c.req.param("name");

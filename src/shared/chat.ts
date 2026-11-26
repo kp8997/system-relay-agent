@@ -895,3 +895,28 @@ export interface ProviderSettingsResponse {
 export interface UpdateProviderSettingsRequest {
   settings: Record<string, unknown>;
 }
+
+export interface ExplorerTreeEntry {
+  name: string;
+  path: string;
+  kind: "directory" | "file";
+  sizeBytes?: number;
+}
+
+export interface RepoTreeResponse {
+  repoName: string;
+  path: string;
+  entries: ExplorerTreeEntry[];
+  truncated: boolean;
+}
+
+export interface ExplorerFileResponse {
+  zone: ResourceZone;
+  repoName?: string;
+  path: string;
+  content: string;
+  language: string;
+  sizeBytes: number;
+  truncated: boolean;
+  isBinary: boolean;
+}
