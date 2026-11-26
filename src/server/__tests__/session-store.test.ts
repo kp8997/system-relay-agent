@@ -242,7 +242,7 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       const versionRow = inspectDb
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(versionRow.value).toBe("6");
+      expect(versionRow.value).toBe("7");
       expect(inspectDb.pragma("foreign_key_check")).toEqual([]);
     } finally {
       inspectDb.close();
@@ -584,7 +584,7 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       const versionRow = checkDb
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(versionRow.value).toBe("6");
+      expect(versionRow.value).toBe("7");
       expect(checkDb.pragma("foreign_key_check")).toEqual([]);
     } finally {
       checkDb.close();

@@ -10,12 +10,14 @@ import type {
   AnswerQuestionRequest,
   AnswerQuestionResponse,
   ApprovalDecision,
+  ArtifactKind,
   AttachedResource,
   CancelTurnResponse,
   ChatApiErrorResponse,
   ChatMessage,
   CreateSessionRequest,
   CreateSessionResponse,
+  DeleteArtifactResponse,
   DeleteDocumentResponse,
   DeleteSkillResponse,
   DocumentZone,
@@ -28,6 +30,7 @@ import type {
   ImportExternalSkillRequest,
   ImportExternalSkillResponse,
   InstallGitHubSkillsRequest,
+  ListArtifactsResponse,
   ListDocumentsResponse,
   ListProvidersResponse,
   ListReposResponse,
@@ -82,6 +85,7 @@ import {
   uploadOriginalDocument
 } from "./documents.js";
 import { createSessionEventBus, type SessionEventBus } from "./eventBus.js";
+import { extractMarkdownPathsFromToolText, extractTurnArtifacts } from "./artifacts.js";
 import { classifyPermissionRequest, type SessionPathScope } from "./pathGuard.js";
 import { discoverRepos, RepoPathError, resolveRepoPath } from "./repos.js";
 import {
@@ -1207,6 +1211,49 @@ function createRelayAppWithResolvedRuntime(
     }
   });
 
+  app.get("/api/artifacts", (c) => {
+    const sessionId = c.req.query("sessionId")?.trim() || undefined;
+    const query = c.req.query("query")?.trim() || undefined;
+    const rawKind = c.req.query("kind")?.trim() || undefined;
+    const rawLimit = c.req.query("limit");
+
+    let kind: ArtifactKind | undefined;
+    if (rawKind !== undefined) {
+      if (rawKind !== "file" && rawKind !== "mermaid" && rawKind !== "plan") {
+        return c.json(
+          errorBody("bad_request", 'Query parameter \'kind\' must be "file", "mermaid", or "plan"'),
+          400
+        );
+      }
+      kind = rawKind;
+    }
+
+    let limit: number | undefined;
+    if (rawLimit !== undefined) {
+      if (!/^\d+$/.test(rawLimit.trim()) || Number(rawLimit.trim()) < 1) {
+        return c.json(errorBody("bad_request", "Query parameter 'limit' must be a positive integer"), 400);
+      }
+      limit = Math.min(200, Number(rawLimit.trim()));
+    }
+
+    const artifacts = db.listArtifacts({ sessionId, query, kind, limit });
+    const payload: ListArtifactsResponse = { artifacts };
+    return c.json(payload);
+  });
+
+  app.delete("/api/artifacts/:id", (c) => {
+    const id = c.req.param("id");
+    const deleted = db.deleteArtifact(id);
+    if (!deleted) {
+      return c.json(errorBody("not_found", "Artifact not found"), 404);
+    }
+    const payload: DeleteArtifactResponse = {
+      deleted: true,
+      id
+    };
+    return c.json(payload, 200);
+  });
+
   const respondNoteError = (c: Context, error: unknown) => {
     if (error instanceof NoteError) {
       return c.json(errorBody(error.code, error.message), error.status);
@@ -1661,7 +1708,8 @@ function createRelayAppWithResolvedRuntime(
     }
     return c.json({
       ...detail,
-      activeTurn: activeTurns.has(sessionId)
+      activeTurn: activeTurns.has(sessionId),
+      artifactCount: db.countSessionArtifacts(sessionId)
     });
   });
 
@@ -1947,6 +1995,15 @@ function createRelayAppWithResolvedRuntime(
     };
 
     const done = (async () => {
+      const turnWrittenPaths = new Set<string>();
+      const recordWrittenPaths = (paths: readonly string[]) => {
+        for (const p of paths) {
+          if (p.trim()) {
+            turnWrittenPaths.add(p.trim());
+          }
+        }
+      };
+
       try {
         const { fullText, usage } = await activeRuntime.runTurn({
           sessionId,
@@ -1977,6 +2034,10 @@ function createRelayAppWithResolvedRuntime(
           onToolCall(update) {
             if (abortController.signal.aborted) {
               return;
+            }
+            const combined = `${update.title} ${update.detail ?? ""}`;
+            if (/write|edit|create|save|patch/i.test(combined)) {
+              recordWrittenPaths(extractMarkdownPathsFromToolText(combined));
             }
             safeAppendAndPublish(sessionId, "tool_call", update);
           },
@@ -2053,12 +2114,20 @@ function createRelayAppWithResolvedRuntime(
               return buildPermissionOutcome(params, "deny");
             }
             if (classification.action === "allow") {
+              if (classification.accessMode === "write") {
+                recordWrittenPaths(classification.targetPaths);
+                recordWrittenPaths(classification.resolvedPaths);
+              }
               return buildPermissionOutcome(params, "approve");
             }
             if (
               classification.tier === 1 &&
               db.isToolApprovedForSession(sessionId, classification.toolName)
             ) {
+              if (classification.accessMode === "write") {
+                recordWrittenPaths(classification.targetPaths);
+                recordWrittenPaths(classification.resolvedPaths);
+              }
               return buildPermissionOutcome(params, "approve_session");
             }
 
@@ -2148,14 +2217,20 @@ function createRelayAppWithResolvedRuntime(
               abortController.signal.addEventListener("abort", onAbort, { once: true });
             });
 
-            if (notePreview && (decision === "approve" || decision === "approve_session")) {
-              await saveLivingNote({
-                db,
-                uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
-                notePath: notePreview.noteRelPath,
-                content: notePreview.proposedContent,
-                commitMessage: `AI-approved note update: ${notePreview.noteRelPath}`
-              });
+            if (decision === "approve" || decision === "approve_session") {
+              if (classification.accessMode === "write") {
+                recordWrittenPaths(classification.targetPaths);
+                recordWrittenPaths(classification.resolvedPaths);
+              }
+              if (notePreview) {
+                await saveLivingNote({
+                  db,
+                  uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+                  notePath: notePreview.noteRelPath,
+                  content: notePreview.proposedContent,
+                  commitMessage: `AI-approved note update: ${notePreview.noteRelPath}`
+                });
+              }
             }
 
             return buildPermissionOutcome(params, decision);
@@ -2217,6 +2292,22 @@ function createRelayAppWithResolvedRuntime(
               ...usage
             })
           : undefined;
+        const capturedArtifacts = extractTurnArtifacts({
+          sessionMode: detail.session.mode,
+          repoName: detail.session.repoName,
+          repoPath: resolvedRepoPath,
+          fullText,
+          writtenPaths: [...turnWrittenPaths]
+        });
+        for (const candidate of capturedArtifacts) {
+          const artifact = db.upsertArtifact({
+            sessionId,
+            messageId: assistantMessage.id,
+            repoName: detail.session.repoName,
+            ...candidate
+          });
+          safeAppendAndPublish(sessionId, "artifact_saved", { artifact });
+        }
         safeAppendAndPublish(sessionId, "turn_done", {
           message: assistantMessage,
           ...(recordedUsage ? { usage: recordedUsage } : {})

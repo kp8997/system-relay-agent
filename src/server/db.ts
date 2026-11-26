@@ -8,6 +8,8 @@ import {
   type ApprovalRecord,
   type ApprovalStatus,
   type ApprovalTier,
+  type ArtifactKind,
+  type ArtifactRecord,
   type AttachedResource,
   type ChatMessage,
   type ChatRole,
@@ -127,6 +129,25 @@ export interface GetSessionOptions {
   beforeMessageId?: string;
 }
 
+export interface UpsertArtifactInput {
+  id?: string;
+  sessionId: string;
+  messageId: string | null;
+  repoName: string | null;
+  kind: ArtifactKind;
+  title: string;
+  filePath: string | null;
+  content: string;
+  sourceHash: string;
+}
+
+export interface ListArtifactsOptions {
+  sessionId?: string;
+  query?: string;
+  kind?: ArtifactKind;
+  limit?: number;
+}
+
 export interface RelayDatabase {
   isHealthy(): boolean;
   close(): void;
@@ -169,6 +190,11 @@ export interface RelayDatabase {
   recordTurnUsage(input: RecordTurnUsageInput): TurnUsageRecord;
   listTurnUsage(sessionId: string): TurnUsageRecord[];
   getSessionUsageSummary(sessionId: string): GetSessionUsageResponse;
+  upsertArtifact(input: UpsertArtifactInput): ArtifactRecord;
+  listArtifacts(options?: ListArtifactsOptions): ArtifactRecord[];
+  getArtifact(id: string): ArtifactRecord | null;
+  deleteArtifact(id: string): boolean;
+  countSessionArtifacts(sessionId: string): number;
 }
 
 interface SessionRow {
@@ -244,6 +270,20 @@ interface QuestionRow {
   resolved_at: string | null;
 }
 
+interface ArtifactRow {
+  id: string;
+  session_id: string;
+  session_title?: string | null;
+  message_id: string | null;
+  repo_name: string | null;
+  kind: ArtifactKind;
+  title: string;
+  file_path: string | null;
+  content: string;
+  source_hash: string;
+  created_at: string;
+}
+
 interface DocumentRow {
   id: string;
   zone: DocumentZone;
@@ -297,6 +337,7 @@ const EVENTS_TABLE_SQL = `
       'config_option_update',
       'available_commands_update',
       'session_info_update',
+      'artifact_saved',
       'turn_done',
       'turn_error',
       'turn_cancelled'
@@ -407,6 +448,33 @@ const AUXILIARY_TABLES_SQL = `
 
   CREATE INDEX IF NOT EXISTS idx_turn_usage_session_created
     ON turn_usage(session_id, created_at);
+
+  CREATE TABLE IF NOT EXISTS artifacts (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+    repo_name TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('file', 'mermaid', 'plan')),
+    title TEXT NOT NULL,
+    file_path TEXT,
+    content TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_dedupe
+    ON artifacts(session_id, COALESCE(message_id, ''), source_hash);
+
+  CREATE INDEX IF NOT EXISTS idx_artifacts_session_created
+    ON artifacts(session_id, created_at DESC);
+
+  CREATE VIRTUAL TABLE IF NOT EXISTS artifacts_fts USING fts5(
+    artifact_id UNINDEXED,
+    title,
+    file_path,
+    content,
+    tokenize = 'unicode61'
+  );
 `;
 
 function parseAttachedResourcesJson(raw: string): AttachedResource[] {
@@ -535,6 +603,22 @@ function mapDocumentRow(row: DocumentRow): DocumentRecord {
     extractionStatus: row.extraction_status,
     createdAt: row.created_at,
     updatedAt: row.updated_at
+  };
+}
+
+function mapArtifactRow(row: ArtifactRow): ArtifactRecord {
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    ...(row.session_title ? { sessionTitle: row.session_title } : {}),
+    messageId: row.message_id ?? null,
+    repoName: row.repo_name ?? null,
+    kind: row.kind,
+    title: row.title,
+    filePath: row.file_path ?? null,
+    content: row.content,
+    sourceHash: row.source_hash,
+    createdAt: row.created_at
   };
 }
 
@@ -744,7 +828,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
       CREATE TABLE sessions (${SESSIONS_TABLE_SQL});
       CREATE TABLE events (${EVENTS_TABLE_SQL});
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '6')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '7')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
     db.pragma("foreign_keys = ON");
@@ -761,11 +845,13 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     sessionColumns.has("effort");
 
   if (
-    version === "6" &&
+    version === "7" &&
     hasLatestColumns &&
     tableExists(db, "turn_usage") &&
     tableExists(db, "documents") &&
-    tableExists(db, "documents_fts")
+    tableExists(db, "documents_fts") &&
+    tableExists(db, "artifacts") &&
+    tableExists(db, "artifacts_fts")
   ) {
     db.exec(AUXILIARY_TABLES_SQL);
     db.pragma("foreign_keys = ON");
@@ -826,7 +912,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
 
     db.exec(`
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '6')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '7')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
   });
@@ -1106,6 +1192,39 @@ export function createDatabase(dbPath: string): RelayDatabase {
     WHERE session_id = ?
     ORDER BY created_at ASC, rowid ASC
   `);
+  const findExistingArtifactStmt = db.prepare(`
+    SELECT id, session_id, message_id, repo_name, kind, title, file_path, content, source_hash, created_at
+    FROM artifacts
+    WHERE session_id = ? AND COALESCE(message_id, '') = COALESCE(?, '') AND source_hash = ?
+  `);
+  const insertArtifactStmt = db.prepare(`
+    INSERT INTO artifacts (
+      id, session_id, message_id, repo_name, kind, title, file_path, content, source_hash, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const deleteArtifactFtsStmt = db.prepare(`
+    DELETE FROM artifacts_fts WHERE artifact_id = ?
+  `);
+  const insertArtifactFtsStmt = db.prepare(`
+    INSERT INTO artifacts_fts (artifact_id, title, file_path, content)
+    VALUES (?, ?, ?, ?)
+  `);
+  const getArtifactStmt = db.prepare(`
+    SELECT a.id, a.session_id, s.title AS session_title, a.message_id, a.repo_name,
+           a.kind, a.title, a.file_path, a.content, a.source_hash, a.created_at
+    FROM artifacts a
+    LEFT JOIN sessions s ON s.id = a.session_id
+    WHERE a.id = ?
+  `);
+  const deleteArtifactStmt = db.prepare(`
+    DELETE FROM artifacts WHERE id = ?
+  `);
+  const countSessionArtifactsStmt = db.prepare(`
+    SELECT COUNT(*) AS count
+    FROM artifacts
+    WHERE session_id = ?
+  `);
 
   const listTurnUsageRows = (sessionId: string): TurnUsageRecord[] =>
     (listTurnUsageStmt.all(sessionId) as TurnUsageRow[]).map(mapTurnUsageRow);
@@ -1193,6 +1312,43 @@ export function createDatabase(dbPath: string): RelayDatabase {
     deleteDocumentFtsStmt.run(id);
     deleteDocumentStmt.run(id);
     return mapDocumentRow(existing);
+  });
+
+  const upsertArtifactTx = db.transaction((input: UpsertArtifactInput): ArtifactRecord => {
+    const existing = findExistingArtifactStmt.get(
+      input.sessionId,
+      input.messageId,
+      input.sourceHash
+    ) as ArtifactRow | undefined;
+    if (existing) {
+      const fullExisting = getArtifactStmt.get(existing.id) as ArtifactRow | undefined;
+      return mapArtifactRow(fullExisting ?? existing);
+    }
+
+    const id = input.id ?? randomUUID();
+    const createdAt = new Date().toISOString();
+    insertArtifactStmt.run(
+      id,
+      input.sessionId,
+      input.messageId,
+      input.repoName,
+      input.kind,
+      input.title,
+      input.filePath,
+      input.content,
+      input.sourceHash,
+      createdAt
+    );
+    deleteArtifactFtsStmt.run(id);
+    insertArtifactFtsStmt.run(id, input.title, input.filePath ?? "", input.content);
+    const saved = getArtifactStmt.get(id) as ArtifactRow;
+    return mapArtifactRow(saved);
+  });
+
+  const deleteArtifactTx = db.transaction((id: string): boolean => {
+    deleteArtifactFtsStmt.run(id);
+    const info = deleteArtifactStmt.run(id);
+    return info.changes > 0;
   });
 
   const updateSessionTx = db.transaction(
@@ -1688,6 +1844,76 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     getSessionUsageSummary(sessionId: string): GetSessionUsageResponse {
       return buildSessionUsageSummary(sessionId);
+    },
+    upsertArtifact(input: UpsertArtifactInput): ArtifactRecord {
+      return upsertArtifactTx(input);
+    },
+    listArtifacts(options: ListArtifactsOptions = {}): ArtifactRecord[] {
+      const limit = Math.max(1, Math.min(200, options.limit ?? 100));
+      const whereClauses: string[] = [];
+      const params: Array<string | number> = [];
+
+      if (options.sessionId) {
+        whereClauses.push("a.session_id = ?");
+        params.push(options.sessionId);
+      }
+      if (options.kind) {
+        whereClauses.push("a.kind = ?");
+        params.push(options.kind);
+      }
+
+      const rawQuery = options.query?.trim() ?? "";
+      const safeFts = rawQuery ? buildSafeFtsQuery(rawQuery) : null;
+
+      if (safeFts) {
+        whereClauses.unshift("artifacts_fts MATCH ?");
+        params.unshift(safeFts);
+        const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
+        const stmt = db.prepare(`
+          SELECT a.id, a.session_id, s.title AS session_title, a.message_id, a.repo_name,
+                 a.kind, a.title, a.file_path, a.content, a.source_hash, a.created_at
+          FROM artifacts_fts
+          JOIN artifacts a ON a.id = artifacts_fts.artifact_id
+          LEFT JOIN sessions s ON s.id = a.session_id
+          ${whereSql}
+          ORDER BY bm25(artifacts_fts, 0.0, 2.0, 1.5, 1.0) ASC, a.created_at DESC, a.rowid DESC
+          LIMIT ?
+        `);
+        const rows = stmt.all(...params, limit) as ArtifactRow[];
+        return rows.map(mapArtifactRow);
+      }
+
+      if (rawQuery) {
+        const likePattern = `%${rawQuery}%`;
+        whereClauses.push(
+          "(a.title LIKE ? OR COALESCE(a.file_path, '') LIKE ? OR a.content LIKE ?)"
+        );
+        params.push(likePattern, likePattern, likePattern);
+      }
+
+      const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
+      const stmt = db.prepare(`
+        SELECT a.id, a.session_id, s.title AS session_title, a.message_id, a.repo_name,
+               a.kind, a.title, a.file_path, a.content, a.source_hash, a.created_at
+        FROM artifacts a
+        LEFT JOIN sessions s ON s.id = a.session_id
+        ${whereSql}
+        ORDER BY a.created_at DESC, a.rowid DESC
+        LIMIT ?
+      `);
+      const rows = stmt.all(...params, limit) as ArtifactRow[];
+      return rows.map(mapArtifactRow);
+    },
+    getArtifact(id: string): ArtifactRecord | null {
+      const row = getArtifactStmt.get(id) as ArtifactRow | undefined;
+      return row ? mapArtifactRow(row) : null;
+    },
+    deleteArtifact(id: string): boolean {
+      return deleteArtifactTx(id);
+    },
+    countSessionArtifacts(sessionId: string): number {
+      const row = countSessionArtifactsStmt.get(sessionId) as { count: number } | undefined;
+      return row?.count ?? 0;
     }
   };
 }

@@ -6,6 +6,7 @@ import {
   type AnswerQuestionRequest,
   type ApprovalDecision,
   type ApprovalRecord,
+  type ArtifactRecord,
   type AttachedResource,
   type ChatMessage,
   type ContextUsageSnapshot,
@@ -54,6 +55,9 @@ const DiffViewer = lazy(() =>
 );
 const DocumentLibrary = lazy(() =>
   import("./DocumentLibrary.js").then((mod) => ({ default: mod.DocumentLibrary }))
+);
+const ArtifactsDrawer = lazy(() =>
+  import("./ArtifactsDrawer.js").then((mod) => ({ default: mod.ArtifactsDrawer }))
 );
 const ProviderInspector = lazy(() =>
   import("./ProviderInspector.js").then((mod) => ({ default: mod.ProviderInspector }))
@@ -273,6 +277,9 @@ export function ChatWorkspace() {
   const [showActivePicker, setShowActivePicker] = useState<boolean>(false);
   const [gitInspectorOpen, setGitInspectorOpen] = useState<boolean>(false);
   const [documentLibraryOpen, setDocumentLibraryOpen] = useState<boolean>(false);
+  const [artifactsOpen, setArtifactsOpen] = useState<boolean>(false);
+  const [sessionArtifactCount, setSessionArtifactCount] = useState<number>(0);
+  const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null);
   const [providerInspectorOpen, setProviderInspectorOpen] = useState<boolean>(false);
   const [providerInspectorTab, setProviderInspectorTab] = useState<ProviderInspectorTab>("overview");
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
@@ -584,6 +591,7 @@ export function ChatWorkspace() {
     setMessages([]);
     setHasMoreMessages(false);
     setIsLoadingEarlier(false);
+    setSessionArtifactCount(0);
     setTurnActivitiesByMessageId({});
     resetLiveActivity();
     setPendingApprovals([]);
@@ -742,6 +750,10 @@ export function ChatWorkspace() {
             prev.map((item) => (item.id === sessionId ? { ...item, title: nextTitle } : item))
           );
         }
+      } else if (event.type === "artifact_saved") {
+        if (!isHistoricalAlreadyLoaded) {
+          setSessionArtifactCount((prev) => prev + 1);
+        }
       } else if (event.type === "usage_update") {
         if (!isHistoricalAlreadyLoaded) {
           setContextUsage(computeContextUsage(event.payload));
@@ -840,6 +852,7 @@ export function ChatWorkspace() {
         });
         setMessages((prev) => mergeMessages(prev, detail.messages));
         setHasMoreMessages(Boolean(detail.hasMoreMessages));
+        setSessionArtifactCount(detail.artifactCount ?? 0);
         if (detail.turnActivities) {
           setTurnActivitiesByMessageId((prev) => ({
             ...detail.turnActivities,
@@ -1265,6 +1278,25 @@ export function ChatWorkspace() {
   useEffect(() => {
     setActiveSlashIndex(0);
   }, [slashQuery, isSlashMenuVisible]);
+
+  useEffect(() => {
+    if (!pendingJumpMessageId || !activeSessionId) {
+      return;
+    }
+    const container = scrollContainerRef.current;
+    if (!container) {
+      return;
+    }
+    const escapedId =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(pendingJumpMessageId)
+        : pendingJumpMessageId.replace(/"/g, '\\"');
+    const targetEl = container.querySelector(`[data-turn-message-id="${escapedId}"]`);
+    if (targetEl && typeof targetEl.scrollIntoView === "function") {
+      targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      setPendingJumpMessageId(null);
+    }
+  }, [pendingJumpMessageId, activeSessionId, messages, scrollContainerRef]);
 
   const handleUpdateActiveSession = async (patch: {
     repoName?: string | null;
@@ -1889,6 +1921,16 @@ export function ChatWorkspace() {
               Documents
             </button>
 
+            {activeSession && (
+              <button
+                type="button"
+                onClick={() => setArtifactsOpen(true)}
+                className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
+              >
+                {sessionArtifactCount > 0 ? `Artifacts (${sessionArtifactCount})` : "Artifacts"}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => {
@@ -2397,6 +2439,29 @@ export function ChatWorkspace() {
                 prev.some((item) => isSameResource(item, resource)) ? prev : [...prev, resource]
               );
               setDocumentLibraryOpen(false);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {activeSession && artifactsOpen && (
+        <Suspense fallback={null}>
+          <ArtifactsDrawer
+            open={artifactsOpen}
+            sessionId={activeSession.id}
+            onClose={() => setArtifactsOpen(false)}
+            onJumpToMessage={(targetSessionId, targetMessageId) => {
+              if (targetSessionId !== activeSession.id) {
+                selectSession(targetSessionId);
+              }
+              if (targetMessageId) {
+                setPendingJumpMessageId(targetMessageId);
+              }
+            }}
+            onArtifactDeleted={(deletedArtifact: ArtifactRecord) => {
+              if (deletedArtifact.sessionId === activeSession.id) {
+                setSessionArtifactCount((prev) => Math.max(0, prev - 1));
+              }
             }}
           />
         </Suspense>

@@ -3,10 +3,12 @@ import type {
   AnswerQuestionResponse,
   ApprovalDecision,
   ApprovalRecord,
+  ArtifactKind,
   CancelTurnResponse,
   ChatApiErrorResponse,
   CreateSessionRequest,
   CreateSessionResponse,
+  DeleteArtifactResponse,
   DeleteDocumentResponse,
   DeleteSkillResponse,
   DocumentZone,
@@ -29,6 +31,7 @@ import type {
   ImportExternalSkillResponse,
   InstallGitHubSkillsRequest,
   InstallGitHubSkillsResponse,
+  ListArtifactsResponse,
   ListDocumentsResponse,
   ListProvidersResponse,
   ListReposResponse,
@@ -787,5 +790,51 @@ export async function updateProviderSettings(
       body: JSON.stringify({ settings })
     },
     "Failed to update provider settings"
+  );
+}
+
+export interface FetchArtifactsOptions {
+  sessionId?: string;
+  query?: string;
+  kind?: ArtifactKind;
+  limit?: number;
+  signal?: AbortSignal;
+}
+
+export async function fetchArtifacts(
+  options: FetchArtifactsOptions = {}
+): Promise<ListArtifactsResponse> {
+  const params = new URLSearchParams();
+  if (options.sessionId) {
+    params.set("sessionId", options.sessionId);
+  }
+  if (options.query?.trim()) {
+    params.set("query", options.query.trim());
+  }
+  if (options.kind) {
+    params.set("kind", options.kind);
+  }
+  if (options.limit !== undefined) {
+    params.set("limit", String(options.limit));
+  }
+  const qs = params.toString();
+  return requestJson<ListArtifactsResponse>(
+    qs ? `/api/artifacts?${qs}` : "/api/artifacts",
+    {
+      headers: { Accept: "application/json" },
+      signal: options.signal
+    },
+    "Failed to load artifacts"
+  );
+}
+
+export async function deleteArtifact(artifactId: string): Promise<DeleteArtifactResponse> {
+  return requestJson<DeleteArtifactResponse>(
+    `/api/artifacts/${encodeURIComponent(artifactId)}`,
+    {
+      method: "DELETE",
+      headers: { Accept: "application/json" }
+    },
+    "Failed to delete artifact"
   );
 }

@@ -350,9 +350,35 @@ export type SessionEventType =
   | "config_option_update"
   | "available_commands_update"
   | "session_info_update"
+  | "artifact_saved"
   | "turn_done"
   | "turn_error"
   | "turn_cancelled";
+
+export type ArtifactKind = "file" | "mermaid" | "plan";
+
+export interface ArtifactRecord {
+  id: string;
+  sessionId: string;
+  sessionTitle?: string;
+  messageId: string | null;
+  repoName: string | null;
+  kind: ArtifactKind;
+  title: string;
+  filePath: string | null;
+  content: string;
+  sourceHash: string;
+  createdAt: string;
+}
+
+export interface ListArtifactsResponse {
+  artifacts: ArtifactRecord[];
+}
+
+export interface DeleteArtifactResponse {
+  deleted: true;
+  id: string;
+}
 
 export interface SessionEventPayloadMap {
   user_message: { message: ChatMessage };
@@ -370,6 +396,7 @@ export interface SessionEventPayloadMap {
   };
   available_commands_update: { availableCommands: AcpAvailableCommand[] };
   session_info_update: { title: string };
+  artifact_saved: { artifact: ArtifactRecord };
   turn_done: { message: ChatMessage; usage?: TurnUsageRecord };
   turn_error: { error: string };
   turn_cancelled: { reason: string };
@@ -454,6 +481,7 @@ export interface GetSessionResponse {
   activeTurnActivity?: TurnActivityRecord | null;
   hasMoreMessages?: boolean;
   totalMessageCount?: number;
+  artifactCount?: number;
 }
 
 export interface SendMessageRequest {
