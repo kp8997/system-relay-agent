@@ -6,6 +6,7 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import type {
+  AcpConfigOption,
   AnswerQuestionRequest,
   AnswerQuestionResponse,
   ApprovalDecision,
@@ -22,6 +23,7 @@ import type {
   GitPushRequest,
   GitRevertRequest,
   ListDocumentsResponse,
+  ListProvidersResponse,
   ListReposResponse,
   ListSessionsResponse,
   ListSkillsResponse,
@@ -44,7 +46,9 @@ import type {
 } from "../shared/chat.js";
 import type { HealthResponse } from "../shared/health.js";
 import {
+  AcpConfigError,
   createFakeAcpRuntime,
+  findConfigOptionByRole,
   TurnCancelledError,
   type AgentRuntime,
   type PermissionRequestOutcome
@@ -102,6 +106,12 @@ import {
   type ResolvedAttachedResource,
   type WorkspaceRoots
 } from "./resources.js";
+import { createDefaultProviderRegistry, type ProviderRegistry } from "./providers/index.js";
+import {
+  createProviderControl,
+  ProviderControlError,
+  type ProviderControl
+} from "./providerControl.js";
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
 import { discoverSkills } from "./skills.js";
 
@@ -109,6 +119,8 @@ export interface RelayAppDependencies {
   config: ServerConfig;
   db: RelayDatabase;
   runtime?: AgentRuntime;
+  providerRegistry?: ProviderRegistry;
+  providerControl?: ProviderControl;
   eventBus?: SessionEventBus;
   githubTransport?: GitHubFetchTransport;
 }
@@ -327,9 +339,23 @@ function parseOptionalEffortInput(
   return { ok: false, message: "Invalid reasoning effort level" };
 }
 
+function resolveProviderRegistry(
+  config: ServerConfig,
+  providedRegistry?: ProviderRegistry
+): ProviderRegistry {
+  if (providedRegistry) {
+    return providedRegistry;
+  }
+  return createDefaultProviderRegistry({
+    defaultImage: config.sandbox?.image,
+    defaultOAuthVolume: config.sandbox?.oauthVolume
+  });
+}
+
 function resolveActiveRuntime(
   config: ServerConfig,
-  providedRuntime?: AgentRuntime
+  providedRuntime?: AgentRuntime,
+  providerRegistry?: ProviderRegistry
 ): AgentRuntime | undefined {
   if (providedRuntime) {
     return providedRuntime;
@@ -341,7 +367,8 @@ function resolveActiveRuntime(
     const sandbox = config.sandbox ?? loadSandboxConfig({});
     return createDockerAcpRuntime({
       ...sandbox,
-      reposRoot: config.reposRoot
+      reposRoot: config.reposRoot,
+      providerRegistry
     });
   }
   return undefined;
@@ -350,14 +377,24 @@ function resolveActiveRuntime(
 export function createRelayApp(dependencies: RelayAppDependencies): Hono<{
   Variables: AuthVariables;
 }> {
-  const activeRuntime = resolveActiveRuntime(dependencies.config, dependencies.runtime);
-  return createRelayAppWithResolvedRuntime(dependencies, activeRuntime);
+  const providerRegistry = resolveProviderRegistry(dependencies.config, dependencies.providerRegistry);
+  const activeRuntime = resolveActiveRuntime(
+    dependencies.config,
+    dependencies.runtime,
+    providerRegistry
+  );
+  return createRelayAppWithResolvedRuntime(
+    { ...dependencies, providerRegistry },
+    activeRuntime
+  );
 }
 
 function createRelayAppWithResolvedRuntime(
   {
     config,
     db,
+    providerRegistry: providedRegistry,
+    providerControl: providedControl,
     eventBus: providedEventBus,
     githubTransport
   }: RelayAppDependencies,
@@ -366,6 +403,15 @@ function createRelayAppWithResolvedRuntime(
   Variables: AuthVariables;
 }> {
   const app = new Hono<{ Variables: AuthVariables }>();
+  const providerRegistry = resolveProviderRegistry(config, providedRegistry);
+  const providerControl =
+    providedControl ??
+    createProviderControl({
+      config,
+      providerRegistry,
+      runtime: activeRuntime,
+      db
+    });
   const eventBus = providedEventBus ?? createSessionEventBus();
   const activeTurns = new Map<string, ActiveTurnState>();
   const pendingApprovalWaiters = new Map<string, PendingApprovalWaiter>();
@@ -395,6 +441,125 @@ function createRelayAppWithResolvedRuntime(
       repos: discoverRepos(config.reposRoot)
     };
     return c.json(payload);
+  });
+
+  app.get("/api/providers", (c) => {
+    const payload: ListProvidersResponse = {
+      providers: providerRegistry.list(),
+      defaultProviderId: providerRegistry.getDefaultId()
+    };
+    return c.json(payload);
+  });
+
+  app.get("/api/providers/:id/capabilities", async (c) => {
+    const providerId = c.req.param("id");
+    const refreshRaw = c.req.query("refresh");
+    const refresh = refreshRaw === "1" || refreshRaw === "true";
+    try {
+      const capabilities = await providerControl.getCapabilities(providerId, { refresh });
+      return c.json(capabilities);
+    } catch (error) {
+      if (error instanceof ProviderControlError) {
+        return c.json(errorBody(error.code, error.message), error.status);
+      }
+      const message = error instanceof Error ? error.message : "Capability probe failed";
+      return c.json(errorBody("probe_failed", message), 502);
+    }
+  });
+
+  app.get("/api/providers/:id/status", async (c) => {
+    const providerId = c.req.param("id");
+    try {
+      const status = await providerControl.getStatus(providerId);
+      return c.json(status);
+    } catch (error) {
+      if (error instanceof ProviderControlError) {
+        return c.json(errorBody(error.code, error.message), error.status);
+      }
+      const message = error instanceof Error ? error.message : "Provider status check failed";
+      return c.json(errorBody("probe_failed", message), 502);
+    }
+  });
+
+  app.post("/api/providers/:id/pool/recycle", async (c) => {
+    const providerId = c.req.param("id");
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json(errorBody("bad_request", "Invalid JSON request body"), 400);
+    }
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+      return c.json(errorBody("bad_request", "Request body must be a JSON object"), 400);
+    }
+    const candidate = rawBody as { sessionId?: unknown; all?: unknown };
+    if (candidate.sessionId !== undefined && typeof candidate.sessionId !== "string") {
+      return c.json(errorBody("bad_request", "sessionId must be a string"), 400);
+    }
+    if (candidate.all !== undefined && typeof candidate.all !== "boolean") {
+      return c.json(errorBody("bad_request", "all must be a boolean"), 400);
+    }
+    try {
+      const result = await providerControl.recyclePool(providerId, {
+        ...(typeof candidate.sessionId === "string" ? { sessionId: candidate.sessionId } : {}),
+        ...(typeof candidate.all === "boolean" ? { all: candidate.all } : {})
+      });
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof ProviderControlError) {
+        return c.json(errorBody(error.code, error.message), error.status);
+      }
+      const message = error instanceof Error ? error.message : "Failed to recycle warm pool";
+      return c.json(errorBody("probe_failed", message), 502);
+    }
+  });
+
+  app.get("/api/providers/:id/settings", async (c) => {
+    const providerId = c.req.param("id");
+    try {
+      const settings = await providerControl.getSettings(providerId);
+      return c.json(settings);
+    } catch (error) {
+      if (error instanceof ProviderControlError) {
+        return c.json(errorBody(error.code, error.message), error.status);
+      }
+      const message = error instanceof Error ? error.message : "Failed to read provider settings";
+      return c.json(errorBody("config_rejected", message), 422);
+    }
+  });
+
+  app.patch("/api/providers/:id/settings", async (c) => {
+    const providerId = c.req.param("id");
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json(errorBody("bad_request", "Invalid JSON request body"), 400);
+    }
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+      return c.json(errorBody("bad_request", "Settings payload must be a JSON object"), 400);
+    }
+    const bodyRecord = rawBody as Record<string, unknown>;
+    const topKeys = Object.getOwnPropertyNames(bodyRecord);
+    const patch =
+      topKeys.length === 1 &&
+      topKeys[0] === "settings" &&
+      bodyRecord.settings !== null &&
+      typeof bodyRecord.settings === "object" &&
+      !Array.isArray(bodyRecord.settings)
+        ? (bodyRecord.settings as Record<string, unknown>)
+        : bodyRecord;
+
+    try {
+      const updated = await providerControl.updateSettings(providerId, patch);
+      return c.json(updated);
+    } catch (error) {
+      if (error instanceof ProviderControlError) {
+        return c.json(errorBody(error.code, error.message), error.status);
+      }
+      const message = error instanceof Error ? error.message : "Failed to update provider settings";
+      return c.json(errorBody("config_rejected", message), 422);
+    }
   });
 
   const hasActiveTurnForRepo = (repoName: string): boolean => {
@@ -941,9 +1106,25 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("bad_request", parsedEffort.message), 400);
     }
 
+    let providerId = providerRegistry.getDefaultId();
+    if (body.providerId !== undefined) {
+      if (typeof body.providerId !== "string" || body.providerId.trim().length === 0) {
+        return c.json(errorBody("invalid_provider", "providerId must be a non-empty string"), 400);
+      }
+      const requestedProviderId = body.providerId.trim();
+      if (!providerRegistry.has(requestedProviderId)) {
+        return c.json(
+          errorBody("invalid_provider", `Unknown provider "${requestedProviderId}"`),
+          400
+        );
+      }
+      providerId = requestedProviderId;
+    }
+
     const session = db.createSession({
       repoName,
       attachedResources,
+      providerId,
       mode,
       model: parsedModel.value ?? null,
       effort: parsedEffort.value ?? null,
@@ -1039,23 +1220,138 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("bad_request", parsedEffort.message), 400);
     }
 
+    let parsedAcpConfigPatch: Record<string, string> | undefined;
+    if (body.acpConfig !== undefined) {
+      if (!isPlainRecord(body.acpConfig)) {
+        return c.json(errorBody("bad_request", "acpConfig must be a plain key/value object"), 400);
+      }
+      parsedAcpConfigPatch = {};
+      for (const [key, value] of Object.entries(body.acpConfig)) {
+        if (!MODEL_ID_REGEX.test(key)) {
+          return c.json(errorBody("bad_request", `Invalid config option key "${key}"`), 400);
+        }
+        if (typeof value !== "string" || value.trim().length === 0 || value.includes("\0")) {
+          return c.json(
+            errorBody("bad_request", `Config option "${key}" value must be a non-empty string`),
+            400
+          );
+        }
+        parsedAcpConfigPatch[key] = value.trim();
+      }
+    }
+
+    const configPatch: Record<string, string> = {};
+    if (parsedAcpConfigPatch) {
+      for (const [k, v] of Object.entries(parsedAcpConfigPatch)) {
+        configPatch[k] = v;
+      }
+    }
+    if (typeof parsedModel.value === "string") {
+      configPatch.model = parsedModel.value;
+    }
+    if (typeof parsedEffort.value === "string") {
+      configPatch.thought_level = parsedEffort.value;
+    }
+
+    const hasStructuralChange =
+      nextRepoName !== undefined || nextMode !== undefined || nextAttachedResources !== undefined;
+
+    let liveConfigResult: { configOptions: AcpConfigOption[]; configValues: Record<string, string> } | null =
+      null;
+    if (!hasStructuralChange && Object.keys(configPatch).length > 0) {
+      try {
+        liveConfigResult =
+          (await activeRuntime?.setSessionConfigOptions?.(sessionId, configPatch)) ?? null;
+      } catch (error) {
+        if (error instanceof AcpConfigError) {
+          return c.json(errorBody(error.code, error.message), 422);
+        }
+        const message = error instanceof Error ? error.message : "Failed to apply config option";
+        return c.json(errorBody("config_rejected", message), 422);
+      }
+    }
+
+    if (!liveConfigResult && Object.keys(configPatch).length > 0) {
+      const cachedCaps = providerControl.getCachedCapabilities(detail.session.providerId);
+      if (cachedCaps && cachedCaps.configOptions.length > 0) {
+        for (const [rawKey, rawVal] of Object.entries(configPatch)) {
+          const matched =
+            cachedCaps.configOptions.find((opt) => opt.id === rawKey) ??
+            (rawKey === "model" || rawKey === "thought_level" || rawKey === "mode"
+              ? findConfigOptionByRole(cachedCaps.configOptions, rawKey)
+              : undefined);
+          if (
+            matched &&
+            matched.options.length > 0 &&
+            !matched.options.some((choice) => choice.value === rawVal)
+          ) {
+            return c.json(
+              errorBody(
+                "invalid_config_option",
+                `Value "${rawVal}" is not supported for config option "${matched.name}"`
+              ),
+              400
+            );
+          }
+        }
+      }
+    }
+
+    const nextAcpConfig: Record<string, string> = {
+      ...detail.session.acpConfig,
+      ...(parsedAcpConfigPatch ?? {}),
+      ...(liveConfigResult?.configValues ?? {})
+    };
+    if (parsedModel.value === null) {
+      delete nextAcpConfig.model;
+    } else if (parsedModel.value !== undefined) {
+      nextAcpConfig.model = parsedModel.value;
+    }
+    if (parsedEffort.value === null) {
+      delete nextAcpConfig.thought_level;
+    } else if (parsedEffort.value !== undefined) {
+      nextAcpConfig.thought_level = parsedEffort.value;
+    }
+
+    const persistedModel =
+      parsedModel.value !== undefined
+        ? parsedModel.value
+        : liveConfigResult?.configValues.model !== undefined
+          ? liveConfigResult.configValues.model
+          : parsedAcpConfigPatch?.model;
+    const syncedEffortRaw =
+      liveConfigResult?.configValues.thought_level ??
+      parsedAcpConfigPatch?.thought_level ??
+      parsedAcpConfigPatch?.reasoning_effort;
+    const persistedEffort =
+      parsedEffort.value !== undefined
+        ? parsedEffort.value
+        : syncedEffortRaw && VALID_REASONING_EFFORTS.has(syncedEffortRaw as ReasoningEffort)
+          ? (syncedEffortRaw as ReasoningEffort)
+          : undefined;
+
     const updated = db.updateSession(sessionId, {
       repoName: nextRepoName,
       mode: nextMode,
       attachedResources: nextAttachedResources,
-      model: parsedModel.value,
-      effort: parsedEffort.value
+      model: persistedModel,
+      effort: persistedEffort,
+      acpConfig: nextAcpConfig
     });
     if (!updated) {
       return c.json(errorBody("not_found", "Session not found"), 404);
     }
 
-    if (
-      nextRepoName !== undefined ||
-      nextMode !== undefined ||
-      nextAttachedResources !== undefined ||
+    if (liveConfigResult) {
+      safeAppendAndPublish(sessionId, "config_option_update", {
+        configOptions: liveConfigResult.configOptions,
+        configValues: nextAcpConfig
+      });
+    } else if (
+      hasStructuralChange ||
       parsedModel.value !== undefined ||
-      parsedEffort.value !== undefined
+      parsedEffort.value !== undefined ||
+      parsedAcpConfigPatch !== undefined
     ) {
       await activeRuntime?.invalidateSession?.(sessionId);
     }
@@ -1074,6 +1370,15 @@ function createRelayAppWithResolvedRuntime(
       ...detail,
       activeTurn: activeTurns.has(sessionId)
     });
+  });
+
+  app.get("/api/sessions/:id/usage", (c) => {
+    const sessionId = c.req.param("id");
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    return c.json(db.getSessionUsageSummary(sessionId));
   });
 
   app.get("/api/sessions/:id/events", (c) => {
@@ -1350,8 +1655,9 @@ function createRelayAppWithResolvedRuntime(
 
     const done = (async () => {
       try {
-        const { fullText } = await activeRuntime.runTurn({
+        const { fullText, usage } = await activeRuntime.runTurn({
           sessionId,
+          providerId: detail.session.providerId,
           repoName: detail.session.repoName,
           repoPath: turnRepoPath,
           attachedResources: detail.session.attachedResources,
@@ -1359,6 +1665,7 @@ function createRelayAppWithResolvedRuntime(
           mode: detail.session.mode,
           model: detail.session.model,
           effort: detail.session.effort,
+          acpConfig: detail.session.acpConfig,
           prompt: promptContent,
           priorMessages: detail.messages,
           signal: abortController.signal,
@@ -1379,6 +1686,69 @@ function createRelayAppWithResolvedRuntime(
               return;
             }
             safeAppendAndPublish(sessionId, "tool_call", update);
+          },
+          onUsageUpdate(usageUpdate) {
+            if (abortController.signal.aborted) {
+              return;
+            }
+            safeAppendAndPublish(sessionId, "usage_update", usageUpdate);
+          },
+          onCapabilitiesObserved(snapshot) {
+            providerControl.recordCapabilities(detail.session.providerId, snapshot);
+          },
+          onConfigOptionUpdate(update) {
+            if (abortController.signal.aborted) {
+              return;
+            }
+            try {
+              const latest = db.getSession(sessionId);
+              if (latest) {
+                const mergedAcpConfig = { ...latest.session.acpConfig, ...update.configValues };
+                const effortVal = mergedAcpConfig.thought_level;
+                db.updateSession(sessionId, {
+                  acpConfig: mergedAcpConfig,
+                  ...(mergedAcpConfig.model ? { model: mergedAcpConfig.model } : {}),
+                  ...(effortVal && VALID_REASONING_EFFORTS.has(effortVal as ReasoningEffort)
+                    ? { effort: effortVal as ReasoningEffort }
+                    : {})
+                });
+              }
+            } catch {
+              // Ignore DB errors if closed mid-shutdown.
+            }
+            safeAppendAndPublish(sessionId, "config_option_update", update);
+          },
+          onAvailableCommandsUpdate(commands) {
+            if (abortController.signal.aborted) {
+              return;
+            }
+            const existingCaps = providerControl.getCachedCapabilities(detail.session.providerId);
+            const hadCommands = Boolean(existingCaps && existingCaps.availableCommands.length > 0);
+            const changed =
+              hadCommands &&
+              JSON.stringify(existingCaps!.availableCommands) !== JSON.stringify(commands);
+            if (existingCaps) {
+              providerControl.recordCapabilities(detail.session.providerId, {
+                ...existingCaps,
+                availableCommands: commands
+              });
+            }
+            if (changed) {
+              safeAppendAndPublish(sessionId, "available_commands_update", {
+                availableCommands: commands
+              });
+            }
+          },
+          onSessionInfoUpdate(title) {
+            if (abortController.signal.aborted || !title.trim()) {
+              return;
+            }
+            try {
+              db.updateSession(sessionId, { title: title.trim() });
+            } catch {
+              // Ignore DB errors if closed mid-shutdown.
+            }
+            safeAppendAndPublish(sessionId, "session_info_update", { title: title.trim() });
           },
           async onPermissionRequest(params) {
             if (abortController.signal.aborted) {
@@ -1546,7 +1916,18 @@ function createRelayAppWithResolvedRuntime(
           role: "assistant",
           content: fullText
         });
-        safeAppendAndPublish(sessionId, "turn_done", { message: assistantMessage });
+        const recordedUsage = usage
+          ? db.recordTurnUsage({
+              sessionId,
+              providerId: detail.session.providerId,
+              modelId: detail.session.model,
+              ...usage
+            })
+          : undefined;
+        safeAppendAndPublish(sessionId, "turn_done", {
+          message: assistantMessage,
+          ...(recordedUsage ? { usage: recordedUsage } : {})
+        });
       } catch (error) {
         const err = error instanceof Error ? error : new Error(String(error));
         rejectSessionWaiters(sessionId, err);
@@ -1730,12 +2111,14 @@ export async function startRelayServer({
   config,
   db,
   runtime,
+  providerRegistry: providedRegistry,
   eventBus,
   githubTransport
 }: RelayAppDependencies): Promise<RunningRelayServer> {
-  const activeRuntime = resolveActiveRuntime(config, runtime);
+  const providerRegistry = resolveProviderRegistry(config, providedRegistry);
+  const activeRuntime = resolveActiveRuntime(config, runtime, providerRegistry);
   const app = createRelayAppWithResolvedRuntime(
-    { config, db, runtime: activeRuntime, eventBus, githubTransport },
+    { config, db, runtime: activeRuntime, providerRegistry, eventBus, githubTransport },
     activeRuntime
   );
 

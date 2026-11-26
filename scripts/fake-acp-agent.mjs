@@ -12,6 +12,8 @@ let turnCancelled = false;
 let initializeCount = 0;
 let sessionNewCount = 0;
 let promptCount = 0;
+let contextUsed = 0;
+const CONTEXT_WINDOW_SIZE = 1048576;
 let nextClientReqId = 1;
 const pendingClientResponses = new Map();
 
@@ -129,6 +131,82 @@ const DEFAULT_PERMISSION_OPTIONS = [
   { optionId: "reject_once", name: "Deny", kind: "reject_once" }
 ];
 
+const MODEL_OPTIONS = [
+  { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+  { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+  { value: "gemini-4-argon", name: "Gemini 4 Argon" },
+  { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+  { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+  { value: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+  { value: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
+  { value: "gemini-3.8-flash", name: "Gemini 3.8 Flash" },
+  { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+  { value: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
+  { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+  { value: "gemini-3.1-pro-preview", name: "Gemini 3.1 Pro Preview" }
+];
+
+const THOUGHT_LEVEL_OPTIONS = [
+  { value: "low", name: "Low" },
+  { value: "medium", name: "Medium" },
+  { value: "high", name: "High" },
+  { value: "xhigh", name: "Extra" }
+];
+
+const MODE_OPTIONS = [
+  { value: "default", name: "Default", description: "Ask before edits and commands, per your permission settings." },
+  { value: "accept-edits", name: "Accept edits", description: "Approve file edits in the workspace without asking." },
+  { value: "auto", name: "Auto", description: "Approve edits and safe commands; ask before irreversible actions." },
+  { value: "plan", name: "Plan", description: "Plan carefully before executing a task." }
+];
+
+const AVAILABLE_COMMANDS = [
+  { name: "compact", description: "Compact the conversation now (summarize history to free up the context window)." },
+  { name: "goal", description: "Run until the specified goal is completely finished." },
+  { name: "plan", description: "Plan carefully before executing a task." },
+  { name: "boost", description: "Invoke the Boost multi-agent orchestrator for complex tasks." }
+];
+
+function buildConfigOptions() {
+  return [
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: sessionModel === "default" ? "gemini-4-neon" : sessionModel,
+      options: MODEL_OPTIONS
+    },
+    {
+      id: "thought_level",
+      name: "Thinking Level",
+      category: "thought_level",
+      type: "select",
+      currentValue: sessionEffort === "default" ? "high" : sessionEffort,
+      options: THOUGHT_LEVEL_OPTIONS
+    },
+    {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      type: "select",
+      currentValue: sessionMode === "plan" ? "plan" : "default",
+      options: MODE_OPTIONS
+    }
+  ];
+}
+
+function emitSessionUpdate(sessionId, update) {
+  send({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId,
+      update
+    }
+  });
+}
+
 async function handleMessage(msg) {
   if (!msg || typeof msg !== "object") {
     return;
@@ -141,7 +219,40 @@ async function handleMessage(msg) {
       id: msg.id,
       result: {
         protocolVersion: 1,
-        agentCapabilities: {}
+        agentInfo: {
+          name: "Antigravity ACP Server",
+          version: "1.5.16"
+        },
+        agentCapabilities: {
+          loadSession: true,
+          promptCapabilities: {
+            image: true,
+            audio: false,
+            embeddedContext: true
+          },
+          sessionCapabilities: {
+            resume: {},
+            close: {},
+            load: {},
+            list: {},
+            additionalDirectories: {}
+          },
+          _meta: {
+            antigravity: {
+              tier: true,
+              systemPrompt: {
+                append: true
+              }
+            }
+          }
+        },
+        authMethods: [
+          {
+            id: "oauth-personal",
+            name: "Log in with Google",
+            description: "Log in with your Google account"
+          }
+        ]
       }
     });
     return;
@@ -156,12 +267,42 @@ async function handleMessage(msg) {
     sessionMode = "execute";
     sessionModel = "default";
     sessionEffort = "default";
+    contextUsed = 0;
     send({
       jsonrpc: "2.0",
       id: msg.id,
       result: {
-        sessionId: activeSessionId
+        sessionId: activeSessionId,
+        models: {
+          currentModelId: "gemini-4-neon-high",
+          availableModels: [
+            { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+            { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" }
+          ]
+        },
+        modes: {
+          currentModeId: "default",
+          availableModes: MODE_OPTIONS.map((item) => ({
+            id: item.value,
+            name: item.name,
+            description: item.description
+          }))
+        },
+        configOptions: buildConfigOptions(),
+        _meta: {
+          antigravity: {
+            tier: {
+              name: "Google AI Pro",
+              id: "g1-pro-tier",
+              upgradeUri: "https://antigravity.google/g1-upgrade"
+            }
+          }
+        }
       }
+    });
+    emitSessionUpdate(activeSessionId, {
+      sessionUpdate: "available_commands_update",
+      availableCommands: AVAILABLE_COMMANDS
     });
     return;
   }
@@ -195,20 +336,99 @@ async function handleMessage(msg) {
   }
 
   if (msg.method === "session/set_config_option") {
-    if (
-      msg.params?.configId === "reasoning_effort" &&
-      typeof msg.params?.value === "string" &&
-      msg.params.value.length > 0
-    ) {
-      sessionEffort = msg.params.value;
+    const configId = msg.params?.configId;
+    const value = msg.params?.value;
+    if (typeof configId !== "string" || typeof value !== "string" || value.length === 0) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: {
+          code: -32602,
+          message: "configId and non-empty string value are required"
+        }
+      });
+      return;
     }
+
+    if (value === "invalid-model" || value.startsWith("invalid-")) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: {
+          code: -32602,
+          message: `Invalid value "${value}" for config option "${configId}"`
+        }
+      });
+      return;
+    }
+
+    if (configId === "model") {
+      if (!MODEL_OPTIONS.some((opt) => opt.value === value)) {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: {
+            code: -32602,
+            message: `Invalid value "${value}" for config option "model"`
+          }
+        });
+        return;
+      }
+      sessionModel = value;
+      if (value.startsWith("gemini-pro-orchestrator")) {
+        sessionEffort = "high";
+      }
+    } else if (configId === "thought_level" || configId === "reasoning_effort") {
+      if (!THOUGHT_LEVEL_OPTIONS.some((opt) => opt.value === value)) {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: {
+            code: -32602,
+            message: `Invalid value "${value}" for config option "${configId}"`
+          }
+        });
+        return;
+      }
+      sessionEffort = value;
+    } else if (configId === "mode") {
+      if (!MODE_OPTIONS.some((opt) => opt.value === value)) {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: {
+            code: -32602,
+            message: `Invalid value "${value}" for config option "mode"`
+          }
+        });
+        return;
+      }
+      sessionMode = value === "plan" ? "plan" : "execute";
+    } else {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: {
+          code: -32602,
+          message: `Unknown config option "${configId}"`
+        }
+      });
+      return;
+    }
+
+    const updatedOptions = buildConfigOptions();
     send({
       jsonrpc: "2.0",
       id: msg.id,
       result: {
-        configId: msg.params?.configId ?? null,
-        value: msg.params?.value ?? null
+        configId,
+        value,
+        configOptions: updatedOptions
       }
+    });
+    emitSessionUpdate(activeSessionId, {
+      sessionUpdate: "config_option_update",
+      configOptions: updatedOptions
     });
     return;
   }
@@ -234,6 +454,12 @@ async function handleMessage(msg) {
       process.exitCode = 1;
       process.exit(1);
     }
+
+    emitSessionUpdate(targetSessionId, {
+      sessionUpdate: "usage_update",
+      used: contextUsed,
+      size: CONTEXT_WINDOW_SIZE
+    });
 
     const repoLabel = path.basename(sessionCwd) || sessionCwd;
 
@@ -264,6 +490,13 @@ async function handleMessage(msg) {
     }
 
     const extraChunks = [];
+
+    if (currentPromptText.includes("[AUTO_TITLE]")) {
+      emitSessionUpdate(targetSessionId, {
+        sessionUpdate: "session_info_update",
+        title: "Auto Titled Session"
+      });
+    }
 
     if (currentPromptText.includes("[THOUGHT]")) {
       emitThoughtChunk(targetSessionId, "Reviewing files and planning edits... ");
@@ -492,11 +725,42 @@ async function handleMessage(msg) {
       emitTextChunk(targetSessionId, chunk);
     }
 
+    const inputTokens = 1200 + promptText.length * 2;
+    const outputTokens = Math.max(12, Math.ceil(chunks.join("").length / 4));
+    const cachedReadTokens = promptCount > 1 ? 400 : 0;
+    const cachedWriteTokens = 0;
+    const thoughtTokens = currentPromptText.includes("[THOUGHT]") ? 128 : 20;
+    const totalTokens = inputTokens + outputTokens;
+
+    if (currentPromptText.trim().startsWith("/compact")) {
+      contextUsed = 1200;
+    } else if (currentPromptText.includes("[CRITICAL_CONTEXT]")) {
+      contextUsed = 970000;
+    } else if (currentPromptText.includes("[HIGH_CONTEXT]")) {
+      contextUsed = 840000;
+    } else {
+      contextUsed = Math.min(CONTEXT_WINDOW_SIZE, contextUsed + totalTokens);
+    }
+
+    emitSessionUpdate(targetSessionId, {
+      sessionUpdate: "usage_update",
+      used: contextUsed,
+      size: CONTEXT_WINDOW_SIZE
+    });
+
     send({
       jsonrpc: "2.0",
       id: msg.id,
       result: {
-        stopReason: "end_turn"
+        stopReason: "end_turn",
+        usage: {
+          inputTokens,
+          outputTokens,
+          cachedReadTokens,
+          cachedWriteTokens,
+          thoughtTokens,
+          totalTokens
+        }
       }
     });
   }

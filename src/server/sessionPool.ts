@@ -1,6 +1,8 @@
+import { DEFAULT_PROVIDER_ID, type AcpConfigOption, type ProviderMeta } from "../shared/chat.js";
 import {
   LiveAcpConnection,
   TurnCancelledError,
+  type AcpCapabilitiesSnapshot,
   type AgentRuntime,
   type BuildAcpProcessSpec,
   type RunTurnInput,
@@ -12,23 +14,42 @@ const DEFAULT_MAX_WARM_SESSIONS = 4;
 
 export interface WarmAcpSessionPoolOptions {
   buildProcessSpec: BuildAcpProcessSpec;
+  extractProviderMeta?: (
+    providerId: string,
+    initResult: unknown,
+    newSessionResult: unknown
+  ) => ProviderMeta | null;
   timeoutMs?: number;
   warmIdleMs?: number;
   maxWarmSessions?: number;
 }
 
+export interface WarmPoolEntrySnapshot {
+  sessionId: string;
+  providerId: string;
+  busy: boolean;
+  turnCount: number;
+  lastUsedSeq: number;
+  createdAt: string;
+  lastUsedAt: string;
+}
+
 interface PoolEntry {
   sessionId: string;
+  providerId: string;
   fingerprint: string;
   connection: LiveAcpConnection;
   busy: boolean;
   turnCount: number;
   lastUsedSeq: number;
+  createdAt: string;
+  lastUsedAt: string;
   idleTimer: NodeJS.Timeout | null;
 }
 
 function computeSessionFingerprint(input: RunTurnInput): string {
   const mode = input.mode ?? (input.repoName === null ? "plan" : "execute");
+  const providerId = input.providerId ?? DEFAULT_PROVIDER_ID;
   const normalizedResources = (input.attachedResources ?? [])
     .map((item) => ({
       zone: item.zone,
@@ -46,11 +67,13 @@ function computeSessionFingerprint(input: RunTurnInput): string {
     });
 
   return JSON.stringify({
+    providerId,
     repoName: input.repoName,
     repoPath: input.repoPath,
     mode,
     model: input.model ?? null,
     effort: input.effort ?? null,
+    acpConfig: input.acpConfig ?? {},
     attachedResources: normalizedResources
   });
 }
@@ -62,15 +85,22 @@ function computeSessionFingerprint(input: RunTurnInput): string {
  */
 export class WarmAcpSessionPool implements AgentRuntime {
   private readonly buildProcessSpec: BuildAcpProcessSpec;
+  private readonly extractProviderMeta?: (
+    providerId: string,
+    initResult: unknown,
+    newSessionResult: unknown
+  ) => ProviderMeta | null;
   private readonly timeoutMs: number | undefined;
   private readonly warmIdleMs: number;
   private readonly maxWarmSessions: number;
   private readonly entries = new Map<string, PoolEntry>();
+  private readonly lastSnapshots = new Map<string, AcpCapabilitiesSnapshot>();
   private accessSeq = 0;
   private closing = false;
 
   constructor(options: WarmAcpSessionPoolOptions) {
     this.buildProcessSpec = options.buildProcessSpec;
+    this.extractProviderMeta = options.extractProviderMeta;
     this.timeoutMs = options.timeoutMs;
     this.warmIdleMs = Math.max(0, options.warmIdleMs ?? DEFAULT_WARM_IDLE_MS);
     this.maxWarmSessions = Math.max(1, options.maxWarmSessions ?? DEFAULT_MAX_WARM_SESSIONS);
@@ -82,6 +112,18 @@ export class WarmAcpSessionPool implements AgentRuntime {
 
   getSessionIds(): string[] {
     return [...this.entries.keys()];
+  }
+
+  getPoolSnapshot(): WarmPoolEntrySnapshot[] {
+    return [...this.entries.values()].map((entry) => ({
+      sessionId: entry.sessionId,
+      providerId: entry.providerId,
+      busy: entry.busy,
+      turnCount: entry.turnCount,
+      lastUsedSeq: entry.lastUsedSeq,
+      createdAt: entry.createdAt,
+      lastUsedAt: entry.lastUsedAt
+    }));
   }
 
   private clearIdleTimer(entry: PoolEntry): void {
@@ -162,8 +204,10 @@ export class WarmAcpSessionPool implements AgentRuntime {
         await this.evictIdleToCapacity(this.maxWarmSessions - 1);
       }
 
+      const providerId = input.providerId ?? DEFAULT_PROVIDER_ID;
       const spec = this.buildProcessSpec({
         sessionId: input.sessionId,
+        providerId,
         repoName: input.repoName,
         repoPath: input.repoPath,
         attachedResources: input.attachedResources,
@@ -171,28 +215,39 @@ export class WarmAcpSessionPool implements AgentRuntime {
         mode: input.mode,
         model: input.model,
         effort: input.effort,
+        acpConfig: input.acpConfig,
         prompt: input.prompt,
         priorMessages: input.priorMessages
       });
 
+      const extractMeta = this.extractProviderMeta;
       const connection = new LiveAcpConnection({
         spec,
+        providerId,
         defaultSessionId: input.sessionId,
         defaultRepoPath: input.repoPath,
         initialMode: input.mode,
         initialModel: input.model,
         initialEffort: input.effort,
+        initialAcpConfig: input.acpConfig,
         initialRepoName: input.repoName,
+        extractProviderMeta: extractMeta
+          ? (initRes, newSessionRes) => extractMeta(providerId, initRes, newSessionRes)
+          : undefined,
         timeoutMs: this.timeoutMs
       });
 
+      const now = new Date().toISOString();
       const createdEntry: PoolEntry = {
         sessionId: input.sessionId,
+        providerId,
         fingerprint,
         connection,
         busy: true,
         turnCount: 0,
         lastUsedSeq: ++this.accessSeq,
+        createdAt: now,
+        lastUsedAt: now,
         idleTimer: null
       };
 
@@ -208,13 +263,23 @@ export class WarmAcpSessionPool implements AgentRuntime {
     } else {
       entry.busy = true;
       entry.lastUsedSeq = ++this.accessSeq;
+      entry.lastUsedAt = new Date().toISOString();
     }
 
     try {
-      const result = await entry.connection.executeTurn(input, { includePriorHistory });
+      const wrappedInput: RunTurnInput = {
+        ...input,
+        onCapabilitiesObserved: (snapshot) => {
+          this.lastSnapshots.set(entry!.providerId, snapshot);
+          input.onCapabilitiesObserved?.(snapshot);
+        }
+      };
+      const result = await entry.connection.executeTurn(wrappedInput, { includePriorHistory });
+      this.lastSnapshots.set(entry.providerId, entry.connection.getCapabilitiesSnapshot());
       entry.turnCount += 1;
       entry.busy = false;
       entry.lastUsedSeq = ++this.accessSeq;
+      entry.lastUsedAt = new Date().toISOString();
 
       if (this.closing || this.warmIdleMs === 0 || !entry.connection.isAlive()) {
         await this.disposeEntry(entry);
@@ -239,6 +304,62 @@ export class WarmAcpSessionPool implements AgentRuntime {
       return;
     }
     await this.disposeEntry(entry);
+  }
+
+  async invalidateByProvider(providerId: string): Promise<number> {
+    const idleMatches = [...this.entries.values()].filter(
+      (entry) => entry.providerId === providerId && !entry.busy
+    );
+    await Promise.all(idleMatches.map((entry) => this.disposeEntry(entry)));
+    return idleMatches.length;
+  }
+
+  getCachedCapabilities(providerId: string): AcpCapabilitiesSnapshot | null {
+    for (const entry of this.entries.values()) {
+      if (entry.providerId === providerId && entry.connection.isAlive()) {
+        return entry.connection.getCapabilitiesSnapshot();
+      }
+    }
+    return this.lastSnapshots.get(providerId) ?? null;
+  }
+
+  async setSessionConfigOptions(
+    sessionId: string,
+    configPatch: Record<string, string>
+  ): Promise<{ configOptions: AcpConfigOption[]; configValues: Record<string, string> } | null> {
+    const entry = this.entries.get(sessionId);
+    if (!entry || entry.busy || !entry.connection.isAlive()) {
+      return null;
+    }
+    const result = await entry.connection.setConfigOptions(configPatch);
+    this.lastSnapshots.set(entry.providerId, entry.connection.getCapabilitiesSnapshot());
+    // Update the pool fingerprint to match the newly configured model/effort/acpConfig
+    // so subsequent turns reuse this live container instead of needlessly respawning.
+    const prev = JSON.parse(entry.fingerprint) as {
+      providerId: string;
+      repoName: string | null;
+      repoPath: string;
+      mode: string;
+      model: string | null;
+      effort: string | null;
+      acpConfig: Record<string, string>;
+      attachedResources: unknown[];
+    };
+    const nextAcpConfig = { ...prev.acpConfig, ...result.configValues };
+    const nextModel = nextAcpConfig.model ?? configPatch.model ?? prev.model;
+    const nextEffort =
+      nextAcpConfig.thought_level ??
+      nextAcpConfig.reasoning_effort ??
+      configPatch.thought_level ??
+      configPatch.effort ??
+      prev.effort;
+    entry.fingerprint = JSON.stringify({
+      ...prev,
+      model: nextModel,
+      effort: nextEffort,
+      acpConfig: nextAcpConfig
+    });
+    return result;
   }
 
   async close(): Promise<void> {

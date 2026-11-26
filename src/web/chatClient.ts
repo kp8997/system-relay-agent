@@ -11,6 +11,7 @@ import type {
   DocumentZone,
   GetDocumentContentResponse,
   GetSessionResponse,
+  GetSessionUsageResponse,
   GitCommitRequest,
   GitCommitResponse,
   GitFileDiffResponse,
@@ -20,6 +21,7 @@ import type {
   GitRepoStatusResponse,
   GitRevertResponse,
   ListDocumentsResponse,
+  ListProvidersResponse,
   ListReposResponse,
   ListResourcesResponse,
   ListSessionsResponse,
@@ -27,7 +29,12 @@ import type {
   NoteDiffResponse,
   NoteHistoryResponse,
   NoteRecordResponse,
+  ProviderCapabilitiesResponse,
+  ProviderSettingsResponse,
+  ProviderStatusResponse,
   QuestionRecord,
+  RecyclePoolRequest,
+  RecyclePoolResponse,
   RepoSummary,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
@@ -84,6 +91,26 @@ export async function fetchRepos(signal?: AbortSignal): Promise<RepoSummary[]> {
     "Failed to load repositories"
   );
   return data.repos;
+}
+
+export async function fetchProviders(signal?: AbortSignal): Promise<ListProvidersResponse> {
+  return await requestJson<ListProvidersResponse>(
+    "/api/providers",
+    { signal },
+    "Failed to load agent providers"
+  );
+}
+
+export async function fetchProviderCapabilities(
+  providerId: string,
+  options: { refresh?: boolean; signal?: AbortSignal } = {}
+): Promise<ProviderCapabilitiesResponse> {
+  const query = options.refresh ? "?refresh=1" : "";
+  return await requestJson<ProviderCapabilitiesResponse>(
+    `/api/providers/${encodeURIComponent(providerId)}/capabilities${query}`,
+    { signal: options.signal },
+    "Failed to load provider capabilities"
+  );
 }
 
 export async function fetchSkills(signal?: AbortSignal): Promise<SkillSummary[]> {
@@ -355,6 +382,17 @@ export async function fetchSessionDetail(
   );
 }
 
+export async function fetchSessionUsage(
+  sessionId: string,
+  signal?: AbortSignal
+): Promise<GetSessionUsageResponse> {
+  return await requestJson<GetSessionUsageResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/usage`,
+    { signal },
+    "Failed to load session usage"
+  );
+}
+
 export async function sendSessionMessage(
   sessionId: string,
   content: string
@@ -542,4 +580,68 @@ export async function subscribeToSessionEvents({
     }
     onError?.(error instanceof Error ? error : new Error(String(error)));
   }
+}
+
+export async function fetchProviderStatus(
+  providerId: string,
+  signal?: AbortSignal
+): Promise<ProviderStatusResponse> {
+  return requestJson<ProviderStatusResponse>(
+    `/api/providers/${encodeURIComponent(providerId)}/status`,
+    {
+      headers: { Accept: "application/json" },
+      signal
+    },
+    "Failed to load provider status"
+  );
+}
+
+export async function recycleProviderPool(
+  providerId: string,
+  payload: RecyclePoolRequest
+): Promise<RecyclePoolResponse> {
+  return requestJson<RecyclePoolResponse>(
+    `/api/providers/${encodeURIComponent(providerId)}/pool/recycle`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify(payload)
+    },
+    "Failed to recycle warm pool"
+  );
+}
+
+export async function fetchProviderSettings(
+  providerId: string,
+  signal?: AbortSignal
+): Promise<ProviderSettingsResponse> {
+  return requestJson<ProviderSettingsResponse>(
+    `/api/providers/${encodeURIComponent(providerId)}/settings`,
+    {
+      headers: { Accept: "application/json" },
+      signal
+    },
+    "Failed to load provider settings"
+  );
+}
+
+export async function updateProviderSettings(
+  providerId: string,
+  settings: Record<string, unknown>
+): Promise<ProviderSettingsResponse> {
+  return requestJson<ProviderSettingsResponse>(
+    `/api/providers/${encodeURIComponent(providerId)}/settings`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify({ settings })
+    },
+    "Failed to update provider settings"
+  );
 }

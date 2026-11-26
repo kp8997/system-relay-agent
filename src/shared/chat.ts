@@ -19,14 +19,147 @@ export interface ListResourcesResponse {
   entries: ResourceEntry[];
 }
 
+export const DEFAULT_PROVIDER_ID = "agy" as const;
+
+export type ProviderTransport = "acp";
+
+export interface ProviderSummary {
+  id: string;
+  displayName: string;
+  transport: ProviderTransport;
+  isDefault: boolean;
+  supportsSettings: boolean;
+  supportsSlashCommands: boolean;
+}
+
+export interface ListProvidersResponse {
+  providers: ProviderSummary[];
+  defaultProviderId: string;
+}
+
+export interface ProviderMeta {
+  tier?: {
+    id: string;
+    name: string;
+    upgradeUri?: string;
+  };
+  [key: string]: unknown;
+}
+
+export interface AcpConfigOptionChoice {
+  value: string;
+  name: string;
+  description?: string;
+}
+
+export interface AcpConfigOption {
+  id: string;
+  name: string;
+  category?: string;
+  type: string;
+  currentValue: string;
+  options: AcpConfigOptionChoice[];
+}
+
+export interface AcpAvailableCommand {
+  name: string;
+  description?: string;
+}
+
+export interface AcpAgentInfo {
+  name: string;
+  version: string;
+}
+
+export interface AcpAuthMethod {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface AcpModeInfo {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface ProviderCapabilitiesResponse {
+  providerId: string;
+  agentInfo: AcpAgentInfo | null;
+  agentCapabilities: Record<string, unknown>;
+  authMethods: AcpAuthMethod[];
+  configOptions: AcpConfigOption[];
+  modes: AcpModeInfo[];
+  currentModeId: string | null;
+  availableCommands: AcpAvailableCommand[];
+  providerMeta: ProviderMeta | null;
+  fetchedAt: string;
+  cached: boolean;
+}
+
+export interface ContextUsageSnapshot {
+  used: number;
+  size: number;
+}
+
+export interface TurnUsageSummary {
+  inputTokens: number;
+  outputTokens: number;
+  cachedReadTokens: number;
+  cachedWriteTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  contextUsed: number | null;
+  contextSize: number | null;
+  stopReason: string | null;
+  durationMs: number;
+}
+
+export interface TurnUsageRecord extends TurnUsageSummary {
+  id: string;
+  sessionId: string;
+  providerId: string;
+  modelId: string | null;
+  createdAt: string;
+}
+
+export interface SessionUsageTotals {
+  inputTokens: number;
+  outputTokens: number;
+  cachedReadTokens: number;
+  cachedWriteTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  turnCount: number;
+}
+
+export interface SessionUsageContext extends ContextUsageSnapshot {
+  percent: number;
+}
+
+export interface GetSessionUsageResponse {
+  sessionId: string;
+  latestContext: SessionUsageContext | null;
+  totals: SessionUsageTotals;
+  turns: TurnUsageRecord[];
+}
+
 export type SessionMode = "plan" | "execute";
 
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
 export const AGY_MODEL_PRESETS = [
   "gemini-4-neon",
-  "gemini-3.1-pro-preview",
-  "gemini-3-flash-preview"
+  "gemini-4-carbon",
+  "gemini-4-argon",
+  "gemini-4-hydrogen",
+  "gemini-pro-orchestrator-neon",
+  "gemini-pro-orchestrator",
+  "gemini-pro-orchestrator-argon",
+  "gemini-3.8-flash",
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
+  "gpt-oss-120b-medium"
 ] as const;
 
 export interface SkillSummary {
@@ -46,6 +179,8 @@ export interface SessionRecord {
   id: string;
   repoName: string | null;
   attachedResources: AttachedResource[];
+  providerId: string;
+  acpConfig: Record<string, string>;
   mode: SessionMode;
   model: string | null;
   effort: ReasoningEffort | null;
@@ -115,6 +250,10 @@ export type SessionEventType =
   | "approval_resolved"
   | "question_required"
   | "question_answered"
+  | "usage_update"
+  | "config_option_update"
+  | "available_commands_update"
+  | "session_info_update"
   | "turn_done"
   | "turn_error"
   | "turn_cancelled";
@@ -128,7 +267,14 @@ export interface SessionEventPayloadMap {
   approval_resolved: { approval: ApprovalRecord };
   question_required: { question: QuestionRecord };
   question_answered: { question: QuestionRecord };
-  turn_done: { message: ChatMessage };
+  usage_update: ContextUsageSnapshot;
+  config_option_update: {
+    configOptions: AcpConfigOption[];
+    configValues: Record<string, string>;
+  };
+  available_commands_update: { availableCommands: AcpAvailableCommand[] };
+  session_info_update: { title: string };
+  turn_done: { message: ChatMessage; usage?: TurnUsageRecord };
   turn_error: { error: string };
   turn_cancelled: { reason: string };
 }
@@ -154,6 +300,7 @@ export interface ListSessionsResponse {
 export interface CreateSessionRequest {
   repoName?: string | null;
   attachedResources?: AttachedResource[];
+  providerId?: string;
   mode?: SessionMode;
   model?: string | null;
   effort?: ReasoningEffort | null;
@@ -170,6 +317,7 @@ export interface UpdateSessionRequest {
   attachedResources?: AttachedResource[];
   model?: string | null;
   effort?: ReasoningEffort | null;
+  acpConfig?: Record<string, string>;
 }
 
 export interface UpdateSessionResponse {
@@ -183,6 +331,9 @@ export interface GetSessionResponse {
   activeTurn: boolean;
   pendingApprovals: ApprovalRecord[];
   pendingQuestions: QuestionRecord[];
+  latestUsage?: SessionUsageContext | null;
+  usageTotals?: SessionUsageTotals;
+  recentUsage?: TurnUsageRecord[];
 }
 
 export interface SendMessageRequest {
@@ -459,4 +610,112 @@ export interface UpsertPullRequestRequest {
 export interface UpsertPullRequestResponse {
   action: "created" | "updated";
   pullRequest: GitHubPullRequestSummary;
+}
+
+export interface ProviderAuthFileStatus {
+  name: string;
+  exists: boolean;
+  sizeBytes?: number;
+  modifiedAt?: string | null;
+}
+
+export interface ProviderAuthStatus {
+  configured: boolean;
+  activeAccount?: string | null;
+  tier?: {
+    id: string;
+    name: string;
+    upgradeUri?: string;
+  } | null;
+  credentialFiles: ProviderAuthFileStatus[];
+  configDirConfigured: boolean;
+}
+
+export interface ProviderProxyStatus {
+  proxyUrl: string;
+  healthy: boolean;
+  latencyMs?: number | null;
+  error?: string | null;
+}
+
+export interface ProviderImageStatus {
+  image: string;
+  available: boolean;
+  imageId?: string | null;
+  createdAt?: string | null;
+  error?: string | null;
+}
+
+export interface WarmPoolEntryStatus {
+  sessionId: string;
+  sessionTitle?: string | null;
+  providerId: string;
+  busy: boolean;
+  turnCount: number;
+  lastUsedSeq: number;
+  createdAt: string;
+  lastUsedAt: string;
+  idleMs: number;
+}
+
+export interface ProviderWarmPoolStatus {
+  activeCount: number;
+  maxWarmSessions: number;
+  warmIdleMs: number;
+  entries: WarmPoolEntryStatus[];
+}
+
+export interface ProviderStatusResponse {
+  providerId: string;
+  displayName: string;
+  cliVersion: string | null;
+  supportsSettings: boolean;
+  checkedAt: string;
+  auth: ProviderAuthStatus;
+  proxy: ProviderProxyStatus;
+  image: ProviderImageStatus;
+  skillsCount: number;
+  warmPool: ProviderWarmPoolStatus;
+  capabilitiesCachedAt: string | null;
+}
+
+export interface RecyclePoolRequest {
+  sessionId?: string;
+  all?: boolean;
+}
+
+export interface RecyclePoolResponse {
+  providerId: string;
+  recycledCount: number;
+  recycledSessionIds: string[];
+  warmPool: ProviderWarmPoolStatus;
+}
+
+export type ProviderSettingFieldType = "boolean" | "select" | "string";
+
+export interface ProviderSettingOption {
+  value: string;
+  label: string;
+}
+
+export interface ProviderSettingFieldSchema {
+  key: string;
+  label: string;
+  description: string;
+  type: ProviderSettingFieldType;
+  options?: ProviderSettingOption[];
+}
+
+export interface ProviderSettingsResponse {
+  providerId: string;
+  supportsSettings: boolean;
+  settingsPath: string | null;
+  allowedKeys: string[];
+  schema: ProviderSettingFieldSchema[];
+  settings: Record<string, string | boolean>;
+  recycledCount?: number;
+}
+
+export interface UpdateProviderSettingsRequest {
+  settings: Record<string, unknown>;
 }

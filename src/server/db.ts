@@ -2,34 +2,42 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
-import type {
-  ApprovalDecision,
-  ApprovalRecord,
-  ApprovalStatus,
-  ApprovalTier,
-  AttachedResource,
-  ChatMessage,
-  ChatRole,
-  DocumentExtractionStatus,
-  DocumentRecord,
-  DocumentSearchItem,
-  DocumentZone,
-  GetSessionResponse,
-  QuestionAnswer,
-  QuestionOption,
-  QuestionRecord,
-  QuestionStatus,
-  ReasoningEffort,
-  SessionEvent,
-  SessionEventPayloadMap,
-  SessionEventType,
-  SessionMode,
-  SessionRecord
+import {
+  DEFAULT_PROVIDER_ID,
+  type ApprovalDecision,
+  type ApprovalRecord,
+  type ApprovalStatus,
+  type ApprovalTier,
+  type AttachedResource,
+  type ChatMessage,
+  type ChatRole,
+  type DocumentExtractionStatus,
+  type DocumentRecord,
+  type DocumentSearchItem,
+  type DocumentZone,
+  type GetSessionResponse,
+  type QuestionAnswer,
+  type QuestionOption,
+  type QuestionRecord,
+  type QuestionStatus,
+  type ReasoningEffort,
+  type SessionEvent,
+  type SessionEventPayloadMap,
+  type SessionEventType,
+  type SessionMode,
+  type SessionRecord,
+  type SessionUsageContext,
+  type SessionUsageTotals,
+  type GetSessionUsageResponse,
+  type TurnUsageRecord,
+  type TurnUsageSummary
 } from "../shared/chat.js";
 
 export interface CreateSessionInput {
   repoName?: string | null;
   attachedResources?: AttachedResource[];
+  providerId?: string;
+  acpConfig?: Record<string, string>;
   mode?: SessionMode;
   model?: string | null;
   effort?: ReasoningEffort | null;
@@ -42,6 +50,15 @@ export interface UpdateSessionInput {
   attachedResources?: AttachedResource[];
   model?: string | null;
   effort?: ReasoningEffort | null;
+  acpConfig?: Record<string, string>;
+  title?: string;
+}
+
+export interface RecordTurnUsageInput extends TurnUsageSummary {
+  id?: string;
+  sessionId: string;
+  providerId?: string;
+  modelId?: string | null;
 }
 
 export interface AddMessageInput {
@@ -141,18 +158,41 @@ export interface RelayDatabase {
   ): DocumentSearchItem[];
   deleteDocument(id: string): DocumentRecord | null;
   getTotalDocumentBytes(): number;
+  recordTurnUsage(input: RecordTurnUsageInput): TurnUsageRecord;
+  listTurnUsage(sessionId: string): TurnUsageRecord[];
+  getSessionUsageSummary(sessionId: string): GetSessionUsageResponse;
 }
 
 interface SessionRow {
   id: string;
   repo_name: string | null;
   attached_resources_json: string;
+  provider_id: string;
+  acp_config_json: string;
   mode: SessionMode;
   model: string | null;
   effort: ReasoningEffort | null;
   title: string;
   created_at: string;
   updated_at: string;
+}
+
+interface TurnUsageRow {
+  id: string;
+  session_id: string;
+  provider_id: string;
+  model_id: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  cached_read_tokens: number;
+  cached_write_tokens: number;
+  thought_tokens: number;
+  total_tokens: number;
+  context_used: number | null;
+  context_size: number | null;
+  stop_reason: string | null;
+  duration_ms: number;
+  created_at: string;
 }
 
 interface MessageRow {
@@ -221,6 +261,8 @@ const SESSIONS_TABLE_SQL = `
   id TEXT PRIMARY KEY,
   repo_name TEXT,
   attached_resources_json TEXT NOT NULL DEFAULT '[]',
+  provider_id TEXT NOT NULL DEFAULT 'agy',
+  acp_config_json TEXT NOT NULL DEFAULT '{}',
   mode TEXT NOT NULL DEFAULT 'execute' CHECK (mode IN ('plan', 'execute')),
   model TEXT,
   effort TEXT CHECK (effort IS NULL OR effort IN ('low', 'medium', 'high', 'xhigh', 'max')),
@@ -243,6 +285,10 @@ const EVENTS_TABLE_SQL = `
       'approval_resolved',
       'question_required',
       'question_answered',
+      'usage_update',
+      'config_option_update',
+      'available_commands_update',
+      'session_info_update',
       'turn_done',
       'turn_error',
       'turn_cancelled'
@@ -332,6 +378,27 @@ const AUXILIARY_TABLES_SQL = `
     extracted_text,
     tokenize = 'unicode61'
   );
+
+  CREATE TABLE IF NOT EXISTS turn_usage (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    provider_id TEXT NOT NULL DEFAULT 'agy',
+    model_id TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_write_tokens INTEGER NOT NULL DEFAULT 0,
+    thought_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    context_used INTEGER,
+    context_size INTEGER,
+    stop_reason TEXT,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_turn_usage_session_created
+    ON turn_usage(session_id, created_at);
 `;
 
 function parseAttachedResourcesJson(raw: string): AttachedResource[] {
@@ -343,17 +410,57 @@ function parseAttachedResourcesJson(raw: string): AttachedResource[] {
   }
 }
 
+function parseAcpConfigJson(raw: string): Record<string, string> {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const result: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === "string") {
+        result[key] = value;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
 function mapSessionRow(row: SessionRow): SessionRecord {
   return {
     id: row.id,
     repoName: row.repo_name ?? null,
     attachedResources: parseAttachedResourcesJson(row.attached_resources_json),
+    providerId: row.provider_id || DEFAULT_PROVIDER_ID,
+    acpConfig: parseAcpConfigJson(row.acp_config_json),
     mode: row.mode === "plan" ? "plan" : "execute",
     model: row.model ?? null,
     effort: row.effort ?? null,
     title: row.title,
     createdAt: row.created_at,
     updatedAt: row.updated_at
+  };
+}
+
+function mapTurnUsageRow(row: TurnUsageRow): TurnUsageRecord {
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    providerId: row.provider_id || DEFAULT_PROVIDER_ID,
+    modelId: row.model_id ?? null,
+    inputTokens: row.input_tokens,
+    outputTokens: row.output_tokens,
+    cachedReadTokens: row.cached_read_tokens,
+    cachedWriteTokens: row.cached_write_tokens,
+    thoughtTokens: row.thought_tokens,
+    totalTokens: row.total_tokens,
+    contextUsed: row.context_used ?? null,
+    contextSize: row.context_size ?? null,
+    stopReason: row.stop_reason ?? null,
+    durationMs: row.duration_ms,
+    createdAt: row.created_at
   };
 }
 
@@ -484,7 +591,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
       CREATE TABLE sessions (${SESSIONS_TABLE_SQL});
       CREATE TABLE events (${EVENTS_TABLE_SQL});
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '5')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '6')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
     db.pragma("foreign_keys = ON");
@@ -495,21 +602,19 @@ function initializeOrMigrateSchema(db: Database.Database): void {
   const hasLatestColumns =
     sessionColumns.has("mode") &&
     sessionColumns.has("attached_resources_json") &&
+    sessionColumns.has("provider_id") &&
+    sessionColumns.has("acp_config_json") &&
     sessionColumns.has("model") &&
     sessionColumns.has("effort");
 
-  if (version === "5" && hasLatestColumns && tableExists(db, "documents") && tableExists(db, "documents_fts")) {
+  if (
+    version === "6" &&
+    hasLatestColumns &&
+    tableExists(db, "turn_usage") &&
+    tableExists(db, "documents") &&
+    tableExists(db, "documents_fts")
+  ) {
     db.exec(AUXILIARY_TABLES_SQL);
-    db.pragma("foreign_keys = ON");
-    return;
-  }
-
-  if (version === "4" && hasLatestColumns) {
-    db.exec(`
-      ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '5')
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value;
-    `);
     db.pragma("foreign_keys = ON");
     return;
   }
@@ -522,37 +627,45 @@ function initializeOrMigrateSchema(db: Database.Database): void {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
-      CREATE TABLE sessions_v4 (${SESSIONS_TABLE_SQL});
+      CREATE TABLE sessions_v6 (${SESSIONS_TABLE_SQL});
     `);
 
     const modeExpr = sessionColumns.has("mode") ? "mode" : "'execute'";
     const attachedExpr = sessionColumns.has("attached_resources_json")
       ? "attached_resources_json"
       : "'[]'";
+    const providerExpr = sessionColumns.has("provider_id")
+      ? "COALESCE(NULLIF(provider_id, ''), 'agy')"
+      : "'agy'";
+    const acpConfigExpr = sessionColumns.has("acp_config_json")
+      ? "COALESCE(NULLIF(acp_config_json, ''), '{}')"
+      : "'{}'";
     const modelExpr = sessionColumns.has("model") ? "model" : "NULL";
     const effortExpr = sessionColumns.has("effort") ? "effort" : "NULL";
     const activityExpr = sessionColumns.has("activity_seq") ? "activity_seq" : "0";
 
     db.exec(`
-      INSERT INTO sessions_v4 (
-        id, repo_name, attached_resources_json, mode, model, effort, title, created_at, updated_at, activity_seq
+      INSERT INTO sessions_v6 (
+        id, repo_name, attached_resources_json, provider_id, acp_config_json,
+        mode, model, effort, title, created_at, updated_at, activity_seq
       )
       SELECT
-        id, repo_name, ${attachedExpr}, ${modeExpr}, ${modelExpr}, ${effortExpr}, title, created_at, updated_at, ${activityExpr}
+        id, repo_name, ${attachedExpr}, ${providerExpr}, ${acpConfigExpr},
+        ${modeExpr}, ${modelExpr}, ${effortExpr}, title, created_at, updated_at, ${activityExpr}
       FROM sessions;
       DROP TABLE sessions;
-      ALTER TABLE sessions_v4 RENAME TO sessions;
+      ALTER TABLE sessions_v6 RENAME TO sessions;
     `);
 
     if (tableExists(db, "events")) {
       db.exec(`
-        CREATE TABLE events_v4 (${EVENTS_TABLE_SQL});
-        INSERT INTO events_v4 (id, session_id, type, payload_json, created_at)
+        CREATE TABLE events_v6 (${EVENTS_TABLE_SQL});
+        INSERT INTO events_v6 (id, session_id, type, payload_json, created_at)
         SELECT id, session_id, type, payload_json, created_at
         FROM events
         ORDER BY id ASC;
         DROP TABLE events;
-        ALTER TABLE events_v4 RENAME TO events;
+        ALTER TABLE events_v6 RENAME TO events;
       `);
     } else {
       db.exec(`CREATE TABLE events (${EVENTS_TABLE_SQL});`);
@@ -560,7 +673,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
 
     db.exec(`
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '5')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '6')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
   });
@@ -570,7 +683,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
 
   const fkViolations = db.pragma("foreign_key_check") as unknown[];
   if (fkViolations.length > 0) {
-    throw new Error(`SQLite v5 migration foreign key integrity failure: ${JSON.stringify(fkViolations)}`);
+    throw new Error(`SQLite v6 migration foreign key integrity failure: ${JSON.stringify(fkViolations)}`);
   }
 }
 
@@ -585,17 +698,20 @@ export function createDatabase(dbPath: string): RelayDatabase {
 
   const insertSessionStmt = db.prepare(`
     INSERT INTO sessions (
-      id, repo_name, attached_resources_json, mode, model, effort, title, created_at, updated_at, activity_seq
+      id, repo_name, attached_resources_json, provider_id, acp_config_json,
+      mode, model, effort, title, created_at, updated_at, activity_seq
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1)
   `);
   const listSessionsStmt = db.prepare(`
-    SELECT id, repo_name, attached_resources_json, mode, model, effort, title, created_at, updated_at
+    SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
+           mode, model, effort, title, created_at, updated_at
     FROM sessions
     ORDER BY updated_at DESC, activity_seq DESC
   `);
   const getSessionStmt = db.prepare(`
-    SELECT id, repo_name, attached_resources_json, mode, model, effort, title, created_at, updated_at
+    SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
+           mode, model, effort, title, created_at, updated_at
     FROM sessions
     WHERE id = ?
   `);
@@ -604,8 +720,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
     SET repo_name = ?,
         mode = ?,
         attached_resources_json = ?,
+        acp_config_json = ?,
         model = ?,
         effort = ?,
+        title = ?,
         updated_at = ?,
         activity_seq = COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1
     WHERE id = ?
@@ -793,6 +911,67 @@ export function createDatabase(dbPath: string): RelayDatabase {
   const sumDocumentBytesStmt = db.prepare(`
     SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM documents
   `);
+  const insertTurnUsageStmt = db.prepare(`
+    INSERT INTO turn_usage (
+      id, session_id, provider_id, model_id,
+      input_tokens, output_tokens, cached_read_tokens, cached_write_tokens,
+      thought_tokens, total_tokens, context_used, context_size,
+      stop_reason, duration_ms, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const listTurnUsageStmt = db.prepare(`
+    SELECT id, session_id, provider_id, model_id,
+           input_tokens, output_tokens, cached_read_tokens, cached_write_tokens,
+           thought_tokens, total_tokens, context_used, context_size,
+           stop_reason, duration_ms, created_at
+    FROM turn_usage
+    WHERE session_id = ?
+    ORDER BY created_at ASC, rowid ASC
+  `);
+
+  const listTurnUsageRows = (sessionId: string): TurnUsageRecord[] =>
+    (listTurnUsageStmt.all(sessionId) as TurnUsageRow[]).map(mapTurnUsageRow);
+
+  const buildSessionUsageSummary = (sessionId: string): GetSessionUsageResponse => {
+    const turns = listTurnUsageRows(sessionId);
+    const totals: SessionUsageTotals = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+      thoughtTokens: 0,
+      totalTokens: 0,
+      turnCount: turns.length
+    };
+    let latestContext: SessionUsageContext | null = null;
+    for (const turn of turns) {
+      totals.inputTokens += turn.inputTokens;
+      totals.outputTokens += turn.outputTokens;
+      totals.cachedReadTokens += turn.cachedReadTokens;
+      totals.cachedWriteTokens += turn.cachedWriteTokens;
+      totals.thoughtTokens += turn.thoughtTokens;
+      totals.totalTokens += turn.totalTokens;
+      if (
+        turn.contextUsed !== null &&
+        turn.contextSize !== null &&
+        turn.contextSize > 0
+      ) {
+        const percent = Math.min(100, Math.round((turn.contextUsed / turn.contextSize) * 1000) / 10);
+        latestContext = {
+          used: turn.contextUsed,
+          size: turn.contextSize,
+          percent
+        };
+      }
+    }
+    return {
+      sessionId,
+      latestContext,
+      totals,
+      turns
+    };
+  };
 
   const upsertDocumentTx = db.transaction((input: UpsertDocumentInput): DocumentRecord => {
     const existing = getDocumentByPathStmt.get(input.relativePath) as DocumentRow | undefined;
@@ -852,15 +1031,23 @@ export function createDatabase(dbPath: string): RelayDatabase {
         input.attachedResources !== undefined
           ? input.attachedResources
           : parseAttachedResourcesJson(existing.attached_resources_json);
+      const nextAcpConfig =
+        input.acpConfig !== undefined
+          ? input.acpConfig
+          : parseAcpConfigJson(existing.acp_config_json);
       const nextModel = input.model !== undefined ? input.model : existing.model ?? null;
       const nextEffort = input.effort !== undefined ? input.effort : existing.effort ?? null;
+      const trimmedTitle = input.title?.trim();
+      const nextTitle = trimmedTitle && trimmedTitle.length > 0 ? trimmedTitle : existing.title;
       const now = new Date().toISOString();
       updateSessionStmt.run(
         nextRepoName,
         nextMode,
         JSON.stringify(nextAttached),
+        JSON.stringify(nextAcpConfig),
         nextModel,
         nextEffort,
+        nextTitle,
         now,
         sessionId
       );
@@ -981,6 +1168,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
       const now = new Date().toISOString();
       const repoName = input.repoName ?? null;
       const attachedResources = input.attachedResources ?? [];
+      const providerId = input.providerId?.trim() || DEFAULT_PROVIDER_ID;
+      const acpConfig = input.acpConfig ?? {};
       const mode: SessionMode = input.mode ?? (repoName === null ? "plan" : "execute");
       const model = input.model ?? null;
       const effort = input.effort ?? null;
@@ -994,6 +1183,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
         id,
         repoName,
         JSON.stringify(attachedResources),
+        providerId,
+        JSON.stringify(acpConfig),
         mode,
         model,
         effort,
@@ -1006,6 +1197,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
         id,
         repoName,
         attachedResources,
+        providerId,
+        acpConfig,
         mode,
         model,
         effort,
@@ -1034,6 +1227,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
       const pendingQuestions = (listPendingQuestionsStmt.all(sessionId) as QuestionRow[]).map(
         mapQuestionRow
       );
+      const usageSummary = buildSessionUsageSummary(sessionId);
 
       return {
         session: mapSessionRow(row),
@@ -1041,7 +1235,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
         latestEventId: latestRow?.latest_id ?? 0,
         activeTurn: false,
         pendingApprovals,
-        pendingQuestions
+        pendingQuestions,
+        latestUsage: usageSummary.latestContext,
+        usageTotals: usageSummary.totals,
+        recentUsage: usageSummary.turns
       };
     },
     addMessage(input: AddMessageInput): ChatMessage {
@@ -1207,6 +1404,55 @@ export function createDatabase(dbPath: string): RelayDatabase {
     getTotalDocumentBytes(): number {
       const row = sumDocumentBytesStmt.get() as { total_bytes: number } | undefined;
       return row?.total_bytes ?? 0;
+    },
+    recordTurnUsage(input: RecordTurnUsageInput): TurnUsageRecord {
+      const id = input.id ?? randomUUID();
+      const createdAt = new Date().toISOString();
+      const sessionRow = getSessionStmt.get(input.sessionId) as SessionRow | undefined;
+      const providerId = input.providerId?.trim() || sessionRow?.provider_id || DEFAULT_PROVIDER_ID;
+      const modelId = input.modelId ?? sessionRow?.model ?? null;
+
+      insertTurnUsageStmt.run(
+        id,
+        input.sessionId,
+        providerId,
+        modelId,
+        input.inputTokens,
+        input.outputTokens,
+        input.cachedReadTokens,
+        input.cachedWriteTokens,
+        input.thoughtTokens,
+        input.totalTokens,
+        input.contextUsed,
+        input.contextSize,
+        input.stopReason,
+        input.durationMs,
+        createdAt
+      );
+
+      return {
+        id,
+        sessionId: input.sessionId,
+        providerId,
+        modelId,
+        inputTokens: input.inputTokens,
+        outputTokens: input.outputTokens,
+        cachedReadTokens: input.cachedReadTokens,
+        cachedWriteTokens: input.cachedWriteTokens,
+        thoughtTokens: input.thoughtTokens,
+        totalTokens: input.totalTokens,
+        contextUsed: input.contextUsed,
+        contextSize: input.contextSize,
+        stopReason: input.stopReason,
+        durationMs: input.durationMs,
+        createdAt
+      };
+    },
+    listTurnUsage(sessionId: string): TurnUsageRecord[] {
+      return listTurnUsageRows(sessionId);
+    },
+    getSessionUsageSummary(sessionId: string): GetSessionUsageResponse {
+      return buildSessionUsageSummary(sessionId);
     }
   };
 }

@@ -107,6 +107,7 @@ services:
       SANDBOX_WARM_IDLE_MS: "${SANDBOX_WARM_IDLE_MS:-600000}"
       SANDBOX_MAX_WARM_SESSIONS: "${SANDBOX_MAX_WARM_SESSIONS:-4}"
       SANDBOX_SKILLS_ROOT: "${SANDBOX_SKILLS_ROOT:-}"
+      AGY_CONFIG_DIR: "${AGY_CONFIG_DIR:-/var/lib/system-relay-agent/providers/agy}"
       DOC_MAX_FILE_BYTES: "${DOC_MAX_FILE_BYTES:-26214400}"
       DOC_MAX_TOTAL_BYTES: "${DOC_MAX_TOTAL_BYTES:-524288000}"
       GITHUB_PAT: ${GITHUB_PAT:-}
@@ -116,4 +117,5 @@ services:
     volumes:
       - relay_data:/var/lib/system-relay-agent
       - ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}:${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}:rw
+      - gemini_oauth:/var/lib/system-relay-agent/providers/agy:rw
       - /var/run/docker.sock:/var/run/docker.sock

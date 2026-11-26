@@ -6,9 +6,13 @@ import path from "node:path";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createFakeAcpRuntime, type AgentRuntime } from "../../server/acpRuntime.js";
 import { createRelayApp } from "../../server/app.js";
 import { loadSandboxConfig, type ServerConfig } from "../../server/config.js";
 import { createDatabase, type RelayDatabase } from "../../server/db.js";
+import { createDefaultProviderRegistry } from "../../server/providers/index.js";
+import { createProviderControl, type ProviderControl } from "../../server/providerControl.js";
+import type { ProviderCapabilitiesResponse } from "../../shared/chat.js";
 import { App } from "../App";
 import { resetCursorStoreForTests } from "../cursorStore";
 
@@ -763,7 +767,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       await user.click(screen.getByRole("button", { name: /send/i }));
 
       await waitFor(() => {
-        expect(screen.getByText(/First persisted question/)).toBeInTheDocument();
+        expect(screen.getByText("First persisted question")).toBeInTheDocument();
         expect(screen.getByText(/Analyzed workspace/)).toBeInTheDocument();
       });
 
@@ -926,7 +930,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
 
       await waitFor(() => {
         expect(
-          screen.getByText(/Approved\. Please proceed with executing the plan\./)
+          screen.getByText("Approved. Please proceed with executing the plan.")
         ).toBeInTheDocument();
       });
       await waitFor(() => {
@@ -1463,6 +1467,413 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
         "href",
         "https://github.com/kp8997/alpha/pull/77"
       );
+    } finally {
+      db.close();
+    }
+  });
+
+  it("populates dynamic provider configOptions (Orchestrator + non-agy custom controls) and inserts slash commands from picker", async () => {
+    const reposRoot = createWorkspaceRepos(["alpha"]);
+    const db = createDatabase(":memory:");
+    const registry = createDefaultProviderRegistry();
+    registry.register({
+      id: "custom-cli",
+      displayName: "Custom Mock CLI",
+      transport: "acp",
+      supportsSettings: false,
+      supportsSlashCommands: true,
+      allowedEgressHosts: [],
+      buildLaunchSpec: () => ({ command: ["custom"], volumeMounts: [] }),
+      extractProviderMeta: () => null
+    });
+
+    const customCaps: ProviderCapabilitiesResponse = {
+      providerId: "custom-cli",
+      agentInfo: { name: "Custom CLI", version: "2.0.0" },
+      agentCapabilities: {},
+      authMethods: [],
+      configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: "custom-alpha",
+          options: [{ value: "custom-alpha", name: "Custom Alpha" }]
+        },
+        {
+          id: "sandbox_profile",
+          name: "Sandbox Profile",
+          type: "select",
+          currentValue: "strict",
+          options: [
+            { value: "strict", name: "Strict" },
+            { value: "relaxed", name: "Relaxed" }
+          ]
+        }
+      ],
+      modes: [],
+      currentModeId: null,
+      availableCommands: [
+        { name: "compact", description: "Compact conversation history" },
+        { name: "review", description: "Review working diff" }
+      ],
+      providerMeta: null,
+      fetchedAt: "2026-11-26T00:00:00.000Z",
+      cached: false
+    };
+
+    const agyCaps: ProviderCapabilitiesResponse = {
+      providerId: "agy",
+      agentInfo: { name: "Antigravity ACP Server", version: "1.5.16" },
+      agentCapabilities: {},
+      authMethods: [],
+      configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: "gemini-4-neon",
+          options: [
+            { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+            { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" }
+          ]
+        },
+        {
+          id: "thought_level",
+          name: "Thinking Level",
+          category: "thought_level",
+          type: "select",
+          currentValue: "high",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Extra" }
+          ]
+        }
+      ],
+      modes: [],
+      currentModeId: null,
+      availableCommands: [
+        { name: "compact", description: "Compact the conversation now" },
+        { name: "plan", description: "Switch into planning mode" }
+      ],
+      providerMeta: {
+        tier: { id: "g1-pro-tier", name: "Google AI Pro" }
+      },
+      fetchedAt: "2026-11-26T00:00:00.000Z",
+      cached: false
+    };
+
+    const capsMap: Record<string, ProviderCapabilitiesResponse> = {
+      agy: agyCaps,
+      "custom-cli": customCaps
+    };
+    const stubControl: ProviderControl = {
+      recordCapabilities: () => {},
+      getCachedCapabilities: (id) => capsMap[id] ?? null,
+      getCapabilities: async (id) => capsMap[id]!,
+      getStatus: async (id) => ({
+        providerId: id,
+        displayName: id,
+        cliVersion: "1.0.0",
+        supportsSettings: false,
+        checkedAt: "2026-11-26T00:00:00.000Z",
+        auth: {
+          configured: false,
+          activeAccount: null,
+          tier: null,
+          credentialFiles: [],
+          configDirConfigured: false
+        },
+        proxy: { proxyUrl: "http://relay-proxy:3128", healthy: true, latencyMs: 1, error: null },
+        image: { image: "system-relay-sandbox:latest", available: true, imageId: null, createdAt: null, error: null },
+        skillsCount: 0,
+        warmPool: { activeCount: 0, maxWarmSessions: 4, warmIdleMs: 600_000, entries: [] },
+        capabilitiesCachedAt: "2026-11-26T00:00:00.000Z"
+      }),
+      recyclePool: async (id) => ({
+        providerId: id,
+        recycledCount: 0,
+        recycledSessionIds: [],
+        warmPool: { activeCount: 0, maxWarmSessions: 4, warmIdleMs: 600_000, entries: [] }
+      }),
+      getSettings: async (id) => ({
+        providerId: id,
+        supportsSettings: false,
+        settingsPath: null,
+        allowedKeys: [],
+        schema: [],
+        settings: {}
+      }),
+      updateSettings: async (id) => ({
+        providerId: id,
+        supportsSettings: false,
+        settingsPath: null,
+        allowedKeys: [],
+        schema: [],
+        settings: {}
+      })
+    };
+
+    const app = createRelayApp({
+      config: createTestConfig(reposRoot),
+      db,
+      providerRegistry: registry,
+      providerControl: stubControl
+    });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      // Select Orchestrator (Neon) dynamically loaded from /api/providers/agy/capabilities
+      expect(await screen.findByRole("option", { name: "Orchestrator (Neon)" })).toBeInTheDocument();
+      await user.selectOptions(screen.getByLabelText("Model"), "gemini-pro-orchestrator-neon");
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+
+      expect(await screen.findByLabelText("Session model")).toHaveValue(
+        "gemini-pro-orchestrator-neon"
+      );
+
+      // Open Slash Commands picker via "/" trigger button and insert /compact
+      await user.click(await screen.findByRole("button", { name: "Slash commands" }));
+      const menu = await screen.findByRole("listbox", { name: "Slash commands menu" });
+      await user.click(within(menu).getByRole("option", { name: /\/compact/i }));
+      expect(screen.getByLabelText(/prompt/i)).toHaveValue("/compact ");
+
+      // Switch to non-agy custom provider -> dynamic provider-defined selector ("Sandbox Profile") appears
+      await user.selectOptions(screen.getByLabelText("Provider"), "custom-cli");
+      expect(await screen.findByRole("option", { name: "Custom Alpha" })).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+
+      const sandboxProfileSelect = await screen.findByLabelText("Sandbox Profile");
+      await user.selectOptions(sandboxProfileSelect, "relaxed");
+      await waitFor(() => {
+        expect(screen.getByLabelText("Sandbox Profile")).toHaveValue("relaxed");
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("displays live Context-Window Meter pill, triggers 1-tap /compact at warning threshold, renders turn token breakdown, and persists across reload", async () => {
+    globalThis.indexedDB = createPersistentFakeIndexedDb();
+    resetCursorStoreForTests();
+
+    const reposRoot = createWorkspaceRepos(["alpha"]);
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      const firstMount = render(<App />);
+
+      // Wait for capabilities (so /compact command is known) and create session
+      expect(await screen.findByRole("option", { name: "Gemini 4 Neon" })).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+
+      // Normal turn shows header meter pill & collapsible turn token summary
+      await user.type(screen.getByLabelText(/prompt/i), "Check telemetry baseline");
+      await user.click(screen.getByRole("button", { name: /^send$/i }));
+
+      const meter = await screen.findByLabelText("Context window usage");
+      expect(meter).toHaveAttribute("data-threshold", "normal");
+      expect(meter).toHaveTextContent(/1\.0M/);
+      expect(await screen.findByText(/tok · \d+ms · end_turn/)).toBeInTheDocument();
+
+      // Reload & verify Context-Window Meter + turn breakdown hydrate from SQLite
+      firstMount.unmount();
+      render(<App />);
+      const hydratedMeter = await screen.findByLabelText("Context window usage");
+      expect(hydratedMeter).toHaveAttribute("data-threshold", "normal");
+      expect(await screen.findByText(/tok · \d+ms · end_turn/)).toBeInTheDocument();
+
+      // Trigger high context fill -> warning threshold + 1-tap Compact button appears
+      await user.type(screen.getByLabelText(/prompt/i), "[[HIGH_CONTEXT] Fill context");
+      await user.click(screen.getByRole("button", { name: /^send$/i }));
+
+      await waitFor(() => {
+        expect(screen.getByLabelText("Context window usage")).toHaveAttribute(
+          "data-threshold",
+          "warning"
+        );
+      });
+      const compactButton = await screen.findByRole("button", { name: "Compact context" });
+      await user.click(compactButton);
+
+      // /compact drops usage back below threshold -> returns to normal and hides Compact CTA
+      await waitFor(() => {
+        expect(screen.getByLabelText("Context window usage")).toHaveAttribute(
+          "data-threshold",
+          "normal"
+        );
+      });
+      expect(screen.queryByRole("button", { name: "Compact context" })).not.toBeInTheDocument();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("opens the 4-tab Provider Inspector to inspect non-secret status, recycle warm containers, review usage, and update allowlisted settings", async () => {
+    globalThis.indexedDB = createPersistentFakeIndexedDb();
+    resetCursorStoreForTests();
+
+    const reposRoot = createWorkspaceRepos(["alpha"]);
+    const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-agy-"));
+    const contextRoot = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-ctx-"));
+    const uploadedDocsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-docs-"));
+    tempDirs.push(configDir, contextRoot, uploadedDocsRoot);
+    fs.mkdirSync(path.join(configDir, "antigravity-cli"), { recursive: true });
+    fs.writeFileSync(
+      path.join(configDir, "antigravity-cli", "antigravity-oauth-token"),
+      "SECRET_WEB_TEST_TOKEN_NEVER_EXPOSED",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(configDir, "google_accounts.json"),
+      JSON.stringify({ active: "owner@example.com" }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(configDir, "settings.json"),
+      JSON.stringify({ agentMode: "plan", enableTerminalSandbox: true }),
+      "utf8"
+    );
+
+    const db = createDatabase(":memory:");
+    const baseRuntime = createFakeAcpRuntime();
+    const warmEntries = [
+      {
+        sessionId: "sess_warm_1",
+        providerId: "agy",
+        busy: false,
+        turnCount: 2,
+        lastUsedSeq: 5,
+        createdAt: "2026-11-26T00:00:00.000Z",
+        lastUsedAt: new Date(Date.now() - 8_000).toISOString()
+      },
+      {
+        sessionId: "sess_warm_2",
+        providerId: "agy",
+        busy: false,
+        turnCount: 1,
+        lastUsedSeq: 2,
+        createdAt: "2026-11-26T00:02:00.000Z",
+        lastUsedAt: new Date(Date.now() - 3_000).toISOString()
+      }
+    ];
+
+    const runtime: AgentRuntime = {
+      runTurn: (input) => baseRuntime.runTurn(input),
+      getPoolSnapshot: () => warmEntries.map((entry) => ({ ...entry })),
+      invalidateSession: async (sessionId) => {
+        const idx = warmEntries.findIndex((entry) => entry.sessionId === sessionId);
+        if (idx !== -1) {
+          warmEntries.splice(idx, 1);
+        }
+      },
+      invalidateByProvider: async (providerId) => {
+        let count = 0;
+        for (let i = warmEntries.length - 1; i >= 0; i -= 1) {
+          if (warmEntries[i]!.providerId === providerId) {
+            warmEntries.splice(i, 1);
+            count += 1;
+          }
+        }
+        return count;
+      }
+    };
+
+    const config: ServerConfig = {
+      ...createTestConfig(reposRoot),
+      sandbox: {
+        ...loadSandboxConfig({}),
+        agyConfigDir: configDir,
+        contextRoot,
+        uploadedDocsRoot
+      }
+    };
+    const registry = createDefaultProviderRegistry();
+    const control = createProviderControl({
+      config,
+      providerRegistry: registry,
+      runtime,
+      db,
+      proxyProbe: async (proxyUrl) => ({
+        proxyUrl,
+        healthy: true,
+        latencyMs: 4,
+        error: null
+      }),
+      imageInspector: async (_dockerBin, image) => ({
+        image,
+        available: true,
+        imageId: "sha256:webtest",
+        createdAt: "2026-11-26T00:00:00Z",
+        error: null
+      })
+    });
+
+    const app = createRelayApp({
+      config,
+      db,
+      providerRegistry: registry,
+      providerControl: control,
+      runtime
+    });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      expect(await screen.findByRole("option", { name: "Gemini 4 Neon" })).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+      await user.type(screen.getByLabelText(/prompt/i), "Run baseline turn");
+      await user.click(screen.getByRole("button", { name: /^send$/i }));
+      expect(await screen.findByText(/tok · \d+ms · end_turn/)).toBeInTheDocument();
+
+      // Open Provider Inspector
+      await user.click(screen.getByRole("button", { name: /^provider$/i }));
+      const dialog = await screen.findByRole("dialog", { name: "Provider Inspector" });
+
+      // Overview tab
+      expect(await within(dialog).findByText("owner@example.com")).toBeInTheDocument();
+      expect(within(dialog).getByText("Healthy (4ms)")).toBeInTheDocument();
+      expect(
+        within(dialog).getByText("antigravity-cli/antigravity-oauth-token")
+      ).toBeInTheDocument();
+      expect(dialog.textContent).not.toContain("SECRET_WEB_TEST_TOKEN_NEVER_EXPOSED");
+
+      // Warm Pool tab: recycle 1 then all
+      await user.click(within(dialog).getByRole("tab", { name: "Warm Pool" }));
+      expect(await within(dialog).findByText(/Warm Pool: 2 \/ 4 active/)).toBeInTheDocument();
+      const recycleButtons = within(dialog).getAllByRole("button", { name: /^recycle$/i });
+      await user.click(recycleButtons[0]!);
+      expect(await within(dialog).findByText(/Warm Pool: 1 \/ 4 active/)).toBeInTheDocument();
+      await user.click(within(dialog).getByRole("button", { name: /recycle all/i }));
+      expect(await within(dialog).findByText(/Warm Pool: 0 \/ 4 active/)).toBeInTheDocument();
+
+      // Usage tab
+      await user.click(within(dialog).getByRole("tab", { name: "Usage" }));
+      expect(await within(dialog).findByText(/Turn #1/i)).toBeInTheDocument();
+
+      // Settings tab
+      await user.click(within(dialog).getByRole("tab", { name: "Settings" }));
+      const modeSelect = await within(dialog).findByLabelText("Default Agent Mode");
+      expect(modeSelect).toHaveValue("plan");
+      await user.selectOptions(modeSelect, "auto");
+      await user.click(within(dialog).getByRole("button", { name: /save settings/i }));
+
+      expect(await within(dialog).findByText(/Settings saved cleanly/i)).toBeInTheDocument();
+      const updatedDisk = JSON.parse(
+        fs.readFileSync(path.join(configDir, "settings.json"), "utf8")
+      ) as Record<string, unknown>;
+      expect(updatedDisk.agentMode).toBe("auto");
     } finally {
       db.close();
     }

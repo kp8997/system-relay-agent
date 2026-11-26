@@ -1,0 +1,549 @@
+import { execFile } from "node:child_process";
+import net from "node:net";
+import { promisify } from "node:util";
+import type {
+  ProviderCapabilitiesResponse,
+  ProviderImageStatus,
+  ProviderProxyStatus,
+  ProviderSettingsResponse,
+  ProviderStatusResponse,
+  ProviderWarmPoolStatus,
+  RecyclePoolRequest,
+  RecyclePoolResponse,
+  WarmPoolEntryStatus
+} from "../shared/chat.js";
+import {
+  LiveAcpConnection,
+  resolveFakeAcpScriptPath,
+  type AcpCapabilitiesSnapshot,
+  type AcpProcessSpec,
+  type AgentRuntime
+} from "./acpRuntime.js";
+import { loadSandboxConfig, type ServerConfig } from "./config.js";
+import type { RelayDatabase } from "./db.js";
+import {
+  ProviderRegistryError,
+  ProviderSettingsError,
+  type AgentProviderAdapter,
+  type ProviderRegistry,
+  type ProviderStatusSnapshot
+} from "./providers/index.js";
+import { buildDockerSandboxArgs, type SandboxConfig } from "./sandboxLauncher.js";
+import { discoverSkills } from "./skills.js";
+
+const execFileAsync = promisify(execFile);
+
+export type ProviderControlErrorCode =
+  | "not_found"
+  | "probe_failed"
+  | "bad_request"
+  | "config_rejected";
+
+export class ProviderControlError extends Error {
+  readonly code: ProviderControlErrorCode;
+  readonly status: 400 | 404 | 422 | 502;
+
+  constructor(
+    code: ProviderControlErrorCode,
+    message: string,
+    status: 400 | 404 | 422 | 502
+  ) {
+    super(message);
+    this.name = "ProviderControlError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export interface CreateProviderControlOptions {
+  config: ServerConfig;
+  providerRegistry: ProviderRegistry;
+  runtime?: AgentRuntime;
+  db?: RelayDatabase;
+  probeProcessSpecBuilder?: (provider: AgentProviderAdapter | { id: string }) => AcpProcessSpec;
+  probeTimeoutMs?: number;
+  proxyProbe?: (proxyUrl: string) => Promise<ProviderProxyStatus>;
+  imageInspector?: (dockerBin: string, image: string) => Promise<ProviderImageStatus>;
+}
+
+export interface ProviderControl {
+  recordCapabilities(providerId: string, snapshot: AcpCapabilitiesSnapshot): void;
+  getCachedCapabilities(providerId: string): ProviderCapabilitiesResponse | null;
+  getCapabilities(
+    providerId: string,
+    options?: { refresh?: boolean }
+  ): Promise<ProviderCapabilitiesResponse>;
+  getStatus(providerId: string): Promise<ProviderStatusResponse>;
+  recyclePool(providerId: string, request?: RecyclePoolRequest): Promise<RecyclePoolResponse>;
+  getSettings(providerId: string): Promise<ProviderSettingsResponse>;
+  updateSettings(
+    providerId: string,
+    patch: Record<string, unknown>
+  ): Promise<ProviderSettingsResponse>;
+}
+
+const DEFAULT_PROBE_TIMEOUT_MS = 20_000;
+const DEFAULT_PROXY_PROBE_TIMEOUT_MS = 1_500;
+const DEFAULT_IMAGE_INSPECT_TIMEOUT_MS = 3_000;
+
+async function defaultProbeTcpProxy(proxyUrl: string): Promise<ProviderProxyStatus> {
+  let host: string;
+  let port: number;
+  try {
+    const parsed = new URL(proxyUrl);
+    host = parsed.hostname;
+    port = parsed.port ? Number.parseInt(parsed.port, 10) : parsed.protocol === "https:" ? 443 : 80;
+  } catch (error) {
+    return {
+      proxyUrl,
+      healthy: false,
+      latencyMs: null,
+      error: error instanceof Error ? error.message : "Invalid proxy URL"
+    };
+  }
+
+  const startedAt = Date.now();
+  return new Promise((resolve) => {
+    const socket = net.connect({ host, port });
+    let settled = false;
+
+    const finish = (result: ProviderProxyStatus) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      socket.destroy();
+      resolve(result);
+    };
+
+    socket.setTimeout(DEFAULT_PROXY_PROBE_TIMEOUT_MS);
+    socket.once("connect", () => {
+      finish({
+        proxyUrl,
+        healthy: true,
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        error: null
+      });
+    });
+    socket.once("timeout", () => {
+      finish({
+        proxyUrl,
+        healthy: false,
+        latencyMs: null,
+        error: "Proxy connection timed out"
+      });
+    });
+    socket.once("error", (err) => {
+      finish({
+        proxyUrl,
+        healthy: false,
+        latencyMs: null,
+        error: err.message
+      });
+    });
+  });
+}
+
+async function defaultInspectDockerImage(
+  dockerBin: string,
+  image: string
+): Promise<ProviderImageStatus> {
+  try {
+    const { stdout } = await execFileAsync(
+      dockerBin,
+      ["image", "inspect", image, "--format", "{{.Id}}|{{.Created}}"],
+      { timeout: DEFAULT_IMAGE_INSPECT_TIMEOUT_MS, maxBuffer: 64 * 1024 }
+    );
+    const line = stdout.trim();
+    const [imageId, createdAt] = line.split("|");
+    return {
+      image,
+      available: true,
+      imageId: imageId?.trim() || null,
+      createdAt: createdAt?.trim() || null,
+      error: null
+    };
+  } catch (error) {
+    return {
+      image,
+      available: false,
+      imageId: null,
+      createdAt: null,
+      error: error instanceof Error ? error.message : "Docker image inspect failed"
+    };
+  }
+}
+
+export function createProviderControl(options: CreateProviderControlOptions): ProviderControl {
+  const {
+    config,
+    providerRegistry,
+    runtime,
+    db,
+    probeProcessSpecBuilder,
+    proxyProbe,
+    imageInspector
+  } = options;
+  const probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const cache = new Map<string, Omit<ProviderCapabilitiesResponse, "cached">>();
+
+  const resolveSandbox = (): SandboxConfig => config.sandbox ?? loadSandboxConfig({});
+
+  const buildWarmPoolStatus = (providerId: string, sandbox: SandboxConfig): ProviderWarmPoolStatus => {
+    const now = Date.now();
+    const entries: WarmPoolEntryStatus[] = (runtime?.getPoolSnapshot?.() ?? [])
+      .filter((entry) => entry.providerId === providerId)
+      .map((entry) => {
+        const parsedLastUsed = Date.parse(entry.lastUsedAt);
+        const idleMs = Number.isFinite(parsedLastUsed) ? Math.max(0, now - parsedLastUsed) : 0;
+        const sessionTitle = db?.getSession(entry.sessionId)?.session.title ?? null;
+        return {
+          ...entry,
+          sessionTitle,
+          idleMs
+        };
+      });
+
+    return {
+      activeCount: entries.length,
+      maxWarmSessions: sandbox.maxWarmSessions,
+      warmIdleMs: sandbox.warmIdleMs,
+      entries
+    };
+  };
+
+  const rethrowSettingsError = (error: unknown): never => {
+    if (error instanceof ProviderSettingsError) {
+      throw new ProviderControlError(
+        error.code === "unsupported" ? "bad_request" : "config_rejected",
+        error.message,
+        error.status
+      );
+    }
+    throw error;
+  };
+
+  const toResponse = (
+    snapshot: Omit<ProviderCapabilitiesResponse, "cached">,
+    cached: boolean
+  ): ProviderCapabilitiesResponse => ({
+    ...snapshot,
+    cached
+  });
+
+  const requireAdapter = (providerId: string) => {
+    try {
+      return providerRegistry.require(providerId);
+    } catch (error) {
+      if (error instanceof ProviderRegistryError && error.code === "not_found") {
+        throw new ProviderControlError("not_found", `Unknown provider "${providerId}"`, 404);
+      }
+      throw error;
+    }
+  };
+
+  return {
+    recordCapabilities(providerId: string, snapshot: AcpCapabilitiesSnapshot): void {
+      const existing = cache.get(providerId);
+      const mergedCommands =
+        snapshot.availableCommands.length > 0
+          ? snapshot.availableCommands
+          : (existing?.availableCommands ?? []);
+      cache.set(providerId, {
+        providerId,
+        agentInfo: snapshot.agentInfo,
+        agentCapabilities: snapshot.agentCapabilities,
+        authMethods: snapshot.authMethods,
+        configOptions: snapshot.configOptions,
+        modes: snapshot.modes,
+        currentModeId: snapshot.currentModeId,
+        availableCommands: mergedCommands,
+        providerMeta: snapshot.providerMeta ?? existing?.providerMeta ?? null,
+        fetchedAt: snapshot.fetchedAt
+      });
+    },
+
+    getCachedCapabilities(providerId: string): ProviderCapabilitiesResponse | null {
+      const fromCache = cache.get(providerId);
+      if (fromCache) {
+        return toResponse(fromCache, true);
+      }
+      const fromRuntime = runtime?.getCachedCapabilities?.(providerId);
+      if (fromRuntime) {
+        this.recordCapabilities(providerId, fromRuntime);
+        const stored = cache.get(providerId);
+        return stored ? toResponse(stored, true) : null;
+      }
+      return null;
+    },
+
+    async getCapabilities(
+      providerId: string,
+      opts: { refresh?: boolean } = {}
+    ): Promise<ProviderCapabilitiesResponse> {
+      const adapter = requireAdapter(providerId);
+
+      if (!opts.refresh) {
+        const cached = this.getCachedCapabilities(providerId);
+        if (cached) {
+          return cached;
+        }
+      }
+
+      let spec: AcpProcessSpec;
+      if (probeProcessSpecBuilder) {
+        spec = probeProcessSpecBuilder(adapter);
+      } else if (config.runtimeMode === "docker-acp") {
+        const sandbox = config.sandbox ?? loadSandboxConfig({});
+        const args = buildDockerSandboxArgs(
+          {
+            ...sandbox,
+            reposRoot: config.reposRoot,
+            provider: adapter
+          },
+          {
+            repoName: null,
+            mode: "plan",
+            attachedResources: [{ zone: "context", path: "", kind: "directory" }]
+          }
+        );
+        spec = {
+          command: sandbox.dockerBin,
+          args,
+          sessionCwd: "/workspace/context"
+        };
+      } else {
+        spec = {
+          command: process.execPath,
+          args: [resolveFakeAcpScriptPath()],
+          cwd: config.reposRoot
+        };
+      }
+
+      const connection = new LiveAcpConnection({
+        spec,
+        providerId: adapter.id,
+        defaultSessionId: `probe-${adapter.id}`,
+        defaultRepoPath: spec.cwd ?? config.reposRoot,
+        initialRepoName: null,
+        extractProviderMeta: (initRes, newSessionRes) =>
+          adapter.extractProviderMeta(initRes, newSessionRes),
+        timeoutMs: probeTimeoutMs
+      });
+
+      try {
+        const snapshot = await connection.probeCapabilities();
+        this.recordCapabilities(adapter.id, snapshot);
+        const stored = cache.get(adapter.id)!;
+        return toResponse(stored, false);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new ProviderControlError(
+          "probe_failed",
+          `Failed to probe capabilities for provider "${adapter.id}": ${message}`,
+          502
+        );
+      } finally {
+        await connection.close().catch(() => {});
+      }
+    },
+
+    async getStatus(providerId: string): Promise<ProviderStatusResponse> {
+      const adapter = requireAdapter(providerId);
+      const sandbox = resolveSandbox();
+      const cachedCaps = this.getCachedCapabilities(adapter.id);
+
+      const snapshotPromise = adapter.getStatusSnapshot
+        ? adapter.getStatusSnapshot({
+            dockerBin: sandbox.dockerBin,
+            image: sandbox.image,
+            oauthVolume: sandbox.oauthVolume,
+            configHostDir: sandbox.agyConfigDir,
+            proxyUrl: sandbox.proxyUrl,
+            runtimeMode: config.runtimeMode,
+            cachedAgentVersion: cachedCaps?.agentInfo?.version ?? null,
+            cachedTier: cachedCaps?.providerMeta?.tier ?? null
+          })
+        : Promise.resolve<ProviderStatusSnapshot>({
+            providerId: adapter.id,
+            version: cachedCaps?.agentInfo?.version ?? null,
+            auth: {
+              authenticated: false,
+              files: []
+            },
+            tier: cachedCaps?.providerMeta?.tier ?? null
+          });
+
+      const proxyPromise = (proxyProbe ?? defaultProbeTcpProxy)(sandbox.proxyUrl);
+      const imagePromise = imageInspector
+        ? imageInspector(sandbox.dockerBin, sandbox.image)
+        : config.runtimeMode === "docker-acp"
+          ? defaultInspectDockerImage(sandbox.dockerBin, sandbox.image)
+          : Promise.resolve<ProviderImageStatus>({
+              image: sandbox.image,
+              available: false,
+              imageId: null,
+              createdAt: null,
+              error: "Docker image inspection skipped outside docker-acp mode"
+            });
+
+      const [snapshot, proxy, image] = await Promise.all([
+        snapshotPromise,
+        proxyPromise,
+        imagePromise
+      ]);
+
+      const skillsCount = sandbox.skillsRoot ? discoverSkills(sandbox.skillsRoot).length : 0;
+      const warmPool = buildWarmPoolStatus(adapter.id, sandbox);
+
+      return {
+        providerId: adapter.id,
+        displayName: adapter.displayName,
+        cliVersion: snapshot.version ?? cachedCaps?.agentInfo?.version ?? null,
+        supportsSettings: adapter.supportsSettings,
+        checkedAt: new Date().toISOString(),
+        auth: {
+          configured: snapshot.auth.authenticated,
+          activeAccount: snapshot.auth.accountLabel ?? null,
+          tier: snapshot.tier ?? cachedCaps?.providerMeta?.tier ?? null,
+          credentialFiles: snapshot.auth.files.map((file) => ({
+            name: file.path,
+            exists: file.exists,
+            ...(file.sizeBytes !== undefined ? { sizeBytes: file.sizeBytes } : {}),
+            ...(file.modifiedAt !== undefined ? { modifiedAt: file.modifiedAt } : {})
+          })),
+          configDirConfigured: Boolean(sandbox.agyConfigDir)
+        },
+        proxy,
+        image,
+        skillsCount,
+        warmPool,
+        capabilitiesCachedAt: cachedCaps?.fetchedAt ?? null
+      };
+    },
+
+    async recyclePool(
+      providerId: string,
+      request: RecyclePoolRequest = {}
+    ): Promise<RecyclePoolResponse> {
+      const adapter = requireAdapter(providerId);
+      const sandbox = resolveSandbox();
+      const targetSessionId =
+        typeof request.sessionId === "string" ? request.sessionId.trim() : "";
+
+      if (!targetSessionId && request.all !== true) {
+        throw new ProviderControlError(
+          "bad_request",
+          "Specify either sessionId or all: true to recycle warm pool entries",
+          400
+        );
+      }
+
+      const allSnapshotsBefore = runtime?.getPoolSnapshot?.() ?? [];
+      if (targetSessionId) {
+        const foreignEntry = allSnapshotsBefore.find(
+          (entry) => entry.sessionId === targetSessionId && entry.providerId !== adapter.id
+        );
+        if (foreignEntry) {
+          throw new ProviderControlError(
+            "bad_request",
+            `Warm session "${targetSessionId}" belongs to provider "${foreignEntry.providerId}", not "${adapter.id}"`,
+            400
+          );
+        }
+      }
+
+      const beforeEntries = buildWarmPoolStatus(adapter.id, sandbox).entries;
+
+      if (targetSessionId) {
+        await runtime?.invalidateSession?.(targetSessionId);
+      } else {
+        await runtime?.invalidateByProvider?.(adapter.id);
+      }
+
+      const warmPool = buildWarmPoolStatus(adapter.id, sandbox);
+      const remainingIds = new Set(warmPool.entries.map((entry) => entry.sessionId));
+      const recycledSessionIds = beforeEntries
+        .map((entry) => entry.sessionId)
+        .filter((id) => !remainingIds.has(id));
+
+      return {
+        providerId: adapter.id,
+        recycledCount: recycledSessionIds.length,
+        recycledSessionIds,
+        warmPool
+      };
+    },
+
+    async getSettings(providerId: string): Promise<ProviderSettingsResponse> {
+      const adapter = requireAdapter(providerId);
+      const sandbox = resolveSandbox();
+      if (!adapter.supportsSettings || !adapter.getAllowlistedSettings) {
+        return {
+          providerId: adapter.id,
+          supportsSettings: false,
+          settingsPath: null,
+          allowedKeys: [],
+          schema: [],
+          settings: {}
+        };
+      }
+
+      try {
+        const settings = await adapter.getAllowlistedSettings({
+          configHostDir: sandbox.agyConfigDir,
+          oauthVolume: sandbox.oauthVolume,
+          dockerBin: sandbox.dockerBin
+        });
+        return {
+          providerId: adapter.id,
+          supportsSettings: true,
+          settingsPath: adapter.settingsPathLabel ?? null,
+          allowedKeys: (adapter.settingsSchema ?? []).map((field) => field.key),
+          schema: [...(adapter.settingsSchema ?? [])],
+          settings
+        };
+      } catch (error) {
+        return rethrowSettingsError(error);
+      }
+    },
+
+    async updateSettings(
+      providerId: string,
+      patch: Record<string, unknown>
+    ): Promise<ProviderSettingsResponse> {
+      const adapter = requireAdapter(providerId);
+      const sandbox = resolveSandbox();
+      if (!adapter.supportsSettings || !adapter.updateAllowlistedSettings) {
+        throw new ProviderControlError(
+          "bad_request",
+          `Provider "${adapter.id}" does not support allowlisted settings editing`,
+          400
+        );
+      }
+
+      try {
+        const settings = await adapter.updateAllowlistedSettings(
+          {
+            configHostDir: sandbox.agyConfigDir,
+            oauthVolume: sandbox.oauthVolume,
+            dockerBin: sandbox.dockerBin
+          },
+          patch
+        );
+        const recycledCount = (await runtime?.invalidateByProvider?.(adapter.id)) ?? 0;
+        return {
+          providerId: adapter.id,
+          supportsSettings: true,
+          settingsPath: adapter.settingsPathLabel ?? null,
+          allowedKeys: (adapter.settingsSchema ?? []).map((field) => field.key),
+          schema: [...(adapter.settingsSchema ?? [])],
+          settings,
+          recycledCount
+        };
+      } catch (error) {
+        return rethrowSettingsError(error);
+      }
+    }
+  };
+}

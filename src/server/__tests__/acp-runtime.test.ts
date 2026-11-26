@@ -3,12 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  AcpConfigError,
   createFakeAcpRuntime,
   LiveAcpConnection,
   resolveFakeAcpScriptPath,
   StdioAcpRuntime,
   TurnCancelledError
 } from "../acpRuntime.js";
+import { extractAgyProviderMeta } from "../providers/index.js";
 
 const tempDirs: string[] = [];
 
@@ -511,5 +513,84 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
       onDelta() {}
     });
     expect(fallback.fullText).toBe("fallback ok");
+  });
+
+  it("captures initialize/session capabilities, switches via configOptions (including Orchestrator), rejects invalid values visibly, and emits session_info_update", async () => {
+    const repoDir = path.join(makeTempDir("relay-acp-caps-"), "demo");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const conn = new LiveAcpConnection({
+      spec: {
+        command: process.execPath,
+        args: [resolveFakeAcpScriptPath()],
+        cwd: repoDir
+      },
+      providerId: "agy",
+      defaultSessionId: "sess-caps",
+      defaultRepoPath: repoDir,
+      initialRepoName: "demo",
+      extractProviderMeta: extractAgyProviderMeta
+    });
+
+    try {
+      const caps = await conn.probeCapabilities();
+      expect(caps.agentInfo).toEqual({ name: "Antigravity ACP Server", version: "1.5.16" });
+      expect(caps.authMethods.map((m) => m.id)).toContain("oauth-personal");
+      expect(caps.configOptions.map((c) => c.id)).toEqual(["model", "thought_level", "mode"]);
+      expect(caps.configOptions[0]?.options.map((o) => o.value)).toContain(
+        "gemini-pro-orchestrator-neon"
+      );
+      expect(caps.availableCommands.map((c) => c.name)).toContain("compact");
+      expect(caps.providerMeta?.tier).toMatchObject({
+        id: "g1-pro-tier",
+        name: "Google AI Pro"
+      });
+
+      const switched = await conn.setConfigOptions({
+        model: "gemini-pro-orchestrator-neon",
+        effort: "xhigh"
+      });
+      expect(switched.configValues.model).toBe("gemini-pro-orchestrator-neon");
+      expect(switched.configValues.thought_level).toBe("xhigh");
+
+      await expect(conn.setConfigOptions({ model: "invalid-model" })).rejects.toBeInstanceOf(
+        AcpConfigError
+      );
+
+      let observedTitle = "";
+      const observedUsageSnapshots: Array<{ used: number; size: number }> = [];
+      const turn = await conn.executeTurn(
+        {
+          sessionId: "sess-caps",
+          repoName: "demo",
+          repoPath: repoDir,
+          prompt: "[MODEL_INFO] [AUTO_TITLE] [THOUGHT] Check active config",
+          onDelta() {},
+          onUsageUpdate(snapshot) {
+            observedUsageSnapshots.push(snapshot);
+          },
+          onSessionInfoUpdate(title) {
+            observedTitle = title;
+          }
+        },
+        { includePriorHistory: false }
+      );
+      expect(observedTitle).toBe("Auto Titled Session");
+      expect(turn.fullText).toContain(
+        "MODEL_INFO(model=gemini-pro-orchestrator-neon,effort=xhigh)"
+      );
+      expect(observedUsageSnapshots.length).toBeGreaterThanOrEqual(2);
+      expect(observedUsageSnapshots.at(-1)?.size).toBe(1048576);
+      expect(observedUsageSnapshots.at(-1)?.used).toBeGreaterThan(0);
+      expect(turn.usage).toMatchObject({
+        stopReason: "end_turn",
+        thoughtTokens: 128,
+        contextSize: 1048576
+      });
+      expect(turn.usage!.totalTokens).toBeGreaterThan(1000);
+      expect(turn.usage!.durationMs).toBeGreaterThanOrEqual(0);
+    } finally {
+      await conn.close();
+    }
   });
 });

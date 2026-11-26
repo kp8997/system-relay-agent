@@ -1,23 +1,32 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   AGY_MODEL_PRESETS,
+  DEFAULT_PROVIDER_ID,
+  type AcpConfigOption,
   type AnswerQuestionRequest,
   type ApprovalDecision,
   type ApprovalRecord,
   type AttachedResource,
   type ChatMessage,
+  type ContextUsageSnapshot,
+  type ProviderCapabilitiesResponse,
+  type ProviderSummary,
   type QuestionRecord,
   type ReasoningEffort,
   type RepoSummary,
   type SessionEvent,
   type SessionMode,
   type SessionRecord,
-  type SkillSummary
+  type SessionUsageContext,
+  type SkillSummary,
+  type TurnUsageRecord
 } from "../shared/chat.js";
 import {
   answerSessionQuestion,
   cancelSessionTurn,
   createSession,
+  fetchProviderCapabilities,
+  fetchProviders,
   fetchRepos,
   fetchSessionDetail,
   fetchSessions,
@@ -37,6 +46,7 @@ import {
 } from "./InteractiveCards.js";
 import { DiffViewer } from "./DiffViewer.js";
 import { DocumentLibrary } from "./DocumentLibrary.js";
+import { ProviderInspector } from "./ProviderInspector.js";
 import { isSameResource, ResourceChips, ResourcePicker } from "./ResourcePicker.js";
 
 const INITIAL_SSE_RECONNECT_DELAY_MS = 250;
@@ -49,6 +59,37 @@ const REASONING_EFFORT_OPTIONS: readonly ReasoningEffort[] = [
   "xhigh",
   "max"
 ];
+
+function formatCompactTokens(value: number): string {
+  if (value >= 1_000_000) {
+    return `${(value / 1_000_000).toFixed(1)}M`;
+  }
+  if (value >= 1_000) {
+    return `${(value / 1_000).toFixed(1)}k`;
+  }
+  return String(value);
+}
+
+function computeContextUsage(snapshot: ContextUsageSnapshot): SessionUsageContext {
+  const percent =
+    snapshot.size > 0
+      ? Math.min(100, Math.round((snapshot.used / snapshot.size) * 1000) / 10)
+      : 0;
+  return {
+    ...snapshot,
+    percent
+  };
+}
+
+function upsertTurnUsage(
+  existing: TurnUsageRecord[],
+  incoming: TurnUsageRecord
+): TurnUsageRecord[] {
+  if (existing.some((item) => item.id === incoming.id)) {
+    return existing;
+  }
+  return [...existing, incoming];
+}
 
 function upsertMessage(existing: ChatMessage[], incoming: ChatMessage): ChatMessage[] {
   if (existing.some((msg) => msg.id === incoming.id)) {
@@ -138,6 +179,11 @@ function waitWithAbortAndWake(
 
 export function ChatWorkspace() {
   const [repos, setRepos] = useState<RepoSummary[]>([]);
+  const [providers, setProviders] = useState<ProviderSummary[]>([]);
+  const [selectedProviderId, setSelectedProviderId] = useState<string>(DEFAULT_PROVIDER_ID);
+  const [capabilitiesByProvider, setCapabilitiesByProvider] = useState<
+    Record<string, ProviderCapabilitiesResponse>
+  >({});
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [selectedRepo, setSelectedRepo] = useState<string>("");
   const [draftMode, setDraftMode] = useState<SessionMode>("execute");
@@ -145,6 +191,7 @@ export function ChatWorkspace() {
   const [draftEffort, setDraftEffort] = useState<ReasoningEffort | "">("");
   const [draftAttachments, setDraftAttachments] = useState<AttachedResource[]>([]);
   const [showDraftPicker, setShowDraftPicker] = useState<boolean>(false);
+  const [slashMenuOpen, setSlashMenuOpen] = useState<boolean>(false);
 
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -152,6 +199,7 @@ export function ChatWorkspace() {
   const [showActivePicker, setShowActivePicker] = useState<boolean>(false);
   const [gitInspectorOpen, setGitInspectorOpen] = useState<boolean>(false);
   const [documentLibraryOpen, setDocumentLibraryOpen] = useState<boolean>(false);
+  const [providerInspectorOpen, setProviderInspectorOpen] = useState<boolean>(false);
   const [gitRefreshToken, setGitRefreshToken] = useState<number>(0);
   const [isUpdatingSession, setIsUpdatingSession] = useState<boolean>(false);
 
@@ -161,6 +209,8 @@ export function ChatWorkspace() {
   const [streamingText, setStreamingText] = useState<string>("");
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalRecord[]>([]);
   const [pendingQuestions, setPendingQuestions] = useState<QuestionRecord[]>([]);
+  const [contextUsage, setContextUsage] = useState<SessionUsageContext | null>(null);
+  const [turnUsages, setTurnUsages] = useState<TurnUsageRecord[]>([]);
   const [resolvingPromptIds, setResolvingPromptIds] = useState<Record<string, boolean>>({});
 
   const [promptInput, setPromptInput] = useState<string>("");
@@ -172,21 +222,24 @@ export function ChatWorkspace() {
 
   const lastEventIdRef = useRef<number>(0);
   const activeSessionIdRef = useRef<string | null>(null);
+  const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   activeSessionIdRef.current = activeSessionId;
 
   const selectSession = useCallback((nextId: string | null) => {
     setActiveSessionId(nextId);
     setShowActivePicker(false);
+    setSlashMenuOpen(false);
     void getCursorStore().setActiveSessionId(nextId);
   }, []);
 
   const loadWorkspaceLists = useCallback(async (signal?: AbortSignal) => {
     try {
       const cursorStore = getCursorStore();
-      const [repoList, sessionList, skillList, savedActiveId] = await Promise.all([
+      const [repoList, sessionList, skillList, providerList, savedActiveId] = await Promise.all([
         fetchRepos(signal),
         fetchSessions(signal),
         fetchSkills(signal).catch(() => []),
+        fetchProviders(signal).catch(() => null),
         cursorStore.getActiveSessionId()
       ]);
       if (signal?.aborted) {
@@ -195,6 +248,15 @@ export function ChatWorkspace() {
       setRepos(repoList);
       setSessions(sessionList);
       setSkills(skillList);
+      if (providerList) {
+        setProviders(providerList.providers);
+        setSelectedProviderId((current) => {
+          if (current && providerList.providers.some((p) => p.id === current)) {
+            return current;
+          }
+          return providerList.defaultProviderId || DEFAULT_PROVIDER_ID;
+        });
+      }
       setSelectedRepo((current) => {
         if (current && repoList.some((r) => r.name === current)) {
           return current;
@@ -232,6 +294,8 @@ export function ChatWorkspace() {
       setStreamingText("");
       setPendingApprovals([]);
       setPendingQuestions([]);
+      setContextUsage(null);
+      setTurnUsages([]);
       setTurnError(null);
       setIsSending(false);
       setIsCancelling(false);
@@ -259,6 +323,8 @@ export function ChatWorkspace() {
     setToolCalls([]);
     setPendingApprovals([]);
     setPendingQuestions([]);
+    setContextUsage(null);
+    setTurnUsages([]);
     setResolvingPromptIds({});
     setTurnError(null);
     setStreamingText("");
@@ -319,12 +385,86 @@ export function ChatWorkspace() {
         const question = event.payload.question;
         resolvedQuestionIds.add(question.id);
         setPendingQuestions((prev) => prev.filter((item) => item.id !== question.id));
+      } else if (event.type === "config_option_update") {
+        const { configOptions, configValues } = event.payload;
+        setSessions((prev) =>
+          prev.map((item) => {
+            if (item.id !== sessionId) {
+              return item;
+            }
+            const nextAcpConfig = { ...item.acpConfig, ...configValues };
+            const effortVal = configValues.thought_level;
+            return {
+              ...item,
+              acpConfig: nextAcpConfig,
+              ...(configValues.model ? { model: configValues.model } : {}),
+              ...(effortVal && REASONING_EFFORT_OPTIONS.includes(effortVal as ReasoningEffort)
+                ? { effort: effortVal as ReasoningEffort }
+                : {})
+            };
+          })
+        );
+        if (configOptions.length > 0) {
+          setCapabilitiesByProvider((prev) => {
+            const targetProviderId =
+              sessionsRef.current.find((s) => s.id === sessionId)?.providerId ?? DEFAULT_PROVIDER_ID;
+            const currentCaps = prev[targetProviderId];
+            if (!currentCaps) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [targetProviderId]: { ...currentCaps, configOptions }
+            };
+          });
+        }
+      } else if (event.type === "available_commands_update") {
+        const commands = event.payload.availableCommands;
+        setCapabilitiesByProvider((prev) => {
+          const targetProviderId =
+            sessionsRef.current.find((s) => s.id === sessionId)?.providerId ?? DEFAULT_PROVIDER_ID;
+          const currentCaps = prev[targetProviderId];
+          if (!currentCaps) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [targetProviderId]: { ...currentCaps, availableCommands: commands }
+          };
+        });
+      } else if (event.type === "session_info_update") {
+        const nextTitle = event.payload.title;
+        if (nextTitle) {
+          setSessions((prev) =>
+            prev.map((item) => (item.id === sessionId ? { ...item, title: nextTitle } : item))
+          );
+        }
+      } else if (event.type === "usage_update") {
+        if (!isHistoricalAlreadyLoaded) {
+          setContextUsage(computeContextUsage(event.payload));
+        }
       } else if (event.type === "turn_done") {
         setStreamingText("");
         setTurnError(null);
         setPendingApprovals([]);
         setPendingQuestions([]);
         setMessages((prev) => upsertMessage(prev, event.payload.message));
+        const turnUsage = event.payload.usage;
+        if (turnUsage) {
+          setTurnUsages((prev) => upsertTurnUsage(prev, turnUsage));
+          if (
+            turnUsage.contextUsed !== null &&
+            turnUsage.contextSize !== null &&
+            turnUsage.contextSize > 0
+          ) {
+            setContextUsage(
+              computeContextUsage({
+                used: turnUsage.contextUsed,
+                size: turnUsage.contextSize
+              })
+            );
+          }
+        }
         setGitRefreshToken((prev) => prev + 1);
         setIsSending(false);
         setIsCancelling(false);
@@ -365,6 +505,12 @@ export function ChatWorkspace() {
           return prev.map((item) => (item.id === detail.session.id ? detail.session : item));
         });
         setMessages((prev) => mergeMessages(prev, detail.messages));
+        if (detail.latestUsage !== undefined) {
+          setContextUsage(detail.latestUsage);
+        }
+        if (detail.recentUsage) {
+          setTurnUsages(detail.recentUsage);
+        }
         setPendingApprovals((prev) => {
           let merged = [...prev];
           for (const approval of detail.pendingApprovals) {
@@ -525,6 +671,7 @@ export function ChatWorkspace() {
     try {
       const created = await createSession({
         repoName: selectedRepo || null,
+        providerId: selectedProviderId,
         mode: effectiveDraftMode,
         model: draftModel || null,
         effort: draftEffort || null,
@@ -545,9 +692,8 @@ export function ChatWorkspace() {
     }
   };
 
-  const handleSubmitPrompt = async (event: FormEvent) => {
-    event.preventDefault();
-    const content = promptInput.trim();
+  const sendPromptText = async (rawContent: string, clearComposer = false) => {
+    const content = rawContent.trim();
     if (!activeSessionId || !content || isSending) {
       return;
     }
@@ -558,7 +704,9 @@ export function ChatWorkspace() {
     setThoughtText("");
     setToolCalls([]);
     setIsSending(true);
-    setPromptInput("");
+    if (clearComposer) {
+      setPromptInput("");
+    }
 
     try {
       const result = await sendSessionMessage(targetSessionId, content);
@@ -576,7 +724,106 @@ export function ChatWorkspace() {
     }
   };
 
+  const handleSubmitPrompt = async (event: FormEvent) => {
+    event.preventDefault();
+    await sendPromptText(promptInput, true);
+  };
+
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const sessionsRef = useRef<SessionRecord[]>(sessions);
+  sessionsRef.current = sessions;
+
+  const activeProviderId = activeSession?.providerId ?? selectedProviderId;
+
+  useEffect(() => {
+    const idsToFetch = Array.from(new Set([selectedProviderId, activeProviderId].filter(Boolean)));
+    const missing = idsToFetch.filter((id) => !capabilitiesByProvider[id]);
+    if (missing.length === 0) {
+      return;
+    }
+    const controller = new AbortController();
+    for (const id of missing) {
+      void fetchProviderCapabilities(id, { signal: controller.signal })
+        .then((caps) => {
+          if (controller.signal.aborted) {
+            return;
+          }
+          setCapabilitiesByProvider((prev) => ({
+            ...prev,
+            [id]: caps
+          }));
+        })
+        .catch(() => {
+          // Fallback gracefully to static presets when runtime probe is unavailable.
+        });
+    }
+    return () => {
+      controller.abort();
+    };
+  }, [selectedProviderId, activeProviderId, capabilitiesByProvider]);
+
+  const draftCapabilities = capabilitiesByProvider[selectedProviderId] ?? null;
+  const draftConfigOptions: AcpConfigOption[] = draftCapabilities?.configOptions ?? [];
+  const draftModelOpt = draftConfigOptions.find(
+    (opt) => opt.category === "model" || opt.id === "model"
+  );
+  const draftEffortOpt = draftConfigOptions.find(
+    (opt) =>
+      opt.category === "thought_level" ||
+      opt.id === "thought_level" ||
+      opt.id === "reasoning_effort" ||
+      opt.id === "effort"
+  );
+  const draftModelChoices =
+    draftModelOpt && draftModelOpt.options.length > 0
+      ? draftModelOpt.options
+      : AGY_MODEL_PRESETS.map((preset) => ({ value: preset, name: preset }));
+  const draftEffortChoices =
+    draftEffortOpt && draftEffortOpt.options.length > 0
+      ? draftEffortOpt.options
+      : REASONING_EFFORT_OPTIONS.map((level) => ({ value: level, name: level }));
+
+  const activeCapabilities = capabilitiesByProvider[activeProviderId] ?? null;
+  const configOptions: AcpConfigOption[] = activeCapabilities?.configOptions ?? [];
+  const modelConfigOption = configOptions.find(
+    (opt) => opt.category === "model" || opt.id === "model"
+  );
+  const effortConfigOption = configOptions.find(
+    (opt) =>
+      opt.category === "thought_level" ||
+      opt.id === "thought_level" ||
+      opt.id === "reasoning_effort" ||
+      opt.id === "effort"
+  );
+  const extraConfigOptions = configOptions.filter(
+    (opt) =>
+      opt.type === "select" &&
+      opt.id !== modelConfigOption?.id &&
+      opt.id !== effortConfigOption?.id &&
+      opt.category !== "mode" &&
+      opt.id !== "mode"
+  );
+  const modelChoices =
+    modelConfigOption && modelConfigOption.options.length > 0
+      ? modelConfigOption.options
+      : AGY_MODEL_PRESETS.map((preset) => ({ value: preset, name: preset }));
+  const effortChoices =
+    effortConfigOption && effortConfigOption.options.length > 0
+      ? effortConfigOption.options
+      : REASONING_EFFORT_OPTIONS.map((level) => ({ value: level, name: level }));
+
+  const availableCommands = activeCapabilities?.availableCommands ?? [];
+  const slashPrefixMatch = /^\/([^\s]*)$/.exec(promptInput);
+  const slashQuery = slashPrefixMatch ? slashPrefixMatch[1]!.toLowerCase() : "";
+  const isSlashMenuVisible =
+    availableCommands.length > 0 && (slashMenuOpen || slashPrefixMatch !== null);
+  const filteredCommands = slashQuery
+    ? availableCommands.filter(
+        (cmd) =>
+          cmd.name.toLowerCase().includes(slashQuery) ||
+          (cmd.description?.toLowerCase().includes(slashQuery) ?? false)
+      )
+    : availableCommands;
 
   const handleUpdateActiveSession = async (patch: {
     repoName?: string | null;
@@ -584,6 +831,7 @@ export function ChatWorkspace() {
     attachedResources?: AttachedResource[];
     model?: string | null;
     effort?: ReasoningEffort | null;
+    acpConfig?: Record<string, string>;
   }): Promise<SessionRecord | null> => {
     if (!activeSession || isSending || isUpdatingSession) {
       return null;
@@ -703,6 +951,16 @@ export function ChatWorkspace() {
       pendingQuestions.length === 0
   );
 
+  const contextThreshold =
+    contextUsage === null
+      ? "normal"
+      : contextUsage.percent >= 90
+        ? "critical"
+        : contextUsage.percent >= 75
+          ? "warning"
+          : "normal";
+  const supportsCompactCommand = availableCommands.some((cmd) => cmd.name === "compact");
+
   return (
     <section className="flex flex-col gap-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
       <div className="flex flex-col gap-3">
@@ -777,6 +1035,26 @@ export function ChatWorkspace() {
             </div>
           </div>
 
+          {providers.length > 1 && (
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="provider-select" className="text-xs font-medium text-slate-300">
+                Provider
+              </label>
+              <select
+                id="provider-select"
+                value={selectedProviderId}
+                onChange={(e) => setSelectedProviderId(e.target.value)}
+                className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+              >
+                {providers.map((provider) => (
+                  <option key={provider.id} value={provider.id}>
+                    {provider.displayName}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <div className="flex flex-col gap-1.5">
             <label htmlFor="new-model-select" className="text-xs font-medium text-slate-300">
               Model
@@ -788,9 +1066,9 @@ export function ChatWorkspace() {
               className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
             >
               <option value="">Default Model</option>
-              {AGY_MODEL_PRESETS.map((preset) => (
-                <option key={preset} value={preset}>
-                  {preset}
+              {draftModelChoices.map((choice) => (
+                <option key={choice.value} value={choice.value}>
+                  {choice.name}
                 </option>
               ))}
             </select>
@@ -807,9 +1085,9 @@ export function ChatWorkspace() {
               className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
             >
               <option value="">Default Effort</option>
-              {REASONING_EFFORT_OPTIONS.map((level) => (
-                <option key={level} value={level}>
-                  {level}
+              {draftEffortChoices.map((choice) => (
+                <option key={choice.value} value={choice.value}>
+                  {choice.name}
                 </option>
               ))}
             </select>
@@ -829,6 +1107,14 @@ export function ChatWorkspace() {
             className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500"
           >
             Documents
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setProviderInspectorOpen(true)}
+            className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500"
+          >
+            Provider
           </button>
 
           <button
@@ -960,12 +1246,12 @@ export function ChatWorkspace() {
                 >
                   <option value="">Default Model</option>
                   {activeSession.model &&
-                    !(AGY_MODEL_PRESETS as readonly string[]).includes(activeSession.model) && (
+                    !modelChoices.some((choice) => choice.value === activeSession.model) && (
                       <option value={activeSession.model}>{activeSession.model}</option>
                     )}
-                  {AGY_MODEL_PRESETS.map((preset) => (
-                    <option key={preset} value={preset}>
-                      {preset}
+                  {modelChoices.map((choice) => (
+                    <option key={choice.value} value={choice.value}>
+                      {choice.name}
                     </option>
                   ))}
                 </select>
@@ -983,12 +1269,41 @@ export function ChatWorkspace() {
                   className="min-h-9 rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <option value="">Default Effort</option>
-                  {REASONING_EFFORT_OPTIONS.map((level) => (
-                    <option key={level} value={level}>
-                      {level}
+                  {activeSession.effort &&
+                    !effortChoices.some((choice) => choice.value === activeSession.effort) && (
+                      <option value={activeSession.effort}>{activeSession.effort}</option>
+                    )}
+                  {effortChoices.map((choice) => (
+                    <option key={choice.value} value={choice.value}>
+                      {choice.name}
                     </option>
                   ))}
                 </select>
+
+                {extraConfigOptions.map((opt) => (
+                  <select
+                    key={opt.id}
+                    aria-label={opt.name}
+                    value={activeSession.acpConfig[opt.id] ?? opt.currentValue}
+                    disabled={isSending || isUpdatingSession}
+                    onChange={(e) => {
+                      const nextValue = e.target.value;
+                      void handleUpdateActiveSession({
+                        acpConfig: {
+                          ...activeSession.acpConfig,
+                          [opt.id]: nextValue
+                        }
+                      });
+                    }}
+                    className="min-h-9 rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {opt.options.map((choice) => (
+                      <option key={choice.value} value={choice.value}>
+                        {choice.name}
+                      </option>
+                    ))}
+                  </select>
+                ))}
                 <div
                   className="inline-flex rounded-xl border border-slate-700 bg-slate-950 p-1"
                   role="group"
@@ -1047,6 +1362,36 @@ export function ChatWorkspace() {
                     Git Inspector
                   </button>
                 )}
+
+                {contextUsage && (
+                  <div
+                    aria-label="Context window usage"
+                    data-threshold={contextThreshold}
+                    className={`inline-flex min-h-9 items-center gap-2 rounded-full border px-2.5 py-1 font-mono text-[11px] ${
+                      contextThreshold === "critical"
+                        ? "border-rose-500/50 bg-rose-950/40 text-rose-200"
+                        : contextThreshold === "warning"
+                          ? "border-amber-500/50 bg-amber-950/40 text-amber-200"
+                          : "border-slate-700 bg-slate-950 text-slate-300"
+                    }`}
+                  >
+                    <span>
+                      {formatCompactTokens(contextUsage.used)} / {formatCompactTokens(contextUsage.size)}{" "}
+                      · {contextUsage.percent}%
+                    </span>
+                    {contextThreshold !== "normal" && supportsCompactCommand && (
+                      <button
+                        type="button"
+                        aria-label="Compact context"
+                        disabled={isSending}
+                        onClick={() => void sendPromptText("/compact")}
+                        className="rounded-md border border-current/40 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Compact
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1074,21 +1419,42 @@ export function ChatWorkspace() {
             {messages.length === 0 && !thoughtText && toolCalls.length === 0 && !streamingText ? (
               <p className="text-sm text-slate-500">Send a prompt to start this session.</p>
             ) : (
-              messages.map((msg) => (
-                <article
-                  key={msg.id}
-                  className={`rounded-xl border px-3.5 py-2.5 text-sm ${
-                    msg.role === "user"
-                      ? "border-slate-700 bg-slate-900 text-slate-100"
-                      : "border-emerald-500/20 bg-emerald-950/20 text-slate-100"
-                  }`}
-                >
-                  <div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    {msg.role === "user" ? "You" : "Assistant"}
-                  </div>
-                  <p className="whitespace-pre-wrap break-words">{msg.content}</p>
-                </article>
-              ))
+              (() => {
+                let assistantIndex = 0;
+                return messages.map((msg) => {
+                  const turnUsage =
+                    msg.role === "assistant" ? (turnUsages[assistantIndex++] ?? null) : null;
+                  return (
+                    <article
+                      key={msg.id}
+                      className={`rounded-xl border px-3.5 py-2.5 text-sm ${
+                        msg.role === "user"
+                          ? "border-slate-700 bg-slate-900 text-slate-100"
+                          : "border-emerald-500/20 bg-emerald-950/20 text-slate-100"
+                      }`}
+                    >
+                      <div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                        {msg.role === "user" ? "You" : "Assistant"}
+                      </div>
+                      <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+                      {turnUsage && (
+                        <details className="mt-2 border-t border-emerald-500/20 pt-1.5 text-[11px] text-slate-400">
+                          <summary className="cursor-pointer select-none font-mono text-slate-300">
+                            {turnUsage.totalTokens.toLocaleString()} tok · {turnUsage.durationMs}ms
+                            {turnUsage.stopReason ? ` · ${turnUsage.stopReason}` : ""}
+                          </summary>
+                          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-slate-400">
+                            <span>In: {turnUsage.inputTokens.toLocaleString()}</span>
+                            <span>Cached: {turnUsage.cachedReadTokens.toLocaleString()}</span>
+                            <span>Thought: {turnUsage.thoughtTokens.toLocaleString()}</span>
+                            <span>Out: {turnUsage.outputTokens.toLocaleString()}</span>
+                          </div>
+                        </details>
+                      )}
+                    </article>
+                  );
+                });
+              })()
             )}
 
             <ThoughtBlock thoughtText={thoughtText} isStreaming={isSending} />
@@ -1153,7 +1519,35 @@ export function ChatWorkspace() {
             <label htmlFor="prompt-input" className="text-xs font-medium text-slate-300">
               Prompt
             </label>
+            {isSlashMenuVisible && filteredCommands.length > 0 && (
+              <div
+                role="listbox"
+                aria-label="Slash commands menu"
+                className="flex max-h-48 flex-col gap-1 overflow-y-auto rounded-xl border border-slate-700 bg-slate-950 p-1.5"
+              >
+                {filteredCommands.map((cmd) => (
+                  <button
+                    key={cmd.name}
+                    type="button"
+                    role="option"
+                    aria-selected={false}
+                    onClick={() => {
+                      setPromptInput(`/${cmd.name} `);
+                      setSlashMenuOpen(false);
+                      promptTextareaRef.current?.focus();
+                    }}
+                    className="flex min-h-10 items-center justify-between gap-3 rounded-lg px-3 py-1.5 text-left text-xs text-slate-200 transition hover:bg-slate-800"
+                  >
+                    <span className="font-mono font-semibold text-emerald-300">/{cmd.name}</span>
+                    {cmd.description && (
+                      <span className="truncate text-slate-400">{cmd.description}</span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
             <textarea
+              ref={promptTextareaRef}
               id="prompt-input"
               rows={3}
               value={promptInput}
@@ -1162,24 +1556,39 @@ export function ChatWorkspace() {
               disabled={isSending}
               className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none disabled:opacity-60"
             />
-            <div className="flex flex-wrap justify-end gap-2">
-              {isSending && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                {availableCommands.length > 0 && (
+                  <button
+                    type="button"
+                    aria-label="Slash commands"
+                    aria-expanded={isSlashMenuVisible}
+                    onClick={() => setSlashMenuOpen((prev) => !prev)}
+                    className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 font-mono text-xs font-semibold text-slate-200 transition hover:border-slate-500"
+                  >
+                    /
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap justify-end gap-2">
+                {isSending && (
+                  <button
+                    type="button"
+                    disabled={isCancelling}
+                    onClick={() => void handleCancelTurn()}
+                    className="min-h-11 rounded-xl border border-rose-500/50 bg-rose-500/15 px-4 py-2 text-sm font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {isCancelling ? "Cancelling…" : "Cancel"}
+                  </button>
+                )}
                 <button
-                  type="button"
-                  disabled={isCancelling}
-                  onClick={() => void handleCancelTurn()}
-                  className="min-h-11 rounded-xl border border-rose-500/50 bg-rose-500/15 px-4 py-2 text-sm font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                  type="submit"
+                  disabled={isSending || promptInput.trim().length === 0}
+                  className="min-h-11 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  {isCancelling ? "Cancelling…" : "Cancel"}
+                  {isSending ? "Running…" : "Send"}
                 </button>
-              )}
-              <button
-                type="submit"
-                disabled={isSending || promptInput.trim().length === 0}
-                className="min-h-11 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {isSending ? "Running…" : "Send"}
-              </button>
+              </div>
             </div>
           </form>
         </div>
@@ -1216,6 +1625,23 @@ export function ChatWorkspace() {
             prev.some((item) => isSameResource(item, resource)) ? prev : [...prev, resource]
           );
           setDocumentLibraryOpen(false);
+        }}
+      />
+
+      <ProviderInspector
+        open={providerInspectorOpen}
+        providers={providers}
+        initialProviderId={activeProviderId}
+        activeSessionId={activeSession?.id ?? null}
+        activeSessionTitle={activeSession?.title ?? null}
+        contextUsage={contextUsage}
+        turnUsages={turnUsages}
+        onClose={() => setProviderInspectorOpen(false)}
+        onCapabilitiesUpdated={(caps) => {
+          setCapabilitiesByProvider((prev) => ({
+            ...prev,
+            [caps.providerId]: caps
+          }));
         }}
       />
     </section>

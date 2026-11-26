@@ -2,20 +2,53 @@ import { spawn, type ChildProcessByStdio } from "node:child_process";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath, URL as NodeURL } from "node:url";
-import type {
-  AttachedResource,
-  ChatMessage,
-  QuestionAnswer,
-  ReasoningEffort,
-  SessionMode
+import {
+  DEFAULT_PROVIDER_ID,
+  type AcpAgentInfo,
+  type AcpAuthMethod,
+  type AcpAvailableCommand,
+  type AcpConfigOption,
+  type AcpConfigOptionChoice,
+  type AcpModeInfo,
+  type AttachedResource,
+  type ChatMessage,
+  type ContextUsageSnapshot,
+  type ProviderMeta,
+  type QuestionAnswer,
+  type ReasoningEffort,
+  type SessionMode,
+  type TurnUsageSummary
 } from "../shared/chat.js";
-import { WarmAcpSessionPool } from "./sessionPool.js";
+import { WarmAcpSessionPool, type WarmPoolEntrySnapshot } from "./sessionPool.js";
 
 export class TurnCancelledError extends Error {
   constructor(message = "Turn cancelled") {
     super(message);
     this.name = "TurnCancelledError";
   }
+}
+
+export class AcpConfigError extends Error {
+  readonly code: string;
+
+  constructor(message: string, code = "config_rejected") {
+    super(message);
+    this.name = "AcpConfigError";
+    this.code = code;
+  }
+}
+
+export interface AcpCapabilitiesSnapshot {
+  providerId: string;
+  agentInfo: AcpAgentInfo | null;
+  agentCapabilities: Record<string, unknown>;
+  authMethods: AcpAuthMethod[];
+  configOptions: AcpConfigOption[];
+  modes: AcpModeInfo[];
+  currentModeId: string | null;
+  availableCommands: AcpAvailableCommand[];
+  providerMeta: ProviderMeta | null;
+  fetchedAt: string;
 }
 
 export interface ToolCallUpdate {
@@ -38,6 +71,7 @@ export interface PermissionRequestOutcome {
 
 export interface RunTurnInput {
   sessionId: string;
+  providerId?: string;
   repoName: string | null;
   repoPath: string;
   attachedResources?: AttachedResource[];
@@ -45,12 +79,21 @@ export interface RunTurnInput {
   mode?: SessionMode;
   model?: string | null;
   effort?: ReasoningEffort | null;
+  acpConfig?: Record<string, string>;
   prompt: string;
   priorMessages?: ChatMessage[];
   signal?: AbortSignal;
   onDelta: (delta: string) => void | Promise<void>;
   onThoughtDelta?: (delta: string) => void | Promise<void>;
   onToolCall?: (update: ToolCallUpdate) => void | Promise<void>;
+  onUsageUpdate?: (usage: ContextUsageSnapshot) => void | Promise<void>;
+  onConfigOptionUpdate?: (update: {
+    configOptions: AcpConfigOption[];
+    configValues: Record<string, string>;
+  }) => void | Promise<void>;
+  onAvailableCommandsUpdate?: (commands: AcpAvailableCommand[]) => void | Promise<void>;
+  onSessionInfoUpdate?: (title: string) => void | Promise<void>;
+  onCapabilitiesObserved?: (snapshot: AcpCapabilitiesSnapshot) => void;
   onPermissionRequest?: (
     params: Record<string, unknown> | undefined
   ) => Promise<PermissionRequestOutcome>;
@@ -61,11 +104,19 @@ export interface RunTurnInput {
 
 export interface RunTurnResult {
   fullText: string;
+  usage?: TurnUsageSummary;
 }
 
 export interface AgentRuntime {
   runTurn(input: RunTurnInput): Promise<RunTurnResult>;
   invalidateSession?(sessionId: string): Promise<void> | void;
+  invalidateByProvider?(providerId: string): Promise<number> | number;
+  getPoolSnapshot?(): WarmPoolEntrySnapshot[];
+  setSessionConfigOptions?(
+    sessionId: string,
+    configPatch: Record<string, string>
+  ): Promise<{ configOptions: AcpConfigOption[]; configValues: Record<string, string> } | null>;
+  getCachedCapabilities?(providerId: string): AcpCapabilitiesSnapshot | null;
   close?(): Promise<void> | void;
 }
 
@@ -82,6 +133,11 @@ export type AcpTurnProcessInput = Omit<
   | "onDelta"
   | "onThoughtDelta"
   | "onToolCall"
+  | "onUsageUpdate"
+  | "onConfigOptionUpdate"
+  | "onAvailableCommandsUpdate"
+  | "onSessionInfoUpdate"
+  | "onCapabilitiesObserved"
   | "onPermissionRequest"
   | "onQuestionRequest"
   | "signal"
@@ -121,6 +177,7 @@ interface ActiveTurnExecution {
   settled: boolean;
   deltaChain: Promise<void>;
   fullTextParts: string[];
+  lastContextUsage: ContextUsageSnapshot | null;
   waitingForHumanCount: number;
   timeoutHandle?: NodeJS.Timeout;
   cleanup: () => void;
@@ -214,7 +271,253 @@ export function resolveFakeAcpScriptPath(): string {
 type ParsedSessionUpdate =
   | { kind: "message"; delta: string }
   | { kind: "thought"; delta: string }
-  | { kind: "tool_call"; update: ToolCallUpdate };
+  | { kind: "tool_call"; update: ToolCallUpdate }
+  | { kind: "usage_update"; usage: ContextUsageSnapshot }
+  | { kind: "config_option_update"; configOptions: AcpConfigOption[] }
+  | { kind: "current_mode_update"; modeId: string }
+  | { kind: "available_commands_update"; availableCommands: AcpAvailableCommand[] }
+  | { kind: "session_info_update"; title: string };
+
+export function parseUsageUpdate(updateObj: Record<string, unknown>): ContextUsageSnapshot | null {
+  const used = updateObj.used;
+  const size = updateObj.size;
+  if (
+    typeof used !== "number" ||
+    !Number.isFinite(used) ||
+    used < 0 ||
+    typeof size !== "number" ||
+    !Number.isFinite(size) ||
+    size <= 0
+  ) {
+    return null;
+  }
+  return {
+    used: Math.trunc(used),
+    size: Math.trunc(size)
+  };
+}
+
+function readTokenCount(usageObj: Record<string, unknown> | null, key: string): number {
+  const raw = usageObj?.[key];
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+    return 0;
+  }
+  return Math.trunc(raw);
+}
+
+export function parsePromptResultUsage(
+  result: Record<string, unknown> | undefined,
+  lastContextUsage: ContextUsageSnapshot | null,
+  durationMs: number
+): TurnUsageSummary | null {
+  const usageObj = isPlainRecord(result?.usage) ? result.usage : null;
+  if (!usageObj && !lastContextUsage) {
+    return null;
+  }
+  const inputTokens = readTokenCount(usageObj, "inputTokens");
+  const outputTokens = readTokenCount(usageObj, "outputTokens");
+  const cachedReadTokens = readTokenCount(usageObj, "cachedReadTokens");
+  const cachedWriteTokens = readTokenCount(usageObj, "cachedWriteTokens");
+  const thoughtTokens = readTokenCount(usageObj, "thoughtTokens");
+  const explicitTotal = readTokenCount(usageObj, "totalTokens");
+  const totalTokens = explicitTotal > 0 ? explicitTotal : inputTokens + outputTokens;
+  const stopReason =
+    typeof result?.stopReason === "string" && result.stopReason.trim().length > 0
+      ? result.stopReason.trim()
+      : null;
+
+  return {
+    inputTokens,
+    outputTokens,
+    cachedReadTokens,
+    cachedWriteTokens,
+    thoughtTokens,
+    totalTokens,
+    contextUsed: lastContextUsage?.used ?? null,
+    contextSize: lastContextUsage?.size ?? null,
+    stopReason,
+    durationMs: Math.max(0, Math.trunc(durationMs))
+  };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+export function parseConfigOptions(raw: unknown): AcpConfigOption[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const result: AcpConfigOption[] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) {
+      continue;
+    }
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    if (!id) {
+      continue;
+    }
+    const name = typeof item.name === "string" && item.name.trim().length > 0 ? item.name.trim() : id;
+    const category =
+      typeof item.category === "string" && item.category.trim().length > 0
+        ? item.category.trim()
+        : undefined;
+    const type = typeof item.type === "string" && item.type.trim().length > 0 ? item.type.trim() : "select";
+    const currentValue =
+      typeof item.currentValue === "string"
+        ? item.currentValue
+        : typeof item.value === "string"
+          ? item.value
+          : "";
+    const rawChoices = Array.isArray(item.options) ? item.options : [];
+    const options: AcpConfigOptionChoice[] = [];
+    for (const choice of rawChoices) {
+      if (!isPlainRecord(choice)) {
+        continue;
+      }
+      const value =
+        typeof choice.value === "string"
+          ? choice.value
+          : typeof choice.id === "string"
+            ? choice.id
+            : "";
+      if (!value) {
+        continue;
+      }
+      const label =
+        typeof choice.name === "string" && choice.name.trim().length > 0
+          ? choice.name.trim()
+          : typeof choice.label === "string" && choice.label.trim().length > 0
+            ? choice.label.trim()
+            : value;
+      const description =
+        typeof choice.description === "string" && choice.description.trim().length > 0
+          ? choice.description.trim()
+          : undefined;
+      options.push({ value, name: label, ...(description ? { description } : {}) });
+    }
+    result.push({
+      id,
+      name,
+      ...(category ? { category } : {}),
+      type,
+      currentValue,
+      options
+    });
+  }
+  return result;
+}
+
+export function extractConfigValues(configOptions: readonly AcpConfigOption[]): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (const opt of configOptions) {
+    if (opt.id && opt.currentValue) {
+      values[opt.id] = opt.currentValue;
+    }
+  }
+  return values;
+}
+
+export function findConfigOptionByRole(
+  configOptions: readonly AcpConfigOption[],
+  role: "model" | "thought_level" | "mode"
+): AcpConfigOption | undefined {
+  const byCategory = configOptions.find((opt) => opt.category === role);
+  if (byCategory) {
+    return byCategory;
+  }
+  if (role === "thought_level") {
+    return configOptions.find(
+      (opt) => opt.id === "thought_level" || opt.id === "reasoning_effort" || opt.id === "effort"
+    );
+  }
+  return configOptions.find((opt) => opt.id === role);
+}
+
+export function parseAvailableCommands(raw: unknown): AcpAvailableCommand[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const result: AcpAvailableCommand[] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) {
+      continue;
+    }
+    const name = typeof item.name === "string" ? item.name.trim().replace(/^\/+/, "") : "";
+    if (!name) {
+      continue;
+    }
+    const description =
+      typeof item.description === "string" && item.description.trim().length > 0
+        ? item.description.trim()
+        : undefined;
+    result.push({ name, ...(description ? { description } : {}) });
+  }
+  return result;
+}
+
+export function parseAgentInfo(raw: unknown): AcpAgentInfo | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  const version = typeof raw.version === "string" ? raw.version.trim() : "";
+  if (!name && !version) {
+    return null;
+  }
+  return { name: name || "ACP Agent", version: version || "unknown" };
+}
+
+export function parseAuthMethods(raw: unknown): AcpAuthMethod[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const result: AcpAuthMethod[] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) {
+      continue;
+    }
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    if (!id) {
+      continue;
+    }
+    const name = typeof item.name === "string" && item.name.trim().length > 0 ? item.name.trim() : id;
+    const description =
+      typeof item.description === "string" && item.description.trim().length > 0
+        ? item.description.trim()
+        : undefined;
+    result.push({ id, name, ...(description ? { description } : {}) });
+  }
+  return result;
+}
+
+export function parseModes(raw: unknown): { modes: AcpModeInfo[]; currentModeId: string | null } {
+  if (!isPlainRecord(raw)) {
+    return { modes: [], currentModeId: null };
+  }
+  const currentModeId =
+    typeof raw.currentModeId === "string" && raw.currentModeId.trim().length > 0
+      ? raw.currentModeId.trim()
+      : null;
+  const rawList = Array.isArray(raw.availableModes) ? raw.availableModes : [];
+  const modes: AcpModeInfo[] = [];
+  for (const item of rawList) {
+    if (!isPlainRecord(item)) {
+      continue;
+    }
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    if (!id) {
+      continue;
+    }
+    const name = typeof item.name === "string" && item.name.trim().length > 0 ? item.name.trim() : id;
+    const description =
+      typeof item.description === "string" && item.description.trim().length > 0
+        ? item.description.trim()
+        : undefined;
+    modes.push({ id, name, ...(description ? { description } : {}) });
+  }
+  return { modes, currentModeId };
+}
 
 function extractTextFromUpdateObj(updateObj: Record<string, unknown>): string | null {
   const content = updateObj.content;
@@ -309,6 +612,35 @@ function extractSessionUpdate(
         }
       };
     }
+    if (sessionUpdate === "usage_update") {
+      const usage = parseUsageUpdate(updateObj);
+      return usage ? { kind: "usage_update", usage } : null;
+    }
+    if (sessionUpdate === "config_option_update") {
+      return {
+        kind: "config_option_update",
+        configOptions: parseConfigOptions(updateObj.configOptions)
+      };
+    }
+    if (sessionUpdate === "current_mode_update") {
+      const modeId =
+        typeof updateObj.currentModeId === "string" && updateObj.currentModeId.trim().length > 0
+          ? updateObj.currentModeId.trim()
+          : typeof updateObj.modeId === "string" && updateObj.modeId.trim().length > 0
+            ? updateObj.modeId.trim()
+            : "";
+      return modeId ? { kind: "current_mode_update", modeId } : null;
+    }
+    if (sessionUpdate === "available_commands_update") {
+      return {
+        kind: "available_commands_update",
+        availableCommands: parseAvailableCommands(updateObj.availableCommands)
+      };
+    }
+    if (sessionUpdate === "session_info_update") {
+      const title = typeof updateObj.title === "string" ? updateObj.title.trim() : "";
+      return title ? { kind: "session_info_update", title } : null;
+    }
     if (sessionUpdate === undefined || sessionUpdate === "agent_message_chunk") {
       const text = extractTextFromUpdateObj(updateObj);
       return text !== null ? { kind: "message", delta: text } : null;
@@ -322,12 +654,15 @@ function extractSessionUpdate(
 
 export interface LiveAcpConnectionOptions {
   spec: AcpProcessSpec;
+  providerId?: string;
   defaultSessionId: string;
   defaultRepoPath: string;
   initialMode?: SessionMode;
   initialModel?: string | null;
   initialEffort?: ReasoningEffort | null;
+  initialAcpConfig?: Record<string, string>;
   initialRepoName: string | null;
+  extractProviderMeta?: (initResult: unknown, newSessionResult: unknown) => ProviderMeta | null;
   timeoutMs?: number;
 }
 
@@ -338,15 +673,30 @@ export interface LiveAcpConnectionOptions {
 export class LiveAcpConnection {
   private readonly child: ChildProcessByStdio<Writable, Readable, Readable>;
   private readonly spec: AcpProcessSpec;
+  readonly providerId: string;
   private readonly defaultSessionId: string;
   private readonly defaultRepoPath: string;
   private readonly initialMode?: SessionMode;
   private readonly initialModel?: string | null;
   private readonly initialEffort?: ReasoningEffort | null;
+  private readonly initialAcpConfig?: Record<string, string>;
   private readonly initialRepoName: string | null;
+  private readonly extractProviderMeta?: (
+    initResult: unknown,
+    newSessionResult: unknown
+  ) => ProviderMeta | null;
   private readonly timeoutMs: number;
 
   private activeAcpSessionId: string | undefined;
+  private agentInfo: AcpAgentInfo | null = null;
+  private agentCapabilities: Record<string, unknown> = {};
+  private authMethods: AcpAuthMethod[] = [];
+  private configOptions: AcpConfigOption[] = [];
+  private modes: AcpModeInfo[] = [];
+  private currentModeId: string | null = null;
+  private availableCommands: AcpAvailableCommand[] = [];
+  private providerMeta: ProviderMeta | null = null;
+  private initialized = false;
   private initPromise: Promise<void> | null = null;
   private closePromise: Promise<void> | null = null;
   private childClosed = false;
@@ -367,12 +717,15 @@ export class LiveAcpConnection {
 
   constructor(options: LiveAcpConnectionOptions) {
     this.spec = options.spec;
+    this.providerId = options.providerId ?? DEFAULT_PROVIDER_ID;
     this.defaultSessionId = options.defaultSessionId;
     this.defaultRepoPath = options.defaultRepoPath;
     this.initialMode = options.initialMode;
     this.initialModel = options.initialModel;
     this.initialEffort = options.initialEffort;
+    this.initialAcpConfig = options.initialAcpConfig;
     this.initialRepoName = options.initialRepoName;
+    this.extractProviderMeta = options.extractProviderMeta;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_ACP_TIMEOUT_MS;
 
     this.child = spawn(options.spec.command, options.spec.args, {
@@ -645,15 +998,27 @@ export class LiveAcpConnection {
     }
 
     if (message.method === "session/update") {
+      const parsedUpdate = extractSessionUpdate(message.params);
+      if (!parsedUpdate) {
+        return;
+      }
+
+      if (parsedUpdate.kind === "config_option_update") {
+        if (parsedUpdate.configOptions.length > 0) {
+          this.configOptions = parsedUpdate.configOptions;
+        }
+      } else if (parsedUpdate.kind === "current_mode_update") {
+        this.currentModeId = parsedUpdate.modeId;
+      } else if (parsedUpdate.kind === "available_commands_update") {
+        this.availableCommands = parsedUpdate.availableCommands;
+      }
+
       const turn = this.activeTurn;
       if (!turn || turn.settled) {
         return;
       }
       turn.scheduleInactivityTimer();
-      const parsedUpdate = extractSessionUpdate(message.params);
-      if (!parsedUpdate) {
-        return;
-      }
+
       if (parsedUpdate.kind === "message" && parsedUpdate.delta.length > 0) {
         turn.fullTextParts.push(parsedUpdate.delta);
         turn.deltaChain = turn.deltaChain.then(() => turn.input.onDelta(parsedUpdate.delta));
@@ -670,6 +1035,42 @@ export class LiveAcpConnection {
       } else if (parsedUpdate.kind === "tool_call") {
         if (turn.input.onToolCall) {
           turn.deltaChain = turn.deltaChain.then(() => turn.input.onToolCall!(parsedUpdate.update));
+          turn.deltaChain.catch((err) => {
+            turn.fail(err instanceof Error ? err : new Error(String(err)));
+          });
+        }
+      } else if (parsedUpdate.kind === "usage_update") {
+        turn.lastContextUsage = parsedUpdate.usage;
+        if (turn.input.onUsageUpdate) {
+          const usageSnapshot = parsedUpdate.usage;
+          turn.deltaChain = turn.deltaChain.then(() => turn.input.onUsageUpdate!(usageSnapshot));
+          turn.deltaChain.catch((err) => {
+            turn.fail(err instanceof Error ? err : new Error(String(err)));
+          });
+        }
+      } else if (parsedUpdate.kind === "config_option_update") {
+        if (turn.input.onConfigOptionUpdate) {
+          const payload = {
+            configOptions: this.configOptions,
+            configValues: extractConfigValues(this.configOptions)
+          };
+          turn.deltaChain = turn.deltaChain.then(() => turn.input.onConfigOptionUpdate!(payload));
+          turn.deltaChain.catch((err) => {
+            turn.fail(err instanceof Error ? err : new Error(String(err)));
+          });
+        }
+      } else if (parsedUpdate.kind === "available_commands_update") {
+        if (this.initialized && turn.input.onAvailableCommandsUpdate) {
+          const commands = this.availableCommands;
+          turn.deltaChain = turn.deltaChain.then(() => turn.input.onAvailableCommandsUpdate!(commands));
+          turn.deltaChain.catch((err) => {
+            turn.fail(err instanceof Error ? err : new Error(String(err)));
+          });
+        }
+      } else if (parsedUpdate.kind === "session_info_update") {
+        if (turn.input.onSessionInfoUpdate) {
+          const title = parsedUpdate.title;
+          turn.deltaChain = turn.deltaChain.then(() => turn.input.onSessionInfoUpdate!(title));
           turn.deltaChain.catch((err) => {
             turn.fail(err instanceof Error ? err : new Error(String(err)));
           });
@@ -694,15 +1095,109 @@ export class LiveAcpConnection {
     }
   }
 
+  getCapabilitiesSnapshot(): AcpCapabilitiesSnapshot {
+    return {
+      providerId: this.providerId,
+      agentInfo: this.agentInfo,
+      agentCapabilities: this.agentCapabilities,
+      authMethods: this.authMethods,
+      configOptions: this.configOptions,
+      modes: this.modes,
+      currentModeId: this.currentModeId,
+      availableCommands: this.availableCommands,
+      providerMeta: this.providerMeta,
+      fetchedAt: new Date().toISOString()
+    };
+  }
+
+  async probeCapabilities(): Promise<AcpCapabilitiesSnapshot> {
+    await this.ensureInitialized();
+    if (this.availableCommands.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return this.getCapabilitiesSnapshot();
+  }
+
+  private resolveTargetConfigId(key: string): string {
+    if (key === "model") {
+      return findConfigOptionByRole(this.configOptions, "model")?.id ?? "model";
+    }
+    if (key === "effort" || key === "thought_level" || key === "reasoning_effort") {
+      return findConfigOptionByRole(this.configOptions, "thought_level")?.id ?? "thought_level";
+    }
+    if (key === "mode") {
+      return findConfigOptionByRole(this.configOptions, "mode")?.id ?? "mode";
+    }
+    return key;
+  }
+
+  async setConfigOptions(
+    patch: Record<string, string>
+  ): Promise<{ configOptions: AcpConfigOption[]; configValues: Record<string, string> }> {
+    await this.ensureInitialized();
+    return await this.applyConfigPatch(patch);
+  }
+
+  private async applyConfigPatch(
+    patch: Record<string, string>
+  ): Promise<{ configOptions: AcpConfigOption[]; configValues: Record<string, string> }> {
+    const acpSessionId = this.activeAcpSessionId ?? this.defaultSessionId;
+
+    const resolvedEntries = new Map<string, string>();
+    for (const [rawKey, rawValue] of Object.entries(patch)) {
+      if (typeof rawValue !== "string" || rawValue.trim().length === 0) {
+        continue;
+      }
+      const targetId = this.resolveTargetConfigId(rawKey);
+      resolvedEntries.set(targetId, rawValue.trim());
+    }
+
+    for (const [configId, value] of resolvedEntries.entries()) {
+      let result: Record<string, unknown> | undefined;
+      try {
+        result = await this.sendRequest("session/set_config_option", {
+          sessionId: acpSessionId,
+          configId,
+          value
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new AcpConfigError(message, "config_rejected");
+      }
+
+      const returnedOptions = parseConfigOptions(result?.configOptions);
+      if (returnedOptions.length > 0) {
+        this.configOptions = returnedOptions;
+      } else {
+        this.configOptions = this.configOptions.map((opt) =>
+          opt.id === configId ? { ...opt, currentValue: value } : opt
+        );
+      }
+      if (configId === "mode") {
+        this.currentModeId = value;
+      }
+    }
+
+    return {
+      configOptions: this.configOptions,
+      configValues: extractConfigValues(this.configOptions)
+    };
+  }
+
   private async ensureInitialized(): Promise<void> {
     if (this.initPromise) {
       return await this.initPromise;
     }
     this.initPromise = (async () => {
-      await this.sendRequest("initialize", {
+      const initResult = await this.sendRequest("initialize", {
         protocolVersion: 1,
         clientCapabilities: {}
       });
+      this.agentInfo = parseAgentInfo(initResult?.agentInfo);
+      this.agentCapabilities = isPlainRecord(initResult?.agentCapabilities)
+        ? initResult.agentCapabilities
+        : {};
+      this.authMethods = parseAuthMethods(initResult?.authMethods);
 
       const newSessionResult = await this.sendRequest("session/new", {
         cwd: this.spec.sessionCwd ?? this.spec.cwd ?? this.defaultRepoPath,
@@ -714,7 +1209,15 @@ export class LiveAcpConnection {
           : this.defaultSessionId;
       this.activeAcpSessionId = acpSessionId;
 
-      const sendOptionalConfig = async (
+      this.configOptions = parseConfigOptions(newSessionResult?.configOptions);
+      const parsedModes = parseModes(newSessionResult?.modes);
+      this.modes = parsedModes.modes;
+      this.currentModeId = parsedModes.currentModeId;
+      this.providerMeta = this.extractProviderMeta
+        ? this.extractProviderMeta(initResult, newSessionResult)
+        : null;
+
+      const sendLegacyOptionalConfig = async (
         method: string,
         params: Record<string, unknown>
       ): Promise<void> => {
@@ -728,27 +1231,52 @@ export class LiveAcpConnection {
         }
       };
 
-      if (this.initialMode === "plan" || this.initialRepoName === null) {
-        await sendOptionalConfig("session/set_mode", {
-          sessionId: acpSessionId,
-          modeId: "plan"
-        });
-      }
+      const wantPlanMode = this.initialMode === "plan" || this.initialRepoName === null;
 
-      if (this.initialModel) {
-        await sendOptionalConfig("session/set_model", {
-          sessionId: acpSessionId,
-          modelId: this.initialModel
-        });
-      }
+      if (this.configOptions.length > 0) {
+        const initialPatch: Record<string, string> = {};
+        if (this.initialAcpConfig) {
+          for (const [key, value] of Object.entries(this.initialAcpConfig)) {
+            if (typeof value === "string" && value.trim().length > 0) {
+              initialPatch[key] = value.trim();
+            }
+          }
+        }
+        if (wantPlanMode) {
+          initialPatch.mode = "plan";
+        }
+        if (this.initialModel) {
+          initialPatch.model = this.initialModel;
+        }
+        if (this.initialEffort) {
+          initialPatch.thought_level = this.initialEffort;
+        }
 
-      if (this.initialEffort) {
-        await sendOptionalConfig("session/set_config_option", {
-          sessionId: acpSessionId,
-          configId: "reasoning_effort",
-          value: this.initialEffort
-        });
+        if (Object.keys(initialPatch).length > 0) {
+          await this.applyConfigPatch(initialPatch);
+        }
+      } else {
+        if (wantPlanMode) {
+          await sendLegacyOptionalConfig("session/set_mode", {
+            sessionId: acpSessionId,
+            modeId: "plan"
+          });
+        }
+        if (this.initialModel) {
+          await sendLegacyOptionalConfig("session/set_model", {
+            sessionId: acpSessionId,
+            modelId: this.initialModel
+          });
+        }
+        if (this.initialEffort) {
+          await sendLegacyOptionalConfig("session/set_config_option", {
+            sessionId: acpSessionId,
+            configId: "reasoning_effort",
+            value: this.initialEffort
+          });
+        }
       }
+      this.initialized = true;
     })();
     return await this.initPromise;
   }
@@ -770,11 +1298,13 @@ export class LiveAcpConnection {
     this.refActive();
 
     return await new Promise<RunTurnResult>((resolve, reject) => {
+      const turnStartedAt = Date.now();
       const turn: ActiveTurnExecution = {
         input,
         settled: false,
         deltaChain: Promise.resolve(),
         fullTextParts: [],
+        lastContextUsage: null,
         waitingForHumanCount: 0,
         cleanup: () => {
           if (turn.timeoutHandle) {
@@ -852,13 +1382,14 @@ export class LiveAcpConnection {
           if (turn.settled) {
             return;
           }
+          input.onCapabilitiesObserved?.(this.getCapabilitiesSnapshot());
           const promptText = formatPromptWithContext({
             prompt: input.prompt,
             repoName: input.repoName,
             attachedScopePaths: input.attachedScopePaths,
             priorMessages: options.includePriorHistory ? input.priorMessages : undefined
           });
-          await this.sendRequest("session/prompt", {
+          const promptResult = await this.sendRequest("session/prompt", {
             sessionId: this.activeAcpSessionId ?? input.sessionId,
             prompt: [{ type: "text", text: promptText }]
           });
@@ -866,10 +1397,15 @@ export class LiveAcpConnection {
           if (turn.settled) {
             return;
           }
+          const durationMs = Math.max(0, Date.now() - turnStartedAt);
+          const usage = parsePromptResultUsage(promptResult, turn.lastContextUsage, durationMs);
           turn.settled = true;
           turn.cleanup();
           this.unrefIdle();
-          resolve({ fullText: turn.fullTextParts.join("") });
+          resolve({
+            fullText: turn.fullTextParts.join(""),
+            ...(usage ? { usage } : {})
+          });
         } catch (error) {
           if (error instanceof TurnCancelledError) {
             turn.fail(error);
@@ -922,6 +1458,7 @@ export class StdioAcpRuntime implements AgentRuntime {
 
     const spec = this.buildProcessSpec({
       sessionId: input.sessionId,
+      providerId: input.providerId ?? DEFAULT_PROVIDER_ID,
       repoName: input.repoName,
       repoPath: input.repoPath,
       attachedResources: input.attachedResources,
@@ -935,11 +1472,13 @@ export class StdioAcpRuntime implements AgentRuntime {
 
     const connection = new LiveAcpConnection({
       spec,
+      providerId: input.providerId ?? DEFAULT_PROVIDER_ID,
       defaultSessionId: input.sessionId,
       defaultRepoPath: input.repoPath,
       initialMode: input.mode,
       initialModel: input.model,
       initialEffort: input.effort,
+      initialAcpConfig: input.acpConfig,
       initialRepoName: input.repoName,
       timeoutMs: this.timeoutMs
     });
