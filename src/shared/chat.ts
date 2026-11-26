@@ -150,8 +150,16 @@ export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
 export const AGY_MODEL_PRESETS = [
   "gemini-4-neon",
-  "gemini-3.1-pro-preview",
-  "gemini-3-flash-preview"
+  "gemini-4-carbon",
+  "gemini-4-argon",
+  "gemini-4-hydrogen",
+  "gemini-pro-orchestrator-neon",
+  "gemini-pro-orchestrator",
+  "gemini-pro-orchestrator-argon",
+  "gemini-3.8-flash",
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
+  "gpt-oss-120b-medium"
 ] as const;
 
 export interface SkillSummary {
