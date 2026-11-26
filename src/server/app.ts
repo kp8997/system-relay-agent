@@ -95,6 +95,7 @@ import {
   RepoExplorerError,
   writeRepoFile
 } from "./repoExplorer.js";
+import { createRepoTerminalManager, type TerminalSpawner } from "./repoTerminal.js";
 import { discoverRepos, RepoPathError, resolveRepoPath } from "./repos.js";
 import {
   getGitFileDiff,
@@ -160,6 +161,8 @@ export interface RelayAppDependencies {
   eventBus?: SessionEventBus;
   githubTransport?: GitHubFetchTransport;
   skillsGitCloneImpl?: GitCloneImpl;
+  terminalSpawner?: TerminalSpawner;
+  terminalIdleMs?: number;
 }
 
 export interface RunningRelayServer {
@@ -2571,7 +2574,9 @@ export async function startRelayServer({
   runtime,
   providerRegistry: providedRegistry,
   eventBus,
-  githubTransport
+  githubTransport,
+  terminalSpawner,
+  terminalIdleMs
 }: RelayAppDependencies): Promise<RunningRelayServer> {
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
   const activeRuntime = resolveActiveRuntime(config, runtime, providerRegistry);
@@ -2579,6 +2584,11 @@ export async function startRelayServer({
     { config, db, runtime: activeRuntime, providerRegistry, eventBus, githubTransport },
     activeRuntime
   );
+  const terminalManager = createRepoTerminalManager({
+    config,
+    ...(terminalSpawner ? { spawner: terminalSpawner } : {}),
+    ...(terminalIdleMs !== undefined ? { idleTimeoutMs: terminalIdleMs } : {})
+  });
 
   return await new Promise<RunningRelayServer>((resolve, reject) => {
     const server = serve(
@@ -2588,16 +2598,21 @@ export async function startRelayServer({
         port: config.port
       },
       (info: AddressInfo) => {
+        terminalManager.attachToServer(server);
         resolve({
           server,
           port: info.port,
           close: () =>
             new Promise<void>((resolveClose) => {
               const finishClose = () => {
-                void Promise.resolve(activeRuntime?.close?.()).finally(() => {
-                  db.close();
-                  resolveClose();
-                });
+                void terminalManager
+                  .closeAll()
+                  .catch(() => {})
+                  .then(() => Promise.resolve(activeRuntime?.close?.()))
+                  .finally(() => {
+                    db.close();
+                    resolveClose();
+                  });
               };
               server.close(() => {
                 finishClose();

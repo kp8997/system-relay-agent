@@ -931,3 +931,15 @@ export interface SaveRepoFileResponse {
   path: string;
   sizeBytes: number;
 }
+
+export type TerminalClientMessage =
+  | { type: "input"; data: string }
+  | { type: "resize"; cols: number; rows: number }
+  | { type: "ping" };
+
+export type TerminalServerMessage =
+  | { type: "ready"; repoName: string; containerName: string }
+  | { type: "output"; data: string }
+  | { type: "pong" }
+  | { type: "exit"; exitCode: number | null; signal?: number | null }
+  | { type: "error"; message: string };

@@ -6,7 +6,10 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
     proxy: {
-      "/api": "http://127.0.0.1:8787"
+      "/api": {
+        target: "http://127.0.0.1:8787",
+        ws: true
+      }
     }
   },
   build: {
@@ -45,6 +48,9 @@ export default defineConfig({
             id.includes("/node_modules/@lezer/")
           ) {
             return "vendor-codemirror";
+          }
+          if (id.includes("/node_modules/@xterm/")) {
+            return "vendor-xterm";
           }
           return undefined;
         }

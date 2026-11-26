@@ -19,6 +19,9 @@ import type { ExplorerFileTarget } from "./workspaceLinks.js";
 const CodeMirrorViewer = lazy(() =>
   import("./CodeMirrorViewer.js").then((mod) => ({ default: mod.CodeMirrorViewer }))
 );
+const RepoTerminal = lazy(() =>
+  import("./RepoTerminal.js").then((mod) => ({ default: mod.RepoTerminal }))
+);
 
 export interface ExplorerTargetRequest {
   zone: ResourceZone;
@@ -109,6 +112,7 @@ export function ExplorerPanel({
   const [loadingKeys, setLoadingKeys] = useState<Set<string>>(() => new Set());
   const [tabs, setTabs] = useState<OpenExplorerTab[]>([]);
   const [activeTabKey, setActiveTabKey] = useState<string | null>(null);
+  const [terminalOpen, setTerminalOpen] = useState<boolean>(false);
   const [loadingFile, setLoadingFile] = useState<boolean>(false);
   const [savingFile, setSavingFile] = useState<boolean>(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
@@ -267,6 +271,7 @@ export function ExplorerPanel({
     setExpandedRepoDirs(new Set([""]));
     setTabs([]);
     setActiveTabKey(null);
+    setTerminalOpen(false);
   }, [repoName]);
 
   // Load initial repo root when opened
@@ -623,13 +628,28 @@ export function ExplorerPanel({
               {repoName ?? "read-only context"}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-h-8 cursor-pointer rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
-          >
-            Close
-          </button>
+          <div className="flex items-center gap-1.5">
+            {repoName !== null && (
+              <button
+                type="button"
+                onClick={() => setTerminalOpen((prev) => !prev)}
+                className={`min-h-8 cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                  terminalOpen
+                    ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                    : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+                }`}
+              >
+                Terminal
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-8 cursor-pointer rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+            >
+              Close
+            </button>
+          </div>
         </div>
 
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
@@ -916,6 +936,20 @@ export function ExplorerPanel({
             ) : (
               <div className="flex flex-1 items-center justify-center p-8 text-xs text-zinc-500">
                 {loadingFile ? "Loading file…" : "Select a file from the Explorer tree to inspect it."}
+              </div>
+            )}
+
+            {repoName !== null && terminalOpen && (
+              <div className="h-64 shrink-0 border-t border-zinc-800 sm:h-72">
+                <Suspense
+                  fallback={
+                    <div className="flex h-full items-center justify-center bg-[#0d0d10] text-xs text-zinc-400">
+                      Starting jailed terminal…
+                    </div>
+                  }
+                >
+                  <RepoTerminal repoName={repoName} onClose={() => setTerminalOpen(false)} />
+                </Suspense>
               </div>
             )}
           </div>

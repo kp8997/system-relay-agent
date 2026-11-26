@@ -18,38 +18,60 @@ export function normalizeTailscaleUser(value: string | undefined): string {
   return value?.trim().toLowerCase() ?? "";
 }
 
+export type TailscaleAuthResult =
+  | { ok: true; user: string }
+  | { ok: false; status: 401 | 403; error: "unauthorized" | "forbidden"; message: string };
+
+/**
+ * Validates `Tailscale-User-Login` consistently across Hono HTTP middleware
+ * and WebSocket upgrade handlers.
+ */
+export function authorizeTailscaleHeader(
+  rawHeaderLogin: string | undefined,
+  options: TailscaleAuthOptions
+): TailscaleAuthResult {
+  const allowedUser = normalizeTailscaleUser(options.allowedTailscaleUser);
+  const fallbackDevUser = normalizeTailscaleUser(options.devAuthUser) || DEFAULT_DEV_AUTH_USER;
+  const headerLogin = normalizeTailscaleUser(rawHeaderLogin);
+
+  if (!headerLogin) {
+    if (options.devAuthBypass && !options.isProduction) {
+      return { ok: true, user: fallbackDevUser };
+    }
+    return {
+      ok: false,
+      status: 401,
+      error: "unauthorized",
+      message: "Missing Tailscale-User-Login header"
+    };
+  }
+
+  if (!allowedUser || headerLogin !== allowedUser) {
+    return {
+      ok: false,
+      status: 403,
+      error: "forbidden",
+      message: "Tailscale user is not authorized"
+    };
+  }
+
+  return { ok: true, user: headerLogin };
+}
+
 export function createTailscaleAuthMiddleware(
   options: TailscaleAuthOptions
 ): MiddlewareHandler<{ Variables: AuthVariables }> {
-  const allowedUser = normalizeTailscaleUser(options.allowedTailscaleUser);
-  const fallbackDevUser = normalizeTailscaleUser(options.devAuthUser) || DEFAULT_DEV_AUTH_USER;
-
   return async (c, next) => {
-    const headerLogin = normalizeTailscaleUser(c.req.header("Tailscale-User-Login"));
-
-    if (!headerLogin) {
-      if (options.devAuthBypass && !options.isProduction) {
-        c.set("tailscaleUser", fallbackDevUser);
-        await next();
-        return;
-      }
-
+    const authResult = authorizeTailscaleHeader(c.req.header("Tailscale-User-Login"), options);
+    if (!authResult.ok) {
       const body: ApiErrorResponse = {
-        error: "unauthorized",
-        message: "Missing Tailscale-User-Login header"
+        error: authResult.error,
+        message: authResult.message
       };
-      return c.json(body, 401);
+      return c.json(body, authResult.status);
     }
 
-    if (!allowedUser || headerLogin !== allowedUser) {
-      const body: ApiErrorResponse = {
-        error: "forbidden",
-        message: "Tailscale user is not authorized"
-      };
-      return c.json(body, 403);
-    }
-
-    c.set("tailscaleUser", headerLogin);
+    c.set("tailscaleUser", authResult.user);
     await next();
   };
 }
