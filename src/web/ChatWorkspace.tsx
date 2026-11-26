@@ -49,6 +49,7 @@ import { LiveTurnView, MessageTurnItem } from "./MessageTurnItem.js";
 import type { ExplorerTargetRequest } from "./ExplorerPanel.js";
 import type { ProviderInspectorTab } from "./ProviderInspector.js";
 import { isSameResource, ResourceChips } from "./ResourceChips.js";
+import { SidebarSkillsSection } from "./SidebarSkillsSection.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
@@ -293,7 +294,6 @@ export function ChatWorkspace() {
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window === "undefined" ? true : window.innerWidth >= 1024
   );
-  const [selectedSkillName, setSelectedSkillName] = useState<string | null>(null);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [gitRefreshToken, setGitRefreshToken] = useState<number>(0);
   const [repoSyncStatus, setRepoSyncStatus] = useState<GitRepoStatusResponse | null>(null);
@@ -1722,56 +1722,22 @@ export function ChatWorkspace() {
               {isCreatingSession ? "Creating…" : "New Session"}
             </button>
 
-            <div className="flex flex-col gap-1.5 pt-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-zinc-400">
-                  Skills ({activeProviderSkills.length})
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setProviderInspectorTab("skills");
-                    setProviderInspectorOpen(true);
-                  }}
-                  className="min-h-7 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-zinc-400"
-                >
-                  Manage Skills
-                </button>
-              </div>
-              {activeProviderSkills.length > 0 && (
-                <div
-                  aria-label="Mounted read-only skills"
-                  className="flex flex-wrap items-center gap-1 text-[11px] text-zinc-400"
-                >
-                  {activeProviderSkills.map((skill) => {
-                    const selected = selectedSkillName === skill.name;
-                    return (
-                      <button
-                        key={skill.name}
-                        type="button"
-                        aria-pressed={selected}
-                        onClick={() =>
-                          setSelectedSkillName((cur) => (cur === skill.name ? null : skill.name))
-                        }
-                        className={`min-h-7 rounded-md border px-2 py-0.5 font-mono text-[10px] transition focus-visible:ring-2 focus-visible:ring-zinc-400 ${
-                          selected
-                            ? "border-zinc-500 bg-zinc-800 text-zinc-100"
-                            : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700"
-                        }`}
-                      >
-                        {skill.name}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-              {selectedSkillName && (
-                <p className="rounded-lg border border-zinc-800 bg-[#111113] px-2.5 py-1.5 text-[11px] text-zinc-300">
-                  {activeProviderSkills.find((s) => s.name === selectedSkillName)?.description ||
-                    "Read-only workspace skill"}
-                </p>
-              )}
-            </div>
+            <SidebarSkillsSection
+              skills={activeProviderSkills}
+              hasActiveSession={Boolean(activeSession)}
+              onManageSkills={() => {
+                setProviderInspectorTab("skills");
+                setProviderInspectorOpen(true);
+              }}
+              onInsertSkill={(skillName) => {
+                const nextVal = `/${skillName} `;
+                setPromptInput(nextVal);
+                if (activeSessionId) {
+                  writeSessionDraft(activeSessionId, nextVal);
+                }
+                promptTextareaRef.current?.focus();
+              }}
+            />
           </div>
 
           <div className="flex flex-1 flex-col gap-2 overflow-y-auto">
