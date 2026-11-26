@@ -1,7 +1,8 @@
-import { DEFAULT_PROVIDER_ID } from "../shared/chat.js";
+import { DEFAULT_PROVIDER_ID, type AcpConfigOption, type ProviderMeta } from "../shared/chat.js";
 import {
   LiveAcpConnection,
   TurnCancelledError,
+  type AcpCapabilitiesSnapshot,
   type AgentRuntime,
   type BuildAcpProcessSpec,
   type RunTurnInput,
@@ -13,6 +14,11 @@ const DEFAULT_MAX_WARM_SESSIONS = 4;
 
 export interface WarmAcpSessionPoolOptions {
   buildProcessSpec: BuildAcpProcessSpec;
+  extractProviderMeta?: (
+    providerId: string,
+    initResult: unknown,
+    newSessionResult: unknown
+  ) => ProviderMeta | null;
   timeoutMs?: number;
   warmIdleMs?: number;
   maxWarmSessions?: number;
@@ -67,6 +73,7 @@ function computeSessionFingerprint(input: RunTurnInput): string {
     mode,
     model: input.model ?? null,
     effort: input.effort ?? null,
+    acpConfig: input.acpConfig ?? {},
     attachedResources: normalizedResources
   });
 }
@@ -78,15 +85,22 @@ function computeSessionFingerprint(input: RunTurnInput): string {
  */
 export class WarmAcpSessionPool implements AgentRuntime {
   private readonly buildProcessSpec: BuildAcpProcessSpec;
+  private readonly extractProviderMeta?: (
+    providerId: string,
+    initResult: unknown,
+    newSessionResult: unknown
+  ) => ProviderMeta | null;
   private readonly timeoutMs: number | undefined;
   private readonly warmIdleMs: number;
   private readonly maxWarmSessions: number;
   private readonly entries = new Map<string, PoolEntry>();
+  private readonly lastSnapshots = new Map<string, AcpCapabilitiesSnapshot>();
   private accessSeq = 0;
   private closing = false;
 
   constructor(options: WarmAcpSessionPoolOptions) {
     this.buildProcessSpec = options.buildProcessSpec;
+    this.extractProviderMeta = options.extractProviderMeta;
     this.timeoutMs = options.timeoutMs;
     this.warmIdleMs = Math.max(0, options.warmIdleMs ?? DEFAULT_WARM_IDLE_MS);
     this.maxWarmSessions = Math.max(1, options.maxWarmSessions ?? DEFAULT_MAX_WARM_SESSIONS);
@@ -201,10 +215,12 @@ export class WarmAcpSessionPool implements AgentRuntime {
         mode: input.mode,
         model: input.model,
         effort: input.effort,
+        acpConfig: input.acpConfig,
         prompt: input.prompt,
         priorMessages: input.priorMessages
       });
 
+      const extractMeta = this.extractProviderMeta;
       const connection = new LiveAcpConnection({
         spec,
         providerId,
@@ -213,7 +229,11 @@ export class WarmAcpSessionPool implements AgentRuntime {
         initialMode: input.mode,
         initialModel: input.model,
         initialEffort: input.effort,
+        initialAcpConfig: input.acpConfig,
         initialRepoName: input.repoName,
+        extractProviderMeta: extractMeta
+          ? (initRes, newSessionRes) => extractMeta(providerId, initRes, newSessionRes)
+          : undefined,
         timeoutMs: this.timeoutMs
       });
 
@@ -247,7 +267,15 @@ export class WarmAcpSessionPool implements AgentRuntime {
     }
 
     try {
-      const result = await entry.connection.executeTurn(input, { includePriorHistory });
+      const wrappedInput: RunTurnInput = {
+        ...input,
+        onCapabilitiesObserved: (snapshot) => {
+          this.lastSnapshots.set(entry!.providerId, snapshot);
+          input.onCapabilitiesObserved?.(snapshot);
+        }
+      };
+      const result = await entry.connection.executeTurn(wrappedInput, { includePriorHistory });
+      this.lastSnapshots.set(entry.providerId, entry.connection.getCapabilitiesSnapshot());
       entry.turnCount += 1;
       entry.busy = false;
       entry.lastUsedSeq = ++this.accessSeq;
@@ -284,6 +312,54 @@ export class WarmAcpSessionPool implements AgentRuntime {
     );
     await Promise.all(idleMatches.map((entry) => this.disposeEntry(entry)));
     return idleMatches.length;
+  }
+
+  getCachedCapabilities(providerId: string): AcpCapabilitiesSnapshot | null {
+    for (const entry of this.entries.values()) {
+      if (entry.providerId === providerId && entry.connection.isAlive()) {
+        return entry.connection.getCapabilitiesSnapshot();
+      }
+    }
+    return this.lastSnapshots.get(providerId) ?? null;
+  }
+
+  async setSessionConfigOptions(
+    sessionId: string,
+    configPatch: Record<string, string>
+  ): Promise<{ configOptions: AcpConfigOption[]; configValues: Record<string, string> } | null> {
+    const entry = this.entries.get(sessionId);
+    if (!entry || entry.busy || !entry.connection.isAlive()) {
+      return null;
+    }
+    const result = await entry.connection.setConfigOptions(configPatch);
+    this.lastSnapshots.set(entry.providerId, entry.connection.getCapabilitiesSnapshot());
+    // Update the pool fingerprint to match the newly configured model/effort/acpConfig
+    // so subsequent turns reuse this live container instead of needlessly respawning.
+    const prev = JSON.parse(entry.fingerprint) as {
+      providerId: string;
+      repoName: string | null;
+      repoPath: string;
+      mode: string;
+      model: string | null;
+      effort: string | null;
+      acpConfig: Record<string, string>;
+      attachedResources: unknown[];
+    };
+    const nextAcpConfig = { ...prev.acpConfig, ...result.configValues };
+    const nextModel = nextAcpConfig.model ?? configPatch.model ?? prev.model;
+    const nextEffort =
+      nextAcpConfig.thought_level ??
+      nextAcpConfig.reasoning_effort ??
+      configPatch.thought_level ??
+      configPatch.effort ??
+      prev.effort;
+    entry.fingerprint = JSON.stringify({
+      ...prev,
+      model: nextModel,
+      effort: nextEffort,
+      acpConfig: nextAcpConfig
+    });
+    return result;
   }
 
   async close(): Promise<void> {

@@ -9,6 +9,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRelayApp } from "../../server/app.js";
 import { loadSandboxConfig, type ServerConfig } from "../../server/config.js";
 import { createDatabase, type RelayDatabase } from "../../server/db.js";
+import { createDefaultProviderRegistry } from "../../server/providers/index.js";
+import type { ProviderControl } from "../../server/providerControl.js";
+import type { ProviderCapabilitiesResponse } from "../../shared/chat.js";
 import { App } from "../App";
 import { resetCursorStoreForTests } from "../cursorStore";
 
@@ -1463,6 +1466,152 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
         "href",
         "https://github.com/kp8997/alpha/pull/77"
       );
+    } finally {
+      db.close();
+    }
+  });
+
+  it("populates dynamic provider configOptions (Orchestrator + non-agy custom controls) and inserts slash commands from picker", async () => {
+    const reposRoot = createWorkspaceRepos(["alpha"]);
+    const db = createDatabase(":memory:");
+    const registry = createDefaultProviderRegistry();
+    registry.register({
+      id: "custom-cli",
+      displayName: "Custom Mock CLI",
+      transport: "acp",
+      supportsSettings: false,
+      supportsSlashCommands: true,
+      allowedEgressHosts: [],
+      buildLaunchSpec: () => ({ command: ["custom"], volumeMounts: [] }),
+      extractProviderMeta: () => null
+    });
+
+    const customCaps: ProviderCapabilitiesResponse = {
+      providerId: "custom-cli",
+      agentInfo: { name: "Custom CLI", version: "2.0.0" },
+      agentCapabilities: {},
+      authMethods: [],
+      configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: "custom-alpha",
+          options: [{ value: "custom-alpha", name: "Custom Alpha" }]
+        },
+        {
+          id: "sandbox_profile",
+          name: "Sandbox Profile",
+          type: "select",
+          currentValue: "strict",
+          options: [
+            { value: "strict", name: "Strict" },
+            { value: "relaxed", name: "Relaxed" }
+          ]
+        }
+      ],
+      modes: [],
+      currentModeId: null,
+      availableCommands: [
+        { name: "compact", description: "Compact conversation history" },
+        { name: "review", description: "Review working diff" }
+      ],
+      providerMeta: null,
+      fetchedAt: "2026-11-26T00:00:00.000Z",
+      cached: false
+    };
+
+    const agyCaps: ProviderCapabilitiesResponse = {
+      providerId: "agy",
+      agentInfo: { name: "Antigravity ACP Server", version: "1.5.16" },
+      agentCapabilities: {},
+      authMethods: [],
+      configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: "gemini-4-neon",
+          options: [
+            { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+            { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" }
+          ]
+        },
+        {
+          id: "thought_level",
+          name: "Thinking Level",
+          category: "thought_level",
+          type: "select",
+          currentValue: "high",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Extra" }
+          ]
+        }
+      ],
+      modes: [],
+      currentModeId: null,
+      availableCommands: [
+        { name: "compact", description: "Compact the conversation now" },
+        { name: "plan", description: "Switch into planning mode" }
+      ],
+      providerMeta: {
+        tier: { id: "g1-pro-tier", name: "Google AI Pro" }
+      },
+      fetchedAt: "2026-11-26T00:00:00.000Z",
+      cached: false
+    };
+
+    const capsMap: Record<string, ProviderCapabilitiesResponse> = {
+      agy: agyCaps,
+      "custom-cli": customCaps
+    };
+    const stubControl: ProviderControl = {
+      recordCapabilities: () => {},
+      getCachedCapabilities: (id) => capsMap[id] ?? null,
+      getCapabilities: async (id) => capsMap[id]!
+    };
+
+    const app = createRelayApp({
+      config: createTestConfig(reposRoot),
+      db,
+      providerRegistry: registry,
+      providerControl: stubControl
+    });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      // Select Orchestrator (Neon) dynamically loaded from /api/providers/agy/capabilities
+      expect(await screen.findByRole("option", { name: "Orchestrator (Neon)" })).toBeInTheDocument();
+      await user.selectOptions(screen.getByLabelText("Model"), "gemini-pro-orchestrator-neon");
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+
+      expect(await screen.findByLabelText("Session model")).toHaveValue(
+        "gemini-pro-orchestrator-neon"
+      );
+
+      // Open Slash Commands picker via "/" trigger button and insert /compact
+      await user.click(await screen.findByRole("button", { name: "Slash commands" }));
+      const menu = await screen.findByRole("listbox", { name: "Slash commands menu" });
+      await user.click(within(menu).getByRole("option", { name: /\/compact/i }));
+      expect(screen.getByLabelText(/prompt/i)).toHaveValue("/compact ");
+
+      // Switch to non-agy custom provider -> dynamic provider-defined selector ("Sandbox Profile") appears
+      await user.selectOptions(screen.getByLabelText("Provider"), "custom-cli");
+      expect(await screen.findByRole("option", { name: "Custom Alpha" })).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+
+      const sandboxProfileSelect = await screen.findByLabelText("Sandbox Profile");
+      await user.selectOptions(sandboxProfileSelect, "relaxed");
+      await waitFor(() => {
+        expect(screen.getByLabelText("Sandbox Profile")).toHaveValue("relaxed");
+      });
     } finally {
       db.close();
     }

@@ -390,6 +390,8 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
 
   return new WarmAcpSessionPool({
     buildProcessSpec,
+    extractProviderMeta: (providerId, initResult, newSessionResult) =>
+      registry.get(providerId)?.extractProviderMeta(initResult, newSessionResult) ?? null,
     timeoutMs: options.timeoutMs,
     warmIdleMs,
     maxWarmSessions

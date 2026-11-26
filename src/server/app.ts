@@ -6,6 +6,7 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import type {
+  AcpConfigOption,
   AnswerQuestionRequest,
   AnswerQuestionResponse,
   ApprovalDecision,
@@ -45,7 +46,9 @@ import type {
 } from "../shared/chat.js";
 import type { HealthResponse } from "../shared/health.js";
 import {
+  AcpConfigError,
   createFakeAcpRuntime,
+  findConfigOptionByRole,
   TurnCancelledError,
   type AgentRuntime,
   type PermissionRequestOutcome
@@ -104,6 +107,11 @@ import {
   type WorkspaceRoots
 } from "./resources.js";
 import { createDefaultProviderRegistry, type ProviderRegistry } from "./providers/index.js";
+import {
+  createProviderControl,
+  ProviderControlError,
+  type ProviderControl
+} from "./providerControl.js";
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
 import { discoverSkills } from "./skills.js";
 
@@ -112,6 +120,7 @@ export interface RelayAppDependencies {
   db: RelayDatabase;
   runtime?: AgentRuntime;
   providerRegistry?: ProviderRegistry;
+  providerControl?: ProviderControl;
   eventBus?: SessionEventBus;
   githubTransport?: GitHubFetchTransport;
 }
@@ -385,6 +394,7 @@ function createRelayAppWithResolvedRuntime(
     config,
     db,
     providerRegistry: providedRegistry,
+    providerControl: providedControl,
     eventBus: providedEventBus,
     githubTransport
   }: RelayAppDependencies,
@@ -394,6 +404,13 @@ function createRelayAppWithResolvedRuntime(
 }> {
   const app = new Hono<{ Variables: AuthVariables }>();
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
+  const providerControl =
+    providedControl ??
+    createProviderControl({
+      config,
+      providerRegistry,
+      runtime: activeRuntime
+    });
   const eventBus = providedEventBus ?? createSessionEventBus();
   const activeTurns = new Map<string, ActiveTurnState>();
   const pendingApprovalWaiters = new Map<string, PendingApprovalWaiter>();
@@ -431,6 +448,22 @@ function createRelayAppWithResolvedRuntime(
       defaultProviderId: providerRegistry.getDefaultId()
     };
     return c.json(payload);
+  });
+
+  app.get("/api/providers/:id/capabilities", async (c) => {
+    const providerId = c.req.param("id");
+    const refreshRaw = c.req.query("refresh");
+    const refresh = refreshRaw === "1" || refreshRaw === "true";
+    try {
+      const capabilities = await providerControl.getCapabilities(providerId, { refresh });
+      return c.json(capabilities);
+    } catch (error) {
+      if (error instanceof ProviderControlError) {
+        return c.json(errorBody(error.code, error.message), error.status);
+      }
+      const message = error instanceof Error ? error.message : "Capability probe failed";
+      return c.json(errorBody("probe_failed", message), 502);
+    }
   });
 
   const hasActiveTurnForRepo = (repoName: string): boolean => {
@@ -1091,23 +1124,138 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("bad_request", parsedEffort.message), 400);
     }
 
+    let parsedAcpConfigPatch: Record<string, string> | undefined;
+    if (body.acpConfig !== undefined) {
+      if (!isPlainRecord(body.acpConfig)) {
+        return c.json(errorBody("bad_request", "acpConfig must be a plain key/value object"), 400);
+      }
+      parsedAcpConfigPatch = {};
+      for (const [key, value] of Object.entries(body.acpConfig)) {
+        if (!MODEL_ID_REGEX.test(key)) {
+          return c.json(errorBody("bad_request", `Invalid config option key "${key}"`), 400);
+        }
+        if (typeof value !== "string" || value.trim().length === 0 || value.includes("\0")) {
+          return c.json(
+            errorBody("bad_request", `Config option "${key}" value must be a non-empty string`),
+            400
+          );
+        }
+        parsedAcpConfigPatch[key] = value.trim();
+      }
+    }
+
+    const configPatch: Record<string, string> = {};
+    if (parsedAcpConfigPatch) {
+      for (const [k, v] of Object.entries(parsedAcpConfigPatch)) {
+        configPatch[k] = v;
+      }
+    }
+    if (typeof parsedModel.value === "string") {
+      configPatch.model = parsedModel.value;
+    }
+    if (typeof parsedEffort.value === "string") {
+      configPatch.thought_level = parsedEffort.value;
+    }
+
+    const hasStructuralChange =
+      nextRepoName !== undefined || nextMode !== undefined || nextAttachedResources !== undefined;
+
+    let liveConfigResult: { configOptions: AcpConfigOption[]; configValues: Record<string, string> } | null =
+      null;
+    if (!hasStructuralChange && Object.keys(configPatch).length > 0) {
+      try {
+        liveConfigResult =
+          (await activeRuntime?.setSessionConfigOptions?.(sessionId, configPatch)) ?? null;
+      } catch (error) {
+        if (error instanceof AcpConfigError) {
+          return c.json(errorBody(error.code, error.message), 422);
+        }
+        const message = error instanceof Error ? error.message : "Failed to apply config option";
+        return c.json(errorBody("config_rejected", message), 422);
+      }
+    }
+
+    if (!liveConfigResult && Object.keys(configPatch).length > 0) {
+      const cachedCaps = providerControl.getCachedCapabilities(detail.session.providerId);
+      if (cachedCaps && cachedCaps.configOptions.length > 0) {
+        for (const [rawKey, rawVal] of Object.entries(configPatch)) {
+          const matched =
+            cachedCaps.configOptions.find((opt) => opt.id === rawKey) ??
+            (rawKey === "model" || rawKey === "thought_level" || rawKey === "mode"
+              ? findConfigOptionByRole(cachedCaps.configOptions, rawKey)
+              : undefined);
+          if (
+            matched &&
+            matched.options.length > 0 &&
+            !matched.options.some((choice) => choice.value === rawVal)
+          ) {
+            return c.json(
+              errorBody(
+                "invalid_config_option",
+                `Value "${rawVal}" is not supported for config option "${matched.name}"`
+              ),
+              400
+            );
+          }
+        }
+      }
+    }
+
+    const nextAcpConfig: Record<string, string> = {
+      ...detail.session.acpConfig,
+      ...(parsedAcpConfigPatch ?? {}),
+      ...(liveConfigResult?.configValues ?? {})
+    };
+    if (parsedModel.value === null) {
+      delete nextAcpConfig.model;
+    } else if (parsedModel.value !== undefined) {
+      nextAcpConfig.model = parsedModel.value;
+    }
+    if (parsedEffort.value === null) {
+      delete nextAcpConfig.thought_level;
+    } else if (parsedEffort.value !== undefined) {
+      nextAcpConfig.thought_level = parsedEffort.value;
+    }
+
+    const persistedModel =
+      parsedModel.value !== undefined
+        ? parsedModel.value
+        : liveConfigResult?.configValues.model !== undefined
+          ? liveConfigResult.configValues.model
+          : parsedAcpConfigPatch?.model;
+    const syncedEffortRaw =
+      liveConfigResult?.configValues.thought_level ??
+      parsedAcpConfigPatch?.thought_level ??
+      parsedAcpConfigPatch?.reasoning_effort;
+    const persistedEffort =
+      parsedEffort.value !== undefined
+        ? parsedEffort.value
+        : syncedEffortRaw && VALID_REASONING_EFFORTS.has(syncedEffortRaw as ReasoningEffort)
+          ? (syncedEffortRaw as ReasoningEffort)
+          : undefined;
+
     const updated = db.updateSession(sessionId, {
       repoName: nextRepoName,
       mode: nextMode,
       attachedResources: nextAttachedResources,
-      model: parsedModel.value,
-      effort: parsedEffort.value
+      model: persistedModel,
+      effort: persistedEffort,
+      acpConfig: nextAcpConfig
     });
     if (!updated) {
       return c.json(errorBody("not_found", "Session not found"), 404);
     }
 
-    if (
-      nextRepoName !== undefined ||
-      nextMode !== undefined ||
-      nextAttachedResources !== undefined ||
+    if (liveConfigResult) {
+      safeAppendAndPublish(sessionId, "config_option_update", {
+        configOptions: liveConfigResult.configOptions,
+        configValues: nextAcpConfig
+      });
+    } else if (
+      hasStructuralChange ||
       parsedModel.value !== undefined ||
-      parsedEffort.value !== undefined
+      parsedEffort.value !== undefined ||
+      parsedAcpConfigPatch !== undefined
     ) {
       await activeRuntime?.invalidateSession?.(sessionId);
     }
@@ -1412,6 +1560,7 @@ function createRelayAppWithResolvedRuntime(
           mode: detail.session.mode,
           model: detail.session.model,
           effort: detail.session.effort,
+          acpConfig: detail.session.acpConfig,
           prompt: promptContent,
           priorMessages: detail.messages,
           signal: abortController.signal,
@@ -1432,6 +1581,63 @@ function createRelayAppWithResolvedRuntime(
               return;
             }
             safeAppendAndPublish(sessionId, "tool_call", update);
+          },
+          onCapabilitiesObserved(snapshot) {
+            providerControl.recordCapabilities(detail.session.providerId, snapshot);
+          },
+          onConfigOptionUpdate(update) {
+            if (abortController.signal.aborted) {
+              return;
+            }
+            try {
+              const latest = db.getSession(sessionId);
+              if (latest) {
+                const mergedAcpConfig = { ...latest.session.acpConfig, ...update.configValues };
+                const effortVal = mergedAcpConfig.thought_level;
+                db.updateSession(sessionId, {
+                  acpConfig: mergedAcpConfig,
+                  ...(mergedAcpConfig.model ? { model: mergedAcpConfig.model } : {}),
+                  ...(effortVal && VALID_REASONING_EFFORTS.has(effortVal as ReasoningEffort)
+                    ? { effort: effortVal as ReasoningEffort }
+                    : {})
+                });
+              }
+            } catch {
+              // Ignore DB errors if closed mid-shutdown.
+            }
+            safeAppendAndPublish(sessionId, "config_option_update", update);
+          },
+          onAvailableCommandsUpdate(commands) {
+            if (abortController.signal.aborted) {
+              return;
+            }
+            const existingCaps = providerControl.getCachedCapabilities(detail.session.providerId);
+            const hadCommands = Boolean(existingCaps && existingCaps.availableCommands.length > 0);
+            const changed =
+              hadCommands &&
+              JSON.stringify(existingCaps!.availableCommands) !== JSON.stringify(commands);
+            if (existingCaps) {
+              providerControl.recordCapabilities(detail.session.providerId, {
+                ...existingCaps,
+                availableCommands: commands
+              });
+            }
+            if (changed) {
+              safeAppendAndPublish(sessionId, "available_commands_update", {
+                availableCommands: commands
+              });
+            }
+          },
+          onSessionInfoUpdate(title) {
+            if (abortController.signal.aborted || !title.trim()) {
+              return;
+            }
+            try {
+              db.updateSession(sessionId, { title: title.trim() });
+            } catch {
+              // Ignore DB errors if closed mid-shutdown.
+            }
+            safeAppendAndPublish(sessionId, "session_info_update", { title: title.trim() });
           },
           async onPermissionRequest(params) {
             if (abortController.signal.aborted) {

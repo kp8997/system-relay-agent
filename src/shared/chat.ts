@@ -66,6 +66,37 @@ export interface AcpAvailableCommand {
   description?: string;
 }
 
+export interface AcpAgentInfo {
+  name: string;
+  version: string;
+}
+
+export interface AcpAuthMethod {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface AcpModeInfo {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface ProviderCapabilitiesResponse {
+  providerId: string;
+  agentInfo: AcpAgentInfo | null;
+  agentCapabilities: Record<string, unknown>;
+  authMethods: AcpAuthMethod[];
+  configOptions: AcpConfigOption[];
+  modes: AcpModeInfo[];
+  currentModeId: string | null;
+  availableCommands: AcpAvailableCommand[];
+  providerMeta: ProviderMeta | null;
+  fetchedAt: string;
+  cached: boolean;
+}
+
 export interface ContextUsageSnapshot {
   used: number;
   size: number;

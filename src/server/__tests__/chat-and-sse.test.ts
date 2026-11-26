@@ -2,7 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { GetSessionResponse, SessionEvent } from "../../shared/chat.js";
+import type {
+  GetSessionResponse,
+  ProviderCapabilitiesResponse,
+  SessionEvent
+} from "../../shared/chat.js";
+import { createFakeAcpRuntime } from "../acpRuntime.js";
 import { createRelayApp } from "../app.js";
 import { loadSandboxConfig, loadServerConfig, type ServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
@@ -1185,6 +1190,111 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
         expect(roDone.payload.message.content).toContain("Tier1=selected:reject_once");
       }
     } finally {
+      db.close();
+    }
+  });
+
+  it("serves GET /api/providers/:id/capabilities (with caching and ?refresh=1) and applies live verified configOptions switches", async () => {
+    const reposRoot = createWorkspaceWithRepos(["alpha"]);
+    const db = createDatabase(":memory:");
+    const warmRuntime = createFakeAcpRuntime({ warmIdleMs: 60_000, maxWarmSessions: 4 });
+    const app = createRelayApp({ config: createTestConfig(reposRoot), db, runtime: warmRuntime });
+
+    try {
+      const unknownCapRes = await app.request("/api/providers/missing/capabilities", {
+        headers: AUTH_HEADERS
+      });
+      expect(unknownCapRes.status).toBe(404);
+
+      const cap1Res = await app.request("/api/providers/agy/capabilities", {
+        headers: AUTH_HEADERS
+      });
+      expect(cap1Res.status).toBe(200);
+      const cap1 = (await cap1Res.json()) as ProviderCapabilitiesResponse;
+      expect(cap1.cached).toBe(false);
+      expect(cap1.agentInfo).toEqual({ name: "Antigravity ACP Server", version: "1.5.16" });
+      expect(cap1.providerMeta?.tier?.name).toBe("Google AI Pro");
+      expect(cap1.configOptions.map((c) => c.id)).toEqual(["model", "thought_level", "mode"]);
+      expect(cap1.availableCommands.map((c) => c.name)).toContain("compact");
+
+      const cap2Res = await app.request("/api/providers/agy/capabilities", {
+        headers: AUTH_HEADERS
+      });
+      expect(cap2Res.status).toBe(200);
+      const cap2 = (await cap2Res.json()) as ProviderCapabilitiesResponse;
+      expect(cap2.cached).toBe(true);
+
+      const capRefreshRes = await app.request("/api/providers/agy/capabilities?refresh=1", {
+        headers: AUTH_HEADERS
+      });
+      expect(capRefreshRes.status).toBe(200);
+      const capRefresh = (await capRefreshRes.json()) as ProviderCapabilitiesResponse;
+      expect(capRefresh.cached).toBe(false);
+
+      // Warm a session and verify live PATCH updates Orchestrator without dropping warm container
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "alpha", model: "gemini-4-neon", effort: "medium" })
+      });
+      expect(createRes.status).toBe(201);
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const sse1 = await app.request(`/api/sessions/${session.id}/events`, { headers: AUTH_HEADERS });
+      const done1Promise = readSseEventsUntil(sse1, (_all, latest) => latest.type === "turn_done");
+      await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "[POOL_INFO] Warm session" })
+      });
+      const events1 = await done1Promise;
+      const done1 = events1.at(-1)!;
+      const msg1 =
+        done1.type === "turn_done" ? done1.payload.message.content : "";
+      const pidMatch1 = /pid=(\d+)/.exec(msg1);
+      expect(warmRuntime.getPoolSnapshot?.()).toHaveLength(1);
+
+      // Live switch to invalid model rejected with 422 without corrupting session state
+      const badPatch = await app.request(`/api/sessions/${session.id}`, {
+        method: "PATCH",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "invalid-model" })
+      });
+      expect(badPatch.status).toBe(422);
+      expect(db.getSession(session.id)?.session.model).toBe("gemini-4-neon");
+
+      // Live switch to Orchestrator (Neon) keeps the same warm container PID
+      const sse2 = await app.request(`/api/sessions/${session.id}/events?after=${done1.id}`, {
+        headers: AUTH_HEADERS
+      });
+      const cfgPatch = await app.request(`/api/sessions/${session.id}`, {
+        method: "PATCH",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gemini-pro-orchestrator-neon" })
+      });
+      expect(cfgPatch.status).toBe(200);
+      const cfgBody = (await cfgPatch.json()) as {
+        session: { model: string | null; acpConfig: Record<string, string> };
+      };
+      expect(cfgBody.session.model).toBe("gemini-pro-orchestrator-neon");
+      expect(cfgBody.session.acpConfig.model).toBe("gemini-pro-orchestrator-neon");
+
+      const done2Promise = readSseEventsUntil(sse2, (_all, latest) => latest.type === "turn_done");
+      await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "[POOL_INFO] [MODEL_INFO] After live switch" })
+      });
+      const events2 = await done2Promise;
+      expect(events2.some((ev) => ev.type === "config_option_update")).toBe(true);
+      const done2 = events2.at(-1)!;
+      const msg2 =
+        done2.type === "turn_done" ? done2.payload.message.content : "";
+      const pidMatch2 = /pid=(\d+)/.exec(msg2);
+      expect(pidMatch2?.[1]).toBe(pidMatch1?.[1]);
+      expect(msg2).toContain("MODEL_INFO(model=gemini-pro-orchestrator-neon");
+    } finally {
+      await warmRuntime.close?.();
       db.close();
     }
   });

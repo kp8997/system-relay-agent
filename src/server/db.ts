@@ -48,6 +48,7 @@ export interface UpdateSessionInput {
   model?: string | null;
   effort?: ReasoningEffort | null;
   acpConfig?: Record<string, string>;
+  title?: string;
 }
 
 export interface RecordTurnUsageInput extends TurnUsageSummary {
@@ -718,6 +719,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
         acp_config_json = ?,
         model = ?,
         effort = ?,
+        title = ?,
         updated_at = ?,
         activity_seq = COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1
     WHERE id = ?
@@ -988,6 +990,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
           : parseAcpConfigJson(existing.acp_config_json);
       const nextModel = input.model !== undefined ? input.model : existing.model ?? null;
       const nextEffort = input.effort !== undefined ? input.effort : existing.effort ?? null;
+      const trimmedTitle = input.title?.trim();
+      const nextTitle = trimmedTitle && trimmedTitle.length > 0 ? trimmedTitle : existing.title;
       const now = new Date().toISOString();
       updateSessionStmt.run(
         nextRepoName,
@@ -996,6 +1000,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
         JSON.stringify(nextAcpConfig),
         nextModel,
         nextEffort,
+        nextTitle,
         now,
         sessionId
       );

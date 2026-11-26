@@ -20,6 +20,7 @@ import type {
   GitRepoStatusResponse,
   GitRevertResponse,
   ListDocumentsResponse,
+  ListProvidersResponse,
   ListReposResponse,
   ListResourcesResponse,
   ListSessionsResponse,
@@ -27,6 +28,7 @@ import type {
   NoteDiffResponse,
   NoteHistoryResponse,
   NoteRecordResponse,
+  ProviderCapabilitiesResponse,
   QuestionRecord,
   RepoSummary,
   ResolveApprovalRequest,
@@ -84,6 +86,26 @@ export async function fetchRepos(signal?: AbortSignal): Promise<RepoSummary[]> {
     "Failed to load repositories"
   );
   return data.repos;
+}
+
+export async function fetchProviders(signal?: AbortSignal): Promise<ListProvidersResponse> {
+  return await requestJson<ListProvidersResponse>(
+    "/api/providers",
+    { signal },
+    "Failed to load agent providers"
+  );
+}
+
+export async function fetchProviderCapabilities(
+  providerId: string,
+  options: { refresh?: boolean; signal?: AbortSignal } = {}
+): Promise<ProviderCapabilitiesResponse> {
+  const query = options.refresh ? "?refresh=1" : "";
+  return await requestJson<ProviderCapabilitiesResponse>(
+    `/api/providers/${encodeURIComponent(providerId)}/capabilities${query}`,
+    { signal: options.signal },
+    "Failed to load provider capabilities"
+  );
 }
 
 export async function fetchSkills(signal?: AbortSignal): Promise<SkillSummary[]> {
