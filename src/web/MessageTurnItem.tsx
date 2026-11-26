@@ -48,7 +48,7 @@ export const MessageTurnItem = memo(function MessageTurnItem({
         <ThoughtBlock thoughtText={turnActivity.thoughtText} isStreaming={false} />
       )}
       <article className="w-full py-1 text-sm text-zinc-200">
-        <MarkdownContent content={message.content} />
+        <MarkdownContent content={message.content} isStreaming={false} />
         <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
           <button
             type="button"
@@ -118,7 +118,7 @@ export function LiveTurnView({
             <span className="h-1.5 w-1.5 rounded-full bg-zinc-300 motion-safe:animate-pulse" />
             Streaming
           </div>
-          <MarkdownContent content={streamingText} />
+          <MarkdownContent content={streamingText} isStreaming />
         </article>
       )}
     </div>

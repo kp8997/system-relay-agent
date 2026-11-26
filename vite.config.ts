@@ -34,6 +34,12 @@ export default defineConfig({
           ) {
             return "vendor-markdown";
           }
+          if (
+            id.includes("/node_modules/katex/") ||
+            id.includes("/node_modules/rehype-katex/")
+          ) {
+            return "vendor-katex";
+          }
           return undefined;
         }
       }

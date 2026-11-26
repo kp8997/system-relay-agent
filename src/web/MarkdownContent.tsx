@@ -1,6 +1,18 @@
-import { isValidElement, type ReactNode, useState } from "react";
+import { createContext, isValidElement, lazy, type ReactNode, Suspense, useContext, useMemo, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+
+const LazyMermaidBlock = lazy(async () => {
+  const mod = await import("./MermaidBlock");
+  return { default: mod.MermaidBlock };
+});
+
+const LazyMathMarkdown = lazy(async () => {
+  const mod = await import("./MathMarkdown");
+  return { default: mod.MathMarkdown };
+});
+
+const StreamingMarkdownContext = createContext(false);
 
 function extractTextContent(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") {
@@ -127,14 +139,7 @@ const markdownComponents: Components = {
     );
   },
   pre: ({ children }) => {
-    const childElement = Array.isArray(children) ? children[0] : children;
-    if (isValidElement<{ className?: string; children?: ReactNode }>(childElement)) {
-      const match = /language-([\w-]+)/.exec(childElement.props.className ?? "");
-      const language = match?.[1] ?? "text";
-      const code = extractTextContent(childElement.props.children);
-      return <CodeBlock language={language} code={code} />;
-    }
-    return <CodeBlock language="text" code={extractTextContent(children)} />;
+    return <PreCodeBlock>{children}</PreCodeBlock>;
   },
   code: ({ children }) => (
     <code className="rounded-md bg-zinc-800/90 px-1.5 py-0.5 font-mono text-[12.5px] text-amber-200/90">
@@ -157,20 +162,182 @@ const markdownComponents: Components = {
   td: ({ children }) => <td className="px-3 py-2 align-top text-zinc-300">{children}</td>
 };
 
+function PreCodeBlock({ children }: { children: ReactNode }) {
+  const isStreaming = useContext(StreamingMarkdownContext);
+  const childElement = Array.isArray(children) ? children[0] : children;
+  if (isValidElement<{ className?: string; children?: ReactNode }>(childElement)) {
+    const match = /language-([\w-]+)/.exec(childElement.props.className ?? "");
+    const language = match?.[1] ?? "text";
+    const code = extractTextContent(childElement.props.children);
+    if (language.toLowerCase() === "mermaid") {
+      return (
+        <Suspense fallback={<CodeBlock language="mermaid" code={code} />}>
+          <LazyMermaidBlock code={code} isStreaming={isStreaming} />
+        </Suspense>
+      );
+    }
+    return <CodeBlock language={language} code={code} />;
+  }
+  return <CodeBlock language="text" code={extractTextContent(children)} />;
+}
+
+const SAFE_MATH_TOKEN_RE = /\\[a-zA-Z]+|[_^{}=<>+\-*/]|^[a-z]$/;
+
+function isSafeInlineMath(expr: string): boolean {
+  if (!expr || /^\s|\s$/.test(expr) || /^\d/.test(expr)) {
+    return false;
+  }
+  return SAFE_MATH_TOKEN_RE.test(expr);
+}
+
+/**
+ * Normalizes safe single-dollar inline math (`$\to$`, `$x^2$`) into `$$...$$`
+ * outside fenced/inline code spans while leaving literal currency (`$10 to $20`)
+ * untouched as plain text.
+ */
+function prepareMathContent(content: string): { text: string; hasMath: boolean } {
+  if (!content.includes("$")) {
+    return { text: content, hasMath: false };
+  }
+
+  let hasMath = false;
+  let output = "";
+  let i = 0;
+
+  while (i < content.length) {
+    // Skip fenced code blocks starting at line beginning.
+    if (i === 0 || content[i - 1] === "\n") {
+      const slice = content.slice(i);
+      const fenceMatch = /^( {0,3})(`{3,}|~{3,})/.exec(slice);
+      const fenceToken = fenceMatch?.[2];
+      if (fenceToken) {
+        const fenceChar = fenceToken[0];
+        const fenceLen = fenceToken.length;
+        const headerEnd = content.indexOf("\n", i);
+        if (headerEnd === -1) {
+          output += slice;
+          break;
+        }
+        const closeRe = new RegExp(`\\n {0,3}${fenceChar}{${fenceLen},}[ \\t]*(?=\\n|$)`);
+        const restAfterHeader = content.slice(headerEnd);
+        const closeMatch = closeRe.exec(restAfterHeader);
+        if (!closeMatch) {
+          output += slice;
+          break;
+        }
+        const blockEnd = headerEnd + closeMatch.index + closeMatch[0].length;
+        output += content.slice(i, blockEnd);
+        i = blockEnd;
+        continue;
+      }
+    }
+
+    // Skip inline code spans (`...`, ``...``).
+    if (content[i] === "`") {
+      let tickCount = 1;
+      while (content[i + tickCount] === "`") {
+        tickCount += 1;
+      }
+      const closer = "`".repeat(tickCount);
+      const closeIndex = content.indexOf(closer, i + tickCount);
+      if (closeIndex !== -1) {
+        output += content.slice(i, closeIndex + tickCount);
+        i = closeIndex + tickCount;
+        continue;
+      }
+      output += closer;
+      i += tickCount;
+      continue;
+    }
+
+    // Preserve escaped dollar signs.
+    if (content[i] === "\\" && content[i + 1] === "$") {
+      output += "\\$";
+      i += 2;
+      continue;
+    }
+
+    // Existing $$...$$ math blocks or inline expressions.
+    if (content[i] === "$" && content[i + 1] === "$") {
+      const closeIndex = content.indexOf("$$", i + 2);
+      if (closeIndex !== -1) {
+        hasMath = true;
+        output += content.slice(i, closeIndex + 2);
+        i = closeIndex + 2;
+        continue;
+      }
+      output += "$$";
+      i += 2;
+      continue;
+    }
+
+    // Single-dollar inline math candidate (same line, non-currency).
+    if (content[i] === "$" && content[i + 1] !== "$") {
+      let closeIndex = -1;
+      for (let j = i + 1; j < content.length; j += 1) {
+        if (content[j] === "\n") {
+          break;
+        }
+        if (content[j] === "\\" && j + 1 < content.length) {
+          j += 1;
+          continue;
+        }
+        if (content[j] === "$") {
+          if (content[j + 1] === "$") {
+            break;
+          }
+          closeIndex = j;
+          break;
+        }
+      }
+      if (closeIndex !== -1) {
+        const inner = content.slice(i + 1, closeIndex);
+        if (isSafeInlineMath(inner)) {
+          hasMath = true;
+          output += `$$${inner}$$`;
+          i = closeIndex + 1;
+          continue;
+        }
+      }
+    }
+
+    output += content[i];
+    i += 1;
+  }
+
+  return { text: output, hasMath };
+}
+
 export interface MarkdownContentProps {
   content: string;
+  isStreaming?: boolean;
 }
 
 /**
  * Safely renders assistant GitHub-Flavored Markdown (tables, fenced code blocks,
- * task lists, and sanitized links) without enabling raw HTML execution.
+ * task lists, lazy Mermaid diagrams, optional inline/block math, and sanitized links)
+ * without enabling raw HTML execution.
  */
-export function MarkdownContent({ content }: MarkdownContentProps) {
+export function MarkdownContent({ content, isStreaming = false }: MarkdownContentProps) {
+  const prepared = useMemo(() => prepareMathContent(content), [content]);
+
+  const plainMarkdown = (
+    <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+      {prepared.text}
+    </ReactMarkdown>
+  );
+
   return (
-    <div className="min-w-0 break-words">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-        {content}
-      </ReactMarkdown>
-    </div>
+    <StreamingMarkdownContext.Provider value={isStreaming}>
+      <div className="min-w-0 break-words">
+        {prepared.hasMath ? (
+          <Suspense fallback={plainMarkdown}>
+            <LazyMathMarkdown content={prepared.text} components={markdownComponents} />
+          </Suspense>
+        ) : (
+          plainMarkdown
+        )}
+      </div>
+    </StreamingMarkdownContext.Provider>
   );
 }
