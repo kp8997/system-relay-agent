@@ -27,6 +27,12 @@ import {
   updateSkillSettings
 } from "./chatClient.js";
 import { DrawerSheet } from "./DrawerSheet.js";
+import {
+  filterSkillPacks,
+  groupSkillsByPack,
+  shouldAutoExpandPacks,
+  type SkillPackGroup
+} from "./skillGroups.js";
 
 export type ProviderInspectorTab = "overview" | "pool" | "usage" | "settings" | "skills";
 
@@ -115,7 +121,10 @@ export function ProviderInspector({
   const [isInstallingSkills, setIsInstallingSkills] = useState<boolean>(false);
   const [syncingRepo, setSyncingRepo] = useState<string | null>(null);
   const [busySkillName, setBusySkillName] = useState<string | null>(null);
+  const [bulkBusyPackId, setBulkBusyPackId] = useState<string | null>(null);
   const [confirmRemoveSkill, setConfirmRemoveSkill] = useState<string | null>(null);
+  const [installedSkillsFilter, setInstalledSkillsFilter] = useState<string>("");
+  const [expandedPackIds, setExpandedPackIds] = useState<Record<string, boolean>>({});
 
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isRefreshingProbe, setIsRefreshingProbe] = useState<boolean>(false);
@@ -350,6 +359,10 @@ export function ProviderInspector({
       });
       setPreviewData(null);
       setSelectedPreviewSkills({});
+      setExpandedPackIds((prev) => ({
+        ...prev,
+        [`github:${previewData.repo.toLowerCase()}`]: true
+      }));
       setRepoInput("");
       setRefInput("");
       await Promise.all([loadSkillsData(), loadProviderData(selectedProviderId)]);
@@ -461,6 +474,10 @@ export function ProviderInspector({
         skillName: item.name
       });
       await Promise.all([loadSkillsData(), loadProviderData(selectedProviderId)]);
+      setExpandedPackIds((prev) => ({
+        ...prev,
+        local: true
+      }));
       onSkillsChanged?.();
       setNotice(
         `Imported "${res.skill.name}" from ${item.sourceLabel}.${
@@ -474,28 +491,55 @@ export function ProviderInspector({
     }
   };
 
-  const groupedSkills = useMemo(() => {
-    const groups = new Map<string, { label: string; repo?: string; commitSha?: string; items: SkillRecord[] }>();
-    for (const skill of skillsList) {
-      const repo = skill.sourceRepo;
-      const key = repo ? `github:${repo}` : "local";
-      const existingGroup = groups.get(key);
-      if (existingGroup) {
-        existingGroup.items.push(skill);
-        if (!existingGroup.commitSha && skill.commitSha) {
-          existingGroup.commitSha = skill.commitSha;
-        }
-      } else {
-        groups.set(key, {
-          label: repo ?? "Local / Unmanaged",
-          ...(repo ? { repo } : {}),
-          ...(skill.commitSha ? { commitSha: skill.commitSha } : {}),
-          items: [skill]
-        });
-      }
+  const handleTogglePackEnabled = async (group: SkillPackGroup, nextEnabled: boolean) => {
+    const targets = group.skills.filter((skill) => (skill.enabled !== false) !== nextEnabled);
+    if (targets.length === 0) {
+      return;
     }
-    return Array.from(groups.values());
-  }, [skillsList]);
+    setBulkBusyPackId(group.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const updatedMap = new Map<string, SkillRecord>();
+      for (const skill of targets) {
+        const res = await updateSkillSettings(skill.name, { enabled: nextEnabled });
+        updatedMap.set(skill.name, res.skill);
+      }
+      setSkillsList((prev) => prev.map((item) => updatedMap.get(item.name) ?? item));
+      onSkillsChanged?.();
+      setNotice(
+        `${nextEnabled ? "Enabled" : "Disabled"} ${updatedMap.size} skill(s) in ${group.label}.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to update ${group.label}`);
+    } finally {
+      setBulkBusyPackId(null);
+    }
+  };
+
+  const groupedSkills = useMemo(() => groupSkillsByPack(skillsList), [skillsList]);
+  const isFilteringInstalled = installedSkillsFilter.trim().length > 0;
+  const filteredSkillGroups = useMemo(
+    () => filterSkillPacks(groupedSkills, installedSkillsFilter),
+    [groupedSkills, installedSkillsFilter]
+  );
+  const autoExpandPacks = useMemo(() => shouldAutoExpandPacks(groupedSkills), [groupedSkills]);
+  const allPacksExpanded =
+    filteredSkillGroups.length > 0 &&
+    filteredSkillGroups.every((group) =>
+      isFilteringInstalled ? true : (expandedPackIds[group.id] ?? autoExpandPacks)
+    );
+
+  const toggleAllPacks = () => {
+    const nextExpanded = !allPacksExpanded;
+    setExpandedPackIds((prev) => {
+      const next = { ...prev };
+      for (const group of filteredSkillGroups) {
+        next[group.id] = nextExpanded;
+      }
+      return next;
+    });
+  };
 
   const hasBusyWarmEntries = Boolean(status?.warmPool.entries.some((entry) => entry.busy));
 
@@ -1229,171 +1273,250 @@ export function ProviderInspector({
               )}
 
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                     Installed Workspace Skills ({skillsList.length})
                   </h3>
-                  {skillsLoading && <span className="text-[11px] text-zinc-400">Loading…</span>}
+                  <div className="flex items-center gap-2">
+                    {skillsLoading && <span className="text-[11px] text-zinc-400">Loading…</span>}
+                    {groupedSkills.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={toggleAllPacks}
+                        className="min-h-8 cursor-pointer rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100"
+                      >
+                        {allPacksExpanded ? "Collapse All" : "Expand All"}
+                      </button>
+                    )}
+                  </div>
                 </div>
+
+                {skillsList.length > 0 && (
+                  <input
+                    type="search"
+                    aria-label="Filter installed skills"
+                    value={installedSkillsFilter}
+                    onChange={(event) => setInstalledSkillsFilter(event.target.value)}
+                    placeholder="Filter installed skills or packs…"
+                    className="min-h-9 w-full rounded-lg border border-zinc-800 bg-[#111113] px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+                  />
+                )}
 
                 {!skillsLoading && groupedSkills.length === 0 ? (
                   <p className="rounded-xl border border-zinc-800 bg-[#111113]/60 p-4 text-center text-zinc-400">
                     No skills installed yet. Enter `mattpocock/skills` above to preview and install.
                   </p>
+                ) : filteredSkillGroups.length === 0 ? (
+                  <p className="rounded-xl border border-zinc-800 bg-[#111113]/60 p-4 text-center text-zinc-400">
+                    No installed skills match &ldquo;{installedSkillsFilter.trim()}&rdquo;.
+                  </p>
                 ) : (
-                  groupedSkills.map((group) => (
-                    <div
-                      key={group.label}
-                      className="space-y-2 rounded-xl border border-zinc-800 bg-[#111113] p-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-2">
-                        <div className="flex items-center gap-2">
-                          <span className="font-medium text-zinc-100">{group.label}</span>
-                          {group.commitSha && (
-                            <span className="font-mono text-[11px] text-zinc-400">
-                              @{group.commitSha.slice(0, 7)}
-                            </span>
-                          )}
-                        </div>
-                        {group.repo && (
+                  filteredSkillGroups.map((group) => {
+                    const sourceGroup = groupedSkills.find((g) => g.id === group.id) ?? group;
+                    const isExpanded =
+                      isFilteringInstalled || (expandedPackIds[group.id] ?? autoExpandPacks);
+                    const isBulkBusy = bulkBusyPackId === group.id;
+                    const hasEnabled = sourceGroup.enabledCount > 0;
+
+                    return (
+                      <div
+                        key={group.id}
+                        className="space-y-2 rounded-xl border border-zinc-800 bg-[#111113] p-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <button
                             type="button"
-                            disabled={syncingRepo === group.repo}
-                            onClick={() => void handleSyncPack(group.repo!)}
-                            className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-500 disabled:opacity-50"
+                            aria-expanded={isExpanded}
+                            onClick={() =>
+                              setExpandedPackIds((prev) => ({
+                                ...prev,
+                                [group.id]: !(prev[group.id] ?? autoExpandPacks)
+                              }))
+                            }
+                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left focus-visible:ring-2 focus-visible:ring-zinc-400"
                           >
-                            {syncingRepo === group.repo ? "Syncing…" : "Sync"}
+                            <span className="font-mono text-xs text-zinc-400">
+                              {isExpanded ? "▾" : "▸"}
+                            </span>
+                            <span className="truncate font-medium text-zinc-100">
+                              {group.label}
+                            </span>
+                            {group.commitSha && (
+                              <span className="font-mono text-[11px] text-zinc-400">
+                                @{group.commitSha.slice(0, 7)}
+                              </span>
+                            )}
+                            <span className="rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-300 tabular-nums">
+                              {sourceGroup.enabledCount}/{sourceGroup.skills.length} enabled
+                            </span>
+                            {isFilteringInstalled &&
+                              group.skills.length !== sourceGroup.skills.length && (
+                                <span className="font-mono text-[10px] text-sky-300">
+                                  ({group.skills.length} shown)
+                                </span>
+                              )}
                           </button>
-                        )}
-                      </div>
 
-                      <ul className="space-y-2">
-                        {group.items.map((skill) => {
-                          const enabled = skill.enabled !== false;
-                          const scope = skill.providers ?? ["*"];
-                          const isBusy = busySkillName === skill.name;
-                          const confirmingRemove = confirmRemoveSkill === skill.name;
-
-                          return (
-                            <li
-                              key={skill.name}
-                              className="flex flex-col gap-2 rounded-lg border border-zinc-800/90 bg-[#141416] p-2.5"
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isBulkBusy}
+                              onClick={() =>
+                                void handleTogglePackEnabled(sourceGroup, !hasEnabled)
+                              }
+                              className="min-h-9 cursor-pointer rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-500 disabled:opacity-50"
                             >
-                              <div className="flex flex-wrap items-start justify-between gap-2">
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <span
-                                      className={`font-mono font-medium ${
-                                        enabled ? "text-zinc-100" : "text-zinc-500 line-through"
-                                      }`}
-                                    >
-                                      {skill.name}
-                                    </span>
-                                    <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                                      {scope.includes("*") ? "all agents" : scope.join(", ")}
-                                    </span>
-                                    {!enabled && (
-                                      <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                                        Disabled
-                                      </span>
-                                    )}
+                              {isBulkBusy
+                                ? "Updating…"
+                                : hasEnabled
+                                  ? "Disable All"
+                                  : "Enable All"}
+                            </button>
+
+                            {group.repo && (
+                              <button
+                                type="button"
+                                disabled={syncingRepo === group.repo || isBulkBusy}
+                                onClick={() => void handleSyncPack(group.repo!)}
+                                className="min-h-9 cursor-pointer rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-500 disabled:opacity-50"
+                              >
+                                {syncingRepo === group.repo ? "Syncing…" : "Sync"}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {isExpanded && (
+                          <ul className="space-y-2 border-t border-zinc-800/80 pt-2">
+                            {group.skills.map((skill) => {
+                              const enabled = skill.enabled !== false;
+                              const scope = skill.providers ?? ["*"];
+                              const isBusy = busySkillName === skill.name || isBulkBusy;
+                              const confirmingRemove = confirmRemoveSkill === skill.name;
+
+                              return (
+                                <li
+                                  key={skill.name}
+                                  className="flex flex-col gap-2 rounded-lg border border-zinc-800/90 bg-[#141416] p-2.5"
+                                >
+                                  <div className="flex flex-wrap items-start justify-between gap-2">
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span
+                                          className={`font-mono font-medium ${
+                                            enabled ? "text-zinc-100" : "text-zinc-500 line-through"
+                                          }`}
+                                        >
+                                          {skill.name}
+                                        </span>
+                                        <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                                          {scope.includes("*") ? "all agents" : scope.join(", ")}
+                                        </span>
+                                        {!enabled && (
+                                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                                            Disabled
+                                          </span>
+                                        )}
+                                      </div>
+                                      {skill.description && (
+                                        <p className="mt-1 text-[11px] text-zinc-400">
+                                          {skill.description}
+                                        </p>
+                                      )}
+                                    </div>
+
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        aria-label={`${enabled ? "Disable" : "Enable"} ${skill.name}`}
+                                        onClick={() => void handleToggleSkillEnabled(skill)}
+                                        className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-500 disabled:opacity-50"
+                                      >
+                                        {enabled ? "Disable" : "Enable"}
+                                      </button>
+
+                                      {confirmingRemove ? (
+                                        <>
+                                          <button
+                                            type="button"
+                                            disabled={isBusy}
+                                            onClick={() => void handleRemoveSkill(skill.name)}
+                                            className="min-h-9 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+                                          >
+                                            Confirm Remove
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={isBusy}
+                                            onClick={() => setConfirmRemoveSkill(null)}
+                                            className="min-h-9 rounded-lg border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300"
+                                          >
+                                            Cancel
+                                          </button>
+                                        </>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          disabled={isBusy}
+                                          aria-label={`Remove ${skill.name}`}
+                                          onClick={() => setConfirmRemoveSkill(skill.name)}
+                                          className="min-h-9 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
+                                        >
+                                          Remove
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
-                                  {skill.description && (
-                                    <p className="mt-1 text-[11px] text-zinc-400">
-                                      {skill.description}
-                                    </p>
-                                  )}
-                                </div>
 
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    aria-label={`${enabled ? "Disable" : "Enable"} ${skill.name}`}
-                                    onClick={() => void handleToggleSkillEnabled(skill)}
-                                    className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-500 disabled:opacity-50"
-                                  >
-                                    {enabled ? "Disable" : "Enable"}
-                                  </button>
-
-                                  {confirmingRemove ? (
-                                    <>
+                                  {providers.length > 0 && (
+                                    <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-800/70 pt-2 text-[11px]">
+                                      <span className="text-zinc-500">Agents:</span>
                                       <button
                                         type="button"
                                         disabled={isBusy}
-                                        onClick={() => void handleRemoveSkill(skill.name)}
-                                        className="min-h-9 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
-                                      >
-                                        Confirm Remove
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={isBusy}
-                                        onClick={() => setConfirmRemoveSkill(null)}
-                                        className="min-h-9 rounded-lg border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300"
-                                      >
-                                        Cancel
-                                      </button>
-                                    </>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      aria-label={`Remove ${skill.name}`}
-                                      onClick={() => setConfirmRemoveSkill(skill.name)}
-                                      className="min-h-9 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
-                                    >
-                                      Remove
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-
-                              {providers.length > 0 && (
-                                <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-800/70 pt-2 text-[11px]">
-                                  <span className="text-zinc-500">Agents:</span>
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    aria-pressed={scope.includes("*")}
-                                    onClick={() => void handleToggleSkillProvider(skill, "*")}
-                                    className={`rounded border px-2 py-0.5 text-[10px] transition ${
-                                      scope.includes("*")
-                                        ? "border-zinc-500 bg-zinc-800 text-zinc-100"
-                                        : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
-                                    }`}
-                                  >
-                                    All (*)
-                                  </button>
-                                  {providers.map((provider) => {
-                                    const active = !scope.includes("*") && scope.includes(provider.id);
-                                    return (
-                                      <button
-                                        key={provider.id}
-                                        type="button"
-                                        disabled={isBusy}
-                                        aria-pressed={active}
-                                        onClick={() =>
-                                          void handleToggleSkillProvider(skill, provider.id)
-                                        }
-                                        className={`rounded border px-2 py-0.5 font-mono text-[10px] transition ${
-                                          active
+                                        aria-pressed={scope.includes("*")}
+                                        onClick={() => void handleToggleSkillProvider(skill, "*")}
+                                        className={`rounded border px-2 py-0.5 text-[10px] transition ${
+                                          scope.includes("*")
                                             ? "border-zinc-500 bg-zinc-800 text-zinc-100"
                                             : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
                                         }`}
                                       >
-                                        {provider.id}
+                                        All (*)
                                       </button>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </div>
-                  ))
+                                      {providers.map((provider) => {
+                                        const active =
+                                          !scope.includes("*") && scope.includes(provider.id);
+                                        return (
+                                          <button
+                                            key={provider.id}
+                                            type="button"
+                                            disabled={isBusy}
+                                            aria-pressed={active}
+                                            onClick={() =>
+                                              void handleToggleSkillProvider(skill, provider.id)
+                                            }
+                                            className={`rounded border px-2 py-0.5 font-mono text-[10px] transition ${
+                                              active
+                                                ? "border-zinc-500 bg-zinc-800 text-zinc-100"
+                                                : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                                            }`}
+                                          >
+                                            {provider.id}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        )}
+                      </div>
+                    );
+                  })
                 )}
               </div>
 
