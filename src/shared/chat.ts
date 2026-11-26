@@ -180,9 +180,29 @@ export interface SkillRecord extends SkillSummary {
   updatedAt?: string;
 }
 
+export interface ExternalSkillRecord {
+  name: string;
+  description?: string;
+  sourceId: string;
+  sourceLabel: string;
+  alreadyInWorkspace: boolean;
+}
+
+export interface ImportExternalSkillRequest {
+  sourceId: string;
+  skillName: string;
+  providers?: string[];
+}
+
+export interface ImportExternalSkillResponse {
+  skill: SkillRecord;
+  recycledCount: number;
+}
+
 export interface ListSkillsResponse {
   skills: SkillRecord[];
   skillsRootConfigured?: boolean;
+  externalSkills?: ExternalSkillRecord[];
 }
 
 export type SkillPreviewStatus = "new" | "update" | "conflict";

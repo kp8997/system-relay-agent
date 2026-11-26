@@ -23,6 +23,8 @@ import type {
   GitCommitRequest,
   GitPushRequest,
   GitRevertRequest,
+  ImportExternalSkillRequest,
+  ImportExternalSkillResponse,
   InstallGitHubSkillsRequest,
   ListDocumentsResponse,
   ListProvidersResponse,
@@ -120,6 +122,8 @@ import {
 } from "./providerControl.js";
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
 import {
+  discoverExternalSkills,
+  importExternalSkill,
   installSkillsFromGitHub,
   listAllSkills,
   previewSkillsFromGitHub,
@@ -781,11 +785,48 @@ function createRelayAppWithResolvedRuntime(
   app.get("/api/skills", (c) => {
     const providerId = c.req.query("providerId")?.trim();
     const skillsRoot = config.sandbox?.skillsRoot?.trim();
+    const externalSkills = providerId
+      ? []
+      : discoverExternalSkills({
+          skillsRoot,
+          agyConfigDir: config.sandbox?.agyConfigDir,
+          extraSkillRoots: config.sandbox?.extraSkillRoots
+        });
     const payload: ListSkillsResponse = {
       skills: listAllSkills(skillsRoot, providerId ? { providerId } : undefined),
-      skillsRootConfigured: Boolean(skillsRoot)
+      skillsRootConfigured: Boolean(skillsRoot),
+      ...(externalSkills.length > 0 ? { externalSkills } : {})
     };
     return c.json(payload);
+  });
+
+  app.post("/api/skills/import-external", async (c) => {
+    const body = await c.req.json<Partial<ImportExternalSkillRequest>>().catch(() => null);
+    if (!body || typeof body.sourceId !== "string" || typeof body.skillName !== "string") {
+      return c.json(errorBody("bad_request", "Fields 'sourceId' and 'skillName' are required"), 400);
+    }
+    if (
+      body.providers !== undefined &&
+      (!Array.isArray(body.providers) || body.providers.some((p) => typeof p !== "string"))
+    ) {
+      return c.json(errorBody("bad_request", "Field 'providers' must be an array of strings"), 400);
+    }
+    try {
+      const skill = importExternalSkill({
+        skillsRoot: config.sandbox?.skillsRoot,
+        agyConfigDir: config.sandbox?.agyConfigDir,
+        extraSkillRoots: config.sandbox?.extraSkillRoots,
+        sourceId: body.sourceId,
+        skillName: body.skillName,
+        providers: body.providers,
+        knownProviderIds: knownProviderIds()
+      });
+      const recycledCount = await recycleAfterSkillChange(skill.providers);
+      const payload: ImportExternalSkillResponse = { skill, recycledCount };
+      return c.json(payload, 200);
+    } catch (error) {
+      return respondSkillsError(c, error);
+    }
   });
 
   app.post("/api/skills/preview-github", async (c) => {

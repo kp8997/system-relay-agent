@@ -11,6 +11,8 @@ import { createDefaultProviderRegistry } from "../providers/index.js";
 import type { AgentRuntime } from "../acpRuntime.js";
 import {
   computeSkillsFingerprint,
+  discoverExternalSkills,
+  importExternalSkill,
   installSkillsFromGitHub,
   listAllSkills,
   normalizeGitHubRepoInput,
@@ -548,6 +550,209 @@ describe("Cloud Server Skills Manager (.relay-skills.json & per-provider views)"
         recycledCount: 1
       });
       expect(invalidatedProviders.length).toBeGreaterThanOrEqual(4);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("discovers deeply nested skills (category folders, plugin trees, .agents, root single-skill) while stopping at skill leaves", async () => {
+    const baseDir = makeTempDir("relay-skills-recursive-");
+    const skillsRoot = path.join(baseDir, "skills");
+
+    const nestedRepoDir = path.join(baseDir, "nested-pack");
+    createLocalSkillRepo(nestedRepoDir, {
+      "skills/engineering/tdd/SKILL.md":
+        "---\nname: tdd\ndescription: Categorized engineering skill\n---\nTDD body",
+      "skills/engineering/tdd/examples/demo/SKILL.md":
+        "---\nname: demo-example\ndescription: Must not be discovered inside skill leaf\n---\nExample",
+      "skills/productivity/write-a-skill/SKILL.md":
+        "---\nname: write-a-skill\ndescription: Productivity skill\n---\nWrite",
+      "plugins/design/skills/impeccable/SKILL.md":
+        "---\nname: impeccable\ndescription: Plugin nested design skill\n---\nImpeccable",
+      ".agents/skills/helper/SKILL.md":
+        "---\nname: helper\ndescription: Hidden agent container skill\n---\nHelper"
+    });
+
+    const singleRootRepoDir = path.join(baseDir, "single-skill");
+    createLocalSkillRepo(singleRootRepoDir, {
+      "SKILL.md": "---\nname: solo-skill\ndescription: Root-level single skill repo\n---\nSolo",
+      "references/guide.md": "Guide"
+    });
+
+    const { cloneImpl } = makeFakeGitClone({
+      "mattpocock/skills": nestedRepoDir,
+      "pbakaus/impeccable": singleRootRepoDir
+    });
+
+    const previewNested = await previewSkillsFromGitHub({
+      skillsRoot,
+      repo: "mattpocock/skills",
+      gitCloneImpl: cloneImpl
+    });
+    expect(previewNested.availableSkills.map((s) => s.name)).toEqual([
+      "helper",
+      "impeccable",
+      "tdd",
+      "write-a-skill"
+    ]);
+    expect(previewNested.availableSkills.find((s) => s.name === "demo-example")).toBeUndefined();
+
+    const installedNested = await installSkillsFromGitHub({
+      skillsRoot,
+      repo: "mattpocock/skills",
+      skillNames: ["tdd", "impeccable"],
+      gitCloneImpl: cloneImpl
+    });
+    expect(installedNested.installed.map((s) => s.name)).toEqual(["impeccable", "tdd"]);
+    expect(fs.existsSync(path.join(skillsRoot, "tdd", "SKILL.md"))).toBe(true);
+    expect(fs.existsSync(path.join(skillsRoot, "impeccable", "SKILL.md"))).toBe(true);
+
+    const previewSingle = await previewSkillsFromGitHub({
+      skillsRoot,
+      repo: "pbakaus/impeccable",
+      gitCloneImpl: cloneImpl
+    });
+    expect(previewSingle.availableSkills).toEqual([
+      {
+        name: "solo-skill",
+        description: "Root-level single skill repo",
+        status: "new"
+      }
+    ]);
+
+    const installedSingle = await installSkillsFromGitHub({
+      skillsRoot,
+      repo: "pbakaus/impeccable",
+      skillNames: ["solo-skill"],
+      gitCloneImpl: cloneImpl
+    });
+    expect(installedSingle.installed.map((s) => s.name)).toEqual(["solo-skill"]);
+    expect(fs.existsSync(path.join(skillsRoot, "solo-skill", "SKILL.md"))).toBe(true);
+    expect(fs.existsSync(path.join(skillsRoot, "solo-skill", ".git"))).toBe(false);
+  });
+
+  it("detects external skills from AGY_CONFIG_DIR and EXTRA_SKILLS_DIRS and imports them via API", async () => {
+    const baseDir = makeTempDir("relay-skills-external-");
+    const reposRoot = path.join(baseDir, "repos");
+    const skillsRoot = path.join(baseDir, "skills");
+    const agyConfigDir = path.join(baseDir, "agy-config");
+    const hostExtraDir = path.join(baseDir, "host-agents-skills");
+
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(agyConfigDir, "config", "skills", "impeccable"), { recursive: true });
+    fs.writeFileSync(
+      path.join(agyConfigDir, "config", "skills", "impeccable", "SKILL.md"),
+      "---\nname: impeccable\ndescription: Installed on provider volume\n---\nImpeccable",
+      "utf8"
+    );
+    fs.mkdirSync(path.join(hostExtraDir, "ssh-skill"), { recursive: true });
+    fs.writeFileSync(
+      path.join(hostExtraDir, "ssh-skill", "SKILL.md"),
+      "---\nname: ssh-skill\ndescription: Installed via SSH on host\n---\nSSH",
+      "utf8"
+    );
+
+    const discovered = discoverExternalSkills({
+      skillsRoot,
+      agyConfigDir,
+      extraSkillRoots: [hostExtraDir]
+    });
+    expect(discovered).toEqual([
+      {
+        name: "impeccable",
+        description: "Installed on provider volume",
+        sourceId: "provider:agy/config/skills",
+        sourceLabel: "Provider Volume (agy)",
+        alreadyInWorkspace: false
+      },
+      {
+        name: "ssh-skill",
+        description: "Installed via SSH on host",
+        sourceId: "host:0",
+        sourceLabel: "Host (host-agents-skills)",
+        alreadyInWorkspace: false
+      }
+    ]);
+
+    const invalidatedProviders: string[] = [];
+    const stubRuntime: AgentRuntime = {
+      runTurn: async () => ({ fullText: "ok" }),
+      invalidateByProvider: async (providerId) => {
+        invalidatedProviders.push(providerId);
+        return 1;
+      }
+    };
+
+    const config = loadServerConfig({
+      REPOS_ROOT: reposRoot,
+      SANDBOX_SKILLS_ROOT: skillsRoot,
+      AGY_CONFIG_DIR: agyConfigDir,
+      EXTRA_SKILLS_DIRS: hostExtraDir,
+      ALLOWED_TAILSCALE_USER: "owner@example.com"
+    });
+    const db = createDatabase(":memory:");
+
+    try {
+      const app = createRelayApp({
+        config,
+        db,
+        runtime: stubRuntime,
+        providerRegistry: createDefaultProviderRegistry()
+      });
+
+      const listRes = await app.request("/api/skills", { headers: AUTH_HEADERS });
+      expect(listRes.status).toBe(200);
+      const listJson = (await listRes.json()) as {
+        skills: unknown[];
+        externalSkills?: Array<{ name: string; alreadyInWorkspace: boolean }>;
+      };
+      expect(listJson.skills).toEqual([]);
+      expect(listJson.externalSkills?.map((e) => e.name)).toEqual(["impeccable", "ssh-skill"]);
+
+      const importRes = await app.request("/api/skills/import-external", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sourceId: "provider:agy/config/skills",
+          skillName: "impeccable"
+        })
+      });
+      expect(importRes.status).toBe(200);
+      const importJson = (await importRes.json()) as {
+        skill: { name: string; sourceType: string };
+        recycledCount: number;
+      };
+      expect(importJson.skill).toMatchObject({ name: "impeccable", sourceType: "local" });
+      expect(importJson.recycledCount).toBe(1);
+      expect(fs.existsSync(path.join(skillsRoot, "impeccable", "SKILL.md"))).toBe(true);
+      expect(invalidatedProviders).toContain("agy");
+
+      const listAfter = await app.request("/api/skills", { headers: AUTH_HEADERS });
+      const listAfterJson = (await listAfter.json()) as {
+        externalSkills?: Array<{ name: string; alreadyInWorkspace: boolean }>;
+      };
+      expect(
+        listAfterJson.externalSkills?.find((e) => e.name === "impeccable")?.alreadyInWorkspace
+      ).toBe(true);
+
+      const missingRes = await app.request("/api/skills/import-external", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sourceId: "unknown:source",
+          skillName: "nope"
+        })
+      });
+      expect(missingRes.status).toBe(404);
+
+      const directImport = importExternalSkill({
+        skillsRoot,
+        agyConfigDir,
+        extraSkillRoots: [hostExtraDir],
+        sourceId: "host:0",
+        skillName: "ssh-skill"
+      });
+      expect(directImport.name).toBe("ssh-skill");
     } finally {
       db.close();
     }

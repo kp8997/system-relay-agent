@@ -21,6 +21,8 @@ import type {
   GitPushResponse,
   GitRepoStatusResponse,
   GitRevertResponse,
+  ImportExternalSkillRequest,
+  ImportExternalSkillResponse,
   InstallGitHubSkillsRequest,
   InstallGitHubSkillsResponse,
   ListDocumentsResponse,
@@ -197,6 +199,19 @@ export async function deleteInstalledSkill(skillName: string): Promise<DeleteSki
     `/api/skills/${encodeURIComponent(skillName)}`,
     { method: "DELETE" },
     "Failed to remove skill"
+  );
+}
+
+export async function importExternalSkill(
+  input: ImportExternalSkillRequest
+): Promise<ImportExternalSkillResponse> {
+  return await requestJson<ImportExternalSkillResponse>(
+    "/api/skills/import-external",
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to import external skill"
   );
 }
 

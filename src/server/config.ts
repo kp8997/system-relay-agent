@@ -135,6 +135,17 @@ export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): Sandbox
       ? "./workspace/skills"
       : undefined;
   const skillsRoot = configuredSkillsRoot || localSkillsFallback;
+  const rawExtraSkillsDirs = env.EXTRA_SKILLS_DIRS?.trim();
+  const extraSkillRoots = rawExtraSkillsDirs
+    ? Array.from(
+        new Set(
+          rawExtraSkillsDirs
+            .split(/[,:]/)
+            .map((item) => item.trim())
+            .filter(Boolean)
+        )
+      )
+    : undefined;
   const agyConfigDir = env.AGY_CONFIG_DIR?.trim();
   const ghToken = env.SANDBOX_GH_TOKEN?.trim();
 
@@ -150,6 +161,7 @@ export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): Sandbox
     contextRoot: env.CONTEXT_ROOT?.trim() || DEFAULT_CONTEXT_ROOT,
     uploadedDocsRoot: env.UPLOADED_DOCS_ROOT?.trim() || DEFAULT_UPLOADED_DOCS_ROOT,
     ...(skillsRoot ? { skillsRoot } : {}),
+    ...(extraSkillRoots && extraSkillRoots.length > 0 ? { extraSkillRoots } : {}),
     ...(agyConfigDir ? { agyConfigDir } : {}),
     ...(ghToken ? { ghToken } : {}),
     uid: parsePositiveIntEnv(env.SANDBOX_UID, DEFAULT_SANDBOX_UID, "SANDBOX_UID"),

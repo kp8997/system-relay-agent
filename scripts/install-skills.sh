@@ -72,19 +72,18 @@ COMMIT_SHA="$(git -C "$CLONE_DIR" rev-parse HEAD)"
 mkdir -p "$SKILLS_ROOT"
 
 declare -A DISCOVERED=()
-for BASE in "$CLONE_DIR" "${CLONE_DIR}/skills"; do
-  [ -d "$BASE" ] || continue
-  for DIR in "$BASE"/*; do
-    [ -d "$DIR" ] || continue
-    [ -L "$DIR" ] && continue
-    NAME="$(basename "$DIR")"
-    [[ "$NAME" == .* ]] && continue
-    [ -f "${DIR}/SKILL.md" ] || continue
-    if [ -z "${DISCOVERED[$NAME]:-}" ]; then
-      DISCOVERED["$NAME"]="$DIR"
-    fi
-  done
-done
+while IFS= read -r -d '' SKILL_FILE; do
+  DIR="$(dirname "$SKILL_FILE")"
+  [ -L "$DIR" ] && continue
+  [ -L "$SKILL_FILE" ] && continue
+  NAME="$(basename "$DIR")"
+  [[ "$NAME" == .* ]] && continue
+  if [ -z "${DISCOVERED[$NAME]:-}" ]; then
+    DISCOVERED["$NAME"]="$DIR"
+  fi
+done < <(find "$CLONE_DIR" -mindepth 2 -maxdepth 7 \
+  \( -name .git -o -name node_modules -o -name dist -o -name build -o -name vendor \) -prune -o \
+  -type f -name 'SKILL.md' -print0 2>/dev/null | LC_ALL=C sort -z)
 
 if [ "${#DISCOVERED[@]}" -eq 0 ]; then
   echo "No <skill>/SKILL.md directories found in ${NORMALIZED_REPO}" >&2

@@ -42,6 +42,7 @@ export interface SandboxConfig {
   contextRoot: string;
   uploadedDocsRoot: string;
   skillsRoot?: string;
+  extraSkillRoots?: string[];
   agyConfigDir?: string;
   ghToken?: string;
   uid: number;

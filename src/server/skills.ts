@@ -4,6 +4,34 @@ import type { SkillSummary } from "../shared/chat.js";
 
 const MAX_DESCRIPTION_LENGTH = 240;
 
+/**
+ * Extracts the YAML frontmatter `name:` field from a `SKILL.md` file, if present.
+ */
+export function extractSkillName(markdown: string): string | undefined {
+  const fmMatch = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!fmMatch || !fmMatch[1]) {
+    return undefined;
+  }
+  const lines = fmMatch[1].split(/\r?\n/);
+  for (const line of lines) {
+    const match = line.match(/^name\s*:\s*(.*)$/);
+    if (!match) {
+      continue;
+    }
+    let raw = (match[1] ?? "").trim();
+    if (
+      (raw.startsWith('"') && raw.endsWith('"')) ||
+      (raw.startsWith("'") && raw.endsWith("'"))
+    ) {
+      raw = raw.slice(1, -1).trim();
+    }
+    if (raw.length > 0) {
+      return raw;
+    }
+  }
+  return undefined;
+}
+
 export function extractSkillDescription(markdown: string): string | undefined {
   const fmMatch = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (!fmMatch || !fmMatch[1]) {

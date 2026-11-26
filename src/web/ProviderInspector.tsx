@@ -1,5 +1,6 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  ExternalSkillRecord,
   GetSessionUsageResponse,
   ProviderCapabilitiesResponse,
   ProviderSettingsResponse,
@@ -17,6 +18,7 @@ import {
   fetchProviderStatus,
   fetchSessionUsage,
   fetchSkillsWithMeta,
+  importExternalSkill,
   installGitHubSkills,
   previewGitHubSkills,
   recycleProviderPool,
@@ -94,8 +96,10 @@ export function ProviderInspector({
 
   // Skills tab state
   const [skillsList, setSkillsList] = useState<SkillRecord[]>([]);
+  const [externalSkills, setExternalSkills] = useState<ExternalSkillRecord[]>([]);
   const [skillsRootConfigured, setSkillsRootConfigured] = useState<boolean>(true);
   const [skillsLoading, setSkillsLoading] = useState<boolean>(false);
+  const [importingExternalKey, setImportingExternalKey] = useState<string | null>(null);
   const [repoInput, setRepoInput] = useState<string>("");
   const [refInput, setRefInput] = useState<string>("");
   const [targetAllProviders, setTargetAllProviders] = useState<boolean>(true);
@@ -168,6 +172,7 @@ export function ProviderInspector({
         return;
       }
       setSkillsList(response.skills);
+      setExternalSkills(response.externalSkills ?? []);
       setSkillsRootConfigured(response.skillsRootConfigured ?? true);
     } catch (err) {
       if (signal?.aborted) {
@@ -435,13 +440,37 @@ export function ProviderInspector({
       await deleteInstalledSkill(skillName);
       setConfirmRemoveSkill(null);
       setSkillsList((prev) => prev.filter((item) => item.name !== skillName));
-      await loadProviderData(selectedProviderId);
+      await Promise.all([loadSkillsData(), loadProviderData(selectedProviderId)]);
       onSkillsChanged?.();
       setNotice(`Removed skill "${skillName}".`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to remove skill");
     } finally {
       setBusySkillName(null);
+    }
+  };
+
+  const handleImportExternalSkill = async (item: ExternalSkillRecord) => {
+    const key = `${item.sourceId}:${item.name}`;
+    setImportingExternalKey(key);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await importExternalSkill({
+        sourceId: item.sourceId,
+        skillName: item.name
+      });
+      await Promise.all([loadSkillsData(), loadProviderData(selectedProviderId)]);
+      onSkillsChanged?.();
+      setNotice(
+        `Imported "${res.skill.name}" from ${item.sourceLabel}.${
+          res.recycledCount > 0 ? ` Recycled ${res.recycledCount} warm sandbox(es).` : ""
+        }`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to import "${item.name}"`);
+    } finally {
+      setImportingExternalKey(null);
     }
   };
 
@@ -1123,7 +1152,7 @@ export function ProviderInspector({
 
                   {previewData.availableSkills.length === 0 ? (
                     <p className="text-zinc-400">
-                      No `&lt;skill&gt;/SKILL.md` directories were found in this repository.
+                      No skill directories containing SKILL.md were found in this repository.
                     </p>
                   ) : (
                     <ul className="max-h-60 space-y-1.5 overflow-y-auto pr-1">
@@ -1367,6 +1396,58 @@ export function ProviderInspector({
                   ))
                 )}
               </div>
+
+              {externalSkills.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Detected on Server / Provider Volume ({externalSkills.length})
+                    </h3>
+                  </div>
+
+                  <ul className="space-y-2">
+                    {externalSkills.map((item) => {
+                      const extKey = `${item.sourceId}:${item.name}`;
+                      const isImporting = importingExternalKey === extKey;
+                      return (
+                        <li
+                          key={extKey}
+                          className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-zinc-800 bg-[#111113] p-3"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono font-medium text-zinc-100">
+                                {item.name}
+                              </span>
+                              <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                                {item.sourceLabel}
+                              </span>
+                            </div>
+                            {item.description && (
+                              <p className="mt-1 text-[11px] text-zinc-400">{item.description}</p>
+                            )}
+                          </div>
+
+                          {item.alreadyInWorkspace ? (
+                            <span className="rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-400">
+                              In Workspace
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isImporting}
+                              onClick={() => void handleImportExternalSkill(item)}
+                              className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-500 disabled:opacity-50"
+                            >
+                              {isImporting ? "Importing…" : "Import to Workspace"}
+                            </button>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
             </div>
           )}
         </div>

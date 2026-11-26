@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type {
+  ExternalSkillRecord,
   InstallGitHubSkillsResponse,
   PreviewGitHubSkillsResponse,
   SkillPreviewItem,
@@ -13,7 +14,7 @@ import type {
   SkillSourceType,
   SyncSkillsResponse
 } from "../shared/chat.js";
-import { discoverSkills, extractSkillDescription } from "./skills.js";
+import { discoverSkills, extractSkillDescription, extractSkillName } from "./skills.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -376,10 +377,17 @@ function copyTreeHardlinkSafe(srcDir: string, destDir: string): void {
   }
 }
 
-function copyDirectoryValidated(srcDir: string, destDir: string): void {
+function copyDirectoryValidated(
+  srcDir: string,
+  destDir: string,
+  options: { skipGitDir?: boolean } = {}
+): void {
   fs.mkdirSync(destDir, { recursive: true });
   const entries = fs.readdirSync(srcDir, { withFileTypes: true });
   for (const entry of entries) {
+    if (options.skipGitDir && entry.name === ".git") {
+      continue;
+    }
     const srcPath = path.join(srcDir, entry.name);
     const destPath = path.join(destDir, entry.name);
     const lstat = fs.lstatSync(srcPath);
@@ -391,17 +399,23 @@ function copyDirectoryValidated(srcDir: string, destDir: string): void {
       );
     }
     if (lstat.isDirectory()) {
-      copyDirectoryValidated(srcPath, destPath);
+      copyDirectoryValidated(srcPath, destPath, options);
     } else if (lstat.isFile()) {
       fs.copyFileSync(srcPath, destPath);
     }
   }
 }
 
-function measureDirectoryBytes(dirPath: string): number {
+function measureDirectoryBytes(
+  dirPath: string,
+  options: { skipGitDir?: boolean } = {}
+): number {
   let total = 0;
   const entries = fs.readdirSync(dirPath, { withFileTypes: true });
   for (const entry of entries) {
+    if (options.skipGitDir && entry.name === ".git") {
+      continue;
+    }
     const fullPath = path.join(dirPath, entry.name);
     const lstat = fs.lstatSync(fullPath);
     if (lstat.isSymbolicLink()) {
@@ -412,7 +426,7 @@ function measureDirectoryBytes(dirPath: string): number {
       );
     }
     if (lstat.isDirectory()) {
-      total += measureDirectoryBytes(fullPath);
+      total += measureDirectoryBytes(fullPath, options);
     } else if (lstat.isFile()) {
       total += lstat.size;
     }
@@ -665,73 +679,192 @@ async function cloneGitHubRepository(options: {
   }
 }
 
+const MAX_DISCOVERY_DEPTH = 6;
+const MAX_DISCOVERY_DIRS = 500;
+const IGNORED_DISCOVERY_DIRS = new Set([
+  ".git",
+  ".github",
+  ".vscode",
+  ".idea",
+  ".changeset",
+  ".next",
+  ".turbo",
+  "node_modules",
+  "dist",
+  "build",
+  "coverage",
+  "vendor",
+  "__pycache__"
+]);
+const ALLOWED_HIDDEN_SKILL_CONTAINERS = new Set([".agents", ".claude", ".gemini", ".cursor"]);
+
 interface DiscoveredCloneSkill {
   name: string;
   description?: string;
   sourceDir: string;
   sizeBytes: number;
+  skipGitDir?: boolean;
 }
 
-function discoverClonedSkills(cloneDir: string): DiscoveredCloneSkill[] {
+function resolveValidSkillName(content: string, fallbackDirName?: string): string | null {
+  const fromFrontmatter = extractSkillName(content)?.toLowerCase();
+  if (fromFrontmatter && SKILL_NAME_REGEX.test(fromFrontmatter)) {
+    return fromFrontmatter;
+  }
+  if (fallbackDirName) {
+    if (SKILL_NAME_REGEX.test(fallbackDirName)) {
+      return fallbackDirName;
+    }
+    const lower = fallbackDirName.toLowerCase();
+    if (SKILL_NAME_REGEX.test(lower)) {
+      return lower;
+    }
+  }
+  return null;
+}
+
+function isWithinRootReal(rootReal: string, candidateReal: string): boolean {
+  const rel = path.relative(rootReal, candidateReal);
+  return Boolean(rel && rel !== "." && !rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function discoverClonedSkills(
+  cloneDir: string,
+  options: { fallbackRootName?: string } = {}
+): DiscoveredCloneSkill[] {
   const realCloneDir = fs.realpathSync(cloneDir);
-  const candidates: string[] = [realCloneDir];
-  const nestedSkillsDir = path.join(realCloneDir, "skills");
-  if (fs.existsSync(nestedSkillsDir)) {
-    try {
-      const nestedLstat = fs.lstatSync(nestedSkillsDir);
-      if (!nestedLstat.isSymbolicLink() && nestedLstat.isDirectory()) {
-        candidates.push(fs.realpathSync(nestedSkillsDir));
+  const byName = new Map<string, DiscoveredCloneSkill>();
+
+  const queue: Array<{ dir: string; entryName: string; depth: number }> = [
+    { dir: realCloneDir, entryName: "", depth: 0 }
+  ];
+  let visitedDirs = 0;
+
+  while (queue.length > 0 && visitedDirs < MAX_DISCOVERY_DIRS) {
+    const current = queue.shift()!;
+    visitedDirs += 1;
+
+    if (current.depth >= 1) {
+      const skillFile = path.join(current.dir, "SKILL.md");
+      if (fs.existsSync(skillFile)) {
+        try {
+          const fileLstat = fs.lstatSync(skillFile);
+          if (!fileLstat.isSymbolicLink() && fileLstat.isFile()) {
+            const content = fs.readFileSync(skillFile, "utf8");
+            const skillName = resolveValidSkillName(content, current.entryName);
+            if (skillName) {
+              const sizeBytes = measureDirectoryBytes(current.dir);
+              if (sizeBytes > MAX_SKILL_BYTES) {
+                throw new SkillsManagerError(
+                  "quota_exceeded",
+                  `Skill "${skillName}" exceeds max size (${MAX_SKILL_BYTES} bytes)`,
+                  413
+                );
+              }
+              if (!byName.has(skillName)) {
+                const description = extractSkillDescription(content);
+                byName.set(skillName, {
+                  name: skillName,
+                  ...(description ? { description } : {}),
+                  sourceDir: current.dir,
+                  sizeBytes
+                });
+              }
+              // Treat a matched skill directory as a leaf so nested examples/references don't duplicate.
+              continue;
+            }
+          }
+        } catch (error) {
+          if (error instanceof SkillsManagerError) {
+            throw error;
+          }
+          // Skip unreadable SKILL.md entries
+        }
       }
+    }
+
+    if (current.depth >= MAX_DISCOVERY_DEPTH) {
+      continue;
+    }
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current.dir, { withFileTypes: true });
     } catch {
-      // Ignore unreadable nested skills directory
+      continue;
+    }
+
+    // Sort non-hidden entries before allowed hidden containers, then alphabetically.
+    entries.sort((a, b) => {
+      const aHidden = a.name.startsWith(".") ? 1 : 0;
+      const bHidden = b.name.startsWith(".") ? 1 : 0;
+      if (aHidden !== bHidden) {
+        return aHidden - bHidden;
+      }
+      return a.name.localeCompare(b.name);
+    });
+
+    for (const entry of entries) {
+      if (IGNORED_DISCOVERY_DIRS.has(entry.name)) {
+        continue;
+      }
+      if (entry.name.startsWith(".") && !ALLOWED_HIDDEN_SKILL_CONTAINERS.has(entry.name)) {
+        continue;
+      }
+
+      const childPath = path.join(current.dir, entry.name);
+      try {
+        const lstat = fs.lstatSync(childPath);
+        if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+          continue;
+        }
+        const realChild = fs.realpathSync(childPath);
+        if (!isWithinRootReal(realCloneDir, realChild)) {
+          continue;
+        }
+        queue.push({
+          dir: realChild,
+          entryName: entry.name,
+          depth: current.depth + 1
+        });
+      } catch {
+        // Skip unreadable entries
+      }
     }
   }
 
-  const byName = new Map<string, DiscoveredCloneSkill>();
-  for (const baseDir of candidates) {
-    const entries = fs.readdirSync(baseDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.name.startsWith(".")) {
-        continue;
-      }
-      if (!SKILL_NAME_REGEX.test(entry.name)) {
-        continue;
-      }
-      const candidateDir = path.join(baseDir, entry.name);
-      const lstat = fs.lstatSync(candidateDir);
-      if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
-        continue;
-      }
-      const skillFile = path.join(candidateDir, "SKILL.md");
-      if (!fs.existsSync(skillFile)) {
-        continue;
-      }
-      const fileLstat = fs.lstatSync(skillFile);
-      if (fileLstat.isSymbolicLink() || !fileLstat.isFile()) {
-        continue;
-      }
-      const realSkillDir = fs.realpathSync(candidateDir);
-      const rel = path.relative(realCloneDir, realSkillDir);
-      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
-        continue;
-      }
-
-      const sizeBytes = measureDirectoryBytes(realSkillDir);
-      if (sizeBytes > MAX_SKILL_BYTES) {
-        throw new SkillsManagerError(
-          "quota_exceeded",
-          `Skill "${entry.name}" exceeds max size (${MAX_SKILL_BYTES} bytes)`,
-          413
-        );
-      }
-      const description = extractSkillDescription(fs.readFileSync(skillFile, "utf8"));
-      if (!byName.has(entry.name)) {
-        byName.set(entry.name, {
-          name: entry.name,
-          ...(description ? { description } : {}),
-          sourceDir: realSkillDir,
-          sizeBytes
-        });
+  // Root single-skill repo fallback when no nested skill directories were discovered.
+  if (byName.size === 0) {
+    const rootSkillFile = path.join(realCloneDir, "SKILL.md");
+    if (fs.existsSync(rootSkillFile)) {
+      try {
+        const fileLstat = fs.lstatSync(rootSkillFile);
+        if (!fileLstat.isSymbolicLink() && fileLstat.isFile()) {
+          const content = fs.readFileSync(rootSkillFile, "utf8");
+          const skillName = resolveValidSkillName(content, options.fallbackRootName);
+          if (skillName) {
+            const sizeBytes = measureDirectoryBytes(realCloneDir, { skipGitDir: true });
+            if (sizeBytes > MAX_SKILL_BYTES) {
+              throw new SkillsManagerError(
+                "quota_exceeded",
+                `Skill "${skillName}" exceeds max size (${MAX_SKILL_BYTES} bytes)`,
+                413
+              );
+            }
+            const description = extractSkillDescription(content);
+            byName.set(skillName, {
+              name: skillName,
+              ...(description ? { description } : {}),
+              sourceDir: realCloneDir,
+              sizeBytes,
+              skipGitDir: true
+            });
+          }
+        }
+      } catch (error) {
+        if (error instanceof SkillsManagerError) {
+          throw error;
+        }
       }
     }
   }
@@ -743,7 +876,8 @@ function installSingleSkillDir(
   skillsRoot: string,
   name: string,
   sourceDir: string,
-  targetEnabled: boolean
+  targetEnabled: boolean,
+  options: { skipGitDir?: boolean } = {}
 ): void {
   const activeDir = path.join(skillsRoot, name);
   const disabledBase = path.join(skillsRoot, SKILLS_DISABLED_DIRNAME);
@@ -758,7 +892,7 @@ function installSingleSkillDir(
   );
   fs.rmSync(stagingDir, { recursive: true, force: true });
   try {
-    copyDirectoryValidated(sourceDir, stagingDir);
+    copyDirectoryValidated(sourceDir, stagingDir, options);
     fs.rmSync(targetDir, { recursive: true, force: true });
     fs.renameSync(stagingDir, targetDir);
     if (fs.existsSync(otherDir)) {
@@ -788,7 +922,9 @@ export async function previewSkillsFromGitHub(options: {
   const tempRoot = path.dirname(cloneDir);
 
   try {
-    const discovered = discoverClonedSkills(cloneDir);
+    const discovered = discoverClonedSkills(cloneDir, {
+      fallbackRootName: repoSlug.split("/")[1]
+    });
     const existing = new Map(
       listAllSkills(options.skillsRoot).map((item) => [item.name, item])
     );
@@ -856,7 +992,9 @@ export async function installSkillsFromGitHub(options: {
   const tempRoot = path.dirname(cloneDir);
 
   try {
-    const discovered = discoverClonedSkills(cloneDir);
+    const discovered = discoverClonedSkills(cloneDir, {
+      fallbackRootName: repoSlug.split("/")[1]
+    });
     if (discovered.length === 0) {
       throw new SkillsManagerError(
         "not_found",
@@ -898,7 +1036,9 @@ export async function installSkillsFromGitHub(options: {
     const now = new Date().toISOString();
 
     for (const item of toInstall) {
-      installSingleSkillDir(skillsRoot, item.name, item.sourceDir, true);
+      installSingleSkillDir(skillsRoot, item.name, item.sourceDir, true, {
+        skipGitDir: item.skipGitDir
+      });
       const prior = manifest.skills[item.name];
       manifest.skills[item.name] = {
         name: item.name,
@@ -962,7 +1102,9 @@ export async function syncSkillsFromSource(options: {
   const tempRoot = path.dirname(cloneDir);
 
   try {
-    const discovered = discoverClonedSkills(cloneDir);
+    const discovered = discoverClonedSkills(cloneDir, {
+      fallbackRootName: repoSlug.split("/")[1]
+    });
     const byName = new Map(discovered.map((item) => [item.name, item]));
     const now = new Date().toISOString();
     const updatedNames = new Set<string>();
@@ -972,7 +1114,9 @@ export async function syncSkillsFromSource(options: {
       if (!upstream) {
         continue;
       }
-      installSingleSkillDir(skillsRoot, tracked.name, upstream.sourceDir, tracked.enabled);
+      installSingleSkillDir(skillsRoot, tracked.name, upstream.sourceDir, tracked.enabled, {
+        skipGitDir: upstream.skipGitDir
+      });
       manifest.skills[tracked.name] = {
         ...tracked,
         ...(effectiveRef ? { ref: effectiveRef } : {}),
@@ -1078,4 +1222,282 @@ export function removeSkill(options: {
   writeSkillsManifest(skillsRoot, manifest);
   reconcileProviderSkillViews(skillsRoot, options.knownProviderIds ?? []);
   return true;
+}
+
+interface ExternalSkillCandidateRoot {
+  sourceId: string;
+  sourceLabel: string;
+  dirPath: string;
+}
+
+interface DiscoveredExternalSkillEntry extends ExternalSkillRecord {
+  skillDir: string;
+}
+
+function buildExternalSkillRoots(options: {
+  skillsRoot?: string;
+  agyConfigDir?: string;
+  extraSkillRoots?: readonly string[];
+}): ExternalSkillCandidateRoot[] {
+  let workspaceReal: string | null = null;
+  if (options.skillsRoot?.trim()) {
+    try {
+      workspaceReal = fs.realpathSync(path.resolve(options.skillsRoot.trim()));
+    } catch {
+      workspaceReal = path.resolve(options.skillsRoot.trim());
+    }
+  }
+
+  const roots: ExternalSkillCandidateRoot[] = [];
+  const seenRealPaths = new Set<string>();
+
+  const tryAddRoot = (sourceId: string, sourceLabel: string, candidatePath: string) => {
+    const trimmed = candidatePath.trim();
+    if (!trimmed || !fs.existsSync(trimmed)) {
+      return;
+    }
+    let realDir: string;
+    try {
+      realDir = fs.realpathSync(trimmed);
+      if (!fs.statSync(realDir).isDirectory()) {
+        return;
+      }
+    } catch {
+      return;
+    }
+    if (workspaceReal && realDir === workspaceReal) {
+      return;
+    }
+    if (seenRealPaths.has(realDir)) {
+      return;
+    }
+    seenRealPaths.add(realDir);
+    roots.push({ sourceId, sourceLabel, dirPath: realDir });
+  };
+
+  const agyDir = options.agyConfigDir?.trim();
+  if (agyDir) {
+    for (const sub of ["config/skills", "skills", "antigravity/skills"]) {
+      tryAddRoot(`provider:agy/${sub}`, "Provider Volume (agy)", path.join(agyDir, sub));
+    }
+  }
+
+  for (let idx = 0; idx < (options.extraSkillRoots?.length ?? 0); idx += 1) {
+    const rawDir = options.extraSkillRoots![idx]!;
+    const labelBase = path.basename(path.resolve(rawDir)) || rawDir;
+    tryAddRoot(`host:${idx}`, `Host (${labelBase})`, rawDir);
+  }
+
+  return roots;
+}
+
+function scanExternalSkillRoot(
+  root: ExternalSkillCandidateRoot,
+  workspaceSkillNames: ReadonlySet<string>
+): DiscoveredExternalSkillEntry[] {
+  const MAX_EXT_DEPTH = 3;
+  const MAX_EXT_DIRS = 250;
+  const found: DiscoveredExternalSkillEntry[] = [];
+  const seenNames = new Set<string>();
+  const queue: Array<{ dir: string; entryName: string; depth: number }> = [
+    { dir: root.dirPath, entryName: "", depth: 0 }
+  ];
+  let visited = 0;
+
+  while (queue.length > 0 && visited < MAX_EXT_DIRS) {
+    const current = queue.shift()!;
+    visited += 1;
+
+    if (current.depth >= 1) {
+      const skillFile = path.join(current.dir, "SKILL.md");
+      if (fs.existsSync(skillFile)) {
+        try {
+          const lstat = fs.lstatSync(skillFile);
+          if (!lstat.isSymbolicLink() && lstat.isFile()) {
+            const content = fs.readFileSync(skillFile, "utf8");
+            const skillName = resolveValidSkillName(content, current.entryName);
+            if (skillName && !seenNames.has(skillName)) {
+              seenNames.add(skillName);
+              const description = extractSkillDescription(content);
+              found.push({
+                name: skillName,
+                ...(description ? { description } : {}),
+                sourceId: root.sourceId,
+                sourceLabel: root.sourceLabel,
+                alreadyInWorkspace: workspaceSkillNames.has(skillName),
+                skillDir: current.dir
+              });
+              continue;
+            }
+          }
+        } catch {
+          // Ignore unreadable external skill files
+        }
+      }
+    }
+
+    if (current.depth >= MAX_EXT_DEPTH) {
+      continue;
+    }
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || IGNORED_DISCOVERY_DIRS.has(entry.name)) {
+        continue;
+      }
+      const childPath = path.join(current.dir, entry.name);
+      try {
+        const lstat = fs.lstatSync(childPath);
+        if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+          continue;
+        }
+        const realChild = fs.realpathSync(childPath);
+        if (!isWithinRootReal(root.dirPath, realChild)) {
+          continue;
+        }
+        queue.push({
+          dir: realChild,
+          entryName: entry.name,
+          depth: current.depth + 1
+        });
+      } catch {
+        // Ignore unreadable entries or broken symlinks
+      }
+    }
+  }
+
+  return found;
+}
+
+/**
+ * Discovers skills installed on the server (provider OAuth volume or configured host skill roots)
+ * outside `SANDBOX_SKILLS_ROOT` so the UI can surface and import them into the workspace store.
+ */
+export function discoverExternalSkills(options: {
+  skillsRoot?: string;
+  agyConfigDir?: string;
+  extraSkillRoots?: readonly string[];
+}): ExternalSkillRecord[] {
+  const roots = buildExternalSkillRoots(options);
+  if (roots.length === 0) {
+    return [];
+  }
+  const workspaceSkillNames = new Set(listAllSkills(options.skillsRoot).map((s) => s.name));
+  const results: ExternalSkillRecord[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const root of roots) {
+    for (const entry of scanExternalSkillRoot(root, workspaceSkillNames)) {
+      const key = `${entry.sourceId}:${entry.name}`;
+      if (seenKeys.has(key)) {
+        continue;
+      }
+      seenKeys.add(key);
+      results.push({
+        name: entry.name,
+        ...(entry.description ? { description: entry.description } : {}),
+        sourceId: entry.sourceId,
+        sourceLabel: entry.sourceLabel,
+        alreadyInWorkspace: entry.alreadyInWorkspace
+      });
+    }
+  }
+
+  results.sort((a, b) => a.name.localeCompare(b.name) || a.sourceId.localeCompare(b.sourceId));
+  return results;
+}
+
+/**
+ * Imports a discovered external skill by validated `(sourceId, skillName)` into `skillsRoot`.
+ */
+export function importExternalSkill(options: {
+  skillsRoot: string | undefined;
+  agyConfigDir?: string;
+  extraSkillRoots?: readonly string[];
+  sourceId: string;
+  skillName: string;
+  providers?: readonly string[];
+  knownProviderIds?: readonly string[];
+}): SkillRecord {
+  const skillsRoot = assertSkillsRootConfigured(options.skillsRoot);
+  const cleanName = validateSkillName(options.skillName);
+  const sourceId = typeof options.sourceId === "string" ? options.sourceId.trim() : "";
+  if (!sourceId) {
+    throw new SkillsManagerError("bad_request", "Field 'sourceId' is required", 400);
+  }
+  const providers = normalizeSkillProviders(options.providers);
+
+  const roots = buildExternalSkillRoots({
+    skillsRoot,
+    agyConfigDir: options.agyConfigDir,
+    extraSkillRoots: options.extraSkillRoots
+  });
+  const matchingRoot = roots.find((root) => root.sourceId === sourceId);
+  if (!matchingRoot) {
+    throw new SkillsManagerError(
+      "not_found",
+      `External skill source "${sourceId}" was not found`,
+      404
+    );
+  }
+
+  const workspaceSkillNames = new Set(listAllSkills(skillsRoot).map((s) => s.name));
+  const match = scanExternalSkillRoot(matchingRoot, workspaceSkillNames).find(
+    (entry) => entry.name === cleanName
+  );
+  if (!match) {
+    throw new SkillsManagerError(
+      "not_found",
+      `Skill "${cleanName}" was not found in "${matchingRoot.sourceLabel}"`,
+      404
+    );
+  }
+
+  const sizeBytes = measureDirectoryBytes(match.skillDir);
+  if (sizeBytes > MAX_SKILL_BYTES) {
+    throw new SkillsManagerError(
+      "quota_exceeded",
+      `Skill "${cleanName}" exceeds max size (${MAX_SKILL_BYTES} bytes)`,
+      413
+    );
+  }
+
+  fs.mkdirSync(skillsRoot, { recursive: true });
+  const currentBytes = measureTotalSkillsBytes(skillsRoot);
+  if (currentBytes + sizeBytes > MAX_TOTAL_SKILLS_BYTES) {
+    throw new SkillsManagerError(
+      "quota_exceeded",
+      `Importing skill "${cleanName}" exceeds total workspace skills quota (${MAX_TOTAL_SKILLS_BYTES} bytes)`,
+      413
+    );
+  }
+
+  const manifest = readSkillsManifest(skillsRoot);
+  const now = new Date().toISOString();
+  installSingleSkillDir(skillsRoot, cleanName, match.skillDir, true);
+  const prior = manifest.skills[cleanName];
+  manifest.skills[cleanName] = {
+    name: cleanName,
+    sourceType: "local",
+    installedAt: prior?.installedAt ?? now,
+    updatedAt: now,
+    enabled: true,
+    providers
+  };
+
+  writeSkillsManifest(skillsRoot, manifest);
+  reconcileProviderSkillViews(skillsRoot, options.knownProviderIds ?? []);
+
+  const refreshed = listAllSkills(skillsRoot).find((item) => item.name === cleanName);
+  if (!refreshed) {
+    throw new SkillsManagerError("not_found", `Skill "${cleanName}" missing after import`, 404);
+  }
+  return refreshed;
 }
