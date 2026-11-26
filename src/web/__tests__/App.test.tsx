@@ -736,7 +736,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
 
       await waitFor(() => {
         expect(screen.getByText(/Workspace scope:/)).toBeInTheDocument();
-        expect(screen.getByText(/Response:[\s\S]*Summarize patterns/)).toBeInTheDocument();
+        expect(screen.getByText(/Current user request:[\s\S]*Summarize patterns/)).toBeInTheDocument();
       });
       expect(screen.getAllByText("Summarize patterns")).toHaveLength(1);
     } finally {

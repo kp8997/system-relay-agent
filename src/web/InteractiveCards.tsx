@@ -24,11 +24,11 @@ export function ThoughtBlock({ thoughtText, isStreaming = false }: ThoughtBlockP
   }
 
   return (
-    <details className="rounded-xl border border-slate-800 bg-slate-900/80 px-3.5 py-2.5 text-xs text-slate-300">
-      <summary className="cursor-pointer select-none font-semibold uppercase tracking-wider text-slate-400">
+    <details className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 px-3.5 py-2 text-xs text-zinc-400">
+      <summary className="cursor-pointer select-none font-medium text-zinc-300 transition hover:text-zinc-100">
         {isStreaming ? "Reasoning (Streaming…)" : "Reasoning"}
       </summary>
-      <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-slate-300">
+      <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-zinc-300">
         {thoughtText}
       </pre>
     </details>
@@ -45,21 +45,21 @@ export function ToolCallPills({ toolCalls }: ToolCallPillsProps) {
   }
 
   return (
-    <div className="flex flex-wrap gap-2" aria-label="Tool activity">
+    <div className="flex flex-wrap gap-1.5" aria-label="Tool activity">
       {toolCalls.map((tool) => {
         const done = tool.status === "completed";
         return (
           <span
             key={tool.callId}
-            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs ${
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] ${
               done
-                ? "border-emerald-500/30 bg-emerald-950/30 text-emerald-200"
-                : "border-sky-500/40 bg-sky-950/30 text-sky-200"
+                ? "border-emerald-500/30 bg-emerald-950/25 text-emerald-200"
+                : "border-sky-500/35 bg-sky-950/25 text-sky-200"
             }`}
           >
             <span className="font-medium">{tool.title}</span>
             {tool.detail && <span className="font-mono text-[11px] opacity-80">{tool.detail}</span>}
-            <span className="rounded bg-slate-950/60 px-1.5 py-0.5 text-[10px] uppercase tracking-wide">
+            <span className="rounded bg-zinc-950/70 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-zinc-300">
               {tool.status}
             </span>
           </span>
