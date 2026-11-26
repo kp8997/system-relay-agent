@@ -4,7 +4,8 @@ import type {
   ExplorerFileResponse,
   ExplorerTreeEntry,
   RepoTreeResponse,
-  ResourceZone
+  ResourceZone,
+  SaveRepoFileResponse
 } from "../shared/chat.js";
 import { resolveSafeRepoFilePath } from "./gitInspector.js";
 import { resolveRepoPath } from "./repos.js";
@@ -359,4 +360,100 @@ export function readWorkspaceResourceFile(
       500
     );
   }
+}
+
+/**
+ * Atomically writes UTF-8 text into a file within the repository root when explicitly
+ * edited from Explorer. Rejects hidden dot-segments (`.env*`, `.git`, etc.), symlink
+ * escapes, binary NUL payloads, and files exceeding 512 KiB.
+ */
+export function writeRepoFile(
+  reposRoot: string,
+  repoName: string,
+  rawFilePath: string,
+  content: string
+): SaveRepoFileResponse {
+  const repoReal = resolveVerifiedRepoRoot(reposRoot, repoName);
+  const segments = validateAndNormalizeSegments(rawFilePath, false);
+  for (const segment of segments) {
+    if (isBlockedWriteSegment(segment)) {
+      throw new RepoExplorerError(
+        "forbidden_path",
+        `Writing to hidden or protected path "${segment}" is forbidden`,
+        403
+      );
+    }
+  }
+  if (content.includes("\0")) {
+    throw new RepoExplorerError("invalid_path", "File content must be valid UTF-8 text without NUL bytes", 400);
+  }
+  const sizeBytes = Buffer.byteLength(content, "utf8");
+  if (sizeBytes > MAX_EXPLORER_FILE_BYTES) {
+    throw new RepoExplorerError(
+      "payload_too_large",
+      `File exceeds maximum editable size (${MAX_EXPLORER_FILE_BYTES} bytes)`,
+      413
+    );
+  }
+
+  const cleanRel = segments.join("/");
+  let safeFile: { relPath: string; hostPath: string };
+  try {
+    safeFile = resolveSafeRepoFilePath(repoReal, cleanRel);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Invalid repository file path";
+    const status = message.toLowerCase().includes("escap") || message.toLowerCase().includes("forbidden")
+      ? 403
+      : 400;
+    throw new RepoExplorerError(status === 403 ? "forbidden_path" : "invalid_path", message, status);
+  }
+
+  const parentDir = path.dirname(safeFile.hostPath);
+  if (!fs.existsSync(parentDir)) {
+    throw new RepoExplorerError("not_found", `Parent directory for "${safeFile.relPath}" does not exist`, 404);
+  }
+  const parentReal = fs.realpathSync(parentDir);
+  if (!isInsideRoot(repoReal, parentReal)) {
+    throw new RepoExplorerError("forbidden_path", "Target directory symlink escapes repository root", 403);
+  }
+  if (fs.existsSync(safeFile.hostPath)) {
+    const lstat = fs.lstatSync(safeFile.hostPath);
+    if (lstat.isSymbolicLink()) {
+      const targetReal = fs.realpathSync(safeFile.hostPath);
+      if (!isInsideRoot(repoReal, targetReal)) {
+        throw new RepoExplorerError("forbidden_path", "Target symlink escapes repository root", 403);
+      }
+    } else if (!lstat.isFile()) {
+      throw new RepoExplorerError("invalid_path", "Target path is not a regular file", 400);
+    }
+  }
+
+  const targetHostPath = path.join(parentReal, path.basename(safeFile.hostPath));
+  const tmpPath = path.join(
+    parentReal,
+    `.relay-edit-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, targetHostPath);
+  } catch (error) {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // ignore cleanup error
+    }
+    throw new RepoExplorerError(
+      "explorer_error",
+      error instanceof Error ? error.message : "Failed to save repository file",
+      500
+    );
+  }
+
+  return {
+    repoName,
+    path: safeFile.relPath,
+    sizeBytes
+  };
 }

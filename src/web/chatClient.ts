@@ -58,6 +58,8 @@ import type {
   RevertNoteResponse,
   SaveNoteRequest,
   SaveNoteResponse,
+  SaveRepoFileRequest,
+  SaveRepoFileResponse,
   SendMessageResponse,
   SessionEvent,
   SessionRecord,
@@ -891,5 +893,23 @@ export async function fetchResourceFile(
       signal
     },
     "Failed to read workspace resource file"
+  );
+}
+
+export async function saveRepoFile(
+  repoName: string,
+  payload: SaveRepoFileRequest
+): Promise<SaveRepoFileResponse> {
+  return requestJson<SaveRepoFileResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/file`,
+    {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify(payload)
+    },
+    "Failed to save repository file"
   );
 }

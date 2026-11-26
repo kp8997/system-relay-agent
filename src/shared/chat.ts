@@ -920,3 +920,14 @@ export interface ExplorerFileResponse {
   truncated: boolean;
   isBinary: boolean;
 }
+
+export interface SaveRepoFileRequest {
+  path: string;
+  content: string;
+}
+
+export interface SaveRepoFileResponse {
+  repoName: string;
+  path: string;
+  sizeBytes: number;
+}

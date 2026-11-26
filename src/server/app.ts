@@ -44,6 +44,7 @@ import type {
   ResolveApprovalResponse,
   RevertNoteRequest,
   SaveNoteRequest,
+  SaveRepoFileRequest,
   SendMessageRequest,
   SendMessageResponse,
   SessionEvent,
@@ -91,7 +92,8 @@ import {
   listRepoTree,
   readRepoFile,
   readWorkspaceResourceFile,
-  RepoExplorerError
+  RepoExplorerError,
+  writeRepoFile
 } from "./repoExplorer.js";
 import { discoverRepos, RepoPathError, resolveRepoPath } from "./repos.js";
 import {
@@ -639,6 +641,28 @@ function createRelayAppWithResolvedRuntime(
     const relPath = c.req.query("path") ?? "";
     try {
       return c.json(readRepoFile(config.reposRoot, repoName, relPath));
+    } catch (error) {
+      return respondExplorerError(c, error);
+    }
+  });
+
+  app.put("/api/repos/:name/file", async (c) => {
+    const repoName = c.req.param("name");
+    if (hasActiveTurnForRepo(repoName)) {
+      return c.json(
+        errorBody("conflict", "Cannot save file while an agent turn is active on this repository"),
+        409
+      );
+    }
+    const body = await c.req.json<Partial<SaveRepoFileRequest>>().catch(() => null);
+    if (!body || typeof body.path !== "string" || typeof body.content !== "string") {
+      return c.json(
+        errorBody("bad_request", "Fields 'path' and 'content' must be strings"),
+        400
+      );
+    }
+    try {
+      return c.json(writeRepoFile(config.reposRoot, repoName, body.path, body.content), 200);
     } catch (error) {
       return respondExplorerError(c, error);
     }

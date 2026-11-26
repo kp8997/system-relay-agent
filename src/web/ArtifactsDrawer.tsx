@@ -2,13 +2,16 @@ import { useCallback, useEffect, useState } from "react";
 import type { ArtifactKind, ArtifactRecord } from "../shared/chat.js";
 import { deleteArtifact, fetchArtifacts } from "./chatClient.js";
 import { MarkdownContent } from "./MarkdownContent.js";
+import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
 export interface ArtifactsDrawerProps {
   open: boolean;
   sessionId: string;
+  activeRepoName?: string | null;
   onClose: () => void;
   onJumpToMessage: (sessionId: string, messageId: string | null) => void;
   onOpenRepoFile?: (filePath: string) => void;
+  onOpenExplorerFile?: (target: ExplorerFileTarget) => void;
   onArtifactDeleted?: (artifact: ArtifactRecord) => void;
 }
 
@@ -54,9 +57,11 @@ function buildDownloadFilename(artifact: ArtifactRecord): string {
 export function ArtifactsDrawer({
   open,
   sessionId,
+  activeRepoName = null,
   onClose,
   onJumpToMessage,
   onOpenRepoFile,
+  onOpenExplorerFile,
   onArtifactDeleted
 }: ArtifactsDrawerProps) {
   const [scope, setScope] = useState<ArtifactScope>("session");
@@ -381,7 +386,12 @@ export function ArtifactsDrawer({
                   </div>
                 </div>
                 <div className="min-h-0 flex-1 overflow-y-auto p-4 text-sm text-zinc-200">
-                  <MarkdownContent content={selected.content} isStreaming={false} />
+                  <MarkdownContent
+                    content={selected.content}
+                    isStreaming={false}
+                    activeRepoName={selected.repoName ?? activeRepoName}
+                    onOpenExplorerFile={onOpenExplorerFile}
+                  />
                 </div>
               </>
             ) : (

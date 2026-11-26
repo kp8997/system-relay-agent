@@ -1,6 +1,11 @@
 import { createContext, isValidElement, lazy, type ReactNode, Suspense, useContext, useMemo, useState } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import {
+  type ExplorerFileTarget,
+  parseInlineFileToken,
+  parseWorkspaceFileHref
+} from "./workspaceLinks.js";
 
 const LazyMermaidBlock = lazy(async () => {
   const mod = await import("./MermaidBlock");
@@ -13,6 +18,15 @@ const LazyMathMarkdown = lazy(async () => {
 });
 
 const StreamingMarkdownContext = createContext(false);
+
+interface ExplorerLinkContextValue {
+  activeRepoName: string | null;
+  onOpenExplorerFile?: (target: ExplorerFileTarget) => void;
+}
+
+const ExplorerLinkContext = createContext<ExplorerLinkContextValue>({
+  activeRepoName: null
+});
 
 function extractTextContent(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") {
@@ -123,29 +137,14 @@ const markdownComponents: Components = {
   strong: ({ children }) => <strong className="font-semibold text-zinc-50">{children}</strong>,
   em: ({ children }) => <em className="italic text-zinc-200">{children}</em>,
   a: ({ href, children }) => {
-    const safeHref = sanitizeHref(href);
-    if (!safeHref) {
-      return <span className="text-zinc-300">{children}</span>;
-    }
-    const external = safeHref.startsWith("http:") || safeHref.startsWith("https:");
-    return (
-      <a
-        href={safeHref}
-        {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
-        className="text-sky-400 underline decoration-sky-400/50 underline-offset-2 transition hover:text-sky-300"
-      >
-        {children}
-      </a>
-    );
+    return <AnchorRenderer href={href}>{children}</AnchorRenderer>;
   },
   pre: ({ children }) => {
     return <PreCodeBlock>{children}</PreCodeBlock>;
   },
-  code: ({ children }) => (
-    <code className="rounded-md bg-zinc-800/90 px-1.5 py-0.5 font-mono text-[12.5px] text-amber-200/90">
-      {children}
-    </code>
-  ),
+  code: ({ className, children }) => {
+    return <InlineCodeRenderer className={className}>{children}</InlineCodeRenderer>;
+  },
   table: ({ children }) => (
     <div className="my-3 overflow-x-auto rounded-xl border border-zinc-800 bg-zinc-900/50">
       <table className="w-full border-collapse text-left text-xs">{children}</table>
@@ -161,6 +160,63 @@ const markdownComponents: Components = {
   ),
   td: ({ children }) => <td className="px-3 py-2 align-top text-zinc-300">{children}</td>
 };
+
+function AnchorRenderer({ href, children }: { href?: string; children: ReactNode }) {
+  const { activeRepoName, onOpenExplorerFile } = useContext(ExplorerLinkContext);
+  if (href && onOpenExplorerFile) {
+    const target = parseWorkspaceFileHref(href, activeRepoName);
+    if (target) {
+      return (
+        <button
+          type="button"
+          onClick={() => onOpenExplorerFile(target)}
+          className="cursor-pointer text-left text-sky-400 underline decoration-sky-400/50 underline-offset-2 transition hover:text-sky-300"
+        >
+          {children}
+        </button>
+      );
+    }
+  }
+
+  const safeHref = sanitizeHref(href);
+  if (!safeHref) {
+    return <span className="text-zinc-300">{children}</span>;
+  }
+  const external = safeHref.startsWith("http:") || safeHref.startsWith("https:");
+  return (
+    <a
+      href={safeHref}
+      {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
+      className="text-sky-400 underline decoration-sky-400/50 underline-offset-2 transition hover:text-sky-300"
+    >
+      {children}
+    </a>
+  );
+}
+
+function InlineCodeRenderer({ className, children }: { className?: string; children: ReactNode }) {
+  const { activeRepoName, onOpenExplorerFile } = useContext(ExplorerLinkContext);
+  if (!className && onOpenExplorerFile) {
+    const rawText = extractTextContent(children).trim();
+    const target = parseInlineFileToken(rawText, activeRepoName);
+    if (target) {
+      return (
+        <button
+          type="button"
+          onClick={() => onOpenExplorerFile(target)}
+          className="inline cursor-pointer rounded-md border border-sky-500/30 bg-zinc-800/90 px-1.5 py-0.5 font-mono text-[12.5px] text-sky-300 transition hover:border-sky-400 hover:bg-zinc-800"
+        >
+          {children}
+        </button>
+      );
+    }
+  }
+  return (
+    <code className="rounded-md bg-zinc-800/90 px-1.5 py-0.5 font-mono text-[12.5px] text-amber-200/90">
+      {children}
+    </code>
+  );
+}
 
 function PreCodeBlock({ children }: { children: ReactNode }) {
   const isStreaming = useContext(StreamingMarkdownContext);
@@ -308,9 +364,18 @@ function prepareMathContent(content: string): { text: string; hasMath: boolean }
   return { text: output, hasMath };
 }
 
+export function transformMarkdownUrl(url: string): string {
+  if (/^file:\/\//i.test(url.trim())) {
+    return url;
+  }
+  return defaultUrlTransform(url);
+}
+
 export interface MarkdownContentProps {
   content: string;
   isStreaming?: boolean;
+  activeRepoName?: string | null;
+  onOpenExplorerFile?: (target: ExplorerFileTarget) => void;
 }
 
 /**
@@ -318,26 +383,45 @@ export interface MarkdownContentProps {
  * task lists, lazy Mermaid diagrams, optional inline/block math, and sanitized links)
  * without enabling raw HTML execution.
  */
-export function MarkdownContent({ content, isStreaming = false }: MarkdownContentProps) {
+export function MarkdownContent({
+  content,
+  isStreaming = false,
+  activeRepoName = null,
+  onOpenExplorerFile
+}: MarkdownContentProps) {
   const prepared = useMemo(() => prepareMathContent(content), [content]);
+  const explorerLinkCtx = useMemo(
+    () => ({ activeRepoName, onOpenExplorerFile }),
+    [activeRepoName, onOpenExplorerFile]
+  );
 
   const plainMarkdown = (
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      urlTransform={transformMarkdownUrl}
+      components={markdownComponents}
+    >
       {prepared.text}
     </ReactMarkdown>
   );
 
   return (
     <StreamingMarkdownContext.Provider value={isStreaming}>
-      <div className="min-w-0 break-words">
-        {prepared.hasMath ? (
-          <Suspense fallback={plainMarkdown}>
-            <LazyMathMarkdown content={prepared.text} components={markdownComponents} />
-          </Suspense>
-        ) : (
-          plainMarkdown
-        )}
-      </div>
+      <ExplorerLinkContext.Provider value={explorerLinkCtx}>
+        <div className="min-w-0 break-words">
+          {prepared.hasMath ? (
+            <Suspense fallback={plainMarkdown}>
+              <LazyMathMarkdown
+                content={prepared.text}
+                components={markdownComponents}
+                urlTransform={transformMarkdownUrl}
+              />
+            </Suspense>
+          ) : (
+            plainMarkdown
+          )}
+        </div>
+      </ExplorerLinkContext.Provider>
     </StreamingMarkdownContext.Provider>
   );
 }

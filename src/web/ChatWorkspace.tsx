@@ -50,6 +50,7 @@ import type { ExplorerTargetRequest } from "./ExplorerPanel.js";
 import type { ProviderInspectorTab } from "./ProviderInspector.js";
 import { isSameResource, ResourceChips } from "./ResourceChips.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
+import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
 const DiffViewer = lazy(() =>
   import("./DiffViewer.js").then((mod) => ({ default: mod.DiffViewer }))
@@ -284,6 +285,7 @@ export function ChatWorkspace() {
   const [artifactsOpen, setArtifactsOpen] = useState<boolean>(false);
   const [explorerOpen, setExplorerOpen] = useState<boolean>(false);
   const [explorerTarget, setExplorerTarget] = useState<ExplorerTargetRequest | null>(null);
+  const [explorerToast, setExplorerToast] = useState<string | null>(null);
   const [sessionArtifactCount, setSessionArtifactCount] = useState<number>(0);
   const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null);
   const [providerInspectorOpen, setProviderInspectorOpen] = useState<boolean>(false);
@@ -1499,6 +1501,35 @@ export function ChatWorkspace() {
     }
   }, [activeSessionId, isLoadingEarlier, messages]);
 
+  const handleOpenExplorerFile = useCallback((target: ExplorerFileTarget) => {
+    setExplorerToast(null);
+    const currentSession = sessionsRef.current.find((s) => s.id === activeSessionIdRef.current);
+    let resolvedTarget: ExplorerFileTarget = target;
+    if (currentSession && !currentSession.repoName && target.zone === "context") {
+      const hasContextAttachment = currentSession.attachedResources.some(
+        (res) => res.zone === "context"
+      );
+      if (!hasContextAttachment && currentSession.attachedResources.length > 0) {
+        const firstAttached = currentSession.attachedResources[0]!;
+        if (firstAttached.zone === "uploaded_documents") {
+          resolvedTarget = { ...target, zone: "uploaded_documents" };
+        } else if (firstAttached.zone === "repos") {
+          const attachedRepoName = firstAttached.path.split("/")[0];
+          resolvedTarget = {
+            ...target,
+            zone: "repos",
+            ...(attachedRepoName ? { repoName: attachedRepoName } : {})
+          };
+        }
+      }
+    }
+    setExplorerTarget({
+      ...resolvedTarget,
+      requestId: Date.now()
+    });
+    setExplorerOpen(true);
+  }, []);
+
   return (
     <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/60 lg:flex-row">
       {sidebarOpen && (
@@ -1981,6 +2012,23 @@ export function ChatWorkspace() {
           </div>
         )}
 
+        {explorerToast && (
+          <div
+            role="status"
+            className="mx-3.5 mt-3 flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-2.5 text-xs text-amber-200"
+          >
+            <span>{explorerToast}</span>
+            <button
+              type="button"
+              aria-label="Dismiss explorer notice"
+              onClick={() => setExplorerToast(null)}
+              className="min-h-8 shrink-0 rounded-md border border-amber-400/40 px-2 py-0.5 text-[11px] font-medium text-amber-100 hover:bg-amber-500/20"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {activeSession ? (
           <div className="relative flex min-h-0 flex-1 flex-col justify-between gap-2.5 p-2.5 sm:gap-3 sm:p-4">
             <div
@@ -2046,6 +2094,7 @@ export function ChatWorkspace() {
                           repoName={activeSession.repoName}
                           copied={copiedMessageId === msg.id}
                           onCopy={handleCopyMessage}
+                          onOpenExplorerFile={handleOpenExplorerFile}
                         />
                       );
                     });
@@ -2057,6 +2106,7 @@ export function ChatWorkspace() {
                   streamingText={streamingText}
                   isSending={isSending}
                   repoName={activeSession.repoName}
+                  onOpenExplorerFile={handleOpenExplorerFile}
                 />
               </div>
             </div>
@@ -2469,6 +2519,7 @@ export function ChatWorkspace() {
           <ArtifactsDrawer
             open={artifactsOpen}
             sessionId={activeSession.id}
+            activeRepoName={activeSession.repoName}
             onClose={() => setArtifactsOpen(false)}
             onJumpToMessage={(targetSessionId, targetMessageId) => {
               if (targetSessionId !== activeSession.id) {
@@ -2482,6 +2533,7 @@ export function ChatWorkspace() {
               if (!activeSession.repoName) {
                 return;
               }
+              setExplorerToast(null);
               setExplorerTarget({
                 zone: "repos",
                 repoName: activeSession.repoName,
@@ -2490,6 +2542,7 @@ export function ChatWorkspace() {
               });
               setExplorerOpen(true);
             }}
+            onOpenExplorerFile={handleOpenExplorerFile}
             onArtifactDeleted={(deletedArtifact: ArtifactRecord) => {
               if (deletedArtifact.sessionId === activeSession.id) {
                 setSessionArtifactCount((prev) => Math.max(0, prev - 1));
@@ -2505,9 +2558,12 @@ export function ChatWorkspace() {
             open={explorerOpen}
             repoName={activeSession.repoName}
             attachedResources={activeSession.attachedResources}
+            isTurnActive={isSending}
             initialTarget={explorerTarget}
             onClose={() => setExplorerOpen(false)}
             onAttachToChat={handleAttachActive}
+            onFileSaved={() => setGitRefreshToken((prev) => prev + 1)}
+            onFileNotFound={(message) => setExplorerToast(message)}
           />
         </Suspense>
       )}

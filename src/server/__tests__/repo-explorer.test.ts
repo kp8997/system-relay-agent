@@ -3,7 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { ExplorerFileResponse, RepoTreeResponse } from "../../shared/chat.js";
+import type {
+  ExplorerFileResponse,
+  RepoTreeResponse,
+  SaveRepoFileResponse
+} from "../../shared/chat.js";
+import type { AgentRuntime } from "../acpRuntime.js";
 import { createRelayApp } from "../app.js";
 import { loadSandboxConfig, type ServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
@@ -146,6 +151,110 @@ describe("Repo Explorer API (#38)", () => {
     expect(ctxPayload.language).toBe("markdown");
     expect(ctxPayload.content).toContain("# Context Brief");
 
+    // Save edited repo file cleanly via PUT /api/repos/:name/file
+    const saveRes = await app.request("/api/repos/demo-repo/file", {
+      method: "PUT",
+      headers: {
+        ...AUTH_HEADERS,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        path: "src/web/app.ts",
+        content: "export const ok = false;\n"
+      })
+    });
+    expect(saveRes.status).toBe(200);
+    const saveBody = (await saveRes.json()) as SaveRepoFileResponse;
+    expect(saveBody.path).toBe("src/web/app.ts");
+    expect(fs.readFileSync(path.join(repoDir, "src", "web", "app.ts"), "utf8")).toBe(
+      "export const ok = false;\n"
+    );
+
+    // Reject .env, hidden segments, symlink escape, and oversized payloads on PUT
+    const saveEnvRes = await app.request("/api/repos/demo-repo/file", {
+      method: "PUT",
+      headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+      body: JSON.stringify({ path: ".env", content: "HACK=1" })
+    });
+    expect(saveEnvRes.status).toBe(403);
+
+    const saveHiddenRes = await app.request("/api/repos/demo-repo/file", {
+      method: "PUT",
+      headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+      body: JSON.stringify({ path: ".hidden/config.json", content: "{}" })
+    });
+    expect(saveHiddenRes.status).toBe(403);
+
+    const saveSymlinkRes = await app.request("/api/repos/demo-repo/file", {
+      method: "PUT",
+      headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "leak.txt", content: "pwned" })
+    });
+    expect(saveSymlinkRes.status).toBe(403);
+
+    const saveTooBigRes = await app.request("/api/repos/demo-repo/file", {
+      method: "PUT",
+      headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: "src/web/app.ts",
+        content: "x".repeat(MAX_EXPLORER_FILE_BYTES + 1)
+      })
+    });
+    expect(saveTooBigRes.status).toBe(413);
+
+    db.close();
+  });
+
+  it("blocks PUT /api/repos/:name/file with 409 Conflict while an agent turn is active on the repo", async () => {
+    const reposRoot = makeTempDir("relay-exp-lock-repos-");
+    const contextRoot = makeTempDir("relay-exp-lock-ctx-");
+    const docsRoot = makeTempDir("relay-exp-lock-docs-");
+    const repoDir = path.join(reposRoot, "busy-repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init"], { cwd: repoDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(repoDir, "index.ts"), "export const x = 1;\n", "utf8");
+
+    let releaseTurn!: () => void;
+    const blockingRuntime: AgentRuntime = {
+      async runTurn() {
+        await new Promise<void>((resolve) => {
+          releaseTurn = resolve;
+        });
+        return { fullText: "done" };
+      },
+      async close() {}
+    };
+
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({
+      config: createTestConfig(reposRoot, contextRoot, docsRoot),
+      db,
+      runtime: blockingRuntime
+    });
+
+    const createRes = await app.request("/api/sessions", {
+      method: "POST",
+      headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+      body: JSON.stringify({ repoName: "busy-repo", mode: "execute" })
+    });
+    const { session } = (await createRes.json()) as { session: { id: string } };
+
+    const msgRes = await app.request(`/api/sessions/${session.id}/messages`, {
+      method: "POST",
+      headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+      body: JSON.stringify({ content: "Work on repo" })
+    });
+    expect(msgRes.status).toBe(202);
+
+    const conflictRes = await app.request("/api/repos/busy-repo/file", {
+      method: "PUT",
+      headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "index.ts", content: "export const x = 2;\n" })
+    });
+    expect(conflictRes.status).toBe(409);
+
+    releaseTurn();
+    await new Promise((resolve) => setTimeout(resolve, 25));
     db.close();
   });
 });

@@ -10,9 +10,11 @@ import {
   fetchRepoFile,
   fetchRepoTree,
   fetchResourceFile,
-  fetchResources
+  fetchResources,
+  saveRepoFile
 } from "./chatClient.js";
 import { MarkdownContent } from "./MarkdownContent.js";
+import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
 const CodeMirrorViewer = lazy(() =>
   import("./CodeMirrorViewer.js").then((mod) => ({ default: mod.CodeMirrorViewer }))
@@ -31,9 +33,11 @@ export interface ExplorerPanelProps {
   open: boolean;
   repoName: string | null;
   attachedResources: AttachedResource[];
+  isTurnActive?: boolean;
   initialTarget?: ExplorerTargetRequest | null;
   onClose: () => void;
   onAttachToChat?: (resource: AttachedResource) => void;
+  onFileSaved?: (savedPath: string) => void;
   onFileNotFound?: (message: string) => void;
 }
 
@@ -42,6 +46,19 @@ interface OpenExplorerTab {
   file: ExplorerFileResponse;
   highlightLines: { start: number; end?: number } | null;
   mdMode: "code" | "preview";
+  editing: boolean;
+  draftContent: string;
+}
+
+function isBlockedWritePath(relPath: string): boolean {
+  return relPath
+    .split("/")
+    .some(
+      (segment) =>
+        segment.startsWith(".") ||
+        segment.toLowerCase() === ".git" ||
+        segment.toLowerCase().startsWith(".env")
+    );
 }
 
 function buildTabKey(zone: ResourceZone, repoName: string | undefined, filePath: string): string {
@@ -76,9 +93,11 @@ export function ExplorerPanel({
   open,
   repoName,
   attachedResources,
+  isTurnActive = false,
   initialTarget = null,
   onClose,
   onAttachToChat,
+  onFileSaved,
   onFileNotFound
 }: ExplorerPanelProps) {
   const [sidebarVisible, setSidebarVisible] = useState<boolean>(true);
@@ -91,6 +110,8 @@ export function ExplorerPanel({
   const [tabs, setTabs] = useState<OpenExplorerTab[]>([]);
   const [activeTabKey, setActiveTabKey] = useState<string | null>(null);
   const [loadingFile, setLoadingFile] = useState<boolean>(false);
+  const [savingFile, setSavingFile] = useState<boolean>(false);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadRepoDir = useCallback(
@@ -209,7 +230,7 @@ export function ExplorerPanel({
             const existing = next[existingIndex]!;
             next[existingIndex] = {
               ...existing,
-              file,
+              file: existing.editing ? existing.file : file,
               highlightLines
             };
             return next;
@@ -220,7 +241,9 @@ export function ExplorerPanel({
               key: tabKey,
               file,
               highlightLines,
-              mdMode: "code"
+              mdMode: "code",
+              editing: false,
+              draftContent: file.content
             }
           ];
         });
@@ -479,6 +502,101 @@ export function ExplorerPanel({
     );
   };
 
+  const canEditActiveTab = Boolean(
+    repoName &&
+      activeTab &&
+      activeTab.file.zone === "repos" &&
+      activeTab.file.repoName === repoName &&
+      !activeTab.file.isBinary &&
+      !activeTab.file.truncated &&
+      !isBlockedWritePath(activeTab.file.path)
+  );
+  const isActiveTabDirty = Boolean(
+    activeTab && activeTab.editing && activeTab.draftContent !== activeTab.file.content
+  );
+
+  const handleToggleEdit = (enable: boolean) => {
+    if (!activeTab || !canEditActiveTab) {
+      return;
+    }
+    setError(null);
+    setSaveNotice(null);
+    setTabs((prev) =>
+      prev.map((item) =>
+        item.key === activeTab.key
+          ? {
+              ...item,
+              editing: enable,
+              mdMode: enable ? "code" : item.mdMode,
+              draftContent: enable ? item.file.content : item.file.content
+            }
+          : item
+      )
+    );
+  };
+
+  const handleDraftChange = (nextValue: string) => {
+    if (!activeTab) {
+      return;
+    }
+    setSaveNotice(null);
+    setTabs((prev) =>
+      prev.map((item) =>
+        item.key === activeTab.key ? { ...item, draftContent: nextValue } : item
+      )
+    );
+  };
+
+  const handleSaveActiveTab = async () => {
+    if (
+      !activeTab ||
+      !repoName ||
+      !canEditActiveTab ||
+      !activeTab.editing ||
+      isTurnActive ||
+      savingFile ||
+      !isActiveTabDirty
+    ) {
+      return;
+    }
+    setSavingFile(true);
+    setError(null);
+    setSaveNotice(null);
+    const targetKey = activeTab.key;
+    const targetPath = activeTab.file.path;
+    const nextContent = activeTab.draftContent;
+    try {
+      const saved = await saveRepoFile(repoName, {
+        path: targetPath,
+        content: nextContent
+      });
+      setTabs((prev) =>
+        prev.map((item) =>
+          item.key === targetKey
+            ? {
+                ...item,
+                file: {
+                  ...item.file,
+                  content: nextContent,
+                  sizeBytes: saved.sizeBytes
+                }
+              }
+            : item
+        )
+      );
+      setSaveNotice(`Saved ${saved.path}`);
+      onFileSaved?.(saved.path);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save repository file");
+    } finally {
+      setSavingFile(false);
+    }
+  };
+
+  const handleOpenInternalLink = (target: ExplorerFileTarget) => {
+    void openFileTab(target, true);
+  };
+
   return (
     <div
       role="dialog"
@@ -617,6 +735,7 @@ export function ExplorerPanel({
                         title={tab.file.path}
                       >
                         {baseName}
+                        {tab.editing && tab.draftContent !== tab.file.content ? " •" : ""}
                       </button>
                       <button
                         type="button"
@@ -649,39 +768,86 @@ export function ExplorerPanel({
                       {activeTab.file.path}
                     </span>
                     <span className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                      Read-only
+                      {activeTab.editing ? "Editing" : "Read-only"}
                     </span>
+                    {isActiveTabDirty && (
+                      <span className="text-[11px] font-medium text-amber-300">
+                        • Modified
+                      </span>
+                    )}
+                    {saveNotice && (
+                      <span role="status" className="text-[11px] text-emerald-300">
+                        {saveNotice}
+                      </span>
+                    )}
                     <span className="text-[10px] text-zinc-500">
                       {formatBytes(activeTab.file.sizeBytes)}
                     </span>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    {activeTab.file.language === "markdown" && !activeTab.file.isBinary && (
-                      <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
-                        <button
-                          type="button"
-                          onClick={() => setActiveTabMarkdownMode("code")}
-                          className={`cursor-pointer rounded px-2 py-0.5 ${
-                            activeTab.mdMode === "code"
-                              ? "bg-zinc-800 font-medium text-zinc-100"
-                              : "text-zinc-400"
-                          }`}
-                        >
-                          Code
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setActiveTabMarkdownMode("preview")}
-                          className={`cursor-pointer rounded px-2 py-0.5 ${
-                            activeTab.mdMode === "preview"
-                              ? "bg-zinc-800 font-medium text-zinc-100"
-                              : "text-zinc-400"
-                          }`}
-                        >
-                          Preview
-                        </button>
-                      </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {canEditActiveTab && !activeTab.editing && (
+                      <button
+                        type="button"
+                        disabled={isTurnActive}
+                        title={
+                          isTurnActive
+                            ? "Editing is disabled while an agent turn is active"
+                            : "Enable editing for this file"
+                        }
+                        onClick={() => handleToggleEdit(true)}
+                        className="cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Edit
+                      </button>
                     )}
+                    {canEditActiveTab && activeTab.editing && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isTurnActive || savingFile || !isActiveTabDirty}
+                          onClick={() => void handleSaveActiveTab()}
+                          className="cursor-pointer rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {savingFile ? "Saving…" : "Save"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingFile}
+                          onClick={() => handleToggleEdit(false)}
+                          className="cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-500 disabled:opacity-50"
+                        >
+                          Discard
+                        </button>
+                      </>
+                    )}
+                    {activeTab.file.language === "markdown" &&
+                      !activeTab.file.isBinary &&
+                      !activeTab.editing && (
+                        <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setActiveTabMarkdownMode("code")}
+                            className={`cursor-pointer rounded px-2 py-0.5 ${
+                              activeTab.mdMode === "code"
+                                ? "bg-zinc-800 font-medium text-zinc-100"
+                                : "text-zinc-400"
+                            }`}
+                          >
+                            Code
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setActiveTabMarkdownMode("preview")}
+                            className={`cursor-pointer rounded px-2 py-0.5 ${
+                              activeTab.mdMode === "preview"
+                                ? "bg-zinc-800 font-medium text-zinc-100"
+                                : "text-zinc-400"
+                            }`}
+                          >
+                            Preview
+                          </button>
+                        </div>
+                      )}
                     {onAttachToChat && (
                       <button
                         type="button"
@@ -715,24 +881,33 @@ export function ExplorerPanel({
                   <div className="flex flex-1 items-center justify-center p-8 text-xs text-zinc-400">
                     Binary file preview is not supported ({formatBytes(activeTab.file.sizeBytes)}).
                   </div>
-                ) : activeTab.file.language === "markdown" && activeTab.mdMode === "preview" ? (
+                ) : activeTab.file.language === "markdown" &&
+                  activeTab.mdMode === "preview" &&
+                  !activeTab.editing ? (
                   <div className="min-h-0 flex-1 overflow-y-auto p-4 text-sm text-zinc-200">
-                    <MarkdownContent content={activeTab.file.content} isStreaming={false} />
+                    <MarkdownContent
+                      content={activeTab.file.content}
+                      isStreaming={false}
+                      activeRepoName={repoName}
+                      onOpenExplorerFile={handleOpenInternalLink}
+                    />
                   </div>
                 ) : (
                   <div className="min-h-0 flex-1 overflow-hidden">
                     <Suspense
                       fallback={
                         <pre className="h-full overflow-auto p-4 font-mono text-xs text-zinc-300">
-                          {activeTab.file.content}
+                          {activeTab.editing ? activeTab.draftContent : activeTab.file.content}
                         </pre>
                       }
                     >
                       <CodeMirrorViewer
-                        value={activeTab.file.content}
+                        value={activeTab.editing ? activeTab.draftContent : activeTab.file.content}
                         language={activeTab.file.language}
-                        editable={false}
+                        editable={Boolean(canEditActiveTab && activeTab.editing && !isTurnActive)}
                         highlightLines={activeTab.highlightLines}
+                        onChange={handleDraftChange}
+                        onSaveShortcut={() => void handleSaveActiveTab()}
                       />
                     </Suspense>
                   </div>

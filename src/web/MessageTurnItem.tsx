@@ -3,6 +3,7 @@ import type { ChatMessage, TurnActivityRecord, TurnUsageRecord } from "../shared
 import { ActivityTimeline } from "./ActivityTimeline.js";
 import { ThoughtBlock } from "./InteractiveCards.js";
 import { MarkdownContent } from "./MarkdownContent.js";
+import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
 export interface MessageTurnItemProps {
   message: ChatMessage;
@@ -11,6 +12,7 @@ export interface MessageTurnItemProps {
   repoName: string | null;
   copied: boolean;
   onCopy: (messageId: string, content: string) => void;
+  onOpenExplorerFile?: (target: ExplorerFileTarget) => void;
 }
 
 /**
@@ -23,7 +25,8 @@ export const MessageTurnItem = memo(function MessageTurnItem({
   turnUsage,
   repoName,
   copied,
-  onCopy
+  onCopy,
+  onOpenExplorerFile
 }: MessageTurnItemProps) {
   if (message.role === "user") {
     return (
@@ -48,7 +51,12 @@ export const MessageTurnItem = memo(function MessageTurnItem({
         <ThoughtBlock thoughtText={turnActivity.thoughtText} isStreaming={false} />
       )}
       <article className="w-full py-1 text-sm text-zinc-200">
-        <MarkdownContent content={message.content} isStreaming={false} />
+        <MarkdownContent
+          content={message.content}
+          isStreaming={false}
+          activeRepoName={repoName}
+          onOpenExplorerFile={onOpenExplorerFile}
+        />
         <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
           <button
             type="button"
@@ -83,13 +91,15 @@ export interface LiveTurnViewProps {
   streamingText: string;
   isSending: boolean;
   repoName: string | null;
+  onOpenExplorerFile?: (target: ExplorerFileTarget) => void;
 }
 
 export function LiveTurnView({
   liveActivity,
   streamingText,
   isSending,
-  repoName
+  repoName,
+  onOpenExplorerFile
 }: LiveTurnViewProps) {
   if (
     liveActivity.toolCalls.length === 0 &&
@@ -118,7 +128,12 @@ export function LiveTurnView({
             <span className="h-1.5 w-1.5 rounded-full bg-zinc-300 motion-safe:animate-pulse" />
             Streaming
           </div>
-          <MarkdownContent content={streamingText} isStreaming />
+          <MarkdownContent
+            content={streamingText}
+            isStreaming
+            activeRepoName={repoName}
+            onOpenExplorerFile={onOpenExplorerFile}
+          />
         </article>
       )}
     </div>
