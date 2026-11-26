@@ -1616,4 +1616,63 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       db.close();
     }
   });
+
+  it("displays live Context-Window Meter pill, triggers 1-tap /compact at warning threshold, renders turn token breakdown, and persists across reload", async () => {
+    globalThis.indexedDB = createPersistentFakeIndexedDb();
+    resetCursorStoreForTests();
+
+    const reposRoot = createWorkspaceRepos(["alpha"]);
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+    attachAppFetch(app);
+
+    try {
+      const user = userEvent.setup();
+      const firstMount = render(<App />);
+
+      // Wait for capabilities (so /compact command is known) and create session
+      expect(await screen.findByRole("option", { name: "Gemini 4 Neon" })).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+
+      // Normal turn shows header meter pill & collapsible turn token summary
+      await user.type(screen.getByLabelText(/prompt/i), "Check telemetry baseline");
+      await user.click(screen.getByRole("button", { name: /^send$/i }));
+
+      const meter = await screen.findByLabelText("Context window usage");
+      expect(meter).toHaveAttribute("data-threshold", "normal");
+      expect(meter).toHaveTextContent(/1\.0M/);
+      expect(await screen.findByText(/tok · \d+ms · end_turn/)).toBeInTheDocument();
+
+      // Reload & verify Context-Window Meter + turn breakdown hydrate from SQLite
+      firstMount.unmount();
+      render(<App />);
+      const hydratedMeter = await screen.findByLabelText("Context window usage");
+      expect(hydratedMeter).toHaveAttribute("data-threshold", "normal");
+      expect(await screen.findByText(/tok · \d+ms · end_turn/)).toBeInTheDocument();
+
+      // Trigger high context fill -> warning threshold + 1-tap Compact button appears
+      await user.type(screen.getByLabelText(/prompt/i), "[[HIGH_CONTEXT] Fill context");
+      await user.click(screen.getByRole("button", { name: /^send$/i }));
+
+      await waitFor(() => {
+        expect(screen.getByLabelText("Context window usage")).toHaveAttribute(
+          "data-threshold",
+          "warning"
+        );
+      });
+      const compactButton = await screen.findByRole("button", { name: "Compact context" });
+      await user.click(compactButton);
+
+      // /compact drops usage back below threshold -> returns to normal and hides Compact CTA
+      await waitFor(() => {
+        expect(screen.getByLabelText("Context window usage")).toHaveAttribute(
+          "data-threshold",
+          "normal"
+        );
+      });
+      expect(screen.queryByRole("button", { name: "Compact context" })).not.toBeInTheDocument();
+    } finally {
+      db.close();
+    }
+  });
 });

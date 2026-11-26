@@ -12,6 +12,8 @@ let turnCancelled = false;
 let initializeCount = 0;
 let sessionNewCount = 0;
 let promptCount = 0;
+let contextUsed = 0;
+const CONTEXT_WINDOW_SIZE = 1048576;
 let nextClientReqId = 1;
 const pendingClientResponses = new Map();
 
@@ -265,6 +267,7 @@ async function handleMessage(msg) {
     sessionMode = "execute";
     sessionModel = "default";
     sessionEffort = "default";
+    contextUsed = 0;
     send({
       jsonrpc: "2.0",
       id: msg.id,
@@ -451,6 +454,12 @@ async function handleMessage(msg) {
       process.exitCode = 1;
       process.exit(1);
     }
+
+    emitSessionUpdate(targetSessionId, {
+      sessionUpdate: "usage_update",
+      used: contextUsed,
+      size: CONTEXT_WINDOW_SIZE
+    });
 
     const repoLabel = path.basename(sessionCwd) || sessionCwd;
 
@@ -716,11 +725,42 @@ async function handleMessage(msg) {
       emitTextChunk(targetSessionId, chunk);
     }
 
+    const inputTokens = 1200 + promptText.length * 2;
+    const outputTokens = Math.max(12, Math.ceil(chunks.join("").length / 4));
+    const cachedReadTokens = promptCount > 1 ? 400 : 0;
+    const cachedWriteTokens = 0;
+    const thoughtTokens = currentPromptText.includes("[THOUGHT]") ? 128 : 20;
+    const totalTokens = inputTokens + outputTokens;
+
+    if (currentPromptText.trim().startsWith("/compact")) {
+      contextUsed = 1200;
+    } else if (currentPromptText.includes("[CRITICAL_CONTEXT]")) {
+      contextUsed = 970000;
+    } else if (currentPromptText.includes("[HIGH_CONTEXT]")) {
+      contextUsed = 840000;
+    } else {
+      contextUsed = Math.min(CONTEXT_WINDOW_SIZE, contextUsed + totalTokens);
+    }
+
+    emitSessionUpdate(targetSessionId, {
+      sessionUpdate: "usage_update",
+      used: contextUsed,
+      size: CONTEXT_WINDOW_SIZE
+    });
+
     send({
       jsonrpc: "2.0",
       id: msg.id,
       result: {
-        stopReason: "end_turn"
+        stopReason: "end_turn",
+        usage: {
+          inputTokens,
+          outputTokens,
+          cachedReadTokens,
+          cachedWriteTokens,
+          thoughtTokens,
+          totalTokens
+        }
       }
     });
   }

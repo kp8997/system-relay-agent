@@ -123,6 +123,27 @@ export interface TurnUsageRecord extends TurnUsageSummary {
   createdAt: string;
 }
 
+export interface SessionUsageTotals {
+  inputTokens: number;
+  outputTokens: number;
+  cachedReadTokens: number;
+  cachedWriteTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  turnCount: number;
+}
+
+export interface SessionUsageContext extends ContextUsageSnapshot {
+  percent: number;
+}
+
+export interface GetSessionUsageResponse {
+  sessionId: string;
+  latestContext: SessionUsageContext | null;
+  totals: SessionUsageTotals;
+  turns: TurnUsageRecord[];
+}
+
 export type SessionMode = "plan" | "execute";
 
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -245,7 +266,7 @@ export interface SessionEventPayloadMap {
   };
   available_commands_update: { availableCommands: AcpAvailableCommand[] };
   session_info_update: { title: string };
-  turn_done: { message: ChatMessage };
+  turn_done: { message: ChatMessage; usage?: TurnUsageRecord };
   turn_error: { error: string };
   turn_cancelled: { reason: string };
 }
@@ -302,6 +323,9 @@ export interface GetSessionResponse {
   activeTurn: boolean;
   pendingApprovals: ApprovalRecord[];
   pendingQuestions: QuestionRecord[];
+  latestUsage?: SessionUsageContext | null;
+  usageTotals?: SessionUsageTotals;
+  recentUsage?: TurnUsageRecord[];
 }
 
 export interface SendMessageRequest {

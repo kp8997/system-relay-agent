@@ -8,6 +8,7 @@ import {
   type ApprovalRecord,
   type AttachedResource,
   type ChatMessage,
+  type ContextUsageSnapshot,
   type ProviderCapabilitiesResponse,
   type ProviderSummary,
   type QuestionRecord,
@@ -16,7 +17,9 @@ import {
   type SessionEvent,
   type SessionMode,
   type SessionRecord,
-  type SkillSummary
+  type SessionUsageContext,
+  type SkillSummary,
+  type TurnUsageRecord
 } from "../shared/chat.js";
 import {
   answerSessionQuestion,
@@ -55,6 +58,37 @@ const REASONING_EFFORT_OPTIONS: readonly ReasoningEffort[] = [
   "xhigh",
   "max"
 ];
+
+function formatCompactTokens(value: number): string {
+  if (value >= 1_000_000) {
+    return `${(value / 1_000_000).toFixed(1)}M`;
+  }
+  if (value >= 1_000) {
+    return `${(value / 1_000).toFixed(1)}k`;
+  }
+  return String(value);
+}
+
+function computeContextUsage(snapshot: ContextUsageSnapshot): SessionUsageContext {
+  const percent =
+    snapshot.size > 0
+      ? Math.min(100, Math.round((snapshot.used / snapshot.size) * 1000) / 10)
+      : 0;
+  return {
+    ...snapshot,
+    percent
+  };
+}
+
+function upsertTurnUsage(
+  existing: TurnUsageRecord[],
+  incoming: TurnUsageRecord
+): TurnUsageRecord[] {
+  if (existing.some((item) => item.id === incoming.id)) {
+    return existing;
+  }
+  return [...existing, incoming];
+}
 
 function upsertMessage(existing: ChatMessage[], incoming: ChatMessage): ChatMessage[] {
   if (existing.some((msg) => msg.id === incoming.id)) {
@@ -173,6 +207,8 @@ export function ChatWorkspace() {
   const [streamingText, setStreamingText] = useState<string>("");
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalRecord[]>([]);
   const [pendingQuestions, setPendingQuestions] = useState<QuestionRecord[]>([]);
+  const [contextUsage, setContextUsage] = useState<SessionUsageContext | null>(null);
+  const [turnUsages, setTurnUsages] = useState<TurnUsageRecord[]>([]);
   const [resolvingPromptIds, setResolvingPromptIds] = useState<Record<string, boolean>>({});
 
   const [promptInput, setPromptInput] = useState<string>("");
@@ -256,6 +292,8 @@ export function ChatWorkspace() {
       setStreamingText("");
       setPendingApprovals([]);
       setPendingQuestions([]);
+      setContextUsage(null);
+      setTurnUsages([]);
       setTurnError(null);
       setIsSending(false);
       setIsCancelling(false);
@@ -283,6 +321,8 @@ export function ChatWorkspace() {
     setToolCalls([]);
     setPendingApprovals([]);
     setPendingQuestions([]);
+    setContextUsage(null);
+    setTurnUsages([]);
     setResolvingPromptIds({});
     setTurnError(null);
     setStreamingText("");
@@ -397,12 +437,32 @@ export function ChatWorkspace() {
             prev.map((item) => (item.id === sessionId ? { ...item, title: nextTitle } : item))
           );
         }
+      } else if (event.type === "usage_update") {
+        if (!isHistoricalAlreadyLoaded) {
+          setContextUsage(computeContextUsage(event.payload));
+        }
       } else if (event.type === "turn_done") {
         setStreamingText("");
         setTurnError(null);
         setPendingApprovals([]);
         setPendingQuestions([]);
         setMessages((prev) => upsertMessage(prev, event.payload.message));
+        const turnUsage = event.payload.usage;
+        if (turnUsage) {
+          setTurnUsages((prev) => upsertTurnUsage(prev, turnUsage));
+          if (
+            turnUsage.contextUsed !== null &&
+            turnUsage.contextSize !== null &&
+            turnUsage.contextSize > 0
+          ) {
+            setContextUsage(
+              computeContextUsage({
+                used: turnUsage.contextUsed,
+                size: turnUsage.contextSize
+              })
+            );
+          }
+        }
         setGitRefreshToken((prev) => prev + 1);
         setIsSending(false);
         setIsCancelling(false);
@@ -443,6 +503,12 @@ export function ChatWorkspace() {
           return prev.map((item) => (item.id === detail.session.id ? detail.session : item));
         });
         setMessages((prev) => mergeMessages(prev, detail.messages));
+        if (detail.latestUsage !== undefined) {
+          setContextUsage(detail.latestUsage);
+        }
+        if (detail.recentUsage) {
+          setTurnUsages(detail.recentUsage);
+        }
         setPendingApprovals((prev) => {
           let merged = [...prev];
           for (const approval of detail.pendingApprovals) {
@@ -624,9 +690,8 @@ export function ChatWorkspace() {
     }
   };
 
-  const handleSubmitPrompt = async (event: FormEvent) => {
-    event.preventDefault();
-    const content = promptInput.trim();
+  const sendPromptText = async (rawContent: string, clearComposer = false) => {
+    const content = rawContent.trim();
     if (!activeSessionId || !content || isSending) {
       return;
     }
@@ -637,7 +702,9 @@ export function ChatWorkspace() {
     setThoughtText("");
     setToolCalls([]);
     setIsSending(true);
-    setPromptInput("");
+    if (clearComposer) {
+      setPromptInput("");
+    }
 
     try {
       const result = await sendSessionMessage(targetSessionId, content);
@@ -653,6 +720,11 @@ export function ChatWorkspace() {
       setTurnError((current) => current ?? message);
       setIsSending(false);
     }
+  };
+
+  const handleSubmitPrompt = async (event: FormEvent) => {
+    event.preventDefault();
+    await sendPromptText(promptInput, true);
   };
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
@@ -876,6 +948,16 @@ export function ChatWorkspace() {
       pendingApprovals.length === 0 &&
       pendingQuestions.length === 0
   );
+
+  const contextThreshold =
+    contextUsage === null
+      ? "normal"
+      : contextUsage.percent >= 90
+        ? "critical"
+        : contextUsage.percent >= 75
+          ? "warning"
+          : "normal";
+  const supportsCompactCommand = availableCommands.some((cmd) => cmd.name === "compact");
 
   return (
     <section className="flex flex-col gap-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
@@ -1270,6 +1352,36 @@ export function ChatWorkspace() {
                     Git Inspector
                   </button>
                 )}
+
+                {contextUsage && (
+                  <div
+                    aria-label="Context window usage"
+                    data-threshold={contextThreshold}
+                    className={`inline-flex min-h-9 items-center gap-2 rounded-full border px-2.5 py-1 font-mono text-[11px] ${
+                      contextThreshold === "critical"
+                        ? "border-rose-500/50 bg-rose-950/40 text-rose-200"
+                        : contextThreshold === "warning"
+                          ? "border-amber-500/50 bg-amber-950/40 text-amber-200"
+                          : "border-slate-700 bg-slate-950 text-slate-300"
+                    }`}
+                  >
+                    <span>
+                      {formatCompactTokens(contextUsage.used)} / {formatCompactTokens(contextUsage.size)}{" "}
+                      · {contextUsage.percent}%
+                    </span>
+                    {contextThreshold !== "normal" && supportsCompactCommand && (
+                      <button
+                        type="button"
+                        aria-label="Compact context"
+                        disabled={isSending}
+                        onClick={() => void sendPromptText("/compact")}
+                        className="rounded-md border border-current/40 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Compact
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1297,21 +1409,42 @@ export function ChatWorkspace() {
             {messages.length === 0 && !thoughtText && toolCalls.length === 0 && !streamingText ? (
               <p className="text-sm text-slate-500">Send a prompt to start this session.</p>
             ) : (
-              messages.map((msg) => (
-                <article
-                  key={msg.id}
-                  className={`rounded-xl border px-3.5 py-2.5 text-sm ${
-                    msg.role === "user"
-                      ? "border-slate-700 bg-slate-900 text-slate-100"
-                      : "border-emerald-500/20 bg-emerald-950/20 text-slate-100"
-                  }`}
-                >
-                  <div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    {msg.role === "user" ? "You" : "Assistant"}
-                  </div>
-                  <p className="whitespace-pre-wrap break-words">{msg.content}</p>
-                </article>
-              ))
+              (() => {
+                let assistantIndex = 0;
+                return messages.map((msg) => {
+                  const turnUsage =
+                    msg.role === "assistant" ? (turnUsages[assistantIndex++] ?? null) : null;
+                  return (
+                    <article
+                      key={msg.id}
+                      className={`rounded-xl border px-3.5 py-2.5 text-sm ${
+                        msg.role === "user"
+                          ? "border-slate-700 bg-slate-900 text-slate-100"
+                          : "border-emerald-500/20 bg-emerald-950/20 text-slate-100"
+                      }`}
+                    >
+                      <div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                        {msg.role === "user" ? "You" : "Assistant"}
+                      </div>
+                      <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+                      {turnUsage && (
+                        <details className="mt-2 border-t border-emerald-500/20 pt-1.5 text-[11px] text-slate-400">
+                          <summary className="cursor-pointer select-none font-mono text-slate-300">
+                            {turnUsage.totalTokens.toLocaleString()} tok · {turnUsage.durationMs}ms
+                            {turnUsage.stopReason ? ` · ${turnUsage.stopReason}` : ""}
+                          </summary>
+                          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-slate-400">
+                            <span>In: {turnUsage.inputTokens.toLocaleString()}</span>
+                            <span>Cached: {turnUsage.cachedReadTokens.toLocaleString()}</span>
+                            <span>Thought: {turnUsage.thoughtTokens.toLocaleString()}</span>
+                            <span>Out: {turnUsage.outputTokens.toLocaleString()}</span>
+                          </div>
+                        </details>
+                      )}
+                    </article>
+                  );
+                });
+              })()
             )}
 
             <ThoughtBlock thoughtText={thoughtText} isStreaming={isSending} />

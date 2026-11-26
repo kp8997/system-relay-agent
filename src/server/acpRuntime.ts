@@ -12,10 +12,12 @@ import {
   type AcpModeInfo,
   type AttachedResource,
   type ChatMessage,
+  type ContextUsageSnapshot,
   type ProviderMeta,
   type QuestionAnswer,
   type ReasoningEffort,
-  type SessionMode
+  type SessionMode,
+  type TurnUsageSummary
 } from "../shared/chat.js";
 import { WarmAcpSessionPool, type WarmPoolEntrySnapshot } from "./sessionPool.js";
 
@@ -84,6 +86,7 @@ export interface RunTurnInput {
   onDelta: (delta: string) => void | Promise<void>;
   onThoughtDelta?: (delta: string) => void | Promise<void>;
   onToolCall?: (update: ToolCallUpdate) => void | Promise<void>;
+  onUsageUpdate?: (usage: ContextUsageSnapshot) => void | Promise<void>;
   onConfigOptionUpdate?: (update: {
     configOptions: AcpConfigOption[];
     configValues: Record<string, string>;
@@ -101,6 +104,7 @@ export interface RunTurnInput {
 
 export interface RunTurnResult {
   fullText: string;
+  usage?: TurnUsageSummary;
 }
 
 export interface AgentRuntime {
@@ -129,6 +133,7 @@ export type AcpTurnProcessInput = Omit<
   | "onDelta"
   | "onThoughtDelta"
   | "onToolCall"
+  | "onUsageUpdate"
   | "onConfigOptionUpdate"
   | "onAvailableCommandsUpdate"
   | "onSessionInfoUpdate"
@@ -172,6 +177,7 @@ interface ActiveTurnExecution {
   settled: boolean;
   deltaChain: Promise<void>;
   fullTextParts: string[];
+  lastContextUsage: ContextUsageSnapshot | null;
   waitingForHumanCount: number;
   timeoutHandle?: NodeJS.Timeout;
   cleanup: () => void;
@@ -266,10 +272,73 @@ type ParsedSessionUpdate =
   | { kind: "message"; delta: string }
   | { kind: "thought"; delta: string }
   | { kind: "tool_call"; update: ToolCallUpdate }
+  | { kind: "usage_update"; usage: ContextUsageSnapshot }
   | { kind: "config_option_update"; configOptions: AcpConfigOption[] }
   | { kind: "current_mode_update"; modeId: string }
   | { kind: "available_commands_update"; availableCommands: AcpAvailableCommand[] }
   | { kind: "session_info_update"; title: string };
+
+export function parseUsageUpdate(updateObj: Record<string, unknown>): ContextUsageSnapshot | null {
+  const used = updateObj.used;
+  const size = updateObj.size;
+  if (
+    typeof used !== "number" ||
+    !Number.isFinite(used) ||
+    used < 0 ||
+    typeof size !== "number" ||
+    !Number.isFinite(size) ||
+    size <= 0
+  ) {
+    return null;
+  }
+  return {
+    used: Math.trunc(used),
+    size: Math.trunc(size)
+  };
+}
+
+function readTokenCount(usageObj: Record<string, unknown> | null, key: string): number {
+  const raw = usageObj?.[key];
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+    return 0;
+  }
+  return Math.trunc(raw);
+}
+
+export function parsePromptResultUsage(
+  result: Record<string, unknown> | undefined,
+  lastContextUsage: ContextUsageSnapshot | null,
+  durationMs: number
+): TurnUsageSummary | null {
+  const usageObj = isPlainRecord(result?.usage) ? result.usage : null;
+  if (!usageObj && !lastContextUsage) {
+    return null;
+  }
+  const inputTokens = readTokenCount(usageObj, "inputTokens");
+  const outputTokens = readTokenCount(usageObj, "outputTokens");
+  const cachedReadTokens = readTokenCount(usageObj, "cachedReadTokens");
+  const cachedWriteTokens = readTokenCount(usageObj, "cachedWriteTokens");
+  const thoughtTokens = readTokenCount(usageObj, "thoughtTokens");
+  const explicitTotal = readTokenCount(usageObj, "totalTokens");
+  const totalTokens = explicitTotal > 0 ? explicitTotal : inputTokens + outputTokens;
+  const stopReason =
+    typeof result?.stopReason === "string" && result.stopReason.trim().length > 0
+      ? result.stopReason.trim()
+      : null;
+
+  return {
+    inputTokens,
+    outputTokens,
+    cachedReadTokens,
+    cachedWriteTokens,
+    thoughtTokens,
+    totalTokens,
+    contextUsed: lastContextUsage?.used ?? null,
+    contextSize: lastContextUsage?.size ?? null,
+    stopReason,
+    durationMs: Math.max(0, Math.trunc(durationMs))
+  };
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -542,6 +611,10 @@ function extractSessionUpdate(
           detail: extractToolCallDetail(updateObj)
         }
       };
+    }
+    if (sessionUpdate === "usage_update") {
+      const usage = parseUsageUpdate(updateObj);
+      return usage ? { kind: "usage_update", usage } : null;
     }
     if (sessionUpdate === "config_option_update") {
       return {
@@ -966,6 +1039,15 @@ export class LiveAcpConnection {
             turn.fail(err instanceof Error ? err : new Error(String(err)));
           });
         }
+      } else if (parsedUpdate.kind === "usage_update") {
+        turn.lastContextUsage = parsedUpdate.usage;
+        if (turn.input.onUsageUpdate) {
+          const usageSnapshot = parsedUpdate.usage;
+          turn.deltaChain = turn.deltaChain.then(() => turn.input.onUsageUpdate!(usageSnapshot));
+          turn.deltaChain.catch((err) => {
+            turn.fail(err instanceof Error ? err : new Error(String(err)));
+          });
+        }
       } else if (parsedUpdate.kind === "config_option_update") {
         if (turn.input.onConfigOptionUpdate) {
           const payload = {
@@ -1216,11 +1298,13 @@ export class LiveAcpConnection {
     this.refActive();
 
     return await new Promise<RunTurnResult>((resolve, reject) => {
+      const turnStartedAt = Date.now();
       const turn: ActiveTurnExecution = {
         input,
         settled: false,
         deltaChain: Promise.resolve(),
         fullTextParts: [],
+        lastContextUsage: null,
         waitingForHumanCount: 0,
         cleanup: () => {
           if (turn.timeoutHandle) {
@@ -1305,7 +1389,7 @@ export class LiveAcpConnection {
             attachedScopePaths: input.attachedScopePaths,
             priorMessages: options.includePriorHistory ? input.priorMessages : undefined
           });
-          await this.sendRequest("session/prompt", {
+          const promptResult = await this.sendRequest("session/prompt", {
             sessionId: this.activeAcpSessionId ?? input.sessionId,
             prompt: [{ type: "text", text: promptText }]
           });
@@ -1313,10 +1397,15 @@ export class LiveAcpConnection {
           if (turn.settled) {
             return;
           }
+          const durationMs = Math.max(0, Date.now() - turnStartedAt);
+          const usage = parsePromptResultUsage(promptResult, turn.lastContextUsage, durationMs);
           turn.settled = true;
           turn.cleanup();
           this.unrefIdle();
-          resolve({ fullText: turn.fullTextParts.join("") });
+          resolve({
+            fullText: turn.fullTextParts.join(""),
+            ...(usage ? { usage } : {})
+          });
         } catch (error) {
           if (error instanceof TurnCancelledError) {
             turn.fail(error);

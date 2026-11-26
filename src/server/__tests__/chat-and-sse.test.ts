@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   GetSessionResponse,
+  GetSessionUsageResponse,
   ProviderCapabilitiesResponse,
   SessionEvent
 } from "../../shared/chat.js";
@@ -1295,6 +1296,70 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       expect(msg2).toContain("MODEL_INFO(model=gemini-pro-orchestrator-neon");
     } finally {
       await warmRuntime.close?.();
+      db.close();
+    }
+  });
+
+  it("streams usage_update + turn_done usage and persists GET /api/sessions/:id/usage across turns", async () => {
+    const reposRoot = createWorkspaceWithRepos(["alpha"]);
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+
+    try {
+      const missingUsage = await app.request("/api/sessions/nonexistent/usage", {
+        headers: AUTH_HEADERS
+      });
+      expect(missingUsage.status).toBe(404);
+
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "alpha", model: "gemini-4-neon" })
+      });
+      expect(createRes.status).toBe(201);
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const sse1 = await app.request(`/api/sessions/${session.id}/events`, { headers: AUTH_HEADERS });
+      const done1Promise = readSseEventsUntil(sse1, (_all, latest) => latest.type === "turn_done");
+      await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Turn 1 metrics check" })
+      });
+      const events1 = await done1Promise;
+      expect(events1.some((ev) => ev.type === "usage_update")).toBe(true);
+      const done1 = events1.at(-1)!;
+      expect(done1.type).toBe("turn_done");
+      if (done1.type === "turn_done") {
+        expect(done1.payload.usage?.totalTokens).toBeGreaterThan(1000);
+        expect(done1.payload.usage?.stopReason).toBe("end_turn");
+      }
+
+      const sse2 = await app.request(`/api/sessions/${session.id}/events?after=${done1.id}`, {
+        headers: AUTH_HEADERS
+      });
+      const done2Promise = readSseEventsUntil(sse2, (_all, latest) => latest.type === "turn_done");
+      await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "[HIGH_CONTEXT] Turn 2 metrics check" })
+      });
+      await done2Promise;
+
+      const usageRes = await app.request(`/api/sessions/${session.id}/usage`, {
+        headers: AUTH_HEADERS
+      });
+      expect(usageRes.status).toBe(200);
+      const usageBody = (await usageRes.json()) as GetSessionUsageResponse;
+      expect(usageBody.turns).toHaveLength(2);
+      expect(usageBody.totals.turnCount).toBe(2);
+      expect(usageBody.totals.totalTokens).toBe(
+        usageBody.turns[0]!.totalTokens + usageBody.turns[1]!.totalTokens
+      );
+      expect(usageBody.latestContext?.used).toBe(840000);
+      expect(usageBody.latestContext?.size).toBe(1048576);
+      expect(usageBody.latestContext?.percent).toBeGreaterThan(75);
+    } finally {
       db.close();
     }
   });

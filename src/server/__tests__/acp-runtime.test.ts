@@ -558,13 +558,17 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
       );
 
       let observedTitle = "";
+      const observedUsageSnapshots: Array<{ used: number; size: number }> = [];
       const turn = await conn.executeTurn(
         {
           sessionId: "sess-caps",
           repoName: "demo",
           repoPath: repoDir,
-          prompt: "[MODEL_INFO] [AUTO_TITLE] Check active config",
+          prompt: "[MODEL_INFO] [AUTO_TITLE] [THOUGHT] Check active config",
           onDelta() {},
+          onUsageUpdate(snapshot) {
+            observedUsageSnapshots.push(snapshot);
+          },
           onSessionInfoUpdate(title) {
             observedTitle = title;
           }
@@ -575,6 +579,16 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
       expect(turn.fullText).toContain(
         "MODEL_INFO(model=gemini-pro-orchestrator-neon,effort=xhigh)"
       );
+      expect(observedUsageSnapshots.length).toBeGreaterThanOrEqual(2);
+      expect(observedUsageSnapshots.at(-1)?.size).toBe(1048576);
+      expect(observedUsageSnapshots.at(-1)?.used).toBeGreaterThan(0);
+      expect(turn.usage).toMatchObject({
+        stopReason: "end_turn",
+        thoughtTokens: 128,
+        contextSize: 1048576
+      });
+      expect(turn.usage!.totalTokens).toBeGreaterThan(1000);
+      expect(turn.usage!.durationMs).toBeGreaterThanOrEqual(0);
     } finally {
       await conn.close();
     }

@@ -26,6 +26,9 @@ import {
   type SessionEventType,
   type SessionMode,
   type SessionRecord,
+  type SessionUsageContext,
+  type SessionUsageTotals,
+  type GetSessionUsageResponse,
   type TurnUsageRecord,
   type TurnUsageSummary
 } from "../shared/chat.js";
@@ -157,6 +160,7 @@ export interface RelayDatabase {
   getTotalDocumentBytes(): number;
   recordTurnUsage(input: RecordTurnUsageInput): TurnUsageRecord;
   listTurnUsage(sessionId: string): TurnUsageRecord[];
+  getSessionUsageSummary(sessionId: string): GetSessionUsageResponse;
 }
 
 interface SessionRow {
@@ -926,6 +930,49 @@ export function createDatabase(dbPath: string): RelayDatabase {
     ORDER BY created_at ASC, rowid ASC
   `);
 
+  const listTurnUsageRows = (sessionId: string): TurnUsageRecord[] =>
+    (listTurnUsageStmt.all(sessionId) as TurnUsageRow[]).map(mapTurnUsageRow);
+
+  const buildSessionUsageSummary = (sessionId: string): GetSessionUsageResponse => {
+    const turns = listTurnUsageRows(sessionId);
+    const totals: SessionUsageTotals = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+      thoughtTokens: 0,
+      totalTokens: 0,
+      turnCount: turns.length
+    };
+    let latestContext: SessionUsageContext | null = null;
+    for (const turn of turns) {
+      totals.inputTokens += turn.inputTokens;
+      totals.outputTokens += turn.outputTokens;
+      totals.cachedReadTokens += turn.cachedReadTokens;
+      totals.cachedWriteTokens += turn.cachedWriteTokens;
+      totals.thoughtTokens += turn.thoughtTokens;
+      totals.totalTokens += turn.totalTokens;
+      if (
+        turn.contextUsed !== null &&
+        turn.contextSize !== null &&
+        turn.contextSize > 0
+      ) {
+        const percent = Math.min(100, Math.round((turn.contextUsed / turn.contextSize) * 1000) / 10);
+        latestContext = {
+          used: turn.contextUsed,
+          size: turn.contextSize,
+          percent
+        };
+      }
+    }
+    return {
+      sessionId,
+      latestContext,
+      totals,
+      turns
+    };
+  };
+
   const upsertDocumentTx = db.transaction((input: UpsertDocumentInput): DocumentRecord => {
     const existing = getDocumentByPathStmt.get(input.relativePath) as DocumentRow | undefined;
     const id = existing?.id ?? input.id ?? randomUUID();
@@ -1180,6 +1227,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
       const pendingQuestions = (listPendingQuestionsStmt.all(sessionId) as QuestionRow[]).map(
         mapQuestionRow
       );
+      const usageSummary = buildSessionUsageSummary(sessionId);
 
       return {
         session: mapSessionRow(row),
@@ -1187,7 +1235,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
         latestEventId: latestRow?.latest_id ?? 0,
         activeTurn: false,
         pendingApprovals,
-        pendingQuestions
+        pendingQuestions,
+        latestUsage: usageSummary.latestContext,
+        usageTotals: usageSummary.totals,
+        recentUsage: usageSummary.turns
       };
     },
     addMessage(input: AddMessageInput): ChatMessage {
@@ -1398,7 +1449,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
       };
     },
     listTurnUsage(sessionId: string): TurnUsageRecord[] {
-      return (listTurnUsageStmt.all(sessionId) as TurnUsageRow[]).map(mapTurnUsageRow);
+      return listTurnUsageRows(sessionId);
+    },
+    getSessionUsageSummary(sessionId: string): GetSessionUsageResponse {
+      return buildSessionUsageSummary(sessionId);
     }
   };
 }

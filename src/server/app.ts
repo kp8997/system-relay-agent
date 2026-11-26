@@ -1276,6 +1276,15 @@ function createRelayAppWithResolvedRuntime(
     });
   });
 
+  app.get("/api/sessions/:id/usage", (c) => {
+    const sessionId = c.req.param("id");
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    return c.json(db.getSessionUsageSummary(sessionId));
+  });
+
   app.get("/api/sessions/:id/events", (c) => {
     const sessionId = c.req.param("id");
     const detail = db.getSession(sessionId);
@@ -1550,7 +1559,7 @@ function createRelayAppWithResolvedRuntime(
 
     const done = (async () => {
       try {
-        const { fullText } = await activeRuntime.runTurn({
+        const { fullText, usage } = await activeRuntime.runTurn({
           sessionId,
           providerId: detail.session.providerId,
           repoName: detail.session.repoName,
@@ -1581,6 +1590,12 @@ function createRelayAppWithResolvedRuntime(
               return;
             }
             safeAppendAndPublish(sessionId, "tool_call", update);
+          },
+          onUsageUpdate(usageUpdate) {
+            if (abortController.signal.aborted) {
+              return;
+            }
+            safeAppendAndPublish(sessionId, "usage_update", usageUpdate);
           },
           onCapabilitiesObserved(snapshot) {
             providerControl.recordCapabilities(detail.session.providerId, snapshot);
@@ -1805,7 +1820,18 @@ function createRelayAppWithResolvedRuntime(
           role: "assistant",
           content: fullText
         });
-        safeAppendAndPublish(sessionId, "turn_done", { message: assistantMessage });
+        const recordedUsage = usage
+          ? db.recordTurnUsage({
+              sessionId,
+              providerId: detail.session.providerId,
+              modelId: detail.session.model,
+              ...usage
+            })
+          : undefined;
+        safeAppendAndPublish(sessionId, "turn_done", {
+          message: assistantMessage,
+          ...(recordedUsage ? { usage: recordedUsage } : {})
+        });
       } catch (error) {
         const err = error instanceof Error ? error : new Error(String(error));
         rejectSessionWaiters(sessionId, err);

@@ -11,6 +11,7 @@ import type {
   DocumentZone,
   GetDocumentContentResponse,
   GetSessionResponse,
+  GetSessionUsageResponse,
   GitCommitRequest,
   GitCommitResponse,
   GitFileDiffResponse,
@@ -374,6 +375,17 @@ export async function fetchSessionDetail(
     `/api/sessions/${encodeURIComponent(sessionId)}`,
     { signal },
     "Failed to load session"
+  );
+}
+
+export async function fetchSessionUsage(
+  sessionId: string,
+  signal?: AbortSignal
+): Promise<GetSessionUsageResponse> {
+  return await requestJson<GetSessionUsageResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/usage`,
+    { signal },
+    "Failed to load session usage"
   );
 }
 
