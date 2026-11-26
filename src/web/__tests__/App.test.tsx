@@ -767,7 +767,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       await user.click(screen.getByRole("button", { name: /send/i }));
 
       await waitFor(() => {
-        expect(screen.getByText(/First persisted question/)).toBeInTheDocument();
+        expect(screen.getByText("First persisted question")).toBeInTheDocument();
         expect(screen.getByText(/Analyzed workspace/)).toBeInTheDocument();
       });
 
@@ -930,7 +930,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
 
       await waitFor(() => {
         expect(
-          screen.getByText(/Approved\. Please proceed with executing the plan\./)
+          screen.getByText("Approved. Please proceed with executing the plan.")
         ).toBeInTheDocument();
       });
       await waitFor(() => {
