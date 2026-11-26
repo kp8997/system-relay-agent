@@ -1,7 +1,10 @@
 export {
   AGY_ALLOWED_EGRESS_HOSTS,
+  AGY_ALLOWED_SETTING_KEYS,
+  AGY_ALLOWED_SETTINGS_SCHEMA,
   AGY_CONTAINER_CONFIG_DIR,
   AGY_CONTAINER_HOME_DIR,
+  AGY_CREDENTIAL_STAT_FILES,
   AGY_DEFAULT_OAUTH_VOLUME,
   AGY_PROVIDER_ID,
   AGY_SKILLS_CONTAINER_DIR,
@@ -17,13 +20,15 @@ export {
   type ProviderRegistryErrorCode,
   type ProviderRegistryOptions
 } from "./registry.js";
-export type {
-  AgentProviderAdapter,
-  ProviderAuthFileStat,
-  ProviderAuthHealth,
-  ProviderLaunchContext,
-  ProviderLaunchSpec,
-  ProviderSettingsContext,
-  ProviderStatusContext,
-  ProviderStatusSnapshot
+export {
+  ProviderSettingsError,
+  type AgentProviderAdapter,
+  type ProviderAuthFileStat,
+  type ProviderAuthHealth,
+  type ProviderLaunchContext,
+  type ProviderLaunchSpec,
+  type ProviderSettingsContext,
+  type ProviderSettingsErrorCode,
+  type ProviderStatusContext,
+  type ProviderStatusSnapshot
 } from "./types.js";

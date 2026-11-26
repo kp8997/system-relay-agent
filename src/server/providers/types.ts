@@ -1,4 +1,8 @@
-import type { ProviderMeta, ProviderTransport } from "../../shared/chat.js";
+import type {
+  ProviderMeta,
+  ProviderSettingFieldSchema,
+  ProviderTransport
+} from "../../shared/chat.js";
 
 export interface ProviderLaunchContext {
   image?: string;
@@ -43,6 +47,7 @@ export interface ProviderStatusContext {
   oauthVolume?: string;
   configHostDir?: string;
   proxyUrl?: string;
+  runtimeMode?: "fake-acp" | "docker-acp";
   cachedAgentVersion?: string | null;
   cachedTier?: ProviderMeta["tier"] | null;
 }
@@ -53,6 +58,23 @@ export interface ProviderSettingsContext {
   dockerBin?: string;
 }
 
+export type ProviderSettingsErrorCode =
+  | "unsupported"
+  | "config_unavailable"
+  | "invalid_setting";
+
+export class ProviderSettingsError extends Error {
+  readonly code: ProviderSettingsErrorCode;
+  readonly status: 400 | 422;
+
+  constructor(code: ProviderSettingsErrorCode, message: string, status: 400 | 422 = 400) {
+    super(message);
+    this.name = "ProviderSettingsError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
 export interface AgentProviderAdapter {
   readonly id: string;
   readonly displayName: string;
@@ -60,13 +82,17 @@ export interface AgentProviderAdapter {
   readonly supportsSettings: boolean;
   readonly supportsSlashCommands: boolean;
   readonly allowedEgressHosts: readonly string[];
+  readonly settingsSchema?: readonly ProviderSettingFieldSchema[];
+  readonly settingsPathLabel?: string;
 
   buildLaunchSpec(ctx: ProviderLaunchContext): ProviderLaunchSpec;
   extractProviderMeta(initResult: unknown, newSessionResult: unknown): ProviderMeta | null;
   getStatusSnapshot?(ctx: ProviderStatusContext): Promise<ProviderStatusSnapshot>;
-  getAllowlistedSettings?(ctx: ProviderSettingsContext): Promise<Record<string, unknown>>;
+  getAllowlistedSettings?(
+    ctx: ProviderSettingsContext
+  ): Promise<Record<string, string | boolean>>;
   updateAllowlistedSettings?(
     ctx: ProviderSettingsContext,
     patch: Record<string, unknown>
-  ): Promise<Record<string, unknown>>;
+  ): Promise<Record<string, string | boolean>>;
 }

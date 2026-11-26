@@ -30,7 +30,11 @@ import type {
   NoteHistoryResponse,
   NoteRecordResponse,
   ProviderCapabilitiesResponse,
+  ProviderSettingsResponse,
+  ProviderStatusResponse,
   QuestionRecord,
+  RecyclePoolRequest,
+  RecyclePoolResponse,
   RepoSummary,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
@@ -576,4 +580,68 @@ export async function subscribeToSessionEvents({
     }
     onError?.(error instanceof Error ? error : new Error(String(error)));
   }
+}
+
+export async function fetchProviderStatus(
+  providerId: string,
+  signal?: AbortSignal
+): Promise<ProviderStatusResponse> {
+  return requestJson<ProviderStatusResponse>(
+    `/api/providers/${encodeURIComponent(providerId)}/status`,
+    {
+      headers: { Accept: "application/json" },
+      signal
+    },
+    "Failed to load provider status"
+  );
+}
+
+export async function recycleProviderPool(
+  providerId: string,
+  payload: RecyclePoolRequest
+): Promise<RecyclePoolResponse> {
+  return requestJson<RecyclePoolResponse>(
+    `/api/providers/${encodeURIComponent(providerId)}/pool/recycle`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify(payload)
+    },
+    "Failed to recycle warm pool"
+  );
+}
+
+export async function fetchProviderSettings(
+  providerId: string,
+  signal?: AbortSignal
+): Promise<ProviderSettingsResponse> {
+  return requestJson<ProviderSettingsResponse>(
+    `/api/providers/${encodeURIComponent(providerId)}/settings`,
+    {
+      headers: { Accept: "application/json" },
+      signal
+    },
+    "Failed to load provider settings"
+  );
+}
+
+export async function updateProviderSettings(
+  providerId: string,
+  settings: Record<string, unknown>
+): Promise<ProviderSettingsResponse> {
+  return requestJson<ProviderSettingsResponse>(
+    `/api/providers/${encodeURIComponent(providerId)}/settings`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify({ settings })
+    },
+    "Failed to update provider settings"
+  );
 }

@@ -46,6 +46,7 @@ import {
 } from "./InteractiveCards.js";
 import { DiffViewer } from "./DiffViewer.js";
 import { DocumentLibrary } from "./DocumentLibrary.js";
+import { ProviderInspector } from "./ProviderInspector.js";
 import { isSameResource, ResourceChips, ResourcePicker } from "./ResourcePicker.js";
 
 const INITIAL_SSE_RECONNECT_DELAY_MS = 250;
@@ -198,6 +199,7 @@ export function ChatWorkspace() {
   const [showActivePicker, setShowActivePicker] = useState<boolean>(false);
   const [gitInspectorOpen, setGitInspectorOpen] = useState<boolean>(false);
   const [documentLibraryOpen, setDocumentLibraryOpen] = useState<boolean>(false);
+  const [providerInspectorOpen, setProviderInspectorOpen] = useState<boolean>(false);
   const [gitRefreshToken, setGitRefreshToken] = useState<number>(0);
   const [isUpdatingSession, setIsUpdatingSession] = useState<boolean>(false);
 
@@ -1109,6 +1111,14 @@ export function ChatWorkspace() {
 
           <button
             type="button"
+            onClick={() => setProviderInspectorOpen(true)}
+            className="min-h-11 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500"
+          >
+            Provider
+          </button>
+
+          <button
+            type="button"
             onClick={() => void handleCreateSession()}
             disabled={!canCreateSession}
             className="min-h-11 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-medium text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
@@ -1615,6 +1625,23 @@ export function ChatWorkspace() {
             prev.some((item) => isSameResource(item, resource)) ? prev : [...prev, resource]
           );
           setDocumentLibraryOpen(false);
+        }}
+      />
+
+      <ProviderInspector
+        open={providerInspectorOpen}
+        providers={providers}
+        initialProviderId={activeProviderId}
+        activeSessionId={activeSession?.id ?? null}
+        activeSessionTitle={activeSession?.title ?? null}
+        contextUsage={contextUsage}
+        turnUsages={turnUsages}
+        onClose={() => setProviderInspectorOpen(false)}
+        onCapabilitiesUpdated={(caps) => {
+          setCapabilitiesByProvider((prev) => ({
+            ...prev,
+            [caps.providerId]: caps
+          }));
         }}
       />
     </section>

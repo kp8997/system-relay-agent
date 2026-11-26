@@ -603,3 +603,111 @@ export interface UpsertPullRequestResponse {
   action: "created" | "updated";
   pullRequest: GitHubPullRequestSummary;
 }
+
+export interface ProviderAuthFileStatus {
+  name: string;
+  exists: boolean;
+  sizeBytes?: number;
+  modifiedAt?: string | null;
+}
+
+export interface ProviderAuthStatus {
+  configured: boolean;
+  activeAccount?: string | null;
+  tier?: {
+    id: string;
+    name: string;
+    upgradeUri?: string;
+  } | null;
+  credentialFiles: ProviderAuthFileStatus[];
+  configDirConfigured: boolean;
+}
+
+export interface ProviderProxyStatus {
+  proxyUrl: string;
+  healthy: boolean;
+  latencyMs?: number | null;
+  error?: string | null;
+}
+
+export interface ProviderImageStatus {
+  image: string;
+  available: boolean;
+  imageId?: string | null;
+  createdAt?: string | null;
+  error?: string | null;
+}
+
+export interface WarmPoolEntryStatus {
+  sessionId: string;
+  sessionTitle?: string | null;
+  providerId: string;
+  busy: boolean;
+  turnCount: number;
+  lastUsedSeq: number;
+  createdAt: string;
+  lastUsedAt: string;
+  idleMs: number;
+}
+
+export interface ProviderWarmPoolStatus {
+  activeCount: number;
+  maxWarmSessions: number;
+  warmIdleMs: number;
+  entries: WarmPoolEntryStatus[];
+}
+
+export interface ProviderStatusResponse {
+  providerId: string;
+  displayName: string;
+  cliVersion: string | null;
+  supportsSettings: boolean;
+  checkedAt: string;
+  auth: ProviderAuthStatus;
+  proxy: ProviderProxyStatus;
+  image: ProviderImageStatus;
+  skillsCount: number;
+  warmPool: ProviderWarmPoolStatus;
+  capabilitiesCachedAt: string | null;
+}
+
+export interface RecyclePoolRequest {
+  sessionId?: string;
+  all?: boolean;
+}
+
+export interface RecyclePoolResponse {
+  providerId: string;
+  recycledCount: number;
+  recycledSessionIds: string[];
+  warmPool: ProviderWarmPoolStatus;
+}
+
+export type ProviderSettingFieldType = "boolean" | "select" | "string";
+
+export interface ProviderSettingOption {
+  value: string;
+  label: string;
+}
+
+export interface ProviderSettingFieldSchema {
+  key: string;
+  label: string;
+  description: string;
+  type: ProviderSettingFieldType;
+  options?: ProviderSettingOption[];
+}
+
+export interface ProviderSettingsResponse {
+  providerId: string;
+  supportsSettings: boolean;
+  settingsPath: string | null;
+  allowedKeys: string[];
+  schema: ProviderSettingFieldSchema[];
+  settings: Record<string, string | boolean>;
+  recycledCount?: number;
+}
+
+export interface UpdateProviderSettingsRequest {
+  settings: Record<string, unknown>;
+}

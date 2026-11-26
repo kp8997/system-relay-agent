@@ -409,7 +409,8 @@ function createRelayAppWithResolvedRuntime(
     createProviderControl({
       config,
       providerRegistry,
-      runtime: activeRuntime
+      runtime: activeRuntime,
+      db
     });
   const eventBus = providedEventBus ?? createSessionEventBus();
   const activeTurns = new Map<string, ActiveTurnState>();
@@ -463,6 +464,101 @@ function createRelayAppWithResolvedRuntime(
       }
       const message = error instanceof Error ? error.message : "Capability probe failed";
       return c.json(errorBody("probe_failed", message), 502);
+    }
+  });
+
+  app.get("/api/providers/:id/status", async (c) => {
+    const providerId = c.req.param("id");
+    try {
+      const status = await providerControl.getStatus(providerId);
+      return c.json(status);
+    } catch (error) {
+      if (error instanceof ProviderControlError) {
+        return c.json(errorBody(error.code, error.message), error.status);
+      }
+      const message = error instanceof Error ? error.message : "Provider status check failed";
+      return c.json(errorBody("probe_failed", message), 502);
+    }
+  });
+
+  app.post("/api/providers/:id/pool/recycle", async (c) => {
+    const providerId = c.req.param("id");
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json(errorBody("bad_request", "Invalid JSON request body"), 400);
+    }
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+      return c.json(errorBody("bad_request", "Request body must be a JSON object"), 400);
+    }
+    const candidate = rawBody as { sessionId?: unknown; all?: unknown };
+    if (candidate.sessionId !== undefined && typeof candidate.sessionId !== "string") {
+      return c.json(errorBody("bad_request", "sessionId must be a string"), 400);
+    }
+    if (candidate.all !== undefined && typeof candidate.all !== "boolean") {
+      return c.json(errorBody("bad_request", "all must be a boolean"), 400);
+    }
+    try {
+      const result = await providerControl.recyclePool(providerId, {
+        ...(typeof candidate.sessionId === "string" ? { sessionId: candidate.sessionId } : {}),
+        ...(typeof candidate.all === "boolean" ? { all: candidate.all } : {})
+      });
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof ProviderControlError) {
+        return c.json(errorBody(error.code, error.message), error.status);
+      }
+      const message = error instanceof Error ? error.message : "Failed to recycle warm pool";
+      return c.json(errorBody("probe_failed", message), 502);
+    }
+  });
+
+  app.get("/api/providers/:id/settings", async (c) => {
+    const providerId = c.req.param("id");
+    try {
+      const settings = await providerControl.getSettings(providerId);
+      return c.json(settings);
+    } catch (error) {
+      if (error instanceof ProviderControlError) {
+        return c.json(errorBody(error.code, error.message), error.status);
+      }
+      const message = error instanceof Error ? error.message : "Failed to read provider settings";
+      return c.json(errorBody("config_rejected", message), 422);
+    }
+  });
+
+  app.patch("/api/providers/:id/settings", async (c) => {
+    const providerId = c.req.param("id");
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json(errorBody("bad_request", "Invalid JSON request body"), 400);
+    }
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+      return c.json(errorBody("bad_request", "Settings payload must be a JSON object"), 400);
+    }
+    const bodyRecord = rawBody as Record<string, unknown>;
+    const topKeys = Object.getOwnPropertyNames(bodyRecord);
+    const patch =
+      topKeys.length === 1 &&
+      topKeys[0] === "settings" &&
+      bodyRecord.settings !== null &&
+      typeof bodyRecord.settings === "object" &&
+      !Array.isArray(bodyRecord.settings)
+        ? (bodyRecord.settings as Record<string, unknown>)
+        : bodyRecord;
+
+    try {
+      const updated = await providerControl.updateSettings(providerId, patch);
+      return c.json(updated);
+    } catch (error) {
+      if (error instanceof ProviderControlError) {
+        return c.json(errorBody(error.code, error.message), error.status);
+      }
+      const message = error instanceof Error ? error.message : "Failed to update provider settings";
+      return c.json(errorBody("config_rejected", message), 422);
     }
   });
 
