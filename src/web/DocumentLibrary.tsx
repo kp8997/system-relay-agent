@@ -91,7 +91,10 @@ export function DocumentLibrary({
   const [revertingNote, setRevertingNote] = useState<boolean>(false);
 
   const hasUnsavedNoteChanges =
-    rightPaneMode === "editor" && editingNotePath !== null && noteContent !== savedNoteContent;
+    rightPaneMode === "editor" &&
+    editingNotePath !== null &&
+    !savingNote &&
+    noteContent !== savedNoteContent;
 
   const runWithUnsavedGuard = (action: () => void) => {
     if (hasUnsavedNoteChanges) {
@@ -325,7 +328,12 @@ export function DocumentLibrary({
   };
 
   return (
-    <DrawerSheet open={open} onClose={onClose} ariaLabel="Document Library" maxWidthClass="lg:max-w-4xl">
+    <DrawerSheet
+      open={open}
+      onClose={() => runWithUnsavedGuard(onClose)}
+      ariaLabel="Document Library"
+      maxWidthClass="lg:max-w-4xl"
+    >
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-sm font-semibold text-zinc-100">Document Library</h2>
@@ -351,7 +359,7 @@ export function DocumentLibrary({
           </button>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => runWithUnsavedGuard(onClose)}
             className="min-h-11 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9"
           >
             Close
@@ -380,7 +388,7 @@ export function DocumentLibrary({
               onClick={() => {
                 const action = pendingSwitchAction;
                 setPendingSwitchAction(null);
-                setSavedNoteContent(noteContent);
+                setNoteContent(savedNoteContent);
                 action();
               }}
               className="min-h-9 rounded-lg bg-amber-500 px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400"

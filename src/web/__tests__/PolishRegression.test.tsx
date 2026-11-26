@@ -281,6 +281,57 @@ describe("Polish regression checks", () => {
     }
   });
 
+  it("guards unsaved note edits behind a discard prompt when switching documents", async () => {
+    const user = userEvent.setup();
+    const now = "2026-11-26T00:00:00.000Z";
+    const noteDoc = {
+      id: "doc-note",
+      zone: "notes",
+      relativePath: "notes/a.md",
+      title: "a.md",
+      mimeType: "text/markdown",
+      sizeBytes: 10,
+      extractionStatus: "indexed",
+      createdAt: now,
+      updatedAt: now,
+      snippet: ""
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("/api/documents/notes/")) {
+        return jsonResponse({ document: noteDoc, content: "# A\n", commitHash: "abc1234" });
+      }
+      if (url.startsWith("/api/documents")) {
+        return jsonResponse({
+          documents: [noteDoc],
+          totalBytes: 10,
+          maxFileBytes: 10_000,
+          maxTotalBytes: 100_000
+        });
+      }
+      return jsonResponse({ error: "not_found", message: url }, 404);
+    });
+
+    render(
+      <DocumentLibrary open hasActiveSession={false} onClose={vi.fn()} onAttachToChat={vi.fn()} />
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Document Library" });
+    await user.click(await within(dialog).findByRole("button", { name: "Edit" }));
+    const editor = await within(dialog).findByLabelText("Note markdown editor");
+    await waitFor(() => expect(editor).toHaveValue("# A\n"));
+
+    await user.type(editor, "extra");
+    expect(within(dialog).getByText("Unsaved changes")).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "History" }));
+    expect(await within(dialog).findByText(/unsaved changes in notes\/a\.md/i)).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Keep Editing" }));
+    expect(within(dialog).queryByText(/unsaved changes in notes\/a\.md/i)).not.toBeInTheDocument();
+    expect(editor).toHaveValue("# A\nextra");
+  });
+
   it("collapses sidebar on mobile, restores prompt on send failure, shows calm Reconnecting status on SSE drop, and navigates slash commands via keyboard", async () => {
     setViewportWidth(390);
     const user = userEvent.setup();

@@ -288,7 +288,12 @@ export function ChatWorkspace() {
       return;
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && typeof window !== "undefined" && window.innerWidth < 1024) {
+      if (
+        event.key === "Escape" &&
+        typeof window !== "undefined" &&
+        window.innerWidth < 1024 &&
+        !document.querySelector('[role="dialog"]')
+      ) {
         setSidebarOpen(false);
       }
     };
