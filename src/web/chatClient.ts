@@ -464,13 +464,32 @@ export async function createSession(input: CreateSessionRequest): Promise<Sessio
   return data.session;
 }
 
+export interface FetchSessionDetailOptions {
+  signal?: AbortSignal;
+  limit?: number;
+  beforeMessageId?: string;
+}
+
 export async function fetchSessionDetail(
   sessionId: string,
-  signal?: AbortSignal
+  signalOrOptions?: AbortSignal | FetchSessionDetailOptions
 ): Promise<GetSessionResponse> {
+  const opts: FetchSessionDetailOptions =
+    signalOrOptions && "aborted" in signalOrOptions
+      ? { signal: signalOrOptions }
+      : (signalOrOptions ?? {});
+  const params = new URLSearchParams();
+  if (opts.limit !== undefined) {
+    params.set("limit", String(opts.limit));
+  }
+  if (opts.beforeMessageId) {
+    params.set("beforeMessageId", opts.beforeMessageId);
+  }
+  const query = params.toString();
+  const suffix = query ? `?${query}` : "";
   return await requestJson<GetSessionResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}`,
-    { signal },
+    `/api/sessions/${encodeURIComponent(sessionId)}${suffix}`,
+    { signal: opts.signal },
     "Failed to load session"
   );
 }

@@ -1584,7 +1584,26 @@ function createRelayAppWithResolvedRuntime(
 
   app.get("/api/sessions/:id", (c) => {
     const sessionId = c.req.param("id");
-    const detail = db.getSession(sessionId);
+    const rawLimit = c.req.query("limit");
+    const rawBefore = c.req.query("beforeMessageId");
+
+    let limit: number | undefined;
+    if (rawLimit !== undefined) {
+      if (!/^\d+$/.test(rawLimit.trim())) {
+        return c.json(errorBody("bad_request", "Query parameter 'limit' must be a positive integer"), 400);
+      }
+      const parsedLimit = Number(rawLimit.trim());
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+        return c.json(errorBody("bad_request", "Query parameter 'limit' must be at least 1"), 400);
+      }
+      limit = Math.min(200, parsedLimit);
+    }
+
+    const beforeMessageId = rawBefore?.trim() || undefined;
+    const detail = db.getSession(
+      sessionId,
+      limit !== undefined ? { limit, ...(beforeMessageId ? { beforeMessageId } : {}) } : undefined
+    );
     if (!detail) {
       return c.json(errorBody("not_found", "Session not found"), 404);
     }

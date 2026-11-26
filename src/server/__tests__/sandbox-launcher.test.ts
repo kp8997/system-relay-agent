@@ -131,10 +131,11 @@ describe("Docker Sandbox Launcher", () => {
     }
     expect(mountValues).toEqual([
       "relay-gemini-oauth:/home/relay-agent/.gemini:rw",
-      "/srv/agent-workspace/repos:/workspace/repos:rw",
+      "/srv/agent-workspace/repos/gomoku:/workspace/repos/gomoku:rw",
       "/srv/agent-workspace/context:/workspace/context:ro",
       "/srv/agent-workspace/uploaded_documents:/workspace/uploaded_documents:ro"
     ]);
+    expect(mountValues).not.toContain("/srv/agent-workspace/repos:/workspace/repos:rw");
 
     const workdirIndex = args.indexOf("-w");
     expect(workdirIndex).toBeGreaterThan(-1);
@@ -197,9 +198,34 @@ describe("Docker Sandbox Launcher", () => {
       repoName: null,
       attachedResources: [{ zone: "repos", path: "wogi-ruby/app", kind: "directory" }]
     });
-    expect(contextWithReadonlyRepoArgs).toContain("/srv/agent-workspace/repos:/workspace/repos:ro");
+    expect(contextWithReadonlyRepoArgs).not.toContain(
+      "/srv/agent-workspace/repos:/workspace/repos:ro"
+    );
+    expect(contextWithReadonlyRepoArgs).toContain(
+      "/srv/agent-workspace/repos/wogi-ruby:/workspace/repos/wogi-ruby:ro"
+    );
     expect(contextWithReadonlyRepoArgs[contextWithReadonlyRepoArgs.indexOf("-w") + 1]).toBe(
       "/workspace/repos/wogi-ruby/app"
+    );
+
+    const primaryPlusSecondaryRepoArgs = buildDockerSandboxArgs(baseOptions, {
+      repoName: "new-app",
+      attachedResources: [
+        { zone: "repos", path: "new-app/src", kind: "directory" },
+        { zone: "repos", path: "legacy-lib/core", kind: "directory" }
+      ]
+    });
+    expect(primaryPlusSecondaryRepoArgs).toContain(
+      "/srv/agent-workspace/repos/new-app:/workspace/repos/new-app:rw"
+    );
+    expect(primaryPlusSecondaryRepoArgs).toContain(
+      "/srv/agent-workspace/repos/legacy-lib:/workspace/repos/legacy-lib:ro"
+    );
+    expect(primaryPlusSecondaryRepoArgs).not.toContain(
+      "/srv/agent-workspace/repos/new-app:/workspace/repos/new-app:ro"
+    );
+    expect(primaryPlusSecondaryRepoArgs).not.toContain(
+      "/srv/agent-workspace/repos:/workspace/repos:rw"
     );
   });
 
@@ -275,7 +301,8 @@ describe("Docker Sandbox Launcher", () => {
       const recordedArgs = JSON.parse(fs.readFileSync(argsLogPath, "utf8")) as string[];
       expect(recordedArgs).toContain("run");
       expect(recordedArgs).toContain("--network=relay-net-test");
-      expect(recordedArgs).toContain(`${reposHostDir}:/workspace/repos:rw`);
+      expect(recordedArgs).toContain(`${hostRepoPath}:/workspace/repos/gomoku:rw`);
+      expect(recordedArgs).not.toContain(`${reposHostDir}:/workspace/repos:rw`);
       expect(recordedArgs.slice(-5)).toEqual([
         "system-relay-sandbox:test",
         "agy",
@@ -484,7 +511,8 @@ describe("Docker Sandbox Launcher", () => {
       const recordedArgs = JSON.parse(fs.readFileSync(argsLogPath, "utf8")) as string[];
       expect(recordedArgs).toContain("--cap-drop=ALL");
       expect(recordedArgs).toContain("--read-only");
-      expect(recordedArgs).toContain(`${reposRoot}:/workspace/repos:rw`);
+      expect(recordedArgs).toContain(`${hostRepoDir}:/workspace/repos/english-app:rw`);
+      expect(recordedArgs).not.toContain(`${reposRoot}:/workspace/repos:rw`);
       expect(recordedArgs).toContain(`${contextRoot}:/workspace/context:ro`);
       expect(recordedArgs).toContain(`${uploadsRoot}:/workspace/uploaded_documents:ro`);
       expect(recordedArgs).not.toContain("--approval-mode=plan");

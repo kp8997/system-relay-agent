@@ -1,4 +1,4 @@
-import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { type FormEvent, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   AGY_MODEL_PRESETS,
   DEFAULT_PROVIDER_ID,
@@ -24,7 +24,6 @@ import {
   type TurnToolCallRecord,
   type TurnUsageRecord
 } from "../shared/chat.js";
-import { ActivityTimeline } from "./ActivityTimeline.js";
 import {
   answerSessionQuestion,
   cancelSessionTurn,
@@ -41,20 +40,28 @@ import {
   updateSession
 } from "./chatClient.js";
 import { getCursorStore } from "./cursorStore.js";
-import {
-  PermissionCard,
-  QuestionCard,
-  ThoughtBlock
-} from "./InteractiveCards.js";
-import { DiffViewer } from "./DiffViewer.js";
-import { DocumentLibrary } from "./DocumentLibrary.js";
-import { MarkdownContent } from "./MarkdownContent.js";
-import { ProviderInspector, type ProviderInspectorTab } from "./ProviderInspector.js";
-import { isSameResource, ResourceChips, ResourcePicker } from "./ResourcePicker.js";
+import { PermissionCard, QuestionCard } from "./InteractiveCards.js";
+import { LiveTurnView, MessageTurnItem } from "./MessageTurnItem.js";
+import type { ProviderInspectorTab } from "./ProviderInspector.js";
+import { isSameResource, ResourceChips } from "./ResourceChips.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
+
+const DiffViewer = lazy(() =>
+  import("./DiffViewer.js").then((mod) => ({ default: mod.DiffViewer }))
+);
+const DocumentLibrary = lazy(() =>
+  import("./DocumentLibrary.js").then((mod) => ({ default: mod.DocumentLibrary }))
+);
+const ProviderInspector = lazy(() =>
+  import("./ProviderInspector.js").then((mod) => ({ default: mod.ProviderInspector }))
+);
+const ResourcePicker = lazy(() =>
+  import("./ResourcePicker.js").then((mod) => ({ default: mod.ResourcePicker }))
+);
 
 const INITIAL_SSE_RECONNECT_DELAY_MS = 250;
 const MAX_SSE_RECONNECT_DELAY_MS = 10_000;
+const INITIAL_MESSAGE_PAGE_LIMIT = 60;
 const APPROVE_PLAN_PROMPT = "Approved. Please proceed with executing the plan.";
 const REASONING_EFFORT_OPTIONS: readonly ReasoningEffort[] = [
   "low",
@@ -273,6 +280,8 @@ export function ChatWorkspace() {
   const [isUpdatingSession, setIsUpdatingSession] = useState<boolean>(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [hasMoreMessages, setHasMoreMessages] = useState<boolean>(false);
+  const [isLoadingEarlier, setIsLoadingEarlier] = useState<boolean>(false);
   const [turnActivitiesByMessageId, setTurnActivitiesByMessageId] = useState<
     Record<string, TurnActivityRecord>
   >({});
@@ -422,6 +431,8 @@ export function ChatWorkspace() {
   useEffect(() => {
     if (!activeSessionId) {
       setMessages([]);
+      setHasMoreMessages(false);
+      setIsLoadingEarlier(false);
       setTurnActivitiesByMessageId({});
       resetLiveActivity();
       setStreamingText("");
@@ -452,9 +463,56 @@ export function ChatWorkspace() {
     let attemptController: AbortController | null = null;
     let wakeBackoff: (() => void) | null = null;
     let wakeRequested = false;
+    let pendingAssistantDelta = "";
+    let pendingThoughtDelta = "";
+    let deltaFrameId: number | null = null;
+
+    const cancelDeltaFrame = () => {
+      if (
+        deltaFrameId !== null &&
+        typeof window !== "undefined" &&
+        typeof window.cancelAnimationFrame === "function"
+      ) {
+        window.cancelAnimationFrame(deltaFrameId);
+        deltaFrameId = null;
+      }
+    };
+
+    const flushPendingDeltas = () => {
+      cancelDeltaFrame();
+      if (pendingThoughtDelta) {
+        const thoughtChunk = pendingThoughtDelta;
+        pendingThoughtDelta = "";
+        updateLiveActivity((prev) => ({
+          ...prev,
+          thoughtText: prev.thoughtText + thoughtChunk
+        }));
+      }
+      if (pendingAssistantDelta) {
+        const textChunk = pendingAssistantDelta;
+        pendingAssistantDelta = "";
+        setStreamingText((prev) => prev + textChunk);
+      }
+    };
+
+    const scheduleDeltaFlush = () => {
+      if (deltaFrameId !== null) {
+        return;
+      }
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        deltaFrameId = window.requestAnimationFrame(() => {
+          deltaFrameId = null;
+          flushPendingDeltas();
+        });
+      } else {
+        flushPendingDeltas();
+      }
+    };
 
     lastEventIdRef.current = 0;
     setMessages([]);
+    setHasMoreMessages(false);
+    setIsLoadingEarlier(false);
     setTurnActivitiesByMessageId({});
     resetLiveActivity();
     setPendingApprovals([]);
@@ -486,6 +544,9 @@ export function ChatWorkspace() {
         detailCompletedAssistantTurn && event.id <= detailLatestEventId;
 
       if (event.type === "user_message") {
+        pendingAssistantDelta = "";
+        pendingThoughtDelta = "";
+        cancelDeltaFrame();
         setMessages((prev) => upsertMessage(prev, event.payload.message));
         if (!isHistoricalAlreadyLoaded) {
           setStreamingText("");
@@ -496,13 +557,12 @@ export function ChatWorkspace() {
         }
       } else if (event.type === "thought_delta") {
         if (!isHistoricalAlreadyLoaded) {
-          updateLiveActivity((prev) => ({
-            ...prev,
-            thoughtText: prev.thoughtText + event.payload.delta
-          }));
+          pendingThoughtDelta += event.payload.delta;
+          scheduleDeltaFlush();
         }
       } else if (event.type === "tool_call") {
         if (!isHistoricalAlreadyLoaded) {
+          flushPendingDeltas();
           updateLiveActivity((prev) => ({
             ...prev,
             toolCalls: upsertToolCall(prev.toolCalls, event.payload)
@@ -510,11 +570,13 @@ export function ChatWorkspace() {
         }
       } else if (event.type === "assistant_delta") {
         if (!isHistoricalAlreadyLoaded) {
-          setStreamingText((prev) => prev + event.payload.delta);
+          pendingAssistantDelta += event.payload.delta;
+          scheduleDeltaFlush();
         }
       } else if (event.type === "approval_required") {
         const approval = event.payload.approval;
         if (!isHistoricalAlreadyLoaded && !resolvedApprovalIds.has(approval.id)) {
+          flushPendingDeltas();
           setPendingApprovals((prev) => upsertPendingApproval(prev, approval));
         }
       } else if (event.type === "approval_resolved") {
@@ -522,6 +584,7 @@ export function ChatWorkspace() {
         resolvedApprovalIds.add(approval.id);
         setPendingApprovals((prev) => prev.filter((item) => item.id !== approval.id));
         if (!isHistoricalAlreadyLoaded) {
+          flushPendingDeltas();
           const label = formatApprovalReceiptLabel(approval);
           updateLiveActivity((prev) => ({
             ...prev,
@@ -536,6 +599,7 @@ export function ChatWorkspace() {
       } else if (event.type === "question_required") {
         const question = event.payload.question;
         if (!isHistoricalAlreadyLoaded && !resolvedQuestionIds.has(question.id)) {
+          flushPendingDeltas();
           setPendingQuestions((prev) => upsertPendingQuestion(prev, question));
         }
       } else if (event.type === "question_answered") {
@@ -543,6 +607,7 @@ export function ChatWorkspace() {
         resolvedQuestionIds.add(question.id);
         setPendingQuestions((prev) => prev.filter((item) => item.id !== question.id));
         if (!isHistoricalAlreadyLoaded) {
+          flushPendingDeltas();
           updateLiveActivity((prev) => ({
             ...prev,
             receipts: upsertReceipt(prev.receipts, {
@@ -612,6 +677,7 @@ export function ChatWorkspace() {
         }
       } else if (event.type === "turn_done") {
         if (!isHistoricalAlreadyLoaded) {
+          flushPendingDeltas();
           const snapshot = liveActivityRef.current;
           if (
             snapshot.toolCalls.length > 0 ||
@@ -625,6 +691,9 @@ export function ChatWorkspace() {
           }
           resetLiveActivity();
         }
+        pendingAssistantDelta = "";
+        pendingThoughtDelta = "";
+        cancelDeltaFrame();
         setStreamingText("");
         setTurnError(null);
         setPendingApprovals([]);
@@ -650,6 +719,9 @@ export function ChatWorkspace() {
         setIsSending(false);
         setIsCancelling(false);
       } else if (event.type === "turn_error") {
+        pendingAssistantDelta = "";
+        pendingThoughtDelta = "";
+        cancelDeltaFrame();
         setStreamingText("");
         if (!isHistoricalAlreadyLoaded) {
           resetLiveActivity();
@@ -660,6 +732,9 @@ export function ChatWorkspace() {
         setIsSending(false);
         setIsCancelling(false);
       } else if (event.type === "turn_cancelled") {
+        pendingAssistantDelta = "";
+        pendingThoughtDelta = "";
+        cancelDeltaFrame();
         setStreamingText("");
         if (!isHistoricalAlreadyLoaded) {
           resetLiveActivity();
@@ -673,7 +748,10 @@ export function ChatWorkspace() {
 
     void (async () => {
       try {
-        const detail = await fetchSessionDetail(sessionId, controller.signal);
+        const detail = await fetchSessionDetail(sessionId, {
+          signal: controller.signal,
+          limit: INITIAL_MESSAGE_PAGE_LIMIT
+        });
         if (controller.signal.aborted) {
           return;
         }
@@ -690,6 +768,7 @@ export function ChatWorkspace() {
           return prev.map((item) => (item.id === detail.session.id ? detail.session : item));
         });
         setMessages((prev) => mergeMessages(prev, detail.messages));
+        setHasMoreMessages(Boolean(detail.hasMoreMessages));
         if (detail.turnActivities) {
           setTurnActivitiesByMessageId((prev) => ({
             ...detail.turnActivities,
@@ -843,6 +922,7 @@ export function ChatWorkspace() {
     })();
 
     return () => {
+      cancelDeltaFrame();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("online", onOnline);
       controller.abort();
@@ -1217,14 +1297,46 @@ export function ChatWorkspace() {
           : "normal";
   const supportsCompactCommand = availableCommands.some((cmd) => cmd.name === "compact");
 
-  const handleCopyMessage = (messageId: string, text: string) => {
+  const handleCopyMessage = useCallback((messageId: string, text: string) => {
     void navigator.clipboard?.writeText(text).then(() => {
       setCopiedMessageId(messageId);
       setTimeout(() => {
         setCopiedMessageId((current) => (current === messageId ? null : current));
       }, 1800);
     });
-  };
+  }, []);
+
+  const handleLoadEarlierMessages = useCallback(async () => {
+    if (!activeSessionId || isLoadingEarlier || messages.length === 0) {
+      return;
+    }
+    const oldestMessageId = messages[0]?.id;
+    if (!oldestMessageId) {
+      return;
+    }
+    setIsLoadingEarlier(true);
+    try {
+      const older = await fetchSessionDetail(activeSessionId, {
+        limit: INITIAL_MESSAGE_PAGE_LIMIT,
+        beforeMessageId: oldestMessageId
+      });
+      if (activeSessionIdRef.current !== activeSessionId) {
+        return;
+      }
+      setMessages((prev) => mergeMessages(prev, older.messages));
+      if (older.turnActivities) {
+        setTurnActivitiesByMessageId((prev) => ({
+          ...older.turnActivities,
+          ...prev
+        }));
+      }
+      setHasMoreMessages(Boolean(older.hasMoreMessages));
+    } catch (error) {
+      setTurnError(error instanceof Error ? error.message : "Failed to load earlier messages");
+    } finally {
+      setIsLoadingEarlier(false);
+    }
+  }, [activeSessionId, isLoadingEarlier, messages]);
 
   return (
     <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/60 lg:flex-row">
@@ -1400,11 +1512,13 @@ export function ChatWorkspace() {
             <ResourceChips resources={draftAttachments} onRemove={handleRemoveDraft} />
 
             {showDraftPicker && (
-              <ResourcePicker
-                attachedResources={draftAttachments}
-                onAttach={handleAttachDraft}
-                onClose={() => setShowDraftPicker(false)}
-              />
+              <Suspense fallback={null}>
+                <ResourcePicker
+                  attachedResources={draftAttachments}
+                  onAttach={handleAttachDraft}
+                  onClose={() => setShowDraftPicker(false)}
+                />
+              </Suspense>
             )}
 
             <button
@@ -1657,12 +1771,27 @@ export function ChatWorkspace() {
                 />
 
                 {showActivePicker && (
-                  <ResourcePicker
-                    attachedResources={activeSession.attachedResources}
-                    disabled={isSending || isUpdatingSession}
-                    onAttach={handleAttachActive}
-                    onClose={() => setShowActivePicker(false)}
-                  />
+                  <Suspense fallback={null}>
+                    <ResourcePicker
+                      attachedResources={activeSession.attachedResources}
+                      disabled={isSending || isUpdatingSession}
+                      onAttach={handleAttachActive}
+                      onClose={() => setShowActivePicker(false)}
+                    />
+                  </Suspense>
+                )}
+
+                {hasMoreMessages && (
+                  <div className="flex justify-center">
+                    <button
+                      type="button"
+                      disabled={isLoadingEarlier}
+                      onClick={() => void handleLoadEarlierMessages()}
+                      className="min-h-9 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50"
+                    >
+                      {isLoadingEarlier ? "Loading earlier…" : "Load earlier messages"}
+                    </button>
+                  </div>
                 )}
 
                 {messages.length === 0 &&
@@ -1679,97 +1808,27 @@ export function ChatWorkspace() {
                     return messages.map((msg) => {
                       const turnUsage =
                         msg.role === "assistant" ? (turnUsages[assistantIndex++] ?? null) : null;
-                      if (msg.role === "user") {
-                        return (
-                          <article
-                            key={msg.id}
-                            className="ml-auto max-w-[88%] rounded-2xl border border-zinc-800 bg-[#1a1a1f] px-4 py-2.5 text-sm text-zinc-100"
-                          >
-                            <p className="whitespace-pre-wrap break-words leading-relaxed">
-                              {msg.content}
-                            </p>
-                          </article>
-                        );
-                      }
-                      const turnActivity = turnActivitiesByMessageId[msg.id];
                       return (
-                        <div
+                        <MessageTurnItem
                           key={msg.id}
-                          data-turn-message-id={msg.id}
-                          className="flex flex-col gap-2"
-                        >
-                          {turnActivity &&
-                            (turnActivity.toolCalls.length > 0 ||
-                              turnActivity.receipts.length > 0) && (
-                              <ActivityTimeline
-                                toolCalls={turnActivity.toolCalls}
-                                receipts={turnActivity.receipts}
-                                isLive={false}
-                                repoName={activeSession.repoName}
-                              />
-                            )}
-                          {turnActivity?.thoughtText && (
-                            <ThoughtBlock thoughtText={turnActivity.thoughtText} isStreaming={false} />
-                          )}
-                          <article className="w-full py-1 text-sm text-zinc-200">
-                            <MarkdownContent content={msg.content} />
-                            <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
-                              <button
-                                type="button"
-                                onClick={() => handleCopyMessage(msg.id, msg.content)}
-                                aria-label="Copy response"
-                                className="min-h-8 rounded-md px-2 py-0.5 text-[11px] text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-zinc-400"
-                              >
-                                {copiedMessageId === msg.id ? "Copied" : "Copy"}
-                              </button>
-                              {turnUsage && (
-                                <details className="inline-block">
-                                  <summary className="cursor-pointer select-none font-mono text-zinc-400 tabular-nums transition hover:text-zinc-200">
-                                    {turnUsage.totalTokens.toLocaleString()} tok · {turnUsage.durationMs}ms
-                                    {turnUsage.stopReason ? ` · ${turnUsage.stopReason}` : ""}
-                                  </summary>
-                                  <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-zinc-400 tabular-nums">
-                                    <span>In: {turnUsage.inputTokens.toLocaleString()}</span>
-                                    <span>Cached: {turnUsage.cachedReadTokens.toLocaleString()}</span>
-                                    <span>Thought: {turnUsage.thoughtTokens.toLocaleString()}</span>
-                                    <span>Out: {turnUsage.outputTokens.toLocaleString()}</span>
-                                  </div>
-                                </details>
-                              )}
-                            </div>
-                          </article>
-                        </div>
+                          message={msg}
+                          turnActivity={turnActivitiesByMessageId[msg.id]}
+                          turnUsage={turnUsage}
+                          repoName={activeSession.repoName}
+                          copied={copiedMessageId === msg.id}
+                          onCopy={handleCopyMessage}
+                        />
                       );
                     });
                   })()
                 )}
 
-                {(liveActivity.toolCalls.length > 0 ||
-                  liveActivity.receipts.length > 0 ||
-                  liveActivity.thoughtText ||
-                  streamingText) && (
-                  <div data-live-turn="true" className="flex flex-col gap-2">
-                    <ActivityTimeline
-                      toolCalls={liveActivity.toolCalls}
-                      receipts={liveActivity.receipts}
-                      isLive={isSending}
-                      repoName={activeSession.repoName}
-                    />
-                    <ThoughtBlock thoughtText={liveActivity.thoughtText} isStreaming={isSending} />
-                    {streamingText && (
-                      <article
-                        aria-live="polite"
-                        className="w-full rounded-xl border border-zinc-800 bg-[#1a1a1f] px-3.5 py-3 text-sm text-zinc-100"
-                      >
-                        <div className="mb-1.5 flex items-center gap-2 text-[11px] font-medium uppercase tracking-wider text-zinc-400">
-                          <span className="h-1.5 w-1.5 rounded-full bg-zinc-300 motion-safe:animate-pulse" />
-                          Streaming
-                        </div>
-                        <MarkdownContent content={streamingText} />
-                      </article>
-                    )}
-                  </div>
-                )}
+                <LiveTurnView
+                  liveActivity={liveActivity}
+                  streamingText={streamingText}
+                  isSending={isSending}
+                  repoName={activeSession.repoName}
+                />
               </div>
             </div>
 
@@ -2136,60 +2195,70 @@ export function ChatWorkspace() {
         )}
       </div>
 
-      {activeSession?.repoName && (
-        <DiffViewer
-          repoName={activeSession.repoName}
-          open={gitInspectorOpen}
-          isTurnActive={isSending}
-          refreshToken={gitRefreshToken}
-          onClose={() => setGitInspectorOpen(false)}
-        />
+      {activeSession?.repoName && gitInspectorOpen && (
+        <Suspense fallback={null}>
+          <DiffViewer
+            repoName={activeSession.repoName}
+            open={gitInspectorOpen}
+            isTurnActive={isSending}
+            refreshToken={gitRefreshToken}
+            onClose={() => setGitInspectorOpen(false)}
+          />
+        </Suspense>
       )}
 
-      <DocumentLibrary
-        open={documentLibraryOpen}
-        hasActiveSession={Boolean(activeSession)}
-        onClose={() => setDocumentLibraryOpen(false)}
-        onAttachToChat={(resource) => {
-          if (activeSession) {
-            if (isSending || isUpdatingSession) {
-              return;
-            }
-            if (!activeSession.attachedResources.some((item) => isSameResource(item, resource))) {
-              void handleUpdateActiveSession({
-                attachedResources: [...activeSession.attachedResources, resource]
-              });
-            }
-            setDocumentLibraryOpen(false);
-            return;
-          }
-          setDraftAttachments((prev) =>
-            prev.some((item) => isSameResource(item, resource)) ? prev : [...prev, resource]
-          );
-          setDocumentLibraryOpen(false);
-        }}
-      />
+      {documentLibraryOpen && (
+        <Suspense fallback={null}>
+          <DocumentLibrary
+            open={documentLibraryOpen}
+            hasActiveSession={Boolean(activeSession)}
+            onClose={() => setDocumentLibraryOpen(false)}
+            onAttachToChat={(resource) => {
+              if (activeSession) {
+                if (isSending || isUpdatingSession) {
+                  return;
+                }
+                if (!activeSession.attachedResources.some((item) => isSameResource(item, resource))) {
+                  void handleUpdateActiveSession({
+                    attachedResources: [...activeSession.attachedResources, resource]
+                  });
+                }
+                setDocumentLibraryOpen(false);
+                return;
+              }
+              setDraftAttachments((prev) =>
+                prev.some((item) => isSameResource(item, resource)) ? prev : [...prev, resource]
+              );
+              setDocumentLibraryOpen(false);
+            }}
+          />
+        </Suspense>
+      )}
 
-      <ProviderInspector
-        open={providerInspectorOpen}
-        providers={providers}
-        initialProviderId={activeProviderId}
-        initialTab={providerInspectorTab}
-        activeSessionId={activeSession?.id ?? null}
-        activeSessionTitle={activeSession?.title ?? null}
-        contextUsage={contextUsage}
-        turnUsages={turnUsages}
-        onClose={() => setProviderInspectorOpen(false)}
-        onSkillsChanged={() => {
-          void refreshSkills();
-        }}
-        onCapabilitiesUpdated={(caps) => {
-          setCapabilitiesByProvider((prev) => ({
-            ...prev,
-            [caps.providerId]: caps
-          }));
-        }}
-      />
+      {providerInspectorOpen && (
+        <Suspense fallback={null}>
+          <ProviderInspector
+            open={providerInspectorOpen}
+            providers={providers}
+            initialProviderId={activeProviderId}
+            initialTab={providerInspectorTab}
+            activeSessionId={activeSession?.id ?? null}
+            activeSessionTitle={activeSession?.title ?? null}
+            contextUsage={contextUsage}
+            turnUsages={turnUsages}
+            onClose={() => setProviderInspectorOpen(false)}
+            onSkillsChanged={() => {
+              void refreshSkills();
+            }}
+            onCapabilitiesUpdated={(caps) => {
+              setCapabilitiesByProvider((prev) => ({
+                ...prev,
+                [caps.providerId]: caps
+              }));
+            }}
+          />
+        </Suspense>
+      )}
     </section>
   );
 }

@@ -452,6 +452,8 @@ export interface GetSessionResponse {
   recentUsage?: TurnUsageRecord[];
   turnActivities?: Record<string, TurnActivityRecord>;
   activeTurnActivity?: TurnActivityRecord | null;
+  hasMoreMessages?: boolean;
+  totalMessageCount?: number;
 }
 
 export interface SendMessageRequest {

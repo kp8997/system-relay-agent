@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
+import { createRelayApp } from "../app.js";
+import { loadServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
 
 const tempDirs: string[] = [];
@@ -684,6 +686,90 @@ describe("SQLite SessionStore on RelayDatabase", () => {
         toolCalls: [{ callId: "call-2", title: "git status", status: "completed" }],
         thoughtText: "Running step 2",
         receipts: []
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("paginates session messages with limit and beforeMessageId while filtering turnActivities", async () => {
+    const db = createDatabase(":memory:");
+    try {
+      const session = db.createSession({ repoName: "alpha", title: "Paginated" });
+      const u1 = db.addMessage({ sessionId: session.id, role: "user", content: "Q1" });
+      const a1 = db.addMessage({ sessionId: session.id, role: "assistant", content: "A1" });
+      db.appendEvent({
+        sessionId: session.id,
+        type: "thought_delta",
+        payload: { delta: "Thought 1" }
+      });
+      db.appendEvent({
+        sessionId: session.id,
+        type: "turn_done",
+        payload: { message: a1 }
+      });
+
+      const u2 = db.addMessage({ sessionId: session.id, role: "user", content: "Q2" });
+      const a2 = db.addMessage({ sessionId: session.id, role: "assistant", content: "A2" });
+      db.appendEvent({
+        sessionId: session.id,
+        type: "thought_delta",
+        payload: { delta: "Thought 2" }
+      });
+      db.appendEvent({
+        sessionId: session.id,
+        type: "turn_done",
+        payload: { message: a2 }
+      });
+
+      const page1 = db.getSession(session.id, { limit: 2 });
+      expect(page1?.messages.map((m) => m.id)).toEqual([u2.id, a2.id]);
+      expect(page1?.hasMoreMessages).toBe(true);
+      expect(page1?.totalMessageCount).toBe(4);
+      expect(Object.keys(page1?.turnActivities ?? {})).toEqual([a2.id]);
+
+      const page2 = db.getSession(session.id, { limit: 2, beforeMessageId: u2.id });
+      expect(page2?.messages.map((m) => m.id)).toEqual([u1.id, a1.id]);
+      expect(page2?.hasMoreMessages).toBe(false);
+      expect(page2?.totalMessageCount).toBe(4);
+      expect(Object.keys(page2?.turnActivities ?? {})).toEqual([a1.id]);
+      expect(page2?.activeTurnActivity).toBeNull();
+
+      const missingCursor = db.getSession(session.id, {
+        limit: 2,
+        beforeMessageId: "non-existent-id"
+      });
+      expect(missingCursor?.messages).toEqual([]);
+      expect(missingCursor?.hasMoreMessages).toBe(false);
+
+      const reposRoot = path.join(makeTempDbPath(), "..", "repos");
+      fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+      const app = createRelayApp({
+        config: loadServerConfig({
+          REPOS_ROOT: reposRoot,
+          ALLOWED_TAILSCALE_USER: "owner@example.com"
+        }),
+        db,
+        runtime: { runTurn: async () => ({ fullText: "ok" }) }
+      });
+
+      const badLimit = await app.request(`/api/sessions/${session.id}?limit=abc`, {
+        headers: { "Tailscale-User-Login": "owner@example.com" }
+      });
+      expect(badLimit.status).toBe(400);
+
+      const pageRes = await app.request(
+        `/api/sessions/${session.id}?limit=2&beforeMessageId=${encodeURIComponent(u2.id)}`,
+        { headers: { "Tailscale-User-Login": "owner@example.com" } }
+      );
+      expect(pageRes.status).toBe(200);
+      await expect(pageRes.json()).resolves.toMatchObject({
+        messages: [
+          { id: u1.id, content: "Q1" },
+          { id: a1.id, content: "A1" }
+        ],
+        hasMoreMessages: false,
+        totalMessageCount: 4
       });
     } finally {
       db.close();

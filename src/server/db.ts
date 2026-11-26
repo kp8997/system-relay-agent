@@ -122,13 +122,18 @@ export interface StoredDocumentWithText {
   extractedText: string;
 }
 
+export interface GetSessionOptions {
+  limit?: number;
+  beforeMessageId?: string;
+}
+
 export interface RelayDatabase {
   isHealthy(): boolean;
   close(): void;
   createSession(input: CreateSessionInput): SessionRecord;
   updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null;
   listSessions(): SessionRecord[];
-  getSession(sessionId: string): GetSessionResponse | null;
+  getSession(sessionId: string, options?: GetSessionOptions): GetSessionResponse | null;
   addMessage(input: AddMessageInput): ChatMessage;
   appendEvent<T extends SessionEventType>(input: AppendEventInput<T>): SessionEvent<T>;
   listEventsAfter(sessionId: string, afterEventId?: number): SessionEvent[];
@@ -882,6 +887,30 @@ export function createDatabase(dbPath: string): RelayDatabase {
     WHERE session_id = ?
     ORDER BY rowid ASC
   `);
+  const countMessagesStmt = db.prepare(`
+    SELECT COUNT(*) AS count
+    FROM messages
+    WHERE session_id = ?
+  `);
+  const getMessageRowIdStmt = db.prepare(`
+    SELECT rowid
+    FROM messages
+    WHERE session_id = ? AND id = ?
+  `);
+  const listLatestMessagesStmt = db.prepare(`
+    SELECT id, session_id, role, content, created_at
+    FROM messages
+    WHERE session_id = ?
+    ORDER BY rowid DESC
+    LIMIT ?
+  `);
+  const listMessagesBeforeRowIdStmt = db.prepare(`
+    SELECT id, session_id, role, content, created_at
+    FROM messages
+    WHERE session_id = ? AND rowid < ?
+    ORDER BY rowid DESC
+    LIMIT ?
+  `);
   const insertMessageStmt = db.prepare(`
     INSERT INTO messages (id, session_id, role, content, created_at)
     VALUES (?, ?, ?, ?, ?)
@@ -1362,16 +1391,67 @@ export function createDatabase(dbPath: string): RelayDatabase {
       const rows = listSessionsStmt.all() as SessionRow[];
       return rows.map(mapSessionRow);
     },
-    getSession(sessionId: string): GetSessionResponse | null {
+    getSession(sessionId: string, options?: GetSessionOptions): GetSessionResponse | null {
       const row = getSessionStmt.get(sessionId) as SessionRow | undefined;
       if (!row) {
         return null;
       }
-      const messageRows = listMessagesStmt.all(sessionId) as MessageRow[];
+
+      const rawLimit = options?.limit;
+      const beforeMessageId = options?.beforeMessageId?.trim() || undefined;
+      const isPaginated = rawLimit !== undefined;
+      const limit = isPaginated ? Math.min(200, Math.max(1, Math.trunc(rawLimit))) : 0;
+
+      let messageRows: MessageRow[];
+      let hasMoreMessages = false;
+      let totalMessageCount: number | undefined;
+
+      if (!isPaginated) {
+        messageRows = listMessagesStmt.all(sessionId) as MessageRow[];
+      } else {
+        const countRow = countMessagesStmt.get(sessionId) as { count: number } | undefined;
+        totalMessageCount = countRow?.count ?? 0;
+
+        if (beforeMessageId) {
+          const cursorRow = getMessageRowIdStmt.get(sessionId, beforeMessageId) as
+            | { rowid: number }
+            | undefined;
+          if (!cursorRow) {
+            messageRows = [];
+            hasMoreMessages = false;
+          } else {
+            const descRows = listMessagesBeforeRowIdStmt.all(
+              sessionId,
+              cursorRow.rowid,
+              limit + 1
+            ) as MessageRow[];
+            hasMoreMessages = descRows.length > limit;
+            messageRows = descRows.slice(0, limit).reverse();
+          }
+        } else {
+          const descRows = listLatestMessagesStmt.all(sessionId, limit + 1) as MessageRow[];
+          hasMoreMessages = descRows.length > limit;
+          messageRows = descRows.slice(0, limit).reverse();
+        }
+      }
+
       const eventRows = listEventsAfterStmt.all(sessionId, 0) as EventRow[];
-      const { turnActivities, activeTurnActivity } = reconstructTurnActivities(
+      const { turnActivities: allTurnActivities, activeTurnActivity } = reconstructTurnActivities(
         eventRows.map(mapEventRow)
       );
+
+      let turnActivities = allTurnActivities;
+      if (isPaginated) {
+        const includedMessageIds = new Set(messageRows.map((m) => m.id));
+        const filteredActivities: Record<string, TurnActivityRecord> = {};
+        for (const [msgId, activity] of Object.entries(allTurnActivities)) {
+          if (includedMessageIds.has(msgId)) {
+            filteredActivities[msgId] = activity;
+          }
+        }
+        turnActivities = filteredActivities;
+      }
+
       const latestRow = getLatestEventIdStmt.get(sessionId) as { latest_id: number } | undefined;
       const pendingApprovals = (listPendingApprovalsStmt.all(sessionId) as ApprovalRow[]).map(
         mapApprovalRow
@@ -1392,7 +1472,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
         usageTotals: usageSummary.totals,
         recentUsage: usageSummary.turns,
         turnActivities,
-        activeTurnActivity
+        activeTurnActivity: beforeMessageId ? null : activeTurnActivity,
+        ...(isPaginated ? { hasMoreMessages, totalMessageCount } : {})
       };
     },
     addMessage(input: AddMessageInput): ChatMessage {

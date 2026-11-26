@@ -250,7 +250,6 @@ export function buildDockerSandboxArgs(
     assertNonEmptyOption(arg, `command[${index}]`)
   );
 
-  const hasReposAttachment = attachments.some((item) => item.zone === "repos");
   const volumeArgs: string[] = [];
   for (const mount of launchSpec.volumeMounts) {
     const validatedMount = assertNonFlagOption(mount, "volumeMount");
@@ -261,9 +260,30 @@ export function buildDockerSandboxArgs(
   }
 
   if (repoName !== null) {
-    volumeArgs.push("-v", `${reposRoot}:${CONTAINER_WORKSPACE_ROOT}/repos:rw`);
-  } else if (hasReposAttachment) {
-    volumeArgs.push("-v", `${reposRoot}:${CONTAINER_WORKSPACE_ROOT}/repos:ro`);
+    const activeRepoHost = path.join(reposRoot, repoName);
+    volumeArgs.push("-v", `${activeRepoHost}:${CONTAINER_WORKSPACE_ROOT}/repos/${repoName}:rw`);
+  }
+
+  const mountedRoRepos = new Set<string>();
+  const repoPrefix = `${CONTAINER_WORKSPACE_ROOT}/repos/`;
+  for (const item of attachments) {
+    if (item.zone !== "repos" || !item.containerPath.startsWith(repoPrefix)) {
+      continue;
+    }
+    const attachedRepo = item.containerPath.slice(repoPrefix.length).split("/")[0];
+    if (!attachedRepo) {
+      continue;
+    }
+    assertValidRepoName(attachedRepo);
+    if (attachedRepo === repoName || mountedRoRepos.has(attachedRepo)) {
+      continue;
+    }
+    mountedRoRepos.add(attachedRepo);
+    const attachedRepoHost = path.join(reposRoot, attachedRepo);
+    volumeArgs.push(
+      "-v",
+      `${attachedRepoHost}:${CONTAINER_WORKSPACE_ROOT}/repos/${attachedRepo}:ro`
+    );
   }
 
   volumeArgs.push(

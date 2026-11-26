@@ -397,7 +397,7 @@ describe("Polish regression checks", () => {
           cached: true
         });
       }
-      if (url === "/api/sessions/sess-mobile") {
+      if (url.split("?")[0] === "/api/sessions/sess-mobile") {
         return jsonResponse({
           session,
           messages: [],
@@ -578,7 +578,7 @@ describe("Polish regression checks", () => {
           cached: true
         });
       }
-      if (url === "/api/sessions/sess-timeline") {
+      if (url.split("?")[0] === "/api/sessions/sess-timeline") {
         return jsonResponse({
           session,
           messages: [],
@@ -849,5 +849,142 @@ describe("Polish regression checks", () => {
       expect(within(dialog).queryByRole("button", { name: "Disable tdd" })).not.toBeInTheDocument();
       expect(within(dialog).queryByRole("button", { name: "Enable tdd" })).not.toBeInTheDocument();
     });
+  });
+
+  it("loads paginated session history on demand via Load earlier messages and mounts drawers lazily", async () => {
+    setViewportWidth(1280);
+    const user = userEvent.setup();
+    const now = "2026-11-26T00:00:00.000Z";
+    const session = {
+      id: "sess-paginated",
+      repoName: "alpha",
+      attachedResources: [],
+      providerId: "agy",
+      acpConfig: {},
+      mode: "execute",
+      model: null,
+      effort: null,
+      title: "Paginated Session",
+      createdAt: now,
+      updatedAt: now
+    };
+    const msg1 = { id: "m-1", sessionId: session.id, role: "user", content: "Old question", createdAt: now };
+    const msg2 = { id: "m-2", sessionId: session.id, role: "assistant", content: "Old answer", createdAt: now };
+    const msg3 = { id: "m-3", sessionId: session.id, role: "user", content: "Recent question", createdAt: now };
+    const msg4 = { id: "m-4", sessionId: session.id, role: "assistant", content: "Recent answer", createdAt: now };
+
+    const seenSessionUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/repos") {
+        return jsonResponse({ repos: [{ name: "alpha" }] });
+      }
+      if (url === "/api/sessions") {
+        return jsonResponse({ sessions: [session] });
+      }
+      if (url === "/api/skills") {
+        return jsonResponse({ skills: [] });
+      }
+      if (url === "/api/providers") {
+        return jsonResponse({
+          defaultProviderId: "agy",
+          providers: [
+            {
+              id: "agy",
+              displayName: "Antigravity CLI",
+              transport: "acp",
+              isDefault: true,
+              supportsSettings: false,
+              supportsSlashCommands: true
+            }
+          ]
+        });
+      }
+      if (url.includes("/api/providers/agy/capabilities")) {
+        return jsonResponse({
+          providerId: "agy",
+          agentInfo: { name: "Antigravity ACP Server", version: "1.5.16" },
+          agentCapabilities: {},
+          authMethods: [],
+          configOptions: [],
+          modes: [],
+          currentModeId: null,
+          availableCommands: [],
+          providerMeta: null,
+          fetchedAt: now,
+          cached: true
+        });
+      }
+      if (url.startsWith("/api/sessions/sess-paginated/events")) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              init?.signal?.addEventListener("abort", () => {
+                try {
+                  controller.close();
+                } catch {
+                  // Ignore
+                }
+              });
+            }
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } }
+        );
+      }
+      if (url.startsWith("/api/sessions/sess-paginated")) {
+        seenSessionUrls.push(url);
+        if (url.includes("beforeMessageId=m-3")) {
+          return jsonResponse({
+            session,
+            messages: [msg1, msg2],
+            latestEventId: 4,
+            activeTurn: false,
+            pendingApprovals: [],
+            pendingQuestions: [],
+            hasMoreMessages: false,
+            totalMessageCount: 4
+          });
+        }
+        return jsonResponse({
+          session,
+          messages: [msg3, msg4],
+          latestEventId: 4,
+          activeTurn: false,
+          pendingApprovals: [],
+          pendingQuestions: [],
+          hasMoreMessages: true,
+          totalMessageCount: 4
+        });
+      }
+      if (url.startsWith("/api/documents")) {
+        return jsonResponse({
+          documents: [],
+          totalBytes: 0,
+          maxFileBytes: 1000,
+          maxTotalBytes: 10000
+        });
+      }
+      return jsonResponse({ error: "not_found", message: url }, 404);
+    });
+
+    render(<ChatWorkspace />);
+
+    await user.click(await screen.findByRole("button", { name: /Paginated Session/i }));
+    expect(await screen.findByText("Recent answer")).toBeInTheDocument();
+    expect(screen.queryByText("Old answer")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Document Library" })).not.toBeInTheDocument();
+
+    const loadEarlierBtn = screen.getByRole("button", { name: "Load earlier messages" });
+    await user.click(loadEarlierBtn);
+
+    expect(await screen.findByText("Old answer")).toBeInTheDocument();
+    expect(screen.getByText("Recent answer")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Load earlier messages" })).not.toBeInTheDocument();
+    expect(seenSessionUrls.some((u) => u.includes("limit=60"))).toBe(true);
+    expect(seenSessionUrls.some((u) => u.includes("beforeMessageId=m-3"))).toBe(true);
+
+    // Lazy DocumentLibrary mounts on demand when opened
+    await user.click(screen.getByRole("button", { name: "Documents" }));
+    expect(await screen.findByRole("dialog", { name: "Document Library" })).toBeInTheDocument();
   });
 });
