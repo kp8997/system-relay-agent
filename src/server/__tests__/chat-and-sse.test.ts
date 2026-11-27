@@ -8,6 +8,7 @@ import type {
   ProviderCapabilitiesResponse,
   SessionEvent
 } from "../../shared/chat.js";
+import type { RetryMessageResponse, RevertMessageResponse } from "../../shared/chat.js";
 import { createFakeAcpRuntime } from "../acpRuntime.js";
 import { createRelayApp, startRelayServer } from "../app.js";
 import { loadSandboxConfig, loadServerConfig, type ServerConfig } from "../config.js";
@@ -1423,6 +1424,160 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       }
     } finally {
       await running.close();
+    }
+  });
+
+  it("retries failed/latest turns in-place with zero duplicate disk writes and reverts turns cleanly to draft", async () => {
+    const reposRoot = createWorkspaceWithRepos(["retry-repo"]);
+    const attachmentsRoot = makeTempDir("relay-retry-att-");
+    const db = createDatabase(":memory:");
+    const config = createTestConfig(reposRoot, {
+      sessionAttachmentsRoot: attachmentsRoot
+    });
+    let invalidatedSessionIds: string[] = [];
+    const baseRuntime = createFakeAcpRuntime();
+    const runtime = {
+      ...baseRuntime,
+      async invalidateSession(sessionId: string) {
+        invalidatedSessionIds.push(sessionId);
+        await baseRuntime.invalidateSession?.(sessionId);
+      }
+    };
+    const app = createRelayApp({ config, db, runtime });
+
+    try {
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "retry-repo" })
+      });
+      expect(createRes.status).toBe(201);
+      const { session } = (await createRes.json()) as { session: { id: string } };
+      const sessionDir = path.join(attachmentsRoot, session.id);
+
+      const tinyPng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        "base64"
+      );
+      const form = new FormData();
+      form.append("file", new File([new Uint8Array(tinyPng)], "screen.png", { type: "image/png" }));
+      const uploadRes = await app.request(`/api/sessions/${session.id}/attachments`, {
+        method: "POST",
+        headers: AUTH_HEADERS,
+        body: form
+      });
+      expect(uploadRes.status).toBe(201);
+      const { attachment } = (await uploadRes.json()) as { attachment: { id: string } };
+      expect(fs.readdirSync(sessionDir)).toHaveLength(1);
+
+      const sse1 = await app.request(`/api/sessions/${session.id}/events`, { headers: AUTH_HEADERS });
+      const done1 = readSseEventsUntil(sse1, (_all, latest) => latest.type === "turn_done");
+      const send1 = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "First turn with screenshot", attachmentIds: [attachment.id] })
+      });
+      expect(send1.status).toBe(202);
+      const { userMessage: u1 } = (await send1.json()) as { userMessage: { id: string } };
+      await done1;
+      await sse1.body?.cancel();
+
+      // Retry turn 1 in-place
+      const sseRetry = await app.request(`/api/sessions/${session.id}/events`, {
+        headers: AUTH_HEADERS
+      });
+      const retryDone = readSseEventsUntil(sseRetry, (_all, latest) => latest.type === "turn_done");
+      const retryRes = await app.request(`/api/sessions/${session.id}/messages/${u1.id}/retry`, {
+        method: "POST",
+        headers: AUTH_HEADERS
+      });
+      expect(retryRes.status).toBe(202);
+      const retryBody = (await retryRes.json()) as RetryMessageResponse;
+      expect(retryBody.userMessage.id).toBe(u1.id);
+      expect(retryBody.removedMessageIds).toHaveLength(1);
+      expect(invalidatedSessionIds).toContain(session.id);
+
+      const retryEvents = await retryDone;
+      await sseRetry.body?.cancel();
+      expect(
+        retryEvents.some(
+          (ev) =>
+            ev.type === "session_reverted" &&
+            ev.payload.reason === "retry" &&
+            ev.payload.retryingMessageId === u1.id
+        )
+      ).toBe(true);
+      // Zero duplicate disk files created during retry!
+      expect(fs.readdirSync(sessionDir)).toHaveLength(1);
+
+      const afterRetryDetail = (await (
+        await app.request(`/api/sessions/${session.id}`, { headers: AUTH_HEADERS })
+      ).json()) as GetSessionResponse;
+      expect(afterRetryDetail.messages).toHaveLength(2);
+      expect(afterRetryDetail.messages[1]?.content).toContain("[IMAGES:1:image/png]");
+
+      // Send a second turn, then verify retrying turn #1 returns 409 conflict
+      const sse2 = await app.request(`/api/sessions/${session.id}/events`, { headers: AUTH_HEADERS });
+      const done2 = readSseEventsUntil(sse2, (_all, latest) => latest.type === "turn_done");
+      const send2 = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Second turn text" })
+      });
+      const { userMessage: u2 } = (await send2.json()) as { userMessage: { id: string } };
+      await done2;
+      await sse2.body?.cancel();
+
+      const earlierRetry = await app.request(`/api/sessions/${session.id}/messages/${u1.id}/retry`, {
+        method: "POST",
+        headers: AUTH_HEADERS
+      });
+      expect(earlierRetry.status).toBe(409);
+
+      // Revert turn #2, then revert turn #1 (preserving attachment in pendingAttachments)
+      const revert2 = await app.request(`/api/sessions/${session.id}/messages/${u2.id}/revert`, {
+        method: "POST",
+        headers: AUTH_HEADERS
+      });
+      expect(revert2.status).toBe(200);
+      const rev2Body = (await revert2.json()) as RevertMessageResponse;
+      expect(rev2Body.restoredContent).toBe("Second turn text");
+      expect(rev2Body.removedMessageIds).toHaveLength(2);
+
+      const revert1 = await app.request(`/api/sessions/${session.id}/messages/${u1.id}/revert`, {
+        method: "POST",
+        headers: AUTH_HEADERS
+      });
+      expect(revert1.status).toBe(200);
+      const rev1Body = (await revert1.json()) as RevertMessageResponse;
+      expect(rev1Body.restoredContent).toBe("First turn with screenshot");
+      expect(rev1Body.restoredAttachments).toHaveLength(1);
+      expect(rev1Body.restoredAttachments[0]?.id).toBe(attachment.id);
+      // Disk file preserved for composer resend!
+      expect(fs.readdirSync(sessionDir)).toHaveLength(1);
+
+      const afterRevertDetail = (await (
+        await app.request(`/api/sessions/${session.id}`, { headers: AUTH_HEADERS })
+      ).json()) as GetSessionResponse;
+      expect(afterRevertDetail.messages).toHaveLength(0);
+      expect(afterRevertDetail.pendingAttachments?.map((a) => a.id)).toEqual([attachment.id]);
+
+      // Re-sending with restored attachment ID works with zero new uploads
+      const sseResend = await app.request(`/api/sessions/${session.id}/events`, {
+        headers: AUTH_HEADERS
+      });
+      const doneResend = readSseEventsUntil(sseResend, (_all, latest) => latest.type === "turn_done");
+      const resendRes = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Resent prompt", attachmentIds: [attachment.id] })
+      });
+      expect(resendRes.status).toBe(202);
+      await doneResend;
+      await sseResend.body?.cancel();
+      expect(fs.readdirSync(sessionDir)).toHaveLength(1);
+    } finally {
+      db.close();
     }
   });
 });

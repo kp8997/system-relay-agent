@@ -59,6 +59,8 @@ import type {
   ResolveApprovalRequest,
   ResolveApprovalResponse,
   ResourceZone,
+  RetryMessageResponse,
+  RevertMessageResponse,
   RevertNoteResponse,
   SaveNoteRequest,
   SaveNoteResponse,
@@ -592,6 +594,32 @@ export async function sendSessionMessage(
       body: JSON.stringify(payload)
     },
     "Failed to send message"
+  );
+}
+
+export async function retrySessionMessage(
+  sessionId: string,
+  messageId: string
+): Promise<RetryMessageResponse> {
+  return await requestJson<RetryMessageResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/retry`,
+    {
+      method: "POST"
+    },
+    "Failed to retry message"
+  );
+}
+
+export async function revertSessionMessage(
+  sessionId: string,
+  messageId: string
+): Promise<RevertMessageResponse> {
+  return await requestJson<RevertMessageResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/revert`,
+    {
+      method: "POST"
+    },
+    "Failed to revert message"
   );
 }
 

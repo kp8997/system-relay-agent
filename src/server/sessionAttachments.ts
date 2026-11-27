@@ -336,8 +336,24 @@ export async function optimizeImageBuffer(
   );
 }
 
+export interface OptimizedAttachmentUpload {
+  filename: string;
+  extension: string;
+  mimeType: MessageAttachmentMimeType;
+  buffer: Buffer;
+  sizeBytes: number;
+  sha256: string;
+}
+
 export interface SessionAttachmentStore {
   readonly rootDir: string;
+  optimizeAndHashUpload(input: {
+    buffer: Buffer;
+    filename?: string;
+    declaredMime?: string;
+  }): Promise<OptimizedAttachmentUpload>;
+  writeOptimizedUpload(input: { sessionId: string; storedName: string; buffer: Buffer }): void;
+  attachmentFileExists(sessionId: string, storedName: string): boolean;
   prepareUpload(input: {
     sessionId: string;
     buffer: Buffer;
@@ -383,30 +399,59 @@ export function createSessionAttachmentStore(rootDirInput: string): SessionAttac
 
   return {
     rootDir,
-    async prepareUpload(input) {
-      const safeSessionDir = sessionDirFor(input.sessionId);
+    async optimizeAndHashUpload(input) {
       const optimized = await optimizeImageBuffer(input.buffer, {
         filename: input.filename,
         declaredMime: input.declaredMime
       });
-      const id = randomUUID();
-      const storedName = `${id}${optimized.extension}`;
-      const displayName = sanitizeFilename(input.filename, optimized.extension);
+      const filename = sanitizeFilename(input.filename, optimized.extension);
       const sha256 = createHash("sha256").update(optimized.buffer).digest("hex");
-      const createdAt = new Date().toISOString();
-
+      return {
+        filename,
+        extension: optimized.extension,
+        mimeType: optimized.mimeType,
+        buffer: optimized.buffer,
+        sizeBytes: optimized.buffer.length,
+        sha256
+      };
+    },
+    writeOptimizedUpload(input) {
+      const safeSessionDir = sessionDirFor(input.sessionId);
       fs.mkdirSync(safeSessionDir, { recursive: true });
-      const targetPath = filePathFor(input.sessionId, storedName);
-      fs.writeFileSync(targetPath, optimized.buffer);
+      const targetPath = filePathFor(input.sessionId, input.storedName);
+      fs.writeFileSync(targetPath, input.buffer);
+    },
+    attachmentFileExists(sessionId, storedName) {
+      try {
+        const hostPath = filePathFor(sessionId, storedName);
+        return fs.existsSync(hostPath);
+      } catch {
+        return false;
+      }
+    },
+    async prepareUpload(input) {
+      const prepared = await this.optimizeAndHashUpload({
+        buffer: input.buffer,
+        filename: input.filename,
+        declaredMime: input.declaredMime
+      });
+      const id = randomUUID();
+      const storedName = `${id}${prepared.extension}`;
+      const createdAt = new Date().toISOString();
+      this.writeOptimizedUpload({
+        sessionId: input.sessionId,
+        storedName,
+        buffer: prepared.buffer
+      });
 
       return {
         id,
         sessionId: input.sessionId,
-        filename: displayName,
+        filename: prepared.filename,
         storedName,
-        mimeType: optimized.mimeType,
-        sizeBytes: optimized.buffer.length,
-        sha256,
+        mimeType: prepared.mimeType,
+        sizeBytes: prepared.sizeBytes,
+        sha256: prepared.sha256,
         createdAt
       };
     },

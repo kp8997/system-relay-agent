@@ -43,7 +43,9 @@ import {
   fetchSkills,
   pullRepoFastForward,
   resolveSessionApproval,
+  retrySessionMessage,
   revertAllGitFiles,
+  revertSessionMessage,
   sendSessionMessage,
   stageGitFiles,
   subscribeToSessionEvents,
@@ -53,14 +55,21 @@ import {
 import { ActivityRail, type ActivityRailTab } from "./ActivityRail.js";
 import { getCursorStore } from "./cursorStore.js";
 import { IconButton } from "./IconButton.js";
-import { ImageIcon, PanelLeftIcon, PlusIcon, XIcon } from "./icons.js";
+import {
+  ImageIcon,
+  PanelLeftIcon,
+  PlusIcon,
+  RotateCcwIcon,
+  Undo2Icon,
+  XIcon
+} from "./icons.js";
 import {
   CLIENT_MAX_IMAGES_PER_MESSAGE,
   formatBytesCompact,
   isSupportedImageFile
 } from "./imageMeta.js";
 import { PermissionCard, QuestionCard } from "./InteractiveCards.js";
-import { LiveTurnView, MessageTurnItem } from "./MessageTurnItem.js";
+import { isAssistantErrorReply, LiveTurnView, MessageTurnItem } from "./MessageTurnItem.js";
 import type { WorkspaceEditorTarget } from "./WorkspaceEditorView.js";
 import type { ProviderInspectorTab } from "./ProviderInspector.js";
 import { isSameResource } from "./ResourceChips.js";
@@ -405,15 +414,18 @@ export function ChatWorkspace() {
   const [isCreatingSession, setIsCreatingSession] = useState<boolean>(false);
   const [isSending, setIsSending] = useState<boolean>(false);
   const [isCancelling, setIsCancelling] = useState<boolean>(false);
+  const [isRetryingOrReverting, setIsRetryingOrReverting] = useState<boolean>(false);
 
   const lastEventIdRef = useRef<number>(0);
   const activeSessionIdRef = useRef<string | null>(null);
   const isSendingRef = useRef<boolean>(false);
+  const promptInputRef = useRef<string>(promptInput);
   const lastHiddenAtRef = useRef<number | null>(null);
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const liveActivityRef = useRef<TurnActivityRecord>(EMPTY_TURN_ACTIVITY);
   activeSessionIdRef.current = activeSessionId;
   isSendingRef.current = isSending;
+  promptInputRef.current = promptInput;
 
   const {
     scrollContainerRef,
@@ -624,6 +636,7 @@ export function ChatWorkspace() {
       setPromptInput("");
       setIsSending(false);
       setIsCancelling(false);
+      setIsRetryingOrReverting(false);
       lastEventIdRef.current = 0;
       return;
     }
@@ -946,6 +959,35 @@ export function ChatWorkspace() {
         setPendingQuestions([]);
         setIsSending(false);
         setIsCancelling(false);
+      } else if (event.type === "session_reverted") {
+        const removedSet = new Set(event.payload.removedMessageIds);
+        if (removedSet.size > 0) {
+          setMessages((prev) => prev.filter((msg) => !removedSet.has(msg.id)));
+          setTurnActivitiesByMessageId((prev) => {
+            const next = { ...prev };
+            for (const id of removedSet) {
+              delete next[id];
+            }
+            return next;
+          });
+          setTurnUsages((prev) =>
+            prev.filter((usage) => !usage.messageId || !removedSet.has(usage.messageId))
+          );
+        }
+        setTurnError(null);
+        setPendingApprovals([]);
+        setPendingQuestions([]);
+        setIsCancelling(false);
+        if (event.payload.reason === "retry" && !isHistoricalAlreadyLoaded) {
+          pendingAssistantDelta = "";
+          pendingThoughtDelta = "";
+          cancelDeltaFrame();
+          setStreamingText("");
+          resetLiveActivity();
+          setIsSending(true);
+        } else if (!isHistoricalAlreadyLoaded) {
+          setIsSending(false);
+        }
       }
     };
 
@@ -1016,7 +1058,39 @@ export function ChatWorkspace() {
           setIsSending(detail.activeTurn);
           if (!detail.activeTurn) {
             setStreamingText("");
+            setTurnError(detail.lastTurnError ?? null);
           }
+        }
+        if (
+          detail.pendingAttachments &&
+          detail.pendingAttachments.length > 0 &&
+          activeSessionIdRef.current === sessionId
+        ) {
+          const pendingList = detail.pendingAttachments;
+          setDraftImages((prev) => {
+            const seenIds = new Set(
+              prev.map((item) => item.attachment?.id).filter((id): id is string => Boolean(id))
+            );
+            const restored: DraftImageUpload[] = [];
+            for (const att of pendingList) {
+              if (!seenIds.has(att.id)) {
+                seenIds.add(att.id);
+                restored.push({
+                  localId: `pending-${att.id}`,
+                  filename: att.filename,
+                  previewUrl: att.url,
+                  originalBytes: att.sizeBytes,
+                  optimizedBytes: att.sizeBytes,
+                  wasOptimized: false,
+                  status: "ready",
+                  attachment: att
+                });
+              }
+            }
+            return restored.length > 0
+              ? [...prev, ...restored].slice(0, CLIENT_MAX_IMAGES_PER_MESSAGE)
+              : prev;
+          });
         }
       } catch (error) {
         if (
@@ -1820,6 +1894,138 @@ export function ChatWorkspace() {
     });
   }, []);
 
+  const handleRetryMessage = useCallback(
+    async (userMessageId: string) => {
+      const targetSessionId = activeSessionIdRef.current;
+      if (!targetSessionId || isSendingRef.current) {
+        return;
+      }
+      setTurnError(null);
+      setStreamingText("");
+      resetLiveActivity();
+      setIsRetryingOrReverting(true);
+      setIsSending(true);
+      pinToBottom();
+
+      try {
+        const result = await retrySessionMessage(targetSessionId, userMessageId);
+        if (activeSessionIdRef.current !== targetSessionId) {
+          return;
+        }
+        if (result.removedMessageIds.length > 0) {
+          const removedSet = new Set(result.removedMessageIds);
+          setMessages((prev) => prev.filter((msg) => !removedSet.has(msg.id)));
+          setTurnActivitiesByMessageId((prev) => {
+            const next = { ...prev };
+            for (const id of removedSet) {
+              delete next[id];
+            }
+            return next;
+          });
+          setTurnUsages((prev) =>
+            prev.filter((usage) => !usage.messageId || !removedSet.has(usage.messageId))
+          );
+        }
+      } catch (error) {
+        if (activeSessionIdRef.current === targetSessionId) {
+          setTurnError(error instanceof Error ? error.message : "Failed to retry message");
+          setIsSending(false);
+        }
+      } finally {
+        setIsRetryingOrReverting(false);
+      }
+    },
+    [pinToBottom, resetLiveActivity]
+  );
+
+  const handleRevertMessage = useCallback(async (userMessageId: string) => {
+    const targetSessionId = activeSessionIdRef.current;
+    if (!targetSessionId || isSendingRef.current) {
+      return;
+    }
+    setTurnError(null);
+    setIsRetryingOrReverting(true);
+
+    try {
+      const result = await revertSessionMessage(targetSessionId, userMessageId);
+      if (activeSessionIdRef.current !== targetSessionId) {
+        return;
+      }
+      if (result.removedMessageIds.length > 0) {
+        const removedSet = new Set(result.removedMessageIds);
+        setMessages((prev) => prev.filter((msg) => !removedSet.has(msg.id)));
+        setTurnActivitiesByMessageId((prev) => {
+          const next = { ...prev };
+          for (const id of removedSet) {
+            delete next[id];
+          }
+          return next;
+        });
+        setTurnUsages((prev) =>
+          prev.filter((usage) => !usage.messageId || !removedSet.has(usage.messageId))
+        );
+      }
+
+      const currentInput = promptInputRef.current;
+      const nextText =
+        currentInput.trim().length > 0 && result.restoredContent.trim().length > 0
+          ? `${result.restoredContent}\n\n${currentInput}`
+          : result.restoredContent || currentInput;
+      setPromptInput(nextText);
+      writeSessionDraft(targetSessionId, nextText);
+
+      const previousDrafts = draftImagesRef.current;
+      const nextDrafts: DraftImageUpload[] = [];
+      const seenIds = new Set<string>();
+      for (const att of result.restoredAttachments) {
+        if (!seenIds.has(att.id)) {
+          seenIds.add(att.id);
+          nextDrafts.push({
+            localId: `reverted-${att.id}`,
+            filename: att.filename,
+            previewUrl: att.url,
+            originalBytes: att.sizeBytes,
+            optimizedBytes: att.sizeBytes,
+            wasOptimized: false,
+            status: "ready",
+            attachment: att
+          });
+        }
+      }
+      const keptLocalIds = new Set<string>();
+      for (const item of previousDrafts) {
+        if (
+          nextDrafts.length < CLIENT_MAX_IMAGES_PER_MESSAGE &&
+          item.status === "ready" &&
+          item.attachment &&
+          !seenIds.has(item.attachment.id)
+        ) {
+          seenIds.add(item.attachment.id);
+          keptLocalIds.add(item.localId);
+          nextDrafts.push(item);
+        }
+      }
+      for (const item of previousDrafts) {
+        if (
+          !keptLocalIds.has(item.localId) &&
+          item.previewUrl.startsWith("blob:") &&
+          typeof URL.revokeObjectURL === "function"
+        ) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+      setDraftImages(nextDrafts.slice(0, CLIENT_MAX_IMAGES_PER_MESSAGE));
+      setImageUploadError(null);
+      promptTextareaRef.current?.focus();
+    } catch (error) {
+      if (activeSessionIdRef.current === targetSessionId) {
+        setTurnError(error instanceof Error ? error.message : "Failed to revert message");
+      }
+    } finally {
+      setIsRetryingOrReverting(false);
+    }
+  }, []);
+
   const handleLoadEarlierMessages = useCallback(async () => {
     if (!activeSessionId || isLoadingEarlier || messages.length === 0) {
       return;
@@ -2382,9 +2588,52 @@ export function ChatWorkspace() {
                 ) : (
                   (() => {
                     let assistantIndex = 0;
-                    return messages.map((msg) => {
+                    let latestUserMessageId: string | null = null;
+                    let latestAssistantMessageId: string | null = null;
+                    for (let i = messages.length - 1; i >= 0; i -= 1) {
+                      const candidate = messages[i]!;
+                      if (!latestUserMessageId && candidate.role === "user") {
+                        latestUserMessageId = candidate.id;
+                      }
+                      if (!latestAssistantMessageId && candidate.role === "assistant") {
+                        latestAssistantMessageId = candidate.id;
+                      }
+                      if (latestUserMessageId && latestAssistantMessageId) {
+                        break;
+                      }
+                    }
+
+                    return messages.map((msg, idx) => {
                       const turnUsage =
                         msg.role === "assistant" ? (turnUsages[assistantIndex++] ?? null) : null;
+                      const isLatestUserTurn = msg.role === "user" && msg.id === latestUserMessageId;
+                      const isLatestAssistantTurn =
+                        msg.role === "assistant" && msg.id === latestAssistantMessageId;
+                      const nextMessage = messages[idx + 1];
+                      const hasFollowingAssistantReply =
+                        msg.role === "user" && nextMessage?.role === "assistant";
+                      const pairedAssistantUsage = hasFollowingAssistantReply
+                        ? (turnUsages[assistantIndex] ?? null)
+                        : null;
+                      const hasErrorAssistantReply = Boolean(
+                        hasFollowingAssistantReply &&
+                          nextMessage &&
+                          isAssistantErrorReply(nextMessage, pairedAssistantUsage)
+                      );
+                      const laterMessageCount =
+                        msg.role === "user" && !isLatestUserTurn
+                          ? Math.max(0, messages.length - 1 - idx)
+                          : 0;
+                      let pairedUserMessageId: string | null = null;
+                      if (msg.role === "assistant") {
+                        for (let j = idx - 1; j >= 0; j -= 1) {
+                          if (messages[j]!.role === "user") {
+                            pairedUserMessageId = messages[j]!.id;
+                            break;
+                          }
+                        }
+                      }
+
                       return (
                         <MessageTurnItem
                           key={msg.id}
@@ -2395,6 +2644,22 @@ export function ChatWorkspace() {
                           copied={copiedMessageId === msg.id}
                           onCopy={handleCopyMessage}
                           onOpenExplorerFile={handleOpenExplorerFile}
+                          isLatestUserTurn={isLatestUserTurn}
+                          isLatestAssistantTurn={isLatestAssistantTurn}
+                          hasTurnError={Boolean(turnError)}
+                          hasErrorAssistantReply={hasErrorAssistantReply}
+                          hasFollowingAssistantReply={hasFollowingAssistantReply}
+                          laterMessageCount={laterMessageCount}
+                          isSending={isSending}
+                          isRetrying={isRetryingOrReverting}
+                          isReverting={isRetryingOrReverting}
+                          pairedUserMessageId={pairedUserMessageId}
+                          onRetry={(targetUserMessageId) =>
+                            void handleRetryMessage(targetUserMessageId)
+                          }
+                          onRevert={(targetUserMessageId) =>
+                            void handleRevertMessage(targetUserMessageId)
+                          }
                         />
                       );
                     });
@@ -2506,19 +2771,53 @@ export function ChatWorkspace() {
               {turnError && (
                 <div
                   role="alert"
-                  className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200"
                 >
-                  <span>
+                  <span className="min-w-0 flex-1">
                     <strong className="font-semibold">Turn Error:</strong> {turnError}
                   </span>
-                  <button
-                    type="button"
-                    aria-label="Dismiss turn error"
-                    onClick={() => setTurnError(null)}
-                    className="min-h-8 shrink-0 rounded-md border border-rose-400/40 px-2 py-0.5 text-[11px] font-medium text-rose-100 hover:bg-rose-500/20"
-                  >
-                    Dismiss
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(() => {
+                      const latestUser = [...messages]
+                        .reverse()
+                        .find((candidate) => candidate.role === "user");
+                      if (!latestUser || isSending) {
+                        return null;
+                      }
+                      return (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isRetryingOrReverting}
+                            onClick={() => void handleRetryMessage(latestUser.id)}
+                            aria-label="Retry failed turn"
+                            className="inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-md border border-amber-400/50 bg-amber-950/40 px-2.5 py-0.5 text-[11px] font-medium text-amber-100 transition hover:bg-amber-900/50 disabled:opacity-50"
+                          >
+                            <RotateCcwIcon className="h-3.5 w-3.5" />
+                            <span>Retry</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isRetryingOrReverting}
+                            onClick={() => void handleRevertMessage(latestUser.id)}
+                            aria-label="Revert failed turn to input"
+                            className="inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-md border border-rose-400/40 px-2.5 py-0.5 text-[11px] font-medium text-rose-100 transition hover:bg-rose-500/20 disabled:opacity-50"
+                          >
+                            <Undo2Icon className="h-3.5 w-3.5" />
+                            <span>Revert to input</span>
+                          </button>
+                        </>
+                      );
+                    })()}
+                    <button
+                      type="button"
+                      aria-label="Dismiss turn error"
+                      onClick={() => setTurnError(null)}
+                      className="min-h-8 shrink-0 rounded-md border border-rose-400/40 px-2 py-0.5 text-[11px] font-medium text-rose-100 hover:bg-rose-500/20"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
                 </div>
               )}
 

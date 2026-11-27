@@ -316,4 +316,133 @@ describe("SessionAttachmentStore and HTTP routes", () => {
       db.close();
     }
   });
+
+  it("deduplicates identical sha256 uploads within a session and reference-counts disk deletions", async () => {
+    const reposRoot = makeTempDir("relay-att-dedup-repos-");
+    const attachmentsRoot = makeTempDir("relay-att-dedup-store-");
+    fs.mkdirSync(path.join(reposRoot, "alpha"), { recursive: true });
+    const baseConfig = loadServerConfig();
+    const config = {
+      ...baseConfig,
+      reposRoot,
+      sessionAttachmentsRoot: attachmentsRoot,
+      runtimeMode: "fake-acp" as const,
+      auth: {
+        allowedTailscaleUser: "alice",
+        isProduction: false,
+        devAuthBypass: true,
+        devAuthUser: "alice"
+      }
+    };
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config, db });
+
+    try {
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "alpha" })
+      });
+      const { session } = (await createRes.json()) as { session: { id: string } };
+      const sessionDir = path.join(attachmentsRoot, session.id);
+
+      const pngBytes = await sharp({
+        create: {
+          width: 40,
+          height: 40,
+          channels: 3,
+          background: { r: 20, g: 120, b: 220 }
+        }
+      })
+        .png()
+        .toBuffer();
+
+      // Upload 1: creates pending attachment + 1 file on disk
+      const form1 = new FormData();
+      form1.append("file", new File([new Uint8Array(pngBytes)], "dup.png", { type: "image/png" }));
+      const up1 = await app.request(`/api/sessions/${session.id}/attachments`, {
+        method: "POST",
+        body: form1
+      });
+      expect(up1.status).toBe(201);
+      const body1 = (await up1.json()) as { attachment: { id: string } };
+      expect(fs.readdirSync(sessionDir)).toHaveLength(1);
+
+      // Upload 2 while still pending: returns existing row (200) and still 1 file on disk
+      const form2 = new FormData();
+      form2.append("file", new File([new Uint8Array(pngBytes)], "dup-again.png", { type: "image/png" }));
+      const up2 = await app.request(`/api/sessions/${session.id}/attachments`, {
+        method: "POST",
+        body: form2
+      });
+      expect(up2.status).toBe(200);
+      const body2 = (await up2.json()) as { attachment: { id: string } };
+      expect(body2.attachment.id).toBe(body1.attachment.id);
+      expect(fs.readdirSync(sessionDir)).toHaveLength(1);
+
+      // Bind first attachment to a sent message
+      const msgRes = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Check image", attachmentIds: [body1.attachment.id] })
+      });
+      expect(msgRes.status).toBe(202);
+
+      // Wait briefly for fake-acp turn to settle before next ops
+      await new Promise((r) => setTimeout(r, 150));
+
+      // Upload 3 after binding: creates new pending ID pointing at SAME stored file (still 1 file)
+      const form3 = new FormData();
+      form3.append("file", new File([new Uint8Array(pngBytes)], "dup-3.png", { type: "image/png" }));
+      const up3 = await app.request(`/api/sessions/${session.id}/attachments`, {
+        method: "POST",
+        body: form3
+      });
+      expect(up3.status).toBe(201);
+      const body3 = (await up3.json()) as { attachment: { id: string } };
+      expect(body3.attachment.id).not.toBe(body1.attachment.id);
+      expect(fs.readdirSync(sessionDir)).toHaveLength(1);
+
+      // Delete pending up3: bound attachment still references stored_name -> file stays on disk!
+      const del3 = await app.request(`/api/sessions/${session.id}/attachments/${body3.attachment.id}`, {
+        method: "DELETE"
+      });
+      expect(del3.status).toBe(200);
+      expect(fs.readdirSync(sessionDir)).toHaveLength(1);
+
+      const getCommitted = await app.request(
+        `/api/sessions/${session.id}/attachments/${body1.attachment.id}`
+      );
+      expect(getCommitted.status).toBe(200);
+
+      // Upload a unique second image as pending, then delete it (ref count hits 0 -> removed from disk)
+      const uniquePng = await sharp({
+        create: {
+          width: 32,
+          height: 32,
+          channels: 3,
+          background: { r: 220, g: 50, b: 60 }
+        }
+      })
+        .png()
+        .toBuffer();
+      const form4 = new FormData();
+      form4.append("file", new File([new Uint8Array(uniquePng)], "temp.png", { type: "image/png" }));
+      const up4 = await app.request(`/api/sessions/${session.id}/attachments`, {
+        method: "POST",
+        body: form4
+      });
+      expect(up4.status).toBe(201);
+      const body4 = (await up4.json()) as { attachment: { id: string } };
+      expect(fs.readdirSync(sessionDir)).toHaveLength(2);
+
+      const del4 = await app.request(`/api/sessions/${session.id}/attachments/${body4.attachment.id}`, {
+        method: "DELETE"
+      });
+      expect(del4.status).toBe(200);
+      expect(fs.readdirSync(sessionDir)).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
 });

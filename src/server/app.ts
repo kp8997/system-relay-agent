@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -45,6 +46,8 @@ import type {
   ReasoningEffort,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
+  RetryMessageResponse,
+  RevertMessageResponse,
   RevertNoteRequest,
   SaveNoteRequest,
   SaveRepoFileRequest,
@@ -54,6 +57,7 @@ import type {
   SessionEventPayloadMap,
   SessionEventType,
   SessionMode,
+  SessionRecord,
   SyncSkillsRequest,
   UpdateSessionRequest,
   UpdateSessionResponse,
@@ -1948,21 +1952,48 @@ function createRelayAppWithResolvedRuntime(
     }
 
     try {
-      const prepared = await attachmentStore.prepareUpload({
-        sessionId,
+      const optimized = await attachmentStore.optimizeAndHashUpload({
         buffer,
         filename,
         declaredMime
       });
-      const attachment = db.createPendingAttachment({
-        id: prepared.id,
+      const existing = db.findAttachmentBySha256(sessionId, optimized.sha256);
+      if (existing && attachmentStore.attachmentFileExists(sessionId, existing.storedName)) {
+        if (existing.record.messageId === null) {
+          const payload: UploadSessionAttachmentResponse = { attachment: existing.record };
+          return c.json(payload, 200);
+        }
+        const reusedAttachment = db.createPendingAttachment({
+          id: randomUUID(),
+          sessionId,
+          filename: optimized.filename,
+          storedName: existing.storedName,
+          mimeType: existing.record.mimeType,
+          sizeBytes: existing.record.sizeBytes,
+          sha256: existing.sha256,
+          createdAt: new Date().toISOString()
+        });
+        const payload: UploadSessionAttachmentResponse = { attachment: reusedAttachment };
+        return c.json(payload, 201);
+      }
+
+      const id = randomUUID();
+      const storedName = `${id}${optimized.extension}`;
+      const createdAt = new Date().toISOString();
+      attachmentStore.writeOptimizedUpload({
         sessionId,
-        filename: prepared.filename,
-        storedName: prepared.storedName,
-        mimeType: prepared.mimeType,
-        sizeBytes: prepared.sizeBytes,
-        sha256: prepared.sha256,
-        createdAt: prepared.createdAt
+        storedName,
+        buffer: optimized.buffer
+      });
+      const attachment = db.createPendingAttachment({
+        id,
+        sessionId,
+        filename: optimized.filename,
+        storedName,
+        mimeType: optimized.mimeType,
+        sizeBytes: optimized.sizeBytes,
+        sha256: optimized.sha256,
+        createdAt
       });
       const payload: UploadSessionAttachmentResponse = { attachment };
       return c.json(payload, 201);
@@ -2009,7 +2040,9 @@ function createRelayAppWithResolvedRuntime(
       );
     }
 
-    attachmentStore.deleteAttachmentFile(sessionId, outcome.attachment.storedName);
+    if (db.countStoredNameReferences(sessionId, outcome.attachment.storedName) === 0) {
+      attachmentStore.deleteAttachmentFile(sessionId, outcome.attachment.storedName);
+    }
     const payload: DeleteSessionAttachmentResponse = { deleted: true, id: attachmentId };
     return c.json(payload, 200);
   });
@@ -2215,6 +2248,37 @@ function createRelayAppWithResolvedRuntime(
       } satisfies ChatApiErrorResponse,
       502
     );
+  };
+
+  const resolveSessionTurnTargets = (session: SessionRecord) => {
+    let resolvedRepoPath: string | null = null;
+    if (session.repoName !== null) {
+      try {
+        resolvedRepoPath = resolveRepoPath(config.reposRoot, session.repoName);
+      } catch (error) {
+        const message =
+          error instanceof RepoPathError ? error.message : "Session repository is unavailable";
+        return { ok: false as const, body: errorBody("invalid_repo", message) };
+      }
+    }
+
+    let resolvedAttachments: ResolvedAttachedResource[] = [];
+    try {
+      resolvedAttachments = validateAttachedResources(workspaceRoots, session.attachedResources);
+    } catch (error) {
+      const message =
+        error instanceof ResourcePathError ? error.message : "Session attached resource is unavailable";
+      return { ok: false as const, body: errorBody("invalid_resource", message) };
+    }
+
+    if (resolvedRepoPath === null && resolvedAttachments.length === 0) {
+      return {
+        ok: false as const,
+        body: errorBody("invalid_resource", "Session has no valid repo or attached resource")
+      };
+    }
+
+    return { ok: true as const, resolvedRepoPath, resolvedAttachments };
   };
 
   interface StartTurnExecutionInput {
@@ -2662,32 +2726,11 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("conflict", "A turn is already active for this session"), 409);
     }
 
-    let resolvedRepoPath: string | null = null;
-    if (detail.session.repoName !== null) {
-      try {
-        resolvedRepoPath = resolveRepoPath(config.reposRoot, detail.session.repoName);
-      } catch (error) {
-        const message =
-          error instanceof RepoPathError ? error.message : "Session repository is unavailable";
-        return c.json(errorBody("invalid_repo", message), 400);
-      }
+    const resolvedTargets = resolveSessionTurnTargets(detail.session);
+    if (!resolvedTargets.ok) {
+      return c.json(resolvedTargets.body, 400);
     }
-
-    let resolvedAttachments: ResolvedAttachedResource[] = [];
-    try {
-      resolvedAttachments = validateAttachedResources(
-        workspaceRoots,
-        detail.session.attachedResources
-      );
-    } catch (error) {
-      const message =
-        error instanceof ResourcePathError ? error.message : "Session attached resource is unavailable";
-      return c.json(errorBody("invalid_resource", message), 400);
-    }
-
-    if (resolvedRepoPath === null && resolvedAttachments.length === 0) {
-      return c.json(errorBody("invalid_resource", "Session has no valid repo or attached resource"), 400);
-    }
+    const { resolvedRepoPath, resolvedAttachments } = resolvedTargets;
 
     let userMessage: ChatMessage;
     let turnImages: TurnImagePayload[] = [];
@@ -2734,6 +2777,119 @@ function createRelayAppWithResolvedRuntime(
       userMessage
     };
     return c.json(payload, 202);
+  });
+
+  app.post("/api/sessions/:id/messages/:messageId/retry", async (c) => {
+    const sessionId = c.req.param("id");
+    const messageId = c.req.param("messageId");
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    if (activeTurns.has(sessionId)) {
+      return c.json(errorBody("conflict", "A turn is already active for this session"), 409);
+    }
+
+    const resolvedTargets = resolveSessionTurnTargets(detail.session);
+    if (!resolvedTargets.ok) {
+      return c.json(resolvedTargets.body, 400);
+    }
+    const { resolvedRepoPath, resolvedAttachments } = resolvedTargets;
+
+    const outcome = db.prepareMessageRetry(sessionId, messageId);
+    if (outcome.outcome === "not_found") {
+      return c.json(errorBody("not_found", "User message not found"), 404);
+    }
+    if (outcome.outcome === "not_latest_turn") {
+      return c.json(
+        errorBody("conflict", "Only the latest user turn can be retried in-place"),
+        409
+      );
+    }
+
+    let turnImages: TurnImagePayload[] = [];
+    if (outcome.attachments.length > 0) {
+      try {
+        turnImages = attachmentStore.loadTurnImages(outcome.attachments);
+      } catch (error) {
+        return respondAttachmentError(c, error);
+      }
+    }
+
+    await activeRuntime?.invalidateSession?.(sessionId);
+    safeAppendAndPublish(sessionId, "session_reverted", {
+      removedMessageIds: outcome.removedMessageIds,
+      reason: "retry",
+      retryingMessageId: outcome.userMessage.id
+    });
+
+    if (!activeRuntime) {
+      return failImmediate(
+        c,
+        sessionId,
+        outcome.userMessage,
+        "runtime_unavailable",
+        `Runtime mode "${config.runtimeMode}" is not configured`
+      );
+    }
+
+    const runtimePromptText =
+      outcome.userMessage.content.trim().length > 0
+        ? outcome.userMessage.content
+        : "Please inspect the attached image(s).";
+
+    startTurnExecution({
+      sessionId,
+      detail,
+      resolvedRepoPath,
+      resolvedAttachments,
+      runtimePromptText,
+      turnImages,
+      priorMessages: outcome.priorMessages
+    });
+
+    const payload: RetryMessageResponse = {
+      status: "accepted",
+      userMessage: outcome.userMessage,
+      removedMessageIds: outcome.removedMessageIds
+    };
+    return c.json(payload, 202);
+  });
+
+  app.post("/api/sessions/:id/messages/:messageId/revert", async (c) => {
+    const sessionId = c.req.param("id");
+    const messageId = c.req.param("messageId");
+    if (!db.sessionExists(sessionId)) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    if (activeTurns.has(sessionId)) {
+      return c.json(errorBody("conflict", "Cannot revert a message while a turn is active"), 409);
+    }
+
+    const outcome = db.revertToMessage(sessionId, messageId);
+    if (outcome.outcome === "not_found") {
+      return c.json(errorBody("not_found", "User message not found"), 404);
+    }
+
+    for (const storedName of outcome.candidateDiskDeletes) {
+      if (db.countStoredNameReferences(sessionId, storedName) === 0) {
+        attachmentStore.deleteAttachmentFile(sessionId, storedName);
+      }
+    }
+
+    await activeRuntime?.invalidateSession?.(sessionId);
+    safeAppendAndPublish(sessionId, "session_reverted", {
+      removedMessageIds: outcome.removedMessageIds,
+      reason: "revert"
+    });
+
+    const payload: RevertMessageResponse = {
+      revertedMessageId: outcome.revertedMessageId,
+      removedMessageIds: outcome.removedMessageIds,
+      restoredContent: outcome.restoredContent,
+      restoredAttachments: outcome.restoredAttachments
+    };
+    return c.json(payload, 200);
   });
 
   app.post("/api/sessions/:id/approvals/:approvalId", async (c) => {
