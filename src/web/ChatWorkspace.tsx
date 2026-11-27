@@ -1192,7 +1192,7 @@ export function ChatWorkspace() {
 
       const imageFiles = files.filter((file) => isSupportedImageFile(file));
       if (imageFiles.length === 0) {
-        setImageUploadError("Only PNG, JPEG, and WebP images can be attached.");
+        setImageUploadError("Only PNG, JPEG, WebP, HEIC, AVIF, and GIF images can be attached.");
         return;
       }
 
@@ -1227,7 +1227,7 @@ export function ChatWorkspace() {
         ]);
 
         try {
-          const { optimizeImageForUpload } = await import("./imageOptimizer.js");
+          const { optimizeImageForUpload, isDirectAcpImageFile } = await import("./imageOptimizer.js");
           const optimized = await optimizeImageForUpload(rawFile);
           if (activeSessionIdRef.current !== targetSessionId) {
             if (previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
@@ -1240,12 +1240,17 @@ export function ChatWorkspace() {
             void deleteSessionAttachment(targetSessionId, uploaded.id).catch(() => {});
             return;
           }
+          const needsServerPreviewUrl = !isDirectAcpImageFile(rawFile);
+          if (needsServerPreviewUrl && previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
+            URL.revokeObjectURL(previewUrl);
+          }
           setDraftImages((prev) =>
             prev.map((item) =>
               item.localId === localId
                 ? {
                     ...item,
                     filename: uploaded.filename,
+                    ...(needsServerPreviewUrl ? { previewUrl: uploaded.url } : {}),
                     originalBytes: optimized.originalBytes,
                     optimizedBytes: uploaded.sizeBytes,
                     wasOptimized: optimized.wasOptimized,
@@ -2763,7 +2768,7 @@ export function ChatWorkspace() {
                         ref={imageInputRef}
                         type="file"
                         aria-label="Upload image files"
-                        accept="image/png,image/jpeg,image/webp"
+                        accept="image/png,image/jpeg,image/webp,image/heic,image/heif,image/avif,image/gif"
                         multiple
                         className="hidden"
                         onChange={(e) => {
@@ -2776,7 +2781,7 @@ export function ChatWorkspace() {
                       />
                       <IconButton
                         label="Attach image"
-                        tooltip="Attach image (PNG, JPEG, WebP · up to 4 MB)"
+                        tooltip="Attach image (PNG, JPEG, WebP, HEIC, AVIF, GIF · up to 4 MB)"
                         disabled={
                           isSending ||
                           draftImages.filter((entry) => entry.status !== "error").length >=

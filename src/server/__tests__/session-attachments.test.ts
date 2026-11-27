@@ -7,6 +7,7 @@ import { createRelayApp } from "../app.js";
 import { loadServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
 import {
+  detectActualImageMime,
   MAX_RAW_UPLOAD_BYTES,
   MAX_STORED_IMAGE_BYTES,
   optimizeImageBuffer
@@ -85,6 +86,41 @@ describe("SessionAttachmentStore and HTTP routes", () => {
     // Raw upload above 15 MB fails immediately with 413.
     const tooLargeBuffer = Buffer.alloc(MAX_RAW_UPLOAD_BYTES + 1, 0x00);
     await expect(optimizeImageBuffer(tooLargeBuffer)).rejects.toMatchObject({ status: 413 });
+
+    // Benign browser extension quirk (e.g. PNG binary named .webp) trusts verified PNG binary bytes.
+    const safariQuirkResult = await optimizeImageBuffer(smallPng, {
+      filename: "IMG_1622.webp",
+      declaredMime: "image/webp"
+    });
+    expect(safariQuirkResult.mimeType).toBe("image/png");
+    expect(safariQuirkResult.extension).toBe(".png");
+
+    // GIF and AVIF/HEIC magic bytes are recognized and transcoded to WebP cleanly.
+    const gifBuffer = await sharp({
+      create: {
+        width: 40,
+        height: 40,
+        channels: 4,
+        background: { r: 80, g: 180, b: 240, alpha: 1 }
+      }
+    })
+      .gif()
+      .toBuffer();
+    expect(detectActualImageMime(gifBuffer)).toBe("image/gif");
+    const transcodedGif = await optimizeImageBuffer(gifBuffer, {
+      filename: "anim.gif",
+      declaredMime: "image/gif"
+    });
+    expect(transcodedGif.mimeType).toBe("image/webp");
+    expect(transcodedGif.extension).toBe(".webp");
+    expect(transcodedGif.wasOptimized).toBe(true);
+
+    // Fake ISO BMFF HEIC header detects as image/heic and throws clear 415 if stream is invalid.
+    const fakeHeicHeader = Buffer.from("000000186674797068656963000000006d69663168656963", "hex");
+    expect(detectActualImageMime(fakeHeicHeader)).toBe("image/heic");
+    await expect(
+      optimizeImageBuffer(fakeHeicHeader, { filename: "IMG_1623.HEIC", declaredMime: "image/heic" })
+    ).rejects.toMatchObject({ status: 415 });
   });
 
   it("uploads, serves, deletes pending drafts, and cleans up session directories on delete", async () => {
