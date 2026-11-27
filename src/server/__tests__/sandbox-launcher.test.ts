@@ -689,9 +689,14 @@ describe("Docker Sandbox Launcher", () => {
         "-e",
         "GH_TOKEN",
         "GH_PROMPT_DISABLED=1",
-        "GH_NO_UPDATE_NOTIFIER=1"
+        "GH_NO_UPDATE_NOTIFIER=1",
+        "GIT_TERMINAL_PROMPT=0",
+        "GIT_CONFIG_COUNT=2",
+        "GIT_CONFIG_KEY_1=credential.https://github.com.helper",
+        "GIT_CONFIG_VALUE_1=!gh auth git-credential"
       ])
     );
+    expect(argsWithoutGh.join(" ")).not.toContain("GIT_CONFIG_COUNT");
     expect(argsWithGh.join(" ")).not.toContain("sandbox_pat_secret_123");
     expect(argsWithGh.join(" ")).not.toContain("host_pat_should_not_leak");
 

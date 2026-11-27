@@ -350,7 +350,22 @@ export function buildDockerSandboxArgs(
         "-e",
         "GH_PROMPT_DISABLED=1",
         "-e",
-        "GH_NO_UPDATE_NOTIFIER=1"
+        "GH_NO_UPDATE_NOTIFIER=1",
+        // Route plain `git push/fetch` for github.com through `gh`, which reads GH_TOKEN,
+        // so agents never hit interactive username/password prompts. The token itself
+        // stays out of argv and out of any on-disk git config.
+        "-e",
+        "GIT_TERMINAL_PROMPT=0",
+        "-e",
+        "GIT_CONFIG_COUNT=2",
+        "-e",
+        "GIT_CONFIG_KEY_0=credential.https://github.com.helper",
+        "-e",
+        "GIT_CONFIG_VALUE_0=",
+        "-e",
+        "GIT_CONFIG_KEY_1=credential.https://github.com.helper",
+        "-e",
+        "GIT_CONFIG_VALUE_1=!gh auth git-credential"
       ]
     : [];
 
