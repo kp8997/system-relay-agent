@@ -191,4 +191,93 @@ describe("SessionAttachmentStore and HTTP routes", () => {
       db.close();
     }
   });
+
+  it("forwards image attachments via POST /messages into ACP fake-acp multimodal prompt blocks and persists across session reload", async () => {
+    const baseDir = makeTempDir("relay-attach-e2e-");
+    const reposRoot = path.join(baseDir, "repos");
+    const attachmentsRoot = path.join(baseDir, "session_attachments");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+
+    const config = {
+      ...loadServerConfig({}),
+      dbPath: ":memory:",
+      reposRoot,
+      sessionAttachmentsRoot: attachmentsRoot,
+      runtimeMode: "fake-acp" as const,
+      auth: {
+        allowedTailscaleUser: "alice",
+        isProduction: false,
+        devAuthBypass: true,
+        devAuthUser: "alice"
+      }
+    };
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config, db });
+
+    try {
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "alpha" })
+      });
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const pngBytes = await sharp({
+        create: {
+          width: 32,
+          height: 32,
+          channels: 3,
+          background: { r: 40, g: 160, b: 90 }
+        }
+      })
+        .png()
+        .toBuffer();
+
+      const form = new FormData();
+      form.append("file", new File([new Uint8Array(pngBytes)], "chart.png", { type: "image/png" }));
+      const uploadRes = await app.request(`/api/sessions/${session.id}/attachments`, {
+        method: "POST",
+        body: form
+      });
+      expect(uploadRes.status).toBe(201);
+      const { attachment } = (await uploadRes.json()) as { attachment: { id: string } };
+
+      // Image-only message (empty content string) with attachmentIds is accepted and binds image.
+      const msgRes = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "", attachmentIds: [attachment.id] })
+      });
+      expect(msgRes.status).toBe(202);
+      const msgBody = (await msgRes.json()) as {
+        userMessage: { attachments?: Array<{ id: string; filename: string }> };
+      };
+      expect(msgBody.userMessage.attachments?.[0]?.filename).toBe("chart.png");
+
+      // Wait briefly for fake-acp turn to complete and verify assistant response saw the image block.
+      const deadline = Date.now() + 5000;
+      let assistantText = "";
+      while (Date.now() < deadline) {
+        const pollRes = await app.request(`/api/sessions/${session.id}`);
+        const detail = (await pollRes.json()) as {
+          messages: Array<{ role: string; content: string; attachments?: Array<{ id: string }> }>;
+        };
+        const assistant = detail.messages.find((m) => m.role === "assistant");
+        if (assistant) {
+          assistantText = assistant.content;
+          expect(detail.messages[0]?.attachments?.[0]?.id).toBe(attachment.id);
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      expect(assistantText).toContain("[IMAGES:1:image/png]");
+
+      const capsRes = await app.request("/api/providers/agy/capabilities");
+      expect(capsRes.status).toBe(200);
+      const caps = (await capsRes.json()) as { supportsImagePrompt?: boolean };
+      expect(caps.supportsImagePrompt).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
 });

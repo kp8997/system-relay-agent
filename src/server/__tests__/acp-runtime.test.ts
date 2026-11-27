@@ -714,4 +714,68 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
       expect(largeTool.update.linesRemoved).toBeUndefined();
     }
   });
+
+  it("sends multimodal ACP image ContentBlocks when supported and falls back to sandbox path text when unsupported", async () => {
+    const baseDir = makeTempDir("relay-acp-images-");
+    const fakeScript = resolveFakeAcpScriptPath();
+
+    const visionRuntime = new StdioAcpRuntime({
+      buildProcessSpec: (input) => ({
+        command: process.execPath,
+        args: [fakeScript],
+        cwd: input.repoPath
+      })
+    });
+
+    const sampleImage = {
+      mimeType: "image/png" as const,
+      dataBase64: Buffer.from("fake-png-bytes").toString("base64"),
+      filename: "ui-bug.png",
+      containerPath: "/workspace/session_attachments/img-1.png"
+    };
+
+    let observedCaps: { agentCapabilities: Record<string, unknown> } | null = null;
+    const visionResult = await visionRuntime.runTurn({
+      sessionId: "sess-vision",
+      repoName: "alpha",
+      repoPath: baseDir,
+      mode: "plan",
+      prompt: "Inspect this bug",
+      images: [sampleImage],
+      onCapabilitiesObserved: (snapshot) => {
+        observedCaps = snapshot;
+      },
+      onDelta() {}
+    });
+
+    expect(
+      (observedCaps as { agentCapabilities: { promptCapabilities?: { image?: boolean } } } | null)
+        ?.agentCapabilities.promptCapabilities?.image
+    ).toBe(true);
+    expect(visionResult.fullText).toContain("[IMAGES:1:image/png]");
+    expect(visionResult.fullText).not.toContain("/workspace/session_attachments/img-1.png");
+
+    // Non-vision fallback: omit ACP image blocks and include read-only container paths in text.
+    const fallbackRuntime = new StdioAcpRuntime({
+      buildProcessSpec: (input) => ({
+        command: process.execPath,
+        args: [fakeScript],
+        cwd: input.repoPath,
+        env: { ...process.env, FAKE_ACP_DISABLE_IMAGE_CAP: "1" }
+      })
+    });
+
+    const fallbackResult = await fallbackRuntime.runTurn({
+      sessionId: "sess-fallback",
+      repoName: "alpha",
+      repoPath: baseDir,
+      mode: "plan",
+      prompt: "Inspect without vision",
+      images: [sampleImage],
+      onDelta() {}
+    });
+
+    expect(fallbackResult.fullText).not.toContain("[IMAGES:");
+    expect(fallbackResult.fullText).toContain("ui-bug.png: /workspace/session_attachments/img-1.png");
+  });
 });

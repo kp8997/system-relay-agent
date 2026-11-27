@@ -232,7 +232,7 @@ async function handleMessage(msg) {
         agentCapabilities: {
           loadSession: true,
           promptCapabilities: {
-            image: true,
+            image: process.env.FAKE_ACP_DISABLE_IMAGE_CAP !== "1",
             audio: false,
             embeddedContext: true
           },
@@ -737,6 +737,16 @@ async function handleMessage(msg) {
 
     if (currentPromptText.includes("[MODEL_INFO]")) {
       extraChunks.push(`MODEL_INFO(model=${sessionModel},effort=${sessionEffort}) `);
+    }
+
+    const imageBlocks = Array.isArray(msg.params?.prompt)
+      ? msg.params.prompt.filter(
+          (part) => part && typeof part === "object" && part.type === "image"
+        )
+      : [];
+    if (imageBlocks.length > 0) {
+      const mimes = imageBlocks.map((part) => String(part.mimeType ?? "unknown")).join(",");
+      extraChunks.push(`[IMAGES:${imageBlocks.length}:${mimes}] `);
     }
 
     const chunks = [

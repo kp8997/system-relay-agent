@@ -147,8 +147,10 @@ import {
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
 import {
   createSessionAttachmentStore,
+  MAX_ATTACHMENTS_PER_MESSAGE,
   MAX_RAW_UPLOAD_BYTES,
-  SessionAttachmentError
+  SessionAttachmentError,
+  type TurnImagePayload
 } from "./sessionAttachments.js";
 import {
   discoverExternalSkills,
@@ -2223,10 +2225,34 @@ function createRelayAppWithResolvedRuntime(
     }
 
     const body = await c.req.json<Partial<SendMessageRequest>>().catch(() => null);
-    if (!body || typeof body.content !== "string" || body.content.trim().length === 0) {
+    if (!body || typeof body.content !== "string") {
+      return c.json(errorBody("bad_request", "Message content is required"), 400);
+    }
+    let attachmentIds: string[] = [];
+    if (body.attachmentIds !== undefined) {
+      if (
+        !Array.isArray(body.attachmentIds) ||
+        body.attachmentIds.some((id) => typeof id !== "string" || id.trim().length === 0)
+      ) {
+        return c.json(errorBody("bad_request", "attachmentIds must be an array of non-empty strings"), 400);
+      }
+      attachmentIds = Array.from(new Set(body.attachmentIds.map((id) => id.trim())));
+      if (attachmentIds.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+        return c.json(
+          errorBody(
+            "bad_request",
+            `At most ${MAX_ATTACHMENTS_PER_MESSAGE} image attachments may be sent per message`
+          ),
+          400
+        );
+      }
+    }
+    if (body.content.trim().length === 0 && attachmentIds.length === 0) {
       return c.json(errorBody("bad_request", "Message content is required"), 400);
     }
     const promptContent = body.content;
+    const runtimePromptText =
+      promptContent.trim().length > 0 ? promptContent : "Please inspect the attached image(s).";
 
     if (activeTurns.has(sessionId)) {
       return c.json(errorBody("conflict", "A turn is already active for this session"), 409);
@@ -2259,11 +2285,24 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("invalid_resource", "Session has no valid repo or attached resource"), 400);
     }
 
-    const userMessage = db.addMessage({
-      sessionId,
-      role: "user",
-      content: promptContent
-    });
+    let userMessage: ChatMessage;
+    let turnImages: TurnImagePayload[] = [];
+    try {
+      userMessage = db.addMessage({
+        sessionId,
+        role: "user",
+        content: promptContent,
+        ...(attachmentIds.length > 0 ? { attachmentIds } : {})
+      });
+      if (attachmentIds.length > 0) {
+        const storedRows = db.listMessageAttachments(sessionId, userMessage.id);
+        turnImages = attachmentStore.loadTurnImages(storedRows);
+      }
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Failed to bind image attachments to message";
+      return c.json(errorBody("bad_request", message), 400);
+    }
     safeAppendAndPublish(sessionId, "user_message", { message: userMessage });
 
     if (!activeRuntime) {
@@ -2314,7 +2353,8 @@ function createRelayAppWithResolvedRuntime(
           model: detail.session.model,
           effort: detail.session.effort,
           acpConfig: detail.session.acpConfig,
-          prompt: promptContent,
+          prompt: runtimePromptText,
+          ...(turnImages.length > 0 ? { images: turnImages } : {}),
           priorMessages: detail.messages,
           signal: abortController.signal,
           onDelta(delta) {
