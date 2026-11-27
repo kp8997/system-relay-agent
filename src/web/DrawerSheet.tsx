@@ -98,7 +98,7 @@ export function DrawerSheet({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 backdrop-blur-[2px] lg:items-stretch lg:justify-end"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/35 lg:items-stretch lg:justify-end"
       onClick={(event) => {
         if (event.target === event.currentTarget) {
           onClose();

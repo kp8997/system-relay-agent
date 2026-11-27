@@ -195,6 +195,7 @@ export function CodeMirrorViewer({
   });
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSaveShortcut);
+  const prevEditableRef = useRef(editable);
   onChangeRef.current = onChange;
   onSaveRef.current = onSaveShortcut;
 
@@ -269,14 +270,20 @@ export function CodeMirrorViewer({
   useEffect(() => {
     const view = viewRef.current;
     if (!view) {
+      prevEditableRef.current = editable;
       return;
     }
+    const wasEditable = prevEditableRef.current;
+    prevEditableRef.current = editable;
     view.dispatch({
       effects: compartmentsRef.current.editable.reconfigure([
         EditorState.readOnly.of(!editable),
         EditorView.editable.of(editable)
       ])
     });
+    if (!wasEditable && editable) {
+      view.focus();
+    }
   }, [editable]);
 
   useEffect(() => {

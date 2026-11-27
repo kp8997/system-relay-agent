@@ -322,7 +322,7 @@ export function MediaLightbox({
       role="dialog"
       aria-modal="true"
       aria-label={ariaLabel ?? title}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px] sm:p-8"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[1px] sm:p-8"
       onClick={onClose}
     >
       {/* Floating top chrome over translucent backdrop */}

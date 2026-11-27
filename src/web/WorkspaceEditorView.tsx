@@ -773,7 +773,19 @@ export function WorkspaceEditorView({
                   />
                 </div>
               ) : (
-                <div className="min-h-0 flex-1 overflow-hidden">
+                <div
+                  className="min-h-0 flex-1 overflow-hidden"
+                  title={
+                    canEditActiveTab && !activeTab.editing && !isTurnActive
+                      ? "Double-click to edit"
+                      : undefined
+                  }
+                  onDoubleClick={() => {
+                    if (canEditActiveTab && !activeTab.editing && !isTurnActive) {
+                      handleToggleEdit(true);
+                    }
+                  }}
+                >
                   <Suspense
                     fallback={
                       <pre className="h-full overflow-auto p-4 font-mono text-xs text-zinc-300">

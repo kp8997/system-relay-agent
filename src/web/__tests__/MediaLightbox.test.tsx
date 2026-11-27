@@ -101,7 +101,7 @@ describe("MediaLightbox", () => {
     expect(container.querySelector('[role="dialog"]')).toBeNull();
     const dialog = screen.getByRole("dialog", { name: "Mermaid Diagram" });
     expect(dialog.parentElement).toBe(document.body);
-    expect(dialog.className).toContain("bg-black/55");
+    expect(dialog.className).toContain("bg-black/35");
 
     // SVG container receives explicit fit-to-popup dimensions preserving aspect ratio,
     // and inline width/max-width constraints on the <svg> are stripped.

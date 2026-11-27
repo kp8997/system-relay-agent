@@ -180,7 +180,7 @@ export function ArtifactsDrawer({
       role="dialog"
       aria-modal="true"
       aria-label="Conversation artifacts"
-      className="fixed inset-0 z-50 flex items-center justify-end bg-black/75 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-end bg-black/35"
       onClick={onClose}
     >
       <div

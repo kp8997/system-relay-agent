@@ -101,4 +101,32 @@ describe("WorkspaceEditorView (#48)", () => {
     expect(Array.isArray(yamlExt) ? yamlExt.length : 1).toBeGreaterThan(0);
     expect(Array.isArray(dockerExt) ? dockerExt.length : 1).toBeGreaterThan(0);
   });
+
+  it("double-clicking a read-only editable file switches into Edit mode", async () => {
+    render(
+      <WorkspaceEditorView
+        repoName="alpha"
+        target={{
+          zone: "repos",
+          repoName: "alpha",
+          path: "src/app.ts",
+          mode: "code",
+          requestId: 2
+        }}
+        terminalOpen={false}
+        onToggleTerminal={vi.fn()}
+        onBackToChat={vi.fn()}
+      />
+    );
+
+    const viewer = await screen.findByTestId("codemirror-viewer");
+    expect(viewer.getAttribute("data-editable")).toBe("false");
+    expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
+
+    fireEvent.doubleClick(viewer);
+
+    expect(await screen.findByRole("button", { name: "Save" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Discard" })).toBeTruthy();
+    expect(viewer.getAttribute("data-editable")).toBe("true");
+  });
 });

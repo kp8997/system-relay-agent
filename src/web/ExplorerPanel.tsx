@@ -609,7 +609,7 @@ export function ExplorerPanel({
       role="dialog"
       aria-modal="true"
       aria-label="Workspace Explorer"
-      className="fixed inset-0 z-50 flex items-center justify-end bg-black/75 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-end bg-black/35"
       onClick={onClose}
     >
       <div
