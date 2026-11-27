@@ -350,8 +350,6 @@ describe("SessionAttachmentStore and HTTP routes", () => {
       });
       const { session } = (await createRes.json()) as { session: { id: string } };
 
-      console.log("session", session) 
-
       const sessionDir = path.join(attachmentsRoot, session.id);
 
       const pngBytes = await sharp({
