@@ -520,7 +520,18 @@ export function createAgyProviderAdapter(
   const fallbackOAuthVolume = options.defaultOAuthVolume?.trim() || AGY_DEFAULT_OAUTH_VOLUME;
   const runQuotaExec: QuotaExecImpl =
     options.quotaExecImpl ??
-    (async (file, args, execOpts) => await execFileAsync(file, args, execOpts));
+    (async (file, args, execOpts) => {
+      const result = await execFileAsync(file, args, {
+        encoding: "utf8",
+        timeout: execOpts.timeout,
+        maxBuffer: execOpts.maxBuffer,
+        ...(execOpts.signal ? { signal: execOpts.signal } : {})
+      });
+      return {
+        stdout: String(result.stdout),
+        stderr: String(result.stderr)
+      };
+    });
 
   return {
     id: AGY_PROVIDER_ID,

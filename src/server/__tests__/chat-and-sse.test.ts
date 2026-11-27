@@ -9,7 +9,7 @@ import type {
   SessionEvent
 } from "../../shared/chat.js";
 import type { RetryMessageResponse, RevertMessageResponse } from "../../shared/chat.js";
-import { createFakeAcpRuntime } from "../acpRuntime.js";
+import { createFakeAcpRuntime, type AgentRuntime } from "../acpRuntime.js";
 import { createRelayApp, startRelayServer } from "../app.js";
 import { loadSandboxConfig, loadServerConfig, type ServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
@@ -1434,13 +1434,16 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
     const config = createTestConfig(reposRoot, {
       sessionAttachmentsRoot: attachmentsRoot
     });
-    let invalidatedSessionIds: string[] = [];
+    const invalidatedSessionIds: string[] = [];
     const baseRuntime = createFakeAcpRuntime();
-    const runtime = {
-      ...baseRuntime,
-      async invalidateSession(sessionId: string) {
+    const runtime: AgentRuntime = {
+      runTurn: (input) => baseRuntime.runTurn(input),
+      invalidateSession: async (sessionId: string) => {
         invalidatedSessionIds.push(sessionId);
         await baseRuntime.invalidateSession?.(sessionId);
+      },
+      close: async () => {
+        await baseRuntime.close?.();
       }
     };
     const app = createRelayApp({ config, db, runtime });

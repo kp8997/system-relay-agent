@@ -1,4 +1,4 @@
-import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ApprovalDecision, NotificationRecord } from "../shared/chat.js";
 import { ApprovalActionMenu } from "./ApprovalActionMenu.js";
 import { CheckCircleIcon, XIcon } from "./icons.js";
@@ -14,7 +14,7 @@ export interface NotificationCenterProps {
   pendingApprovalCount: number;
   resolvingIds: Record<string, boolean>;
   browserAlertsEnabled: boolean;
-  triggerRef?: RefObject<HTMLElement | null>;
+  triggerRef?: { readonly current: HTMLElement | null };
   onClose: () => void;
   onSelectSession: (sessionId: string) => void;
   onMarkRead: (notificationId: string) => void;

@@ -12,7 +12,6 @@ import {
   type ChatMessage,
   type ContextUsageSnapshot,
   type GitRepoStatusResponse,
-  type ListNotificationsResponse,
   type MessageAttachmentRecord,
   type NotificationRecord,
   type ProviderCapabilitiesResponse,

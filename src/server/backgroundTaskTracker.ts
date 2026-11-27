@@ -200,8 +200,9 @@ export function createBackgroundTaskTracker(
             }
           }
         } else if (action === "kill") {
-          const ids = Array.isArray(rawInput?.ConversationIds)
-            ? rawInput!.ConversationIds.filter((item): item is string => typeof item === "string")
+          const rawConversationIds = rawInput?.ConversationIds;
+          const ids = Array.isArray(rawConversationIds)
+            ? rawConversationIds.filter((item): item is string => typeof item === "string")
             : [];
           for (const task of tasks.values()) {
             if (
