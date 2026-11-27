@@ -49,7 +49,7 @@ import { IconButton } from "./IconButton.js";
 import { PanelLeftIcon, PlusIcon, XIcon } from "./icons.js";
 import { PermissionCard, QuestionCard } from "./InteractiveCards.js";
 import { LiveTurnView, MessageTurnItem } from "./MessageTurnItem.js";
-import type { ExplorerTargetRequest } from "./ExplorerPanel.js";
+import type { WorkspaceEditorTarget } from "./WorkspaceEditorView.js";
 import type { ProviderInspectorTab } from "./ProviderInspector.js";
 import { isSameResource } from "./ResourceChips.js";
 import { SidebarSkillsSection } from "./SidebarSkillsSection.js";
@@ -58,23 +58,26 @@ import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
 import { WorkspaceScopePopover } from "./WorkspaceScopePopover.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
-const DiffViewer = lazy(() =>
-  import("./DiffViewer.js").then((mod) => ({ default: mod.DiffViewer }))
-);
 const DocumentLibrary = lazy(() =>
   import("./DocumentLibrary.js").then((mod) => ({ default: mod.DocumentLibrary }))
 );
 const ArtifactsDrawer = lazy(() =>
   import("./ArtifactsDrawer.js").then((mod) => ({ default: mod.ArtifactsDrawer }))
 );
-const ExplorerPanel = lazy(() =>
-  import("./ExplorerPanel.js").then((mod) => ({ default: mod.ExplorerPanel }))
-);
 const NewSessionModal = lazy(() =>
   import("./NewSessionModal.js").then((mod) => ({ default: mod.NewSessionModal }))
 );
 const ProviderInspector = lazy(() =>
   import("./ProviderInspector.js").then((mod) => ({ default: mod.ProviderInspector }))
+);
+const SourceControlSidebar = lazy(() =>
+  import("./SourceControlSidebar.js").then((mod) => ({ default: mod.SourceControlSidebar }))
+);
+const WorkspaceEditorView = lazy(() =>
+  import("./WorkspaceEditorView.js").then((mod) => ({ default: mod.WorkspaceEditorView }))
+);
+const WorkspaceFilesSidebar = lazy(() =>
+  import("./WorkspaceFilesSidebar.js").then((mod) => ({ default: mod.WorkspaceFilesSidebar }))
 );
 
 const INITIAL_SSE_RECONNECT_DELAY_MS = 250;
@@ -289,11 +292,13 @@ export function ChatWorkspace() {
   const [sessionTitleInput, setSessionTitleInput] = useState<string>("");
   const [workspaceScopeOpen, setWorkspaceScopeOpen] = useState<boolean>(false);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState<boolean>(false);
-  const [gitInspectorOpen, setGitInspectorOpen] = useState<boolean>(false);
   const [documentLibraryOpen, setDocumentLibraryOpen] = useState<boolean>(false);
   const [artifactsOpen, setArtifactsOpen] = useState<boolean>(false);
-  const [explorerOpen, setExplorerOpen] = useState<boolean>(false);
-  const [explorerTarget, setExplorerTarget] = useState<ExplorerTargetRequest | null>(null);
+  const [mainView, setMainView] = useState<"chat" | "editor">("chat");
+  const [editorTarget, setEditorTarget] = useState<WorkspaceEditorTarget | null>(null);
+  const [terminalOpen, setTerminalOpen] = useState<boolean>(false);
+  const [activeEditorFileKey, setActiveEditorFileKey] = useState<string | null>(null);
+  const [activeDiffPath, setActiveDiffPath] = useState<string | null>(null);
   const [explorerToast, setExplorerToast] = useState<string | null>(null);
   const [sessionArtifactCount, setSessionArtifactCount] = useState<number>(0);
   const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null);
@@ -443,6 +448,9 @@ export function ChatWorkspace() {
     setWorkspaceScopeOpen(false);
     setWorkspacePickerOpen(false);
     setSlashMenuOpen(false);
+    setMainView("chat");
+    setEditorTarget(null);
+    setTerminalOpen(false);
     if (typeof window !== "undefined" && window.innerWidth < 1024) {
       setSidebarOpen(false);
     }
@@ -1548,11 +1556,16 @@ export function ChatWorkspace() {
         }
       }
     }
-    setExplorerTarget({
+    setEditorTarget({
       ...resolvedTarget,
+      mode: "code",
       requestId: Date.now()
     });
-    setExplorerOpen(true);
+    setActiveRailTab("files");
+    setMainView("editor");
+    if (typeof window !== "undefined" && window.innerWidth < 1024) {
+      setSidebarOpen(false);
+    }
   }, []);
 
   const handleSelectRailTab = (tab: ActivityRailTab) => {
@@ -1567,6 +1580,16 @@ export function ChatWorkspace() {
     }
     setActiveRailTab(tab);
     setSidebarOpen(true);
+    if (tab === "sessions") {
+      setMainView("chat");
+      return;
+    }
+    if ((tab === "files" || tab === "source-control") && activeSession) {
+      setMainView("editor");
+      if (tab === "files" && activeSession.repoName) {
+        void syncRepository(activeSession.repoName, { allowAutoPull: false });
+      }
+    }
   };
 
   const dirtyCount =
@@ -1710,83 +1733,82 @@ export function ChatWorkspace() {
               </>
             )}
 
-            {activeRailTab === "files" && (
-              <div className="flex flex-col gap-2.5 px-1">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                    Explorer
-                  </h2>
-                  <IconButton
-                    label="Close sidebar"
-                    tooltip="Close sidebar"
-                    size="sm"
-                    onClick={() => setSidebarOpen(false)}
-                    className="lg:hidden"
-                  >
-                    <XIcon />
-                  </IconButton>
-                </div>
-                <p className="text-xs text-zinc-400">
-                  Browse repository files, attached context folders, and documents.
-                </p>
-                {activeSession && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setExplorerOpen(true);
-                      if (activeSession.repoName) {
-                        void syncRepository(activeSession.repoName, { allowAutoPull: false });
-                      }
-                    }}
-                    className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-500 hover:text-white"
-                  >
-                    Open Explorer
-                  </button>
-                )}
-              </div>
+            {activeRailTab === "files" && activeSession && (
+              <Suspense
+                fallback={<p className="p-2 text-xs text-zinc-400">Loading workspace files…</p>}
+              >
+                <WorkspaceFilesSidebar
+                  repoName={activeSession.repoName}
+                  attachedResources={activeSession.attachedResources}
+                  activeFileKey={activeEditorFileKey}
+                  refreshToken={gitRefreshToken}
+                  onSelectFile={(target) => {
+                    setExplorerToast(null);
+                    setEditorTarget({
+                      ...target,
+                      mode: "code",
+                      requestId: Date.now()
+                    });
+                    setMainView("editor");
+                    if (typeof window !== "undefined" && window.innerWidth < 1024) {
+                      setSidebarOpen(false);
+                    }
+                  }}
+                  onCloseMobile={() => setSidebarOpen(false)}
+                />
+              </Suspense>
             )}
 
-            {activeRailTab === "source-control" && (
-              <div className="flex flex-col gap-2.5 px-1">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                    Source Control
-                  </h2>
-                  <IconButton
-                    label="Close sidebar"
-                    tooltip="Close sidebar"
-                    size="sm"
-                    onClick={() => setSidebarOpen(false)}
-                    className="lg:hidden"
-                  >
-                    <XIcon />
-                  </IconButton>
-                </div>
-                {activeSession?.repoName ? (
-                  <>
-                    <div className="rounded-lg border border-zinc-800 bg-zinc-900/70 p-2.5 text-xs text-zinc-300">
-                      <div className="font-mono font-medium text-zinc-100">
-                        {activeSession.repoName}
-                      </div>
-                      <div className="mt-1 font-mono text-[11px] text-zinc-400">
-                        {repoSyncStatus?.branch ?? "branch loading"} · {dirtyCount} changed file
-                        {dirtyCount === 1 ? "" : "s"}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setGitInspectorOpen(true)}
-                      className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-500 hover:text-white"
-                    >
-                      Open Source Control
-                    </button>
-                  </>
-                ) : (
-                  <p className="text-xs text-zinc-400">
-                    Read-only context sessions have no writable Git repository.
-                  </p>
-                )}
-              </div>
+            {activeRailTab === "source-control" && activeSession && (
+              <Suspense
+                fallback={<p className="p-2 text-xs text-zinc-400">Loading source control…</p>}
+              >
+                <SourceControlSidebar
+                  repoName={activeSession.repoName}
+                  isTurnActive={isSending}
+                  refreshToken={gitRefreshToken}
+                  selectedDiffPath={activeDiffPath}
+                  onSelectChangedFile={(filePath) => {
+                    if (!activeSession.repoName) {
+                      return;
+                    }
+                    setExplorerToast(null);
+                    setEditorTarget({
+                      zone: "repos",
+                      repoName: activeSession.repoName,
+                      path: filePath,
+                      mode: "diff",
+                      requestId: Date.now()
+                    });
+                    setMainView("editor");
+                    if (typeof window !== "undefined" && window.innerWidth < 1024) {
+                      setSidebarOpen(false);
+                    }
+                  }}
+                  onAutoSelectFirstFile={(filePath) => {
+                    if (!activeSession.repoName) {
+                      return;
+                    }
+                    setEditorTarget((prev) =>
+                      prev
+                        ? prev
+                        : {
+                            zone: "repos",
+                            repoName: activeSession.repoName!,
+                            path: filePath,
+                            mode: "diff",
+                            requestId: Date.now()
+                          }
+                    );
+                  }}
+                  onStatusLoaded={(nextStatus) => {
+                    setRepoSyncStatus((prev) =>
+                      !prev || prev.repoName === nextStatus.repoName ? nextStatus : prev
+                    );
+                  }}
+                  onCloseMobile={() => setSidebarOpen(false)}
+                />
+              </Suspense>
             )}
           </aside>
         )}
@@ -1837,15 +1859,17 @@ export function ChatWorkspace() {
                   onAttachResource={handleAttachActive}
                   onRemoveResource={handleRemoveActiveAttachment}
                   onOpenResource={(resource) => {
-                    setExplorerTarget({
+                    setEditorTarget({
                       zone: resource.zone,
                       ...(resource.zone === "repos" && activeSession.repoName
                         ? { repoName: activeSession.repoName }
                         : {}),
                       path: resource.path,
+                      mode: "code",
                       requestId: Date.now()
                     });
-                    setExplorerOpen(true);
+                    setActiveRailTab("files");
+                    setMainView("editor");
                   }}
                 />
                 {streamStatus === "reconnecting" && (
@@ -1902,38 +1926,14 @@ export function ChatWorkspace() {
               <PlusIcon />
             </IconButton>
 
-            {activeSession?.repoName && (
+            {activeSession && (
               <button
                 type="button"
-                onClick={() => setGitInspectorOpen(true)}
+                onClick={() => setArtifactsOpen(true)}
                 className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
               >
-                Git Inspector
+                {sessionArtifactCount > 0 ? `Artifacts (${sessionArtifactCount})` : "Artifacts"}
               </button>
-            )}
-
-            {activeSession && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setArtifactsOpen(true)}
-                  className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
-                >
-                  {sessionArtifactCount > 0 ? `Artifacts (${sessionArtifactCount})` : "Artifacts"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExplorerOpen(true);
-                    if (activeSession.repoName) {
-                      void syncRepository(activeSession.repoName, { allowAutoPull: false });
-                    }
-                  }}
-                  className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
-                >
-                  Explorer
-                </button>
-              </>
             )}
           </div>
         </div>
@@ -1973,7 +1973,48 @@ export function ChatWorkspace() {
         )}
 
         {activeSession ? (
-          <div className="relative flex min-h-0 flex-1 flex-col justify-between gap-2.5 p-2.5 sm:gap-3 sm:p-4">
+          <>
+            {mainView === "editor" && (
+              <Suspense
+                fallback={
+                  <div className="flex flex-1 items-center justify-center p-8 text-xs text-zinc-400">
+                    Loading workspace editor…
+                  </div>
+                }
+              >
+                <WorkspaceEditorView
+                  repoName={activeSession.repoName}
+                  isTurnActive={isSending}
+                  refreshToken={gitRefreshToken}
+                  target={editorTarget}
+                  terminalOpen={terminalOpen}
+                  onToggleTerminal={setTerminalOpen}
+                  onBackToChat={() => {
+                    setMainView("chat");
+                    setActiveRailTab("sessions");
+                  }}
+                  onAttachToChat={handleAttachActive}
+                  onFileSaved={() => setGitRefreshToken((prev) => prev + 1)}
+                  onFileReverted={(nextStatus) => {
+                    setRepoSyncStatus(nextStatus);
+                    setGitRefreshToken((prev) => prev + 1);
+                  }}
+                  onFileNotFound={(message) => setExplorerToast(message)}
+                  onActiveFileChange={(fileKey, diffPath) => {
+                    setActiveEditorFileKey(fileKey);
+                    setActiveDiffPath(diffPath);
+                  }}
+                />
+              </Suspense>
+            )}
+
+            <div
+              className={
+                mainView === "chat"
+                  ? "relative flex min-h-0 flex-1 flex-col justify-between gap-2.5 p-2.5 sm:gap-3 sm:p-4"
+                  : "hidden"
+              }
+            >
             <div
               ref={scrollContainerRef}
               onScroll={handleScroll}
@@ -2394,7 +2435,8 @@ export function ChatWorkspace() {
                 </div>
               </form>
             </div>
-          </div>
+            </div>
+          </>
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center text-sm text-zinc-400">
             <p>Select a session from the sidebar or start a new conversation.</p>
@@ -2437,18 +2479,6 @@ export function ChatWorkspace() {
             errorMessage={workspaceError}
             onCreateSession={handleCreateSession}
             onClose={() => setNewSessionOpen(false)}
-          />
-        </Suspense>
-      )}
-
-      {activeSession?.repoName && gitInspectorOpen && (
-        <Suspense fallback={null}>
-          <DiffViewer
-            repoName={activeSession.repoName}
-            open={gitInspectorOpen}
-            isTurnActive={isSending}
-            refreshToken={gitRefreshToken}
-            onClose={() => setGitInspectorOpen(false)}
           />
         </Suspense>
       )}
@@ -2501,13 +2531,15 @@ export function ChatWorkspace() {
                 return;
               }
               setExplorerToast(null);
-              setExplorerTarget({
+              setEditorTarget({
                 zone: "repos",
                 repoName: activeSession.repoName,
                 path: filePath,
+                mode: "code",
                 requestId: Date.now()
               });
-              setExplorerOpen(true);
+              setActiveRailTab("files");
+              setMainView("editor");
             }}
             onOpenExplorerFile={handleOpenExplorerFile}
             onArtifactDeleted={(deletedArtifact: ArtifactRecord) => {
@@ -2515,22 +2547,6 @@ export function ChatWorkspace() {
                 setSessionArtifactCount((prev) => Math.max(0, prev - 1));
               }
             }}
-          />
-        </Suspense>
-      )}
-
-      {activeSession && explorerOpen && (
-        <Suspense fallback={null}>
-          <ExplorerPanel
-            open={explorerOpen}
-            repoName={activeSession.repoName}
-            attachedResources={activeSession.attachedResources}
-            isTurnActive={isSending}
-            initialTarget={explorerTarget}
-            onClose={() => setExplorerOpen(false)}
-            onAttachToChat={handleAttachActive}
-            onFileSaved={() => setGitRefreshToken((prev) => prev + 1)}
-            onFileNotFound={(message) => setExplorerToast(message)}
           />
         </Suspense>
       )}

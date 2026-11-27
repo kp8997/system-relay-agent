@@ -1158,18 +1158,18 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       });
 
       await user.click(screen.getByRole("button", { name: /new session/i }));
-      const openGitBtn = await screen.findByRole("button", { name: "Git Inspector" });
-      await user.click(openGitBtn);
+      const sourceControlBtn = await screen.findByRole("button", { name: "Source Control" });
+      await user.click(sourceControlBtn);
 
-      const dialog = await screen.findByRole("dialog", { name: "Git Inspector" });
+      const scPanel = await screen.findByRole("region", { name: "Source Control" });
       await waitFor(() => {
-        expect(dialog).toHaveTextContent("main");
+        expect(scPanel).toHaveTextContent("main");
       });
-      // Alphabetically extra.txt is first; verify untracked diff loads first
+      // Alphabetically extra.txt is first; verify untracked diff loads first in WorkspaceEditorView
       expect(await screen.findByText(/temporary note/)).toBeInTheDocument();
 
       // Select tracked modified hello.ts, check unified diff, then toggle Split View
-      await user.click(screen.getByRole("button", { name: /hello\.ts/ }));
+      await user.click(within(scPanel).getByRole("button", { name: /hello\.ts/ }));
       expect(await screen.findByText(/export const greeting = 'new';/)).toBeInTheDocument();
       expect(screen.getByText(/export const greeting = 'old';/)).toBeInTheDocument();
 
@@ -1451,45 +1451,45 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
         expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
       });
       await user.click(screen.getByRole("button", { name: /new session/i }));
-      await user.click(await screen.findByRole("button", { name: "Git Inspector" }));
+      await user.click(await screen.findByRole("button", { name: "Source Control" }));
 
-      const dialog = await screen.findByRole("dialog", { name: "Git Inspector" });
-      await user.click(within(dialog).getByRole("button", { name: "Commit / Push / PR" }));
+      const scPanel = await screen.findByRole("region", { name: "Source Control" });
+      await user.click(within(scPanel).getByRole("button", { name: "Commit / Push / PR" }));
 
-      expect(await within(dialog).findByText("Host GITHUB_PAT configured")).toBeInTheDocument();
+      expect(await within(scPanel).findByText("Host GITHUB_PAT configured")).toBeInTheDocument();
 
       // 1. Tier-2 Commit
-      await user.type(within(dialog).getByLabelText("Commit message"), "feat: bump v to 2");
-      await user.click(within(dialog).getByRole("button", { name: "Commit Changes" }));
-      await user.click(within(dialog).getByRole("button", { name: "Confirm Tier-2 Commit" }));
-      expect(await within(dialog).findByText(/Committed [0-9a-f]{7}: feat: bump v to 2/)).toBeInTheDocument();
+      await user.type(within(scPanel).getByLabelText("Commit message"), "feat: bump v to 2");
+      await user.click(within(scPanel).getByRole("button", { name: "Commit Changes" }));
+      await user.click(within(scPanel).getByRole("button", { name: "Confirm Tier-2 Commit" }));
+      expect(await within(scPanel).findByText(/Committed [0-9a-f]{7}: feat: bump v to 2/)).toBeInTheDocument();
 
       // 2. Tier-2 Push to local bare remote
-      const pushBranchBtn = within(dialog).getByRole("button", { name: "Push Branch" });
+      const pushBranchBtn = within(scPanel).getByRole("button", { name: "Push Branch" });
       await waitFor(() => {
         expect(pushBranchBtn).toBeEnabled();
       });
       await user.click(pushBranchBtn);
-      await user.click(within(dialog).getByRole("button", { name: "Confirm Tier-2 Push" }));
-      expect(await within(dialog).findByText(/Pushed feat\/ui-broker → origin/)).toBeInTheDocument();
+      await user.click(within(scPanel).getByRole("button", { name: "Confirm Tier-2 Push" }));
+      expect(await within(scPanel).findByText(/Pushed feat\/ui-broker → origin/)).toBeInTheDocument();
       expect(runGit(bareRemoteDir, ["branch", "--list"])).toContain("feat/ui-broker");
 
       // 3. Configure GitHub HTTPS origin and open PR behind Tier-2 confirmation
       runGit(repoDir, ["remote", "set-url", "origin", "https://github.com/kp8997/alpha.git"]);
-      await user.click(within(dialog).getByRole("button", { name: "Diffs" }));
-      await user.click(within(dialog).getByRole("button", { name: "Commit / Push / PR" }));
-      expect(await within(dialog).findByText("kp8997/alpha")).toBeInTheDocument();
+      await user.click(within(scPanel).getByRole("button", { name: /^Changes/ }));
+      await user.click(within(scPanel).getByRole("button", { name: "Commit / Push / PR" }));
+      expect(await within(scPanel).findByText("kp8997/alpha")).toBeInTheDocument();
 
-      const openPrBtn = within(dialog).getByRole("button", { name: "Open / Update PR" });
-      await user.type(within(dialog).getByLabelText("Pull Request title"), "Ship GitHub Broker");
+      const openPrBtn = within(scPanel).getByRole("button", { name: "Open / Update PR" });
+      await user.type(within(scPanel).getByLabelText("Pull Request title"), "Ship GitHub Broker");
       await waitFor(() => {
         expect(openPrBtn).toBeEnabled();
       });
       await user.click(openPrBtn);
-      await user.click(within(dialog).getByRole("button", { name: "Confirm Tier-2 PR" }));
+      await user.click(within(scPanel).getByRole("button", { name: "Confirm Tier-2 PR" }));
 
-      expect(await within(dialog).findByText(/Pull Request #77 \(created\)/)).toBeInTheDocument();
-      expect(within(dialog).getByRole("link", { name: "Ship GitHub Broker" })).toHaveAttribute(
+      expect(await within(scPanel).findByText(/Pull Request #77 \(created\)/)).toBeInTheDocument();
+      expect(within(scPanel).getByRole("link", { name: "Ship GitHub Broker" })).toHaveAttribute(
         "href",
         "https://github.com/kp8997/alpha/pull/77"
       );
