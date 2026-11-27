@@ -10,6 +10,7 @@ import type {
   CreateSessionResponse,
   DeleteArtifactResponse,
   DeleteDocumentResponse,
+  DeleteSessionAttachmentResponse,
   DeleteSkillResponse,
   DocumentZone,
   ExplorerFileResponse,
@@ -41,6 +42,7 @@ import type {
   ListResourcesResponse,
   ListSessionsResponse,
   ListSkillsResponse,
+  MessageAttachmentRecord,
   NoteDiffResponse,
   NoteHistoryResponse,
   NoteRecordResponse,
@@ -73,6 +75,7 @@ import type {
   UpdateSkillRequest,
   UpdateSkillResponse,
   UploadDocumentResponse,
+  UploadSessionAttachmentResponse,
   UpsertPullRequestRequest,
   UpsertPullRequestResponse
 } from "../shared/chat.js";
@@ -577,15 +580,50 @@ export async function fetchSessionUsage(
 
 export async function sendSessionMessage(
   sessionId: string,
-  content: string
+  content: string,
+  attachmentIds?: string[]
 ): Promise<SendMessageResponse> {
+  const payload =
+    attachmentIds && attachmentIds.length > 0 ? { content, attachmentIds } : { content };
   return await requestJson<SendMessageResponse>(
     `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
     {
       method: "POST",
-      body: JSON.stringify({ content })
+      body: JSON.stringify(payload)
     },
     "Failed to send message"
+  );
+}
+
+export async function uploadSessionAttachment(
+  sessionId: string,
+  file: File
+): Promise<MessageAttachmentRecord> {
+  const form = new FormData();
+  form.append("file", file, file.name);
+  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/attachments`, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+    body: form
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "Failed to upload image attachment"));
+  }
+  const data = (await response.json()) as UploadSessionAttachmentResponse;
+  return data.attachment;
+}
+
+export async function deleteSessionAttachment(
+  sessionId: string,
+  attachmentId: string
+): Promise<DeleteSessionAttachmentResponse> {
+  return await requestJson<DeleteSessionAttachmentResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}`,
+    {
+      method: "DELETE",
+      headers: { Accept: "application/json" }
+    },
+    "Failed to delete image attachment"
   );
 }
 

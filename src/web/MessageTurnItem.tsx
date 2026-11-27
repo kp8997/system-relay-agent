@@ -1,10 +1,23 @@
-import { memo } from "react";
-import type { ChatMessage, TurnActivityRecord, TurnUsageRecord } from "../shared/chat.js";
-import { ActivityTimeline } from "./ActivityTimeline.js";
+import { lazy, memo, Suspense, useCallback, useState } from "react";
+import type {
+  ChatMessage,
+  MessageAttachmentRecord,
+  TurnActivityRecord,
+  TurnUsageRecord
+} from "../shared/chat.js";
 import { ThoughtBlock } from "./InteractiveCards.js";
 import { MarkdownContent } from "./MarkdownContent.js";
-import { PlanStepsCard } from "./PlanStepsCard.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
+
+const LazyActivityTimeline = lazy(() =>
+  import("./ActivityTimeline.js").then((mod) => ({ default: mod.ActivityTimeline }))
+);
+const LazyPlanStepsCard = lazy(() =>
+  import("./PlanStepsCard.js").then((mod) => ({ default: mod.PlanStepsCard }))
+);
+const LazyMediaLightbox = lazy(() =>
+  import("./MediaLightbox.js").then((mod) => ({ default: mod.MediaLightbox }))
+);
 
 export interface MessageTurnItemProps {
   message: ChatMessage;
@@ -29,11 +42,66 @@ export const MessageTurnItem = memo(function MessageTurnItem({
   onCopy,
   onOpenExplorerFile
 }: MessageTurnItemProps) {
+  const [lightboxAttachment, setLightboxAttachment] = useState<MessageAttachmentRecord | null>(
+    null
+  );
+
+  const handleDownloadAttachment = useCallback((attachment: MessageAttachmentRecord) => {
+    const link = document.createElement("a");
+    link.href = attachment.url;
+    link.download = attachment.filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }, []);
+
   if (message.role === "user") {
+    const attachments = message.attachments ?? [];
     return (
-      <article className="ml-auto max-w-[88%] rounded-2xl border border-zinc-800 bg-[#1a1a1f] px-4 py-2.5 text-sm text-zinc-100">
-        <p className="whitespace-pre-wrap break-words leading-relaxed">{message.content}</p>
-      </article>
+      <>
+        <article className="ml-auto flex max-w-[88%] flex-col gap-2 rounded-2xl border border-zinc-800 bg-[#1a1a1f] px-4 py-2.5 text-sm text-zinc-100">
+          {attachments.length > 0 && (
+            <div className="flex flex-wrap gap-2" aria-label="Attached images">
+              {attachments.map((att) => (
+                <button
+                  key={att.id}
+                  type="button"
+                  aria-label={`Inspect image ${att.filename}`}
+                  onClick={() => setLightboxAttachment(att)}
+                  className="group relative overflow-hidden rounded-xl border border-zinc-700/80 bg-zinc-950 transition hover:border-sky-400/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 cursor-zoom-in"
+                >
+                  <img
+                    src={att.url}
+                    alt={att.filename}
+                    loading="lazy"
+                    className="h-24 w-24 object-cover transition duration-150 group-hover:scale-[1.03] sm:h-28 sm:w-28"
+                  />
+                </button>
+              ))}
+            </div>
+          )}
+          {message.content.trim().length > 0 && (
+            <p className="whitespace-pre-wrap break-words leading-relaxed">{message.content}</p>
+          )}
+        </article>
+        {lightboxAttachment && (
+          <Suspense fallback={null}>
+            <LazyMediaLightbox
+              open
+              onClose={() => setLightboxAttachment(null)}
+              title={lightboxAttachment.filename}
+              ariaLabel={`Image preview: ${lightboxAttachment.filename}`}
+              media={{
+                kind: "image",
+                src: lightboxAttachment.url,
+                alt: lightboxAttachment.filename
+              }}
+              onDownload={() => handleDownloadAttachment(lightboxAttachment)}
+              downloadLabel="Download image"
+            />
+          </Suspense>
+        )}
+      </>
     );
   }
 
@@ -41,21 +109,25 @@ export const MessageTurnItem = memo(function MessageTurnItem({
     <div data-turn-message-id={message.id} className="flex flex-col gap-2">
       {turnActivity &&
         (turnActivity.toolCalls.length > 0 || turnActivity.receipts.length > 0) && (
-          <ActivityTimeline
-            toolCalls={turnActivity.toolCalls}
-            receipts={turnActivity.receipts}
-            isLive={false}
-            repoName={repoName}
-            durationMs={turnUsage?.durationMs ?? null}
-            onOpenExplorerFile={onOpenExplorerFile}
-          />
+          <Suspense fallback={null}>
+            <LazyActivityTimeline
+              toolCalls={turnActivity.toolCalls}
+              receipts={turnActivity.receipts}
+              isLive={false}
+              repoName={repoName}
+              durationMs={turnUsage?.durationMs ?? null}
+              onOpenExplorerFile={onOpenExplorerFile}
+            />
+          </Suspense>
         )}
       {turnActivity?.planSteps && turnActivity.planSteps.length > 0 && (
-        <PlanStepsCard
-          steps={turnActivity.planSteps}
-          focusText={turnActivity.focusText}
-          isLive={false}
-        />
+        <Suspense fallback={null}>
+          <LazyPlanStepsCard
+            steps={turnActivity.planSteps}
+            focusText={turnActivity.focusText}
+            isLive={false}
+          />
+        </Suspense>
       )}
       {turnActivity?.thoughtText && (
         <ThoughtBlock thoughtText={turnActivity.thoughtText} isStreaming={false} />
@@ -125,19 +197,25 @@ export function LiveTurnView({
 
   return (
     <div data-live-turn="true" className="flex flex-col gap-2">
-      <ActivityTimeline
-        toolCalls={liveActivity.toolCalls}
-        receipts={liveActivity.receipts}
-        isLive={isSending}
-        repoName={repoName}
-        onOpenExplorerFile={onOpenExplorerFile}
-      />
+      {(liveActivity.toolCalls.length > 0 || liveActivity.receipts.length > 0) && (
+        <Suspense fallback={null}>
+          <LazyActivityTimeline
+            toolCalls={liveActivity.toolCalls}
+            receipts={liveActivity.receipts}
+            isLive={isSending}
+            repoName={repoName}
+            onOpenExplorerFile={onOpenExplorerFile}
+          />
+        </Suspense>
+      )}
       {(hasPlanSteps || liveActivity.focusText) && (
-        <PlanStepsCard
-          steps={liveActivity.planSteps ?? []}
-          focusText={liveActivity.focusText}
-          isLive={isSending}
-        />
+        <Suspense fallback={null}>
+          <LazyPlanStepsCard
+            steps={liveActivity.planSteps ?? []}
+            focusText={liveActivity.focusText}
+            isLive={isSending}
+          />
+        </Suspense>
       )}
       <ThoughtBlock thoughtText={liveActivity.thoughtText} isStreaming={isSending} />
       {streamingText && (
