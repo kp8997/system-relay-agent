@@ -1,10 +1,11 @@
-import { useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type {
   AnswerQuestionRequest,
   ApprovalDecision,
   ApprovalRecord,
   QuestionRecord
 } from "../shared/chat.js";
+import { isEditableTarget, useEscapeLayer, useHasBlockingOverlay } from "./keyboardLayers.js";
 
 export interface ToolCallItem {
   callId: string;
@@ -102,16 +103,97 @@ function readDetailStrings(detail: Record<string, unknown>): {
 export interface PermissionCardProps {
   approval: ApprovalRecord;
   busy?: boolean;
+  shortcutsEnabled?: boolean;
   onResolve: (approvalId: string, decision: ApprovalDecision) => void;
+  onDenyAndInstruct?: (approvalId: string, instruction: string) => void;
+}
+
+function KeycapHint({ label }: { label: string }) {
+  return (
+    <kbd
+      aria-hidden="true"
+      className="hidden rounded border border-current/25 bg-black/25 px-1 py-0.2 font-mono text-[10px] leading-tight opacity-80 sm:inline-block"
+    >
+      {label}
+    </kbd>
+  );
 }
 
 export function PermissionCard({
   approval,
   busy = false,
-  onResolve
+  shortcutsEnabled = true,
+  onResolve,
+  onDenyAndInstruct
 }: PermissionCardProps) {
   const { command, targetPaths, noteProposal } = readDetailStrings(approval.detail);
   const isHighRisk = approval.tier >= 2;
+  const hasBlockingOverlay = useHasBlockingOverlay(100);
+  const [instructOpen, setInstructOpen] = useState(false);
+  const [instructText, setInstructText] = useState("");
+  const instructInputRef = useRef<HTMLInputElement | null>(null);
+  const instructInputId = useId();
+
+  useEscapeLayer(instructOpen, () => setInstructOpen(false), 400);
+
+  const openInstructMode = useCallback(() => {
+    setInstructOpen(true);
+    window.setTimeout(() => {
+      instructInputRef.current?.focus();
+    }, 0);
+  }, []);
+
+  const submitInstruct = useCallback(() => {
+    const trimmed = instructText.trim();
+    if (!trimmed || busy) {
+      return;
+    }
+    setInstructOpen(false);
+    setInstructText("");
+    if (onDenyAndInstruct) {
+      onDenyAndInstruct(approval.id, trimmed);
+    } else {
+      onResolve(approval.id, "deny");
+    }
+  }, [approval.id, busy, instructText, onDenyAndInstruct, onResolve]);
+
+  useEffect(() => {
+    if (!shortcutsEnabled || busy || hasBlockingOverlay || instructOpen) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) {
+        return;
+      }
+      if (isEditableTarget(event.target)) {
+        return;
+      }
+      if (event.key === "Enter" || event.key === "1") {
+        event.preventDefault();
+        onResolve(approval.id, "approve");
+      } else if (event.key === "2" && approval.tier === 1) {
+        event.preventDefault();
+        onResolve(approval.id, "approve_session");
+      } else if (event.key === "3") {
+        event.preventDefault();
+        onResolve(approval.id, "deny");
+      } else if (event.key === "4") {
+        event.preventDefault();
+        openInstructMode();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [
+    approval.id,
+    approval.tier,
+    busy,
+    hasBlockingOverlay,
+    instructOpen,
+    onResolve,
+    openInstructMode,
+    shortcutsEnabled
+  ]);
 
   return (
     <section
@@ -181,14 +263,66 @@ export function PermissionCard({
         </div>
       )}
 
+      {instructOpen && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-700/80 bg-[#111113] p-2">
+          <label htmlFor={instructInputId} className="sr-only">
+            Tell the agent what to do instead
+          </label>
+          <input
+            ref={instructInputRef}
+            id={instructInputId}
+            type="text"
+            value={instructText}
+            disabled={busy}
+            onChange={(e) => setInstructText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                submitInstruct();
+              }
+            }}
+            placeholder="Tell the agent what to do instead…"
+            className="min-h-9 min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={busy || instructText.trim().length === 0}
+            onClick={submitInstruct}
+            className="min-h-9 cursor-pointer rounded-md bg-rose-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Deny &amp; Send
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setInstructOpen(false)}
+            className="min-h-9 cursor-pointer rounded-md border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 transition hover:bg-zinc-800"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-end gap-2 border-t border-zinc-800/70 pt-2">
         <button
           type="button"
           disabled={busy}
-          onClick={() => onResolve(approval.id, "deny")}
-          className="min-h-10 rounded-lg border border-zinc-700 bg-transparent px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:border-rose-500/40 hover:bg-rose-500/10 focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
+          onClick={openInstructMode}
+          aria-pressed={instructOpen}
+          className="inline-flex min-h-10 cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-800 bg-transparent px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-zinc-600 hover:bg-zinc-900 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
         >
-          Deny
+          <KeycapHint label="4" />
+          <span>Other…</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => onResolve(approval.id, "deny")}
+          className="inline-flex min-h-10 cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-700 bg-transparent px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:border-rose-500/40 hover:bg-rose-500/10 focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
+        >
+          <KeycapHint label="3" />
+          <span>Deny</span>
         </button>
 
         {approval.tier === 1 && (
@@ -196,9 +330,10 @@ export function PermissionCard({
             type="button"
             disabled={busy}
             onClick={() => onResolve(approval.id, "approve_session")}
-            className="min-h-10 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 hover:bg-zinc-800 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
+            className="inline-flex min-h-10 cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 hover:bg-zinc-800 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
           >
-            Approve for Session
+            <KeycapHint label="2" />
+            <span>Approve for Session</span>
           </button>
         )}
 
@@ -206,9 +341,10 @@ export function PermissionCard({
           type="button"
           disabled={busy}
           onClick={() => onResolve(approval.id, "approve")}
-          className="min-h-10 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
+          className="inline-flex min-h-10 cursor-pointer items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
         >
-          Approve
+          <KeycapHint label="1 / ↵" />
+          <span>Approve</span>
         </button>
       </div>
     </section>
@@ -218,26 +354,33 @@ export function PermissionCard({
 export interface QuestionCardProps {
   question: QuestionRecord;
   busy?: boolean;
+  shortcutsEnabled?: boolean;
   onSubmit: (questionId: string, answer: AnswerQuestionRequest) => void;
 }
 
-export function QuestionCard({ question, busy = false, onSubmit }: QuestionCardProps) {
+export function QuestionCard({
+  question,
+  busy = false,
+  shortcutsEnabled = true,
+  onSubmit
+}: QuestionCardProps) {
   const inputId = useId();
+  const hasBlockingOverlay = useHasBlockingOverlay(100);
   const [selectedOptionIds, setSelectedOptionIds] = useState<string[]>([]);
   const [freeText, setFreeText] = useState<string>("");
 
-  const toggleOption = (optionId: string) => {
+  const toggleOption = useCallback((optionId: string) => {
     setSelectedOptionIds((prev) =>
       prev.includes(optionId) ? prev.filter((id) => id !== optionId) : [...prev, optionId]
     );
-  };
+  }, []);
 
   const trimmedText = freeText.trim();
   const canSubmit =
     !busy &&
     (selectedOptionIds.length > 0 || (question.allowFreeText && trimmedText.length > 0));
 
-  const handleSubmit = () => {
+  const handleSubmit = useCallback(() => {
     if (!canSubmit) {
       return;
     }
@@ -246,7 +389,35 @@ export function QuestionCard({ question, busy = false, onSubmit }: QuestionCardP
       ...(question.allowFreeText && trimmedText.length > 0 ? { text: trimmedText } : {})
     };
     onSubmit(question.id, payload);
-  };
+  }, [canSubmit, onSubmit, question.allowFreeText, question.id, selectedOptionIds, trimmedText]);
+
+  useEffect(() => {
+    if (!shortcutsEnabled || busy || hasBlockingOverlay) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) {
+        return;
+      }
+      if (isEditableTarget(event.target)) {
+        return;
+      }
+      if (/^[1-9]$/.test(event.key)) {
+        const option = question.options[Number(event.key) - 1];
+        if (option) {
+          event.preventDefault();
+          toggleOption(option.id);
+        }
+        return;
+      }
+      if (event.key === "Enter" && canSubmit) {
+        event.preventDefault();
+        handleSubmit();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [busy, canSubmit, handleSubmit, hasBlockingOverlay, question.options, shortcutsEnabled, toggleOption]);
 
   return (
     <section
@@ -261,7 +432,7 @@ export function QuestionCard({ question, busy = false, onSubmit }: QuestionCardP
 
       {question.options.length > 0 && (
         <div className="flex flex-wrap gap-2">
-          {question.options.map((option) => {
+          {question.options.map((option, idx) => {
             const selected = selectedOptionIds.includes(option.id);
             return (
               <button
@@ -276,7 +447,10 @@ export function QuestionCard({ question, busy = false, onSubmit }: QuestionCardP
                     : "border-zinc-800 bg-[#111113] text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
                 }`}
               >
-                <div className="font-medium">{option.label}</div>
+                <div className="flex items-center gap-1.5 font-medium">
+                  {idx < 9 && <KeycapHint label={String(idx + 1)} />}
+                  <span>{option.label}</span>
+                </div>
                 {option.description && (
                   <div className="mt-0.5 text-[11px] text-zinc-400">{option.description}</div>
                 )}
@@ -297,6 +471,12 @@ export function QuestionCard({ question, busy = false, onSubmit }: QuestionCardP
             value={freeText}
             disabled={busy}
             onChange={(e) => setFreeText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && canSubmit) {
+                e.preventDefault();
+                handleSubmit();
+              }
+            }}
             placeholder="Optional custom answer…"
             className="min-h-11 rounded-lg border border-zinc-800 bg-[#111113] px-3 py-2 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:text-sm"
           />

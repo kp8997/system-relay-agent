@@ -7,6 +7,7 @@ import type {
 } from "../shared/chat.js";
 import { IconButton } from "./IconButton.js";
 import { ChevronDownIcon, FolderGitIcon, RefreshCwIcon, XIcon } from "./icons.js";
+import { useEscapeLayer } from "./keyboardLayers.js";
 
 const ResourcePicker = lazy(() =>
   import("./ResourcePicker.js").then((mod) => ({ default: mod.ResourcePicker }))
@@ -100,6 +101,12 @@ export function WorkspaceScopePopover({
     onShowPickerChange?.(next);
   };
 
+  const closePopover = () => {
+    setOpen(false);
+  };
+
+  useEscapeLayer(isOpen, closePopover, 200);
+
   useEffect(() => {
     if (!isOpen) {
       return;
@@ -112,20 +119,9 @@ export function WorkspaceScopePopover({
         onOpenChange?.(false);
       }
     };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        if (controlledOpen === undefined) {
-          setUncontrolledOpen(false);
-        }
-        onOpenChange?.(false);
-      }
-    };
     document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
     return () => {
       document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
     };
   }, [isOpen, controlledOpen, onOpenChange]);
 

@@ -1,10 +1,12 @@
 import { type ReactNode, useEffect, useRef } from "react";
+import { useEscapeLayer } from "./keyboardLayers.js";
 
 export interface DrawerSheetProps {
   open: boolean;
   onClose: () => void;
   ariaLabel: string;
   maxWidthClass?: string;
+  escapePriority?: number;
   children: ReactNode;
 }
 
@@ -27,11 +29,11 @@ export function DrawerSheet({
   onClose,
   ariaLabel,
   maxWidthClass,
+  escapePriority = 100,
   children
 }: DrawerSheetProps) {
   const dialogRef = useRef<HTMLElement | null>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  useEscapeLayer(open, onClose, escapePriority);
 
   useEffect(() => {
     if (!open) {
@@ -46,12 +48,6 @@ export function DrawerSheet({
     dialogRef.current?.focus({ preventScroll: true });
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onCloseRef.current();
-        return;
-      }
-
       if (event.key !== "Tab") {
         return;
       }

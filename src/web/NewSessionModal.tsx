@@ -88,7 +88,13 @@ export function NewSessionModal({
   };
 
   return (
-    <DrawerSheet open={open} onClose={onClose} ariaLabel="New conversation" maxWidthClass="lg:max-w-lg">
+    <DrawerSheet
+      open={open}
+      onClose={onClose}
+      ariaLabel="New conversation"
+      maxWidthClass="lg:max-w-lg"
+      escapePriority={200}
+    >
       <header className="flex items-center justify-between gap-2 border-b border-zinc-800 pb-3">
         <div>
           <h2 className="text-sm font-semibold text-zinc-100">New Conversation</h2>

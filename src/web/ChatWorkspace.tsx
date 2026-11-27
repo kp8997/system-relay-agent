@@ -1162,6 +1162,42 @@ export function ChatWorkspace() {
       setIsSending(false);
     }
   };
+  const sendPromptTextRef = useRef(sendPromptText);
+  sendPromptTextRef.current = sendPromptText;
+
+  const pendingFollowUpRef = useRef<{ sessionId: string; instruction: string } | null>(null);
+  const [hasPendingFollowUp, setHasPendingFollowUp] = useState(false);
+
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || !(event.metaKey || event.ctrlKey) || event.altKey) {
+        return;
+      }
+      const key = event.key.toLowerCase();
+      if (key === "b" && !event.shiftKey) {
+        event.preventDefault();
+        setSidebarOpen((prev) => !prev);
+      } else if (key === "o" && event.shiftKey) {
+        event.preventDefault();
+        setNewSessionOpen(true);
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
+
+  useEffect(() => {
+    const queued = pendingFollowUpRef.current;
+    if (!queued || isSending) {
+      return;
+    }
+    if (queued.sessionId !== activeSessionId) {
+      return;
+    }
+    pendingFollowUpRef.current = null;
+    setHasPendingFollowUp(false);
+    void sendPromptTextRef.current(queued.instruction, false);
+  }, [activeSessionId, hasPendingFollowUp, isSending]);
 
   const handleSubmitPrompt = async (event: FormEvent) => {
     event.preventDefault();
@@ -1504,6 +1540,16 @@ export function ChatWorkspace() {
     } finally {
       setResolvingPromptIds((prev) => ({ ...prev, [approvalId]: false }));
     }
+  };
+
+  const handleDenyAndInstruct = async (approvalId: string, instruction: string) => {
+    const trimmed = instruction.trim();
+    if (!activeSession || !trimmed) {
+      return;
+    }
+    pendingFollowUpRef.current = { sessionId: activeSession.id, instruction: trimmed };
+    setHasPendingFollowUp(true);
+    await handleResolveApproval(approvalId, "deny");
   };
 
   const handleAnswerQuestion = async (questionId: string, answer: AnswerQuestionRequest) => {
@@ -1876,7 +1922,9 @@ export function ChatWorkspace() {
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <IconButton
               label="Toggle sidebar"
-              tooltip={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
+              tooltip={
+                sidebarOpen ? "Hide sidebar (⌘B / Ctrl+B)" : "Show sidebar (⌘B / Ctrl+B)"
+              }
               aria-expanded={sidebarOpen}
               active={sidebarOpen}
               onClick={() => setSidebarOpen((prev) => !prev)}
@@ -1977,7 +2025,7 @@ export function ChatWorkspace() {
 
             <IconButton
               label="New conversation"
-              tooltip="New conversation"
+              tooltip="New conversation (⌘⇧O / Ctrl+Shift+O)"
               onClick={() => setNewSessionOpen(true)}
             >
               <PlusIcon />
@@ -2183,20 +2231,25 @@ export function ChatWorkspace() {
                   aria-label="Pending decisions"
                   className="flex max-h-[45dvh] flex-col gap-2 overflow-y-auto pr-0.5"
                 >
-                  {pendingApprovals.map((approval) => (
+                  {pendingApprovals.map((approval, idx) => (
                     <PermissionCard
                       key={approval.id}
                       approval={approval}
                       busy={Boolean(resolvingPromptIds[approval.id])}
+                      shortcutsEnabled={idx === 0}
                       onResolve={(id, decision) => void handleResolveApproval(id, decision)}
+                      onDenyAndInstruct={(id, instruction) =>
+                        void handleDenyAndInstruct(id, instruction)
+                      }
                     />
                   ))}
 
-                  {pendingQuestions.map((question) => (
+                  {pendingQuestions.map((question, idx) => (
                     <QuestionCard
                       key={question.id}
                       question={question}
                       busy={Boolean(resolvingPromptIds[question.id])}
+                      shortcutsEnabled={idx === 0 && pendingApprovals.length === 0}
                       onSubmit={(id, answer) => void handleAnswerQuestion(id, answer)}
                     />
                   ))}

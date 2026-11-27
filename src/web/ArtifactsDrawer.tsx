@@ -3,6 +3,7 @@ import type { ArtifactKind, ArtifactRecord } from "../shared/chat.js";
 import { deleteArtifact, fetchArtifacts } from "./chatClient.js";
 import { IconButton } from "./IconButton.js";
 import { XIcon } from "./icons.js";
+import { useEscapeLayer } from "./keyboardLayers.js";
 import { MarkdownContent } from "./MarkdownContent.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
@@ -119,18 +120,7 @@ export function ArtifactsDrawer({
     return () => controller.abort();
   }, [open, loadArtifacts]);
 
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  useEscapeLayer(open, onClose, 100);
 
   if (!open) {
     return null;

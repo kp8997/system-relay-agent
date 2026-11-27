@@ -1,6 +1,7 @@
 import { type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent, useCallback, useEffect, useRef, useState } from "react";
 import { IconButton } from "./IconButton.js";
 import { CheckIcon, CopyIcon, DownloadIcon, XIcon } from "./icons.js";
+import { isEditableTarget, useEscapeLayer } from "./keyboardLayers.js";
 
 export type MediaLightboxMedia =
   | { kind: "svg"; svg: string }
@@ -75,20 +76,30 @@ export function MediaLightbox({
     }
   }, [open, media, resetView]);
 
-  // Temporary Escape listener; replaced by centralized useEscapeLayer + hotkeys in Phase 9.2.
+  useEscapeLayer(open, onClose, 300);
+
   useEffect(() => {
     if (!open) {
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (isEditableTarget(event.target) || event.metaKey || event.ctrlKey || event.altKey) {
+        return;
+      }
+      if (event.key === "+" || event.key === "=") {
         event.preventDefault();
-        onClose();
+        zoomIn();
+      } else if (event.key === "-" || event.key === "_") {
+        event.preventDefault();
+        zoomOut();
+      } else if (event.key === "0") {
+        event.preventDefault();
+        resetView();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose]);
+  }, [open, zoomIn, zoomOut, resetView]);
 
   const handlePointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
