@@ -1,7 +1,8 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { HighlightStyle, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
 import { Compartment, EditorState, RangeSetBuilder, type Extension } from "@codemirror/state";
-import { oneDark } from "@codemirror/theme-one-dark";
 import { Decoration, type DecorationSet, EditorView, keymap, lineNumbers } from "@codemirror/view";
+import { tags } from "@lezer/highlight";
 import { useEffect, useRef } from "react";
 
 export interface CodeMirrorViewerProps {
@@ -13,7 +14,7 @@ export interface CodeMirrorViewerProps {
   onSaveShortcut?: () => void;
 }
 
-async function loadLanguageExtension(language: string): Promise<Extension> {
+export async function loadLanguageExtension(language: string): Promise<Extension> {
   switch (language) {
     case "typescript": {
       const mod = await import("@codemirror/lang-javascript");
@@ -51,6 +52,42 @@ async function loadLanguageExtension(language: string): Promise<Extension> {
       const mod = await import("@codemirror/lang-html");
       return mod.html();
     }
+    case "ruby": {
+      const mod = await import("@codemirror/legacy-modes/mode/ruby");
+      return StreamLanguage.define(mod.ruby);
+    }
+    case "yaml": {
+      const mod = await import("@codemirror/legacy-modes/mode/yaml");
+      return StreamLanguage.define(mod.yaml);
+    }
+    case "sql": {
+      const mod = await import("@codemirror/legacy-modes/mode/sql");
+      return StreamLanguage.define(mod.standardSQL);
+    }
+    case "shell": {
+      const mod = await import("@codemirror/legacy-modes/mode/shell");
+      return StreamLanguage.define(mod.shell);
+    }
+    case "go": {
+      const mod = await import("@codemirror/legacy-modes/mode/go");
+      return StreamLanguage.define(mod.go);
+    }
+    case "rust": {
+      const mod = await import("@codemirror/legacy-modes/mode/rust");
+      return StreamLanguage.define(mod.rust);
+    }
+    case "dockerfile": {
+      const mod = await import("@codemirror/legacy-modes/mode/dockerfile");
+      return StreamLanguage.define(mod.dockerFile);
+    }
+    case "toml": {
+      const mod = await import("@codemirror/legacy-modes/mode/toml");
+      return StreamLanguage.define(mod.toml);
+    }
+    case "diff": {
+      const mod = await import("@codemirror/legacy-modes/mode/diff");
+      return StreamLanguage.define(mod.diff);
+    }
     default:
       return [];
   }
@@ -76,29 +113,69 @@ function buildLineHighlightExtension(
   return builder.finish();
 }
 
-const baseTheme = EditorView.theme({
-  "&": {
-    height: "100%",
-    fontSize: "12px",
-    backgroundColor: "#111114"
+const relayHighContrastDarkTheme = EditorView.theme(
+  {
+    "&": {
+      height: "100%",
+      fontSize: "13px",
+      backgroundColor: "#0e1015",
+      color: "#e6edf3"
+    },
+    ".cm-scroller": {
+      fontFamily:
+        'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+      lineHeight: "1.6"
+    },
+    ".cm-content": {
+      caretColor: "#38bdf8",
+      padding: "10px 0"
+    },
+    ".cm-cursor, .cm-dropCursor": {
+      borderLeftColor: "#38bdf8"
+    },
+    "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": {
+      backgroundColor: "rgba(56, 189, 248, 0.28)"
+    },
+    ".cm-gutters": {
+      backgroundColor: "#12141b",
+      borderRight: "1px solid #27272a",
+      color: "#8e96a8",
+      userSelect: "none"
+    },
+    ".cm-activeLineGutter": {
+      backgroundColor: "rgba(56, 189, 248, 0.09)",
+      color: "#f4f4f5"
+    },
+    ".cm-activeLine": {
+      backgroundColor: "rgba(255, 255, 255, 0.03)"
+    },
+    ".cm-relay-highlight-line": {
+      backgroundColor: "rgba(56, 189, 248, 0.18)",
+      boxShadow: "inset 2px 0 0 #38bdf8"
+    }
   },
-  ".cm-scroller": {
-    fontFamily:
-      'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace'
-  },
-  ".cm-gutters": {
-    backgroundColor: "#141418",
-    borderRight: "1px solid #27272a",
-    color: "#71717a"
-  },
-  ".cm-relay-highlight-line": {
-    backgroundColor: "rgba(56, 189, 248, 0.16)"
-  }
-});
+  { dark: true }
+);
+
+const relayDarkPlusHighlightStyle = HighlightStyle.define([
+  { tag: [tags.keyword, tags.controlKeyword, tags.moduleKeyword, tags.operatorKeyword], color: "#ff7b72" },
+  { tag: [tags.string, tags.special(tags.string), tags.regexp], color: "#98c379" },
+  { tag: [tags.function(tags.variableName), tags.function(tags.propertyName), tags.labelName], color: "#79c0ff" },
+  { tag: [tags.typeName, tags.className, tags.namespace, tags.macroName], color: "#e5c07b" },
+  { tag: [tags.atom, tags.bool, tags.constant(tags.variableName), tags.self], color: "#ffa657" },
+  { tag: [tags.number, tags.integer, tags.float], color: "#f2cc60" },
+  { tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment], color: "#8b949e", fontStyle: "italic" },
+  { tag: [tags.propertyName, tags.attributeName], color: "#a5d6ff" },
+  { tag: [tags.operator, tags.punctuation, tags.separator, tags.bracket], color: "#7dd3fc" },
+  { tag: [tags.tagName], color: "#ff7b72" },
+  { tag: [tags.heading], color: "#79c0ff", fontWeight: "bold" },
+  { tag: [tags.inserted], color: "#7ee787" },
+  { tag: [tags.deleted], color: "#ffa198" }
+]);
 
 /**
- * CodeMirror 6 editor/viewer component lazy-loaded inside `ExplorerPanel`.
- * Defaults to strict read-only unless `editable` is explicitly enabled.
+ * High-contrast VS Code Dark+ CodeMirror 6 editor/viewer with lazy language
+ * extensions (`@codemirror/lang-*` + `@codemirror/legacy-modes`).
  */
 export function CodeMirrorViewer({
   value,
@@ -133,8 +210,8 @@ export function CodeMirrorViewer({
       extensions: [
         lineNumbers(),
         history(),
-        oneDark,
-        baseTheme,
+        relayHighContrastDarkTheme,
+        syntaxHighlighting(relayDarkPlusHighlightStyle),
         keymap.of([
           ...defaultKeymap,
           ...historyKeymap,
@@ -250,9 +327,8 @@ export function CodeMirrorViewer({
       ref={hostRef}
       data-testid="codemirror-viewer"
       data-editable={editable ? "true" : "false"}
-      className="h-full min-h-0 w-full overflow-hidden"
+      data-language={language}
+      className="h-full min-h-0 w-full overflow-hidden rounded-lg border border-zinc-800/90"
     />
   );
 }
-
-export default CodeMirrorViewer;

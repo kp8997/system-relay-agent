@@ -79,6 +79,8 @@ describe("WorkspaceEditorView (#48)", () => {
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
     });
+    const viewer = await screen.findByTestId("codemirror-viewer");
+    expect(viewer.getAttribute("data-language")).toBe("typescript");
 
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     expect(screen.getByRole("button", { name: "Save" })).toBeTruthy();
@@ -86,5 +88,17 @@ describe("WorkspaceEditorView (#48)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
     expect(onBackToChat).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads CodeMirror language extensions for Ruby, YAML, and Dockerfile", async () => {
+    const { loadLanguageExtension } = await import("../CodeMirrorViewer.js");
+    const [rubyExt, yamlExt, dockerExt] = await Promise.all([
+      loadLanguageExtension("ruby"),
+      loadLanguageExtension("yaml"),
+      loadLanguageExtension("dockerfile")
+    ]);
+    expect(Array.isArray(rubyExt) ? rubyExt.length : 1).toBeGreaterThan(0);
+    expect(Array.isArray(yamlExt) ? yamlExt.length : 1).toBeGreaterThan(0);
+    expect(Array.isArray(dockerExt) ? dockerExt.length : 1).toBeGreaterThan(0);
   });
 });

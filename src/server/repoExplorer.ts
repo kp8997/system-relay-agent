@@ -89,8 +89,11 @@ function isInsideRoot(rootReal: string, candidateReal: string): boolean {
 
 export function inferLanguageFromPath(relPath: string): string {
   const lowerBase = path.posix.basename(relPath).toLowerCase();
-  if (lowerBase === "dockerfile") {
-    return "text";
+  if (lowerBase === "dockerfile" || lowerBase.startsWith("dockerfile.")) {
+    return "dockerfile";
+  }
+  if (lowerBase === "gemfile" || lowerBase === "rakefile" || lowerBase === "config.ru") {
+    return "ruby";
   }
   const ext = path.posix.extname(lowerBase);
   switch (ext) {
@@ -114,6 +117,28 @@ export function inferLanguageFromPath(relPath: string): string {
       return "markdown";
     case ".py":
       return "python";
+    case ".rb":
+    case ".rake":
+    case ".gemspec":
+      return "ruby";
+    case ".yml":
+    case ".yaml":
+      return "yaml";
+    case ".sql":
+      return "sql";
+    case ".sh":
+    case ".bash":
+    case ".zsh":
+      return "shell";
+    case ".go":
+      return "go";
+    case ".rs":
+      return "rust";
+    case ".toml":
+      return "toml";
+    case ".diff":
+    case ".patch":
+      return "diff";
     case ".css":
     case ".scss":
       return "css";
