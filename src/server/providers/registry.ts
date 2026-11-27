@@ -100,7 +100,8 @@ export class ProviderRegistry {
       transport: adapter.transport,
       isDefault: adapter.id === defaultId,
       supportsSettings: adapter.supportsSettings,
-      supportsSlashCommands: adapter.supportsSlashCommands
+      supportsSlashCommands: adapter.supportsSlashCommands,
+      supportsQuota: Boolean(adapter.supportsQuota)
     }));
   }
 }

@@ -1,5 +1,6 @@
 import type {
   ProviderMeta,
+  ProviderQuotaResponse,
   ProviderSettingFieldSchema,
   ProviderTransport
 } from "../../shared/chat.js";
@@ -58,6 +59,25 @@ export interface ProviderSettingsContext {
   dockerBin?: string;
 }
 
+export interface ProviderQuotaContext {
+  dockerBin?: string;
+  image?: string;
+  network?: string;
+  proxyUrl?: string;
+  oauthVolume?: string;
+  configHostDir?: string;
+  uid?: number;
+  gid?: number;
+  runtimeMode?: "fake-acp" | "docker-acp";
+  cachedTier?: ProviderMeta["tier"] | null;
+  signal?: AbortSignal;
+}
+
+export type ProviderQuotaSnapshot = Omit<
+  ProviderQuotaResponse,
+  "providerId" | "displayName" | "cached"
+>;
+
 export type ProviderSettingsErrorCode =
   | "unsupported"
   | "config_unavailable"
@@ -81,6 +101,7 @@ export interface AgentProviderAdapter {
   readonly transport: ProviderTransport;
   readonly supportsSettings: boolean;
   readonly supportsSlashCommands: boolean;
+  readonly supportsQuota?: boolean;
   readonly allowedEgressHosts: readonly string[];
   readonly settingsSchema?: readonly ProviderSettingFieldSchema[];
   readonly settingsPathLabel?: string;
@@ -88,6 +109,7 @@ export interface AgentProviderAdapter {
   buildLaunchSpec(ctx: ProviderLaunchContext): ProviderLaunchSpec;
   extractProviderMeta(initResult: unknown, newSessionResult: unknown): ProviderMeta | null;
   getStatusSnapshot?(ctx: ProviderStatusContext): Promise<ProviderStatusSnapshot>;
+  getQuotaSnapshot?(ctx: ProviderQuotaContext): Promise<ProviderQuotaSnapshot>;
   getAllowlistedSettings?(
     ctx: ProviderSettingsContext
   ): Promise<Record<string, string | boolean>>;

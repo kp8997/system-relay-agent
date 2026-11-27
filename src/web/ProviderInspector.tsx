@@ -3,6 +3,7 @@ import type {
   ExternalSkillRecord,
   GetSessionUsageResponse,
   ProviderCapabilitiesResponse,
+  ProviderQuotaResponse,
   ProviderSettingsResponse,
   ProviderStatusResponse,
   ProviderSummary,
@@ -14,6 +15,7 @@ import type {
 import {
   deleteInstalledSkill,
   fetchProviderCapabilities,
+  fetchProviderQuota,
   fetchProviderSettings,
   fetchProviderStatus,
   fetchSessionUsage,
@@ -29,6 +31,7 @@ import {
 import { DrawerSheet } from "./DrawerSheet.js";
 import { IconButton } from "./IconButton.js";
 import { RefreshCwIcon, XIcon } from "./icons.js";
+import { formatQuotaWindowLabel, ProviderQuotaPanel } from "./ProviderQuotaPanel.js";
 import {
   filterSkillPacks,
   groupSkillsByPack,
@@ -54,6 +57,7 @@ export interface ProviderInspectorProps {
   hideSkillsTab?: boolean;
   activeSessionId: string | null;
   activeSessionTitle?: string | null;
+  activeModelId?: string | null;
   contextUsage?: SessionUsageContext | null;
   turnUsages?: TurnUsageRecord[];
   onClose: () => void;
@@ -91,6 +95,7 @@ export function ProviderInspector({
   hideSkillsTab = false,
   activeSessionId,
   activeSessionTitle,
+  activeModelId,
   contextUsage,
   turnUsages = [],
   onClose,
@@ -135,6 +140,10 @@ export function ProviderInspector({
   const [isRecycling, setIsRecycling] = useState<boolean>(false);
   const [confirmingRecycleAll, setConfirmingRecycleAll] = useState<boolean>(false);
   const [isSavingSettings, setIsSavingSettings] = useState<boolean>(false);
+  const [quotaData, setQuotaData] = useState<ProviderQuotaResponse | null>(null);
+  const [quotaLoading, setQuotaLoading] = useState<boolean>(false);
+  const [quotaRefreshing, setQuotaRefreshing] = useState<boolean>(false);
+  const [quotaError, setQuotaError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -150,6 +159,8 @@ export function ProviderInspector({
       setActiveTab(initialTab);
       setConfirmingRecycleAll(false);
       setConfirmRemoveSkill(null);
+      setQuotaData(null);
+      setQuotaError(null);
       setError(null);
       setNotice(null);
     }
@@ -245,6 +256,59 @@ export function ProviderInspector({
     };
   }, [open, activeSessionId, activeTab, turnUsages.length]);
 
+  const loadQuotaData = useCallback(
+    async (providerId: string, opts: { refresh?: boolean; signal?: AbortSignal } = {}) => {
+      if (opts.refresh) {
+        setQuotaRefreshing(true);
+      } else {
+        setQuotaLoading(true);
+      }
+      setQuotaError(null);
+      try {
+        const nextQuota = await fetchProviderQuota(providerId, opts);
+        if (opts.signal?.aborted) {
+          return;
+        }
+        if (
+          !nextQuota ||
+          typeof nextQuota.status !== "string" ||
+          !Array.isArray(nextQuota.groups)
+        ) {
+          setQuotaData(null);
+          return;
+        }
+        setQuotaData(nextQuota);
+      } catch (err) {
+        if (opts.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
+        const message = err instanceof Error ? err.message : "Failed to load provider quota";
+        if (/\(HTTP 404\)/i.test(message)) {
+          setQuotaData(null);
+          return;
+        }
+        setQuotaError(message);
+      } finally {
+        if (!opts.signal?.aborted) {
+          setQuotaLoading(false);
+          setQuotaRefreshing(false);
+        }
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!open || !selectedProviderId || (activeTab !== "usage" && activeTab !== "overview")) {
+      return;
+    }
+    const controller = new AbortController();
+    void loadQuotaData(selectedProviderId, { signal: controller.signal });
+    return () => {
+      controller.abort();
+    };
+  }, [open, selectedProviderId, activeTab, loadQuotaData]);
+
   const isSettingsDirty = useMemo(() => {
     if (!settingsData) {
       return false;
@@ -257,10 +321,13 @@ export function ProviderInspector({
     setError(null);
     setNotice(null);
     try {
-      const capabilities = await fetchProviderCapabilities(selectedProviderId, { refresh: true });
+      const [capabilities] = await Promise.all([
+        fetchProviderCapabilities(selectedProviderId, { refresh: true }),
+        loadProviderData(selectedProviderId),
+        loadQuotaData(selectedProviderId, { refresh: true })
+      ]);
       onCapabilitiesUpdated?.(capabilities);
-      await loadProviderData(selectedProviderId);
-      setNotice("Capabilities and provider status refreshed.");
+      setNotice("Capabilities, quotas, and provider status refreshed.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Capability refresh failed");
     } finally {
@@ -579,6 +646,8 @@ export function ProviderInspector({
               value={selectedProviderId}
               onChange={(e) => {
                 setSelectedProviderId(e.target.value);
+                setQuotaData(null);
+                setQuotaError(null);
                 setConfirmingRecycleAll(false);
                 setNotice(null);
               }}
@@ -728,6 +797,51 @@ export function ProviderInspector({
                 </div>
               </div>
 
+              {quotaData?.status === "available" && quotaData.groups.length > 0 && (
+                <div className="rounded-xl border border-zinc-800 bg-[#111113] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] uppercase tracking-wider text-zinc-400">
+                      Quota Summary
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("usage")}
+                      className="text-[11px] font-medium text-sky-300 transition hover:text-sky-200 focus-visible:underline"
+                    >
+                      View details in Usage →
+                    </button>
+                  </div>
+                  <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {quotaData.groups.map((group) => (
+                      <div
+                        key={group.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/70 px-2.5 py-1.5 text-[11px]"
+                      >
+                        <span className="font-medium text-zinc-200">{group.name}</span>
+                        <span className="flex items-center gap-2 font-mono text-zinc-300 tabular-nums">
+                          {group.buckets.map((bucket) => {
+                            const pct =
+                              typeof bucket.remainingFraction === "number"
+                                ? Math.max(0, Math.min(100, Math.round(bucket.remainingFraction * 100)))
+                                : null;
+                            return (
+                              <span key={bucket.id}>
+                                {bucket.window === "5h"
+                                  ? "5h"
+                                  : bucket.window === "weekly"
+                                    ? "Wk"
+                                    : formatQuotaWindowLabel(bucket.window, bucket.label)}{" "}
+                                {pct !== null ? `${pct}%` : "—"}
+                              </span>
+                            );
+                          })}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="rounded-xl border border-zinc-800 bg-[#111113] p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] uppercase tracking-wider text-zinc-400">
@@ -864,6 +978,16 @@ export function ProviderInspector({
 
           {activeTab === "usage" && (
             <div className="space-y-3">
+              <ProviderQuotaPanel
+                providerId={selectedProviderId}
+                quota={quotaData}
+                loading={quotaLoading}
+                refreshing={quotaRefreshing}
+                error={quotaError}
+                activeModelId={activeModelId}
+                onRefresh={() => void loadQuotaData(selectedProviderId, { refresh: true })}
+              />
+
               {!activeSessionId ? (
                 <p className="rounded-xl border border-zinc-800 bg-[#111113]/60 p-4 text-center text-zinc-400">
                   Select an active session to inspect token usage and context window fill.

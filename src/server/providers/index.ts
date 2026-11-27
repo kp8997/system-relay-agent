@@ -10,7 +10,10 @@ export {
   AGY_SKILLS_CONTAINER_DIR,
   createAgyProviderAdapter,
   extractAgyProviderMeta,
-  type CreateAgyProviderOptions
+  parseAgyUsageCommandJson,
+  parseAgyUsageTextFallback,
+  type CreateAgyProviderOptions,
+  type QuotaExecImpl
 } from "./agyProvider.js";
 export {
   createDefaultProviderRegistry,
@@ -27,6 +30,8 @@ export {
   type ProviderAuthHealth,
   type ProviderLaunchContext,
   type ProviderLaunchSpec,
+  type ProviderQuotaContext,
+  type ProviderQuotaSnapshot,
   type ProviderSettingsContext,
   type ProviderSettingsErrorCode,
   type ProviderStatusContext,

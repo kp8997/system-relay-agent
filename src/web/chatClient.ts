@@ -52,6 +52,7 @@ import type {
   PreviewGitHubSkillsRequest,
   PreviewGitHubSkillsResponse,
   ProviderCapabilitiesResponse,
+  ProviderQuotaResponse,
   ProviderSettingsResponse,
   ProviderStatusResponse,
   QuestionRecord,
@@ -936,6 +937,21 @@ export async function fetchProviderStatus(
       signal
     },
     "Failed to load provider status"
+  );
+}
+
+export async function fetchProviderQuota(
+  providerId: string,
+  options: { refresh?: boolean; signal?: AbortSignal } = {}
+): Promise<ProviderQuotaResponse> {
+  const suffix = options.refresh ? "?refresh=1" : "";
+  return requestJson<ProviderQuotaResponse>(
+    `/api/providers/${encodeURIComponent(providerId)}/quota${suffix}`,
+    {
+      headers: { Accept: "application/json" },
+      signal: options.signal
+    },
+    "Failed to load provider quota"
   );
 }
 

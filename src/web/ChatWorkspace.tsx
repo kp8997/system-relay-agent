@@ -635,19 +635,14 @@ export function ChatWorkspace() {
     async (notificationId: string) => {
       try {
         await dismissNotification(notificationId);
-        setNotifications((prev) => {
-          const target = prev.find((item) => item.id === notificationId);
-          if (target?.status === "unread") {
-            setNotificationUnreadCount((count) => Math.max(0, count - 1));
-          }
-          return prev.filter((item) => item.id !== notificationId);
-        });
+        setNotifications((prev) => prev.filter((item) => item.id !== notificationId));
         handleDismissNotificationToast(notificationId);
+        await refreshNotificationSummary();
       } catch {
         // Pending approval conflict or missing item keeps list intact.
       }
     },
-    [handleDismissNotificationToast]
+    [handleDismissNotificationToast, refreshNotificationSummary]
   );
 
   const handleClearResolvedNotifications = useCallback(async () => {
@@ -2777,10 +2772,18 @@ export function ChatWorkspace() {
                       : "border-zinc-800 bg-zinc-900 text-zinc-300"
                 }`}
               >
-                <span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProviderInspectorTab("usage");
+                    setProviderInspectorOpen(true);
+                  }}
+                  title="Inspect provider quotas and context usage"
+                  className="cursor-pointer transition hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                >
                   {formatCompactTokens(contextUsage.used)} / {formatCompactTokens(contextUsage.size)}{" "}
                   · {contextUsage.percent}%
-                </span>
+                </button>
                 {contextThreshold !== "normal" && supportsCompactCommand && (
                   <button
                     type="button"
@@ -3765,6 +3768,7 @@ export function ChatWorkspace() {
             hideSkillsTab={providerInspectorTab !== "skills"}
             activeSessionId={activeSession?.id ?? null}
             activeSessionTitle={activeSession?.title ?? null}
+            activeModelId={activeSession?.model ?? null}
             contextUsage={contextUsage}
             turnUsages={turnUsages}
             onClose={() => setProviderInspectorOpen(false)}

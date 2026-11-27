@@ -5,6 +5,7 @@ import type {
   ProviderCapabilitiesResponse,
   ProviderImageStatus,
   ProviderProxyStatus,
+  ProviderQuotaResponse,
   ProviderSettingsResponse,
   ProviderStatusResponse,
   ProviderWarmPoolStatus,
@@ -26,6 +27,8 @@ import {
   ProviderRegistryError,
   ProviderSettingsError,
   type AgentProviderAdapter,
+  type ProviderQuotaContext,
+  type ProviderQuotaSnapshot,
   type ProviderRegistry,
   type ProviderStatusSnapshot
 } from "./providers/index.js";
@@ -65,6 +68,11 @@ export interface CreateProviderControlOptions {
   probeTimeoutMs?: number;
   proxyProbe?: (proxyUrl: string) => Promise<ProviderProxyStatus>;
   imageInspector?: (dockerBin: string, image: string) => Promise<ProviderImageStatus>;
+  quotaFetcher?: (
+    adapter: AgentProviderAdapter,
+    ctx: ProviderQuotaContext
+  ) => Promise<ProviderQuotaSnapshot>;
+  quotaCacheTtlMs?: number;
 }
 
 export interface ProviderControl {
@@ -76,6 +84,11 @@ export interface ProviderControl {
     options?: { refresh?: boolean }
   ): Promise<ProviderCapabilitiesResponse>;
   getStatus(providerId: string): Promise<ProviderStatusResponse>;
+  getQuota(
+    providerId: string,
+    options?: { refresh?: boolean }
+  ): Promise<ProviderQuotaResponse>;
+  invalidateQuota?(providerId?: string): void;
   recyclePool(providerId: string, request?: RecyclePoolRequest): Promise<RecyclePoolResponse>;
   getSettings(providerId: string): Promise<ProviderSettingsResponse>;
   updateSettings(
@@ -87,6 +100,7 @@ export interface ProviderControl {
 const DEFAULT_PROBE_TIMEOUT_MS = 20_000;
 const DEFAULT_PROXY_PROBE_TIMEOUT_MS = 1_500;
 const DEFAULT_IMAGE_INSPECT_TIMEOUT_MS = 3_000;
+const DEFAULT_QUOTA_CACHE_TTL_MS = 60_000;
 
 async function defaultProbeTcpProxy(proxyUrl: string): Promise<ProviderProxyStatus> {
   let host: string;
@@ -184,10 +198,14 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
     db,
     probeProcessSpecBuilder,
     proxyProbe,
-    imageInspector
+    imageInspector,
+    quotaFetcher
   } = options;
   const probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const quotaCacheTtlMs = options.quotaCacheTtlMs ?? DEFAULT_QUOTA_CACHE_TTL_MS;
   const cache = new Map<string, Omit<ProviderCapabilitiesResponse, "cached">>();
+  const quotaCache = new Map<string, { expiresAt: number; response: ProviderQuotaResponse }>();
+  const inFlightQuotaByProvider = new Map<string, Promise<ProviderQuotaResponse>>();
 
   const resolveSandbox = (): SandboxConfig => config.sandbox ?? loadSandboxConfig({});
 
@@ -564,6 +582,92 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
       } catch (error) {
         return rethrowSettingsError(error);
       }
+    },
+
+    invalidateQuota(providerId?: string): void {
+      if (providerId) {
+        quotaCache.delete(providerId);
+      } else {
+        quotaCache.clear();
+      }
+    },
+
+    async getQuota(
+      providerId: string,
+      quotaOptions: { refresh?: boolean } = {}
+    ): Promise<ProviderQuotaResponse> {
+      const adapter = requireAdapter(providerId);
+      const fetcher = quotaFetcher
+        ? (ctx: ProviderQuotaContext) => quotaFetcher(adapter, ctx)
+        : adapter.getQuotaSnapshot
+          ? (ctx: ProviderQuotaContext) => adapter.getQuotaSnapshot!(ctx)
+          : null;
+
+      if (!adapter.supportsQuota || !fetcher) {
+        return {
+          providerId: adapter.id,
+          displayName: adapter.displayName,
+          status: "unsupported",
+          groups: [],
+          source: "none",
+          fetchedAt: new Date().toISOString(),
+          cached: false
+        };
+      }
+
+      if (!quotaOptions.refresh) {
+        const cachedEntry = quotaCache.get(adapter.id);
+        if (cachedEntry && cachedEntry.expiresAt > Date.now()) {
+          return {
+            ...cachedEntry.response,
+            cached: true
+          };
+        }
+      } else {
+        quotaCache.delete(adapter.id);
+      }
+
+      const existingInFlight = inFlightQuotaByProvider.get(adapter.id);
+      if (existingInFlight) {
+        return existingInFlight;
+      }
+
+      const sandbox = resolveSandbox();
+      const cachedCaps = this.getCachedCapabilities(adapter.id);
+      const quotaPromise = (async (): Promise<ProviderQuotaResponse> => {
+        try {
+          const snapshot = await fetcher({
+            dockerBin: sandbox.dockerBin,
+            image: sandbox.image,
+            network: sandbox.network,
+            proxyUrl: sandbox.proxyUrl,
+            oauthVolume: sandbox.oauthVolume,
+            configHostDir: sandbox.agyConfigDir,
+            uid: sandbox.uid,
+            gid: sandbox.gid,
+            runtimeMode: config.runtimeMode,
+            cachedTier: cachedCaps?.providerMeta?.tier ?? null
+          });
+          const response: ProviderQuotaResponse = {
+            ...snapshot,
+            providerId: adapter.id,
+            displayName: adapter.displayName,
+            cached: false
+          };
+          if (response.status === "available" && quotaCacheTtlMs > 0) {
+            quotaCache.set(adapter.id, {
+              expiresAt: Date.now() + quotaCacheTtlMs,
+              response
+            });
+          }
+          return response;
+        } finally {
+          inFlightQuotaByProvider.delete(adapter.id);
+        }
+      })();
+
+      inFlightQuotaByProvider.set(adapter.id, quotaPromise);
+      return quotaPromise;
     }
   };
 }

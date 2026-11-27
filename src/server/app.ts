@@ -696,6 +696,22 @@ function createRelayAppWithResolvedRuntime(
     }
   });
 
+  app.get("/api/providers/:id/quota", async (c) => {
+    const providerId = c.req.param("id");
+    const refreshRaw = c.req.query("refresh");
+    const refresh = refreshRaw === "1" || refreshRaw === "true";
+    try {
+      const quota = await providerControl.getQuota(providerId, { refresh });
+      return c.json(quota, 200);
+    } catch (error) {
+      if (error instanceof ProviderControlError) {
+        return c.json(errorBody(error.code, error.message), error.status);
+      }
+      const message = error instanceof Error ? error.message : "Provider quota check failed";
+      return c.json(errorBody("probe_failed", message), 502);
+    }
+  });
+
   app.post("/api/providers/:id/pool/recycle", async (c) => {
     const providerId = c.req.param("id");
     let rawBody: unknown;
@@ -2825,6 +2841,7 @@ function createRelayAppWithResolvedRuntime(
       } finally {
         tracker.dispose();
         activeTurns.delete(sessionId);
+        providerControl.invalidateQuota?.(detail.session.providerId);
       }
     })();
 
