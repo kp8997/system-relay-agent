@@ -27,6 +27,7 @@ import type {
   GitPullRequest,
   GitPushRequest,
   GitRevertRequest,
+  GitStageRequest,
   ImportExternalSkillRequest,
   ImportExternalSkillResponse,
   InstallGitHubSkillsRequest,
@@ -101,7 +102,9 @@ import {
   getGitFileDiff,
   getGitStatus,
   GitInspectorError,
-  revertGitFile
+  revertAllGitFiles,
+  revertGitFile,
+  stageGitFiles
 } from "./gitInspector.js";
 import {
   commitRepoChanges,
@@ -772,6 +775,45 @@ function createRelayAppWithResolvedRuntime(
     }
     try {
       const result = await revertGitFile(config.reposRoot, repoName, body.path);
+      return c.json(result, 200);
+    } catch (error) {
+      return respondGitError(c, error);
+    }
+  });
+
+  app.post("/api/repos/:name/git/stage", async (c) => {
+    const repoName = c.req.param("name");
+    const rawBody = await c.req.json<GitStageRequest>().catch(() => ({} as GitStageRequest));
+    if (
+      rawBody.paths !== undefined &&
+      (!Array.isArray(rawBody.paths) || rawBody.paths.some((item) => typeof item !== "string"))
+    ) {
+      return c.json(errorBody("invalid_path", "Field 'paths' must be an array of strings"), 400);
+    }
+    if (hasActiveTurnForRepo(repoName)) {
+      return c.json(
+        errorBody("conflict", "Cannot stage files while a turn is active on this repository"),
+        409
+      );
+    }
+    try {
+      const result = await stageGitFiles(config.reposRoot, repoName, rawBody.paths);
+      return c.json(result, 200);
+    } catch (error) {
+      return respondGitError(c, error);
+    }
+  });
+
+  app.post("/api/repos/:name/git/revert-all", async (c) => {
+    const repoName = c.req.param("name");
+    if (hasActiveTurnForRepo(repoName)) {
+      return c.json(
+        errorBody("conflict", "Cannot revert files while a turn is active on this repository"),
+        409
+      );
+    }
+    try {
+      const result = await revertAllGitFiles(config.reposRoot, repoName);
       return c.json(result, 200);
     } catch (error) {
       return respondGitError(c, error);

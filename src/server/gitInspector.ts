@@ -9,7 +9,9 @@ import type {
   GitFileEntry,
   GitFileStatusKind,
   GitRepoStatusResponse,
-  GitRevertResponse
+  GitRevertAllResponse,
+  GitRevertResponse,
+  GitStageResponse
 } from "../shared/chat.js";
 import { RepoPathError, resolveRepoPath } from "./repos.js";
 
@@ -538,6 +540,75 @@ function buildUntrackedDiffResponse(
   };
 }
 
+function parseNumstatZOutput(
+  stdout: string,
+  targetMap: Map<string, { linesAdded: number; linesRemoved: number }>
+): void {
+  const tokens = stdout.split("\0");
+  let idx = 0;
+  while (idx < tokens.length) {
+    const record = tokens[idx];
+    if (!record) {
+      idx += 1;
+      continue;
+    }
+    const firstTab = record.indexOf("\t");
+    const secondTab = firstTab === -1 ? -1 : record.indexOf("\t", firstTab + 1);
+    if (firstTab === -1 || secondTab === -1) {
+      idx += 1;
+      continue;
+    }
+    const addedStr = record.slice(0, firstTab);
+    const removedStr = record.slice(firstTab + 1, secondTab);
+    let filePath = record.slice(secondTab + 1);
+    if (filePath === "") {
+      // Rename/copy entry in `git diff --numstat -z`: next two tokens are oldPath, newPath
+      const newPath = tokens[idx + 2];
+      filePath = newPath ?? "";
+      idx += 3;
+    } else {
+      idx += 1;
+    }
+    if (!filePath || addedStr === "-" || removedStr === "-") {
+      continue;
+    }
+    const added = Number.parseInt(addedStr, 10);
+    const removed = Number.parseInt(removedStr, 10);
+    if (!Number.isFinite(added) || !Number.isFinite(removed)) {
+      continue;
+    }
+    const existing = targetMap.get(filePath);
+    if (existing) {
+      existing.linesAdded += added;
+      existing.linesRemoved += removed;
+    } else {
+      targetMap.set(filePath, { linesAdded: added, linesRemoved: removed });
+    }
+  }
+}
+
+function countUntrackedTextLines(repoReal: string, relPath: string): number | undefined {
+  try {
+    const { hostPath } = resolveSafeRepoFilePath(repoReal, relPath);
+    const lstat = fs.lstatSync(hostPath);
+    if (!lstat.isFile() || lstat.isSymbolicLink() || lstat.size > DEFAULT_DIFF_MAX_BYTES) {
+      return undefined;
+    }
+    const buf = fs.readFileSync(hostPath);
+    if (buf.includes(0)) {
+      return undefined;
+    }
+    const text = buf.toString("utf8").replace(/\r\n/g, "\n");
+    if (text.length === 0) {
+      return 0;
+    }
+    const normalized = text.endsWith("\n") ? text.slice(0, -1) : text;
+    return normalized.length === 0 ? 0 : normalized.split("\n").length;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function getGitStatus(
   reposRoot: string,
   repoName: string
@@ -555,6 +626,41 @@ export async function getGitStatus(
   }
 
   const parsed = parsePorcelainV2Output(res.stdout);
+  const statsByPath = new Map<string, { linesAdded: number; linesRemoved: number }>();
+
+  if (parsed.files.length > 0) {
+    const headExists = await hasHeadCommit(repoReal);
+    if (headExists) {
+      const numstatRes = await runGit(repoReal, ["diff", "--numstat", "-z", "HEAD", "--"]);
+      if (numstatRes.exitCode === 0) {
+        parseNumstatZOutput(numstatRes.stdout, statsByPath);
+      }
+    } else {
+      const cachedRes = await runGit(repoReal, ["diff", "--numstat", "-z", "--cached", "--"]);
+      if (cachedRes.exitCode === 0) {
+        parseNumstatZOutput(cachedRes.stdout, statsByPath);
+      }
+      const workTreeRes = await runGit(repoReal, ["diff", "--numstat", "-z", "--"]);
+      if (workTreeRes.exitCode === 0) {
+        parseNumstatZOutput(workTreeRes.stdout, statsByPath);
+      }
+    }
+  }
+
+  const enrichedFiles: GitFileEntry[] = parsed.files.map((entry) => {
+    const numstat = statsByPath.get(entry.path);
+    if (numstat) {
+      return { ...entry, linesAdded: numstat.linesAdded, linesRemoved: numstat.linesRemoved };
+    }
+    if (entry.untracked && !isHiddenPosixPath(entry.path)) {
+      const untrackedLines = countUntrackedTextLines(repoReal, entry.path);
+      if (untrackedLines !== undefined) {
+        return { ...entry, linesAdded: untrackedLines, linesRemoved: 0 };
+      }
+    }
+    return entry;
+  });
+
   return {
     repoName,
     branch: parsed.branch,
@@ -562,8 +668,8 @@ export async function getGitStatus(
     upstream: parsed.upstream,
     ahead: parsed.ahead,
     behind: parsed.behind,
-    clean: parsed.files.length === 0,
-    files: parsed.files
+    clean: enrichedFiles.length === 0,
+    files: enrichedFiles
   };
 }
 
@@ -645,6 +751,56 @@ export async function getGitFileDiff(
   };
 }
 
+async function revertEntryInRepo(
+  repoReal: string,
+  entry: GitFileEntry,
+  headExists: boolean
+): Promise<void> {
+  const { relPath, hostPath } = resolveSafeRepoFilePath(repoReal, entry.path);
+
+  if (entry.untracked) {
+    let lstat: fs.Stats;
+    try {
+      lstat = fs.lstatSync(hostPath);
+    } catch {
+      throw new GitInspectorError("not_found", `Untracked file not found: "${relPath}"`, 404);
+    }
+    if (lstat.isDirectory()) {
+      throw new GitInspectorError("invalid_path", `Refusing to unlink directory: "${relPath}"`, 400);
+    }
+    fs.unlinkSync(hostPath);
+    return;
+  }
+
+  const inHead = headExists ? await isPathInHead(repoReal, relPath) : false;
+  if (inHead) {
+    const resetRes = await runGit(repoReal, ["reset", "-q", "HEAD", "--", relPath]);
+    if (resetRes.exitCode !== 0) {
+      throw new GitInspectorError("git_error", resetRes.stderr.trim() || "git reset failed", 500);
+    }
+    const checkoutRes = await runGit(repoReal, ["checkout", "--", relPath]);
+    if (checkoutRes.exitCode !== 0) {
+      throw new GitInspectorError(
+        "git_error",
+        checkoutRes.stderr.trim() || "git checkout failed",
+        500
+      );
+    }
+  } else {
+    const rmRes = await runGit(repoReal, ["rm", "-f", "-q", "--", relPath]);
+    if (rmRes.exitCode !== 0) {
+      throw new GitInspectorError("git_error", rmRes.stderr.trim() || "git rm failed", 500);
+    }
+    if (entry.oldPath) {
+      const safeOld = resolveSafeRepoFilePath(repoReal, entry.oldPath);
+      if (headExists && (await isPathInHead(repoReal, safeOld.relPath))) {
+        await runGit(repoReal, ["reset", "-q", "HEAD", "--", safeOld.relPath]);
+        await runGit(repoReal, ["checkout", "--", safeOld.relPath]);
+      }
+    }
+  }
+}
+
 export async function revertGitFile(
   reposRoot: string,
   repoName: string,
@@ -684,51 +840,75 @@ export async function revertGitFile(
     };
   }
 
-  if (entry.untracked) {
-    let lstat: fs.Stats;
-    try {
-      lstat = fs.lstatSync(hostPath);
-    } catch {
-      throw new GitInspectorError("not_found", `Untracked file not found: "${relPath}"`, 404);
-    }
-    if (lstat.isDirectory()) {
-      throw new GitInspectorError("invalid_path", `Refusing to unlink directory: "${relPath}"`, 400);
-    }
-    fs.unlinkSync(hostPath);
-  } else {
-    const inHead = headExists ? await isPathInHead(repoReal, relPath) : false;
-    if (inHead) {
-      const resetRes = await runGit(repoReal, ["reset", "-q", "HEAD", "--", relPath]);
-      if (resetRes.exitCode !== 0) {
-        throw new GitInspectorError("git_error", resetRes.stderr.trim() || "git reset failed", 500);
-      }
-      const checkoutRes = await runGit(repoReal, ["checkout", "--", relPath]);
-      if (checkoutRes.exitCode !== 0) {
-        throw new GitInspectorError(
-          "git_error",
-          checkoutRes.stderr.trim() || "git checkout failed",
-          500
-        );
-      }
-    } else {
-      const rmRes = await runGit(repoReal, ["rm", "-f", "-q", "--", relPath]);
-      if (rmRes.exitCode !== 0) {
-        throw new GitInspectorError("git_error", rmRes.stderr.trim() || "git rm failed", 500);
-      }
-      if (entry.oldPath) {
-        const safeOld = resolveSafeRepoFilePath(repoReal, entry.oldPath);
-        if (headExists && (await isPathInHead(repoReal, safeOld.relPath))) {
-          await runGit(repoReal, ["reset", "-q", "HEAD", "--", safeOld.relPath]);
-          await runGit(repoReal, ["checkout", "--", safeOld.relPath]);
-        }
-      }
-    }
-  }
+  await revertEntryInRepo(repoReal, entry, headExists);
 
   return {
     repoName,
     path: relPath,
     reverted: true,
+    status: await getGitStatus(reposRoot, repoName)
+  };
+}
+
+export async function stageGitFiles(
+  reposRoot: string,
+  repoName: string,
+  rawPaths?: string[]
+): Promise<GitStageResponse> {
+  const repoReal = resolveValidatedRepo(reposRoot, repoName);
+  const stagedSet = new Set<string>();
+
+  if (Array.isArray(rawPaths) && rawPaths.length > 0) {
+    for (const rawPath of rawPaths) {
+      const { relPath } = resolveSafeRepoFilePath(repoReal, rawPath);
+      stagedSet.add(relPath);
+    }
+  } else {
+    const status = await getGitStatus(reposRoot, repoName);
+    for (const file of status.files) {
+      if (isHiddenPosixPath(file.path)) {
+        continue;
+      }
+      const { relPath } = resolveSafeRepoFilePath(repoReal, file.path);
+      stagedSet.add(relPath);
+    }
+  }
+
+  const stagedPaths = Array.from(stagedSet);
+  if (stagedPaths.length > 0) {
+    const addRes = await runGit(repoReal, ["add", "--", ...stagedPaths]);
+    if (addRes.exitCode !== 0) {
+      throw new GitInspectorError("git_error", addRes.stderr.trim() || "git add failed", 500);
+    }
+  }
+
+  return {
+    repoName,
+    stagedPaths,
+    status: await getGitStatus(reposRoot, repoName)
+  };
+}
+
+export async function revertAllGitFiles(
+  reposRoot: string,
+  repoName: string
+): Promise<GitRevertAllResponse> {
+  const repoReal = resolveValidatedRepo(reposRoot, repoName);
+  const currentStatus = await getGitStatus(reposRoot, repoName);
+  const headExists = await hasHeadCommit(repoReal);
+  let revertedCount = 0;
+
+  for (const entry of currentStatus.files) {
+    if (isHiddenPosixPath(entry.path)) {
+      continue;
+    }
+    await revertEntryInRepo(repoReal, entry, headExists);
+    revertedCount += 1;
+  }
+
+  return {
+    repoName,
+    revertedCount,
     status: await getGitStatus(reposRoot, repoName)
   };
 }

@@ -27,7 +27,9 @@ import type {
   GitPushRequest,
   GitPushResponse,
   GitRepoStatusResponse,
+  GitRevertAllResponse,
   GitRevertResponse,
+  GitStageResponse,
   ImportExternalSkillRequest,
   ImportExternalSkillResponse,
   InstallGitHubSkillsRequest,
@@ -289,6 +291,35 @@ export async function revertGitFile(
       body: JSON.stringify({ path: filePath })
     },
     "Failed to revert file"
+  );
+}
+
+export async function stageGitFiles(
+  repoName: string,
+  paths?: string[]
+): Promise<GitStageResponse> {
+  return requestJson<GitStageResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/git/stage`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify(paths && paths.length > 0 ? { paths } : {})
+    },
+    "Failed to stage files"
+  );
+}
+
+export async function revertAllGitFiles(repoName: string): Promise<GitRevertAllResponse> {
+  return requestJson<GitRevertAllResponse>(
+    `/api/repos/${encodeURIComponent(repoName)}/git/revert-all`,
+    {
+      method: "POST",
+      headers: { Accept: "application/json" }
+    },
+    "Failed to revert repository changes"
   );
 }
 

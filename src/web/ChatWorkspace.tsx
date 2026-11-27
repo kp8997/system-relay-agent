@@ -30,6 +30,7 @@ import {
   answerSessionQuestion,
   cancelSessionTurn,
   createSession,
+  fetchGitStatus,
   fetchProviderCapabilities,
   fetchProviders,
   fetchRepoRemote,
@@ -39,7 +40,9 @@ import {
   fetchSkills,
   pullRepoFastForward,
   resolveSessionApproval,
+  revertAllGitFiles,
   sendSessionMessage,
+  stageGitFiles,
   subscribeToSessionEvents,
   updateSession
 } from "./chatClient.js";
@@ -78,6 +81,9 @@ const WorkspaceEditorView = lazy(() =>
 );
 const WorkspaceFilesSidebar = lazy(() =>
   import("./WorkspaceFilesSidebar.js").then((mod) => ({ default: mod.WorkspaceFilesSidebar }))
+);
+const ChangedFilesSummaryBar = lazy(() =>
+  import("./ChangedFilesSummaryBar.js").then((mod) => ({ default: mod.ChangedFilesSummaryBar }))
 );
 
 const INITIAL_SSE_RECONNECT_DELAY_MS = 250;
@@ -1181,6 +1187,27 @@ export function ChatWorkspace() {
   }, [activeSessionId, activeRepoName, syncRepository]);
 
   useEffect(() => {
+    if (!activeRepoName || gitRefreshToken === 0) {
+      return;
+    }
+    let cancelled = false;
+    void fetchGitStatus(activeRepoName)
+      .then((nextStatus) => {
+        if (!cancelled) {
+          setRepoSyncStatus((prev) =>
+            !prev || prev.repoName === nextStatus.repoName ? nextStatus : prev
+          );
+        }
+      })
+      .catch(() => {
+        // Ignore transient status refresh errors (e.g. partial test mocks)
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRepoName, gitRefreshToken]);
+
+  useEffect(() => {
     if (!activeRepoName) {
       return;
     }
@@ -2118,6 +2145,39 @@ export function ChatWorkspace() {
             )}
 
             <div className="mx-auto flex w-full max-w-3xl shrink-0 flex-col gap-2.5 pb-[max(0.25rem,env(safe-area-inset-bottom))]">
+              {activeRepoName &&
+                repoSyncStatus?.repoName === activeRepoName &&
+                repoSyncStatus.files.some((file) => file.unstaged || file.untracked) && (
+                  <Suspense fallback={null}>
+                    <ChangedFilesSummaryBar
+                      repoName={activeRepoName}
+                      files={repoSyncStatus.files}
+                      disabled={isSending}
+                      onOpenFileDiff={(filePath) => {
+                        setEditorTarget({
+                          zone: "repos",
+                          repoName: activeRepoName,
+                          path: filePath,
+                          mode: "diff",
+                          requestId: Date.now()
+                        });
+                        setActiveRailTab("source-control");
+                        setMainView("editor");
+                      }}
+                      onAcceptAll={async () => {
+                        const res = await stageGitFiles(activeRepoName);
+                        setRepoSyncStatus(res.status);
+                        setGitRefreshToken((prev) => prev + 1);
+                      }}
+                      onRejectAll={async () => {
+                        const res = await revertAllGitFiles(activeRepoName);
+                        setRepoSyncStatus(res.status);
+                        setGitRefreshToken((prev) => prev + 1);
+                      }}
+                    />
+                  </Suspense>
+                )}
+
               {(pendingApprovals.length > 0 || pendingQuestions.length > 0) && (
                 <div
                   aria-label="Pending decisions"

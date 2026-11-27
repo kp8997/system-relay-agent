@@ -116,29 +116,38 @@ export function PermissionCard({
   return (
     <section
       aria-label={`Permission request: ${approval.title}`}
-      className="flex flex-col gap-2.5 rounded-xl border border-zinc-800 bg-[#1a1a1f] p-3.5 text-sm text-zinc-100 shadow-lg"
+      className="flex flex-col gap-2 rounded-xl border border-zinc-800/95 bg-[#17171b] px-3.5 py-2.5 text-sm text-zinc-100 shadow-lg"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700/80 bg-zinc-900/90 px-2 py-0.5 text-[11px] font-medium text-zinc-200">
-          <span
-            aria-hidden="true"
-            className={`h-1.5 w-1.5 rounded-full ${isHighRisk ? "bg-rose-400" : "bg-amber-400"}`}
-          />
-          Tier {approval.tier} Approval
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-zinc-700/70 bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-200">
+            <span
+              aria-hidden="true"
+              className={`h-1.5 w-1.5 rounded-full ${isHighRisk ? "bg-rose-400" : "bg-amber-400"}`}
+            />
+            Tier {approval.tier} Approval
+          </span>
+          <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+            {approval.toolName}
+          </span>
+        </div>
+        <span className="text-[11px] text-zinc-500">
+          {isHighRisk
+            ? "Explicit approval required"
+            : "Session option unlocks repeated calls"}
         </span>
-        <span className="font-mono text-xs text-zinc-400">{approval.toolName}</span>
       </div>
 
       <p className="text-[13px] font-medium text-zinc-100">{approval.title}</p>
 
       {command && (
-        <pre className="overflow-x-auto rounded-lg border border-zinc-800/90 bg-[#111113] p-2.5 font-mono text-xs text-zinc-200">
+        <pre className="max-h-36 overflow-auto rounded-lg border border-zinc-800/90 bg-[#111113] px-2.5 py-2 font-mono text-xs text-zinc-200">
           {command}
         </pre>
       )}
 
       {targetPaths.length > 0 && (
-        <div className="font-mono text-xs text-zinc-400">
+        <div className="truncate font-mono text-[11px] text-zinc-400" title={targetPaths.join(", ")}>
           Paths: {targetPaths.join(", ")}
         </div>
       )}
@@ -172,14 +181,14 @@ export function PermissionCard({
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+      <div className="flex flex-wrap items-center justify-end gap-2 border-t border-zinc-800/70 pt-2">
         <button
           type="button"
           disabled={busy}
-          onClick={() => onResolve(approval.id, "approve")}
-          className="min-h-11 rounded-lg bg-zinc-100 px-3.5 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50"
+          onClick={() => onResolve(approval.id, "deny")}
+          className="min-h-10 rounded-lg border border-zinc-700 bg-transparent px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:border-rose-500/40 hover:bg-rose-500/10 focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
         >
-          Approve
+          Deny
         </button>
 
         {approval.tier === 1 && (
@@ -187,7 +196,7 @@ export function PermissionCard({
             type="button"
             disabled={busy}
             onClick={() => onResolve(approval.id, "approve_session")}
-            className="min-h-11 rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50"
+            className="min-h-10 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 hover:bg-zinc-800 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
           >
             Approve for Session
           </button>
@@ -196,20 +205,12 @@ export function PermissionCard({
         <button
           type="button"
           disabled={busy}
-          onClick={() => onResolve(approval.id, "deny")}
-          className={`min-h-11 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3.5 py-2 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20 focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 ${
-            isHighRisk ? "sm:ml-auto" : ""
-          }`}
+          onClick={() => onResolve(approval.id, "approve")}
+          className="min-h-10 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
         >
-          Deny
+          Approve
         </button>
       </div>
-
-      <p className="text-[11px] text-zinc-400">
-        {isHighRisk
-          ? "High-impact action — requires explicit approval."
-          : "Session approval allows this tool for the current session."}
-      </p>
     </section>
   );
 }

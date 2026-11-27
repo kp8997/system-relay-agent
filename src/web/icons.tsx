@@ -165,6 +165,14 @@ export function ChevronDownIcon(props: IconProps) {
   );
 }
 
+export function ChevronUpIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="m4 10 4-4 4 4" />
+    </BaseIcon>
+  );
+}
+
 export function ChevronRightIcon(props: IconProps) {
   return (
     <BaseIcon {...props}>

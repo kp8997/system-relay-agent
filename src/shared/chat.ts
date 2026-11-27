@@ -559,6 +559,8 @@ export interface GitFileEntry {
   staged: boolean;
   unstaged: boolean;
   untracked: boolean;
+  linesAdded?: number;
+  linesRemoved?: number;
 }
 
 export interface GitRepoStatusResponse {
@@ -636,6 +638,22 @@ export interface GitRevertResponse {
   repoName: string;
   path: string;
   reverted: true;
+  status: GitRepoStatusResponse;
+}
+
+export interface GitStageRequest {
+  paths?: string[];
+}
+
+export interface GitStageResponse {
+  repoName: string;
+  stagedPaths: string[];
+  status: GitRepoStatusResponse;
+}
+
+export interface GitRevertAllResponse {
+  repoName: string;
+  revertedCount: number;
   status: GitRepoStatusResponse;
 }
 

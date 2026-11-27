@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import type {
   GitFileDiffResponse,
   GitRepoStatusResponse,
-  GitRevertResponse
+  GitRevertAllResponse,
+  GitRevertResponse,
+  GitStageResponse
 } from "../../shared/chat.js";
 import { createRelayApp } from "../app.js";
 import type { ServerConfig } from "../config.js";
@@ -15,7 +17,9 @@ import {
   getGitFileDiff,
   getGitStatus,
   GitInspectorError,
-  revertGitFile
+  revertAllGitFiles,
+  revertGitFile,
+  stageGitFiles
 } from "../gitInspector.js";
 
 const AUTH_HEADERS = {
@@ -281,6 +285,77 @@ describe("Host Git Inspector service and API routes", () => {
       const revertBody = (await revertRes.json()) as GitRevertResponse;
       expect(revertBody.reverted).toBe(true);
       expect(revertBody.status.clean).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("returns numstat line counts in getGitStatus and supports stage / revert-all HTTP endpoints cleanly", async () => {
+    const reposRoot = makeTempDir("relay-git-stage-revert-");
+    const repoDir = path.join(reposRoot, "alpha");
+    initGitRepo(repoDir, {
+      "src/a.ts": "line1\nline2\nline3\n",
+      "src/b.ts": "one\ntwo\n"
+    });
+
+    // Modify a.ts (+2 -1), create untracked new.ts (+3 -0), and leave hidden .env ignored by batch stage/revert-all
+    fs.writeFileSync(path.join(repoDir, "src/a.ts"), "line1\nchanged\nadded\nline3\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "new.ts"), "a\nb\nc\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, ".env"), "SECRET=keep\n", "utf8");
+
+    const status = await getGitStatus(reposRoot, "alpha");
+    const byPath = new Map(status.files.map((item) => [item.path, item]));
+    expect(byPath.get("src/a.ts")).toMatchObject({
+      linesAdded: 2,
+      linesRemoved: 1,
+      unstaged: true
+    });
+    expect(byPath.get("new.ts")).toMatchObject({
+      linesAdded: 3,
+      linesRemoved: 0,
+      untracked: true
+    });
+
+    // Reject explicit hidden dotfile staging via 403
+    await expect(stageGitFiles(reposRoot, "alpha", [".env"])).rejects.toMatchObject({
+      code: "forbidden_path",
+      status: 403
+    } satisfies Partial<GitInspectorError>);
+
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+    try {
+      // Stage all valid dirty files via HTTP
+      const stageRes = await app.request("/api/repos/alpha/git/stage", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      expect(stageRes.status).toBe(200);
+      const stageBody = (await stageRes.json()) as GitStageResponse;
+      expect(stageBody.stagedPaths).toEqual(["new.ts", "src/a.ts"]);
+      expect(
+        stageBody.status.files
+          .filter((f) => !f.path.startsWith("."))
+          .every((f) => f.staged && !f.unstaged && !f.untracked)
+      ).toBe(true);
+
+      // Revert all changes via HTTP
+      const revertAllRes = await app.request("/api/repos/alpha/git/revert-all", {
+        method: "POST",
+        headers: AUTH_HEADERS
+      });
+      expect(revertAllRes.status).toBe(200);
+      const revertAllBody = (await revertAllRes.json()) as GitRevertAllResponse;
+      expect(revertAllBody.revertedCount).toBe(2);
+      expect(fs.readFileSync(path.join(repoDir, "src/a.ts"), "utf8")).toBe("line1\nline2\nline3\n");
+      expect(fs.existsSync(path.join(repoDir, "new.ts"))).toBe(false);
+      // Hidden .env file preserved safely
+      expect(fs.readFileSync(path.join(repoDir, ".env"), "utf8")).toBe("SECRET=keep\n");
+
+      // Confirm unit helper also handles clean repos
+      const secondRevert = await revertAllGitFiles(reposRoot, "alpha");
+      expect(secondRevert.revertedCount).toBe(0);
     } finally {
       db.close();
     }
