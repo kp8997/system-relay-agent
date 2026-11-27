@@ -51,6 +51,7 @@ export interface ProviderInspectorProps {
   providers: ProviderSummary[];
   initialProviderId: string;
   initialTab?: ProviderInspectorTab;
+  hideSkillsTab?: boolean;
   activeSessionId: string | null;
   activeSessionTitle?: string | null;
   contextUsage?: SessionUsageContext | null;
@@ -87,6 +88,7 @@ export function ProviderInspector({
   providers,
   initialProviderId,
   initialTab = "overview",
+  hideSkillsTab = false,
   activeSessionId,
   activeSessionTitle,
   contextUsage,
@@ -136,6 +138,10 @@ export function ProviderInspector({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const visibleTabs = useMemo(
+    () => (hideSkillsTab ? INSPECTOR_TABS.filter((tab) => tab.id !== "skills") : INSPECTOR_TABS),
+    [hideSkillsTab]
+  );
   const tabButtonRefs = useRef<Partial<Record<ProviderInspectorTab, HTMLButtonElement | null>>>({});
 
   useEffect(() => {
@@ -609,7 +615,7 @@ export function ProviderInspector({
         aria-label="Inspector sections"
         className="-mx-4 flex overflow-x-auto border-b border-zinc-800 bg-[#111113]/80 px-4 lg:-mx-5 lg:px-5"
       >
-        {INSPECTOR_TABS.map((tab, idx) => {
+        {visibleTabs.map((tab, idx) => {
           const selected = activeTab === tab.id;
           return (
             <button
@@ -627,17 +633,17 @@ export function ProviderInspector({
               onKeyDown={(event) => {
                 let nextIdx: number | null = null;
                 if (event.key === "ArrowRight") {
-                  nextIdx = (idx + 1) % INSPECTOR_TABS.length;
+                  nextIdx = (idx + 1) % visibleTabs.length;
                 } else if (event.key === "ArrowLeft") {
-                  nextIdx = (idx - 1 + INSPECTOR_TABS.length) % INSPECTOR_TABS.length;
+                  nextIdx = (idx - 1 + visibleTabs.length) % visibleTabs.length;
                 } else if (event.key === "Home") {
                   nextIdx = 0;
                 } else if (event.key === "End") {
-                  nextIdx = INSPECTOR_TABS.length - 1;
+                  nextIdx = visibleTabs.length - 1;
                 }
                 if (nextIdx !== null) {
                   event.preventDefault();
-                  const nextTab = INSPECTOR_TABS[nextIdx]!;
+                  const nextTab = visibleTabs[nextIdx]!;
                   setActiveTab(nextTab.id);
                   tabButtonRefs.current[nextTab.id]?.focus();
                 }

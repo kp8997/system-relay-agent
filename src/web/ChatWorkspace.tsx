@@ -43,6 +43,7 @@ import {
   subscribeToSessionEvents,
   updateSession
 } from "./chatClient.js";
+import { ActivityRail, type ActivityRailTab } from "./ActivityRail.js";
 import { getCursorStore } from "./cursorStore.js";
 import { IconButton } from "./IconButton.js";
 import { PanelLeftIcon, PlusIcon, XIcon } from "./icons.js";
@@ -279,6 +280,8 @@ export function ChatWorkspace() {
   const [draftEffort, setDraftEffort] = useState<ReasoningEffort | "">("");
   const [draftAttachments, setDraftAttachments] = useState<AttachedResource[]>([]);
   const [newSessionOpen, setNewSessionOpen] = useState<boolean>(false);
+  const [activeRailTab, setActiveRailTab] = useState<ActivityRailTab>("sessions");
+  const [sessionSearch, setSessionSearch] = useState<string>("");
   const [slashMenuOpen, setSlashMenuOpen] = useState<boolean>(false);
 
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
@@ -1552,6 +1555,33 @@ export function ChatWorkspace() {
     setExplorerOpen(true);
   }, []);
 
+  const handleSelectRailTab = (tab: ActivityRailTab) => {
+    if (tab === "documents") {
+      setDocumentLibraryOpen(true);
+      return;
+    }
+    if (tab === "provider") {
+      setProviderInspectorTab("overview");
+      setProviderInspectorOpen(true);
+      return;
+    }
+    setActiveRailTab(tab);
+    setSidebarOpen(true);
+  };
+
+  const dirtyCount =
+    activeSession?.repoName && repoSyncStatus?.repoName === activeSession.repoName
+      ? repoSyncStatus.files.length
+      : 0;
+
+  const filteredSessions = sessionSearch.trim()
+    ? sessions.filter(
+        (s) =>
+          s.title.toLowerCase().includes(sessionSearch.trim().toLowerCase()) ||
+          (s.repoName ?? "read-only").toLowerCase().includes(sessionSearch.trim().toLowerCase())
+      )
+    : sessions;
+
   return (
     <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/60 lg:flex-row">
       {sidebarOpen && (
@@ -1562,78 +1592,205 @@ export function ChatWorkspace() {
         />
       )}
 
-      {sidebarOpen && (
-        <aside
-          aria-label="Workspace sidebar"
-          className="fixed inset-y-0 left-0 z-40 flex w-[min(22rem,88vw)] shrink-0 flex-col gap-3 overflow-y-auto border-r border-zinc-800/80 bg-[#18181b] p-3.5 pt-[max(0.875rem,env(safe-area-inset-top))] pb-[max(0.875rem,env(safe-area-inset-bottom))] shadow-2xl lg:static lg:z-auto lg:w-76 lg:bg-zinc-900/40 lg:pt-3.5 lg:pb-3.5 lg:shadow-none"
-        >
-          <div className="flex items-center justify-between gap-2 px-1">
-            <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              Sessions
-            </h2>
-            <div className="flex items-center gap-1">
-              <IconButton
-                label="Close sidebar"
-                tooltip="Close sidebar"
-                size="sm"
-                onClick={() => setSidebarOpen(false)}
-                className="lg:hidden"
-              >
-                <XIcon />
-              </IconButton>
-            </div>
-          </div>
+      <div
+        className={`${
+          sidebarOpen
+            ? "fixed inset-y-0 left-0 z-40 flex w-[min(24rem,92vw)] shrink-0 shadow-2xl lg:static lg:z-auto lg:w-auto lg:shadow-none"
+            : "hidden lg:flex lg:shrink-0"
+        }`}
+      >
+        <ActivityRail
+          activeTab={activeRailTab}
+          onSelectTab={handleSelectRailTab}
+          dirtyFileCount={dirtyCount}
+          hasActiveSession={Boolean(activeSession)}
+        />
 
-          <div className="flex flex-1 flex-col gap-2 overflow-y-auto">
-            {sessions.length === 0 ? (
-              <p className="px-1 text-xs text-zinc-400">
-                No sessions yet. Click + to create a session.
-              </p>
-            ) : (
-              <div className="flex flex-col gap-1">
-                {sessions.map((session) => {
-                  const isSelected = session.id === activeSessionId;
-                  return (
-                    <button
-                      key={session.id}
-                      type="button"
-                      aria-pressed={isSelected}
-                      onClick={() => selectSession(session.id)}
-                      className={`flex min-h-11 w-full flex-col gap-0.5 rounded-xl border px-3 py-2 text-left text-xs transition focus-visible:ring-2 focus-visible:ring-sky-400 ${
-                        isSelected
-                          ? "border-zinc-700 bg-zinc-800/85 text-zinc-50"
-                          : "border-transparent bg-transparent text-zinc-400 hover:bg-zinc-900/80 hover:text-zinc-200"
-                      }`}
-                    >
-                      <span className="truncate font-medium">{session.title}</span>
-                      <span className="font-mono text-[10px] text-zinc-400">
-                        {session.repoName ?? "read-only"} · {session.mode}
-                      </span>
-                    </button>
-                  );
-                })}
+        {sidebarOpen && (
+          <aside
+            aria-label="Workspace sidebar"
+            className="flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto border-r border-zinc-800/80 bg-[#18181b] p-3 pt-[max(0.875rem,env(safe-area-inset-top))] pb-[max(0.875rem,env(safe-area-inset-bottom))] lg:w-72 lg:flex-none lg:bg-zinc-900/40 lg:pt-3 lg:pb-3"
+          >
+            {activeRailTab === "sessions" && (
+              <>
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Sessions
+                  </h2>
+                  <IconButton
+                    label="Close sidebar"
+                    tooltip="Close sidebar"
+                    size="sm"
+                    onClick={() => setSidebarOpen(false)}
+                    className="lg:hidden"
+                  >
+                    <XIcon />
+                  </IconButton>
+                </div>
+
+                {sessions.length > 5 && (
+                  <input
+                    type="search"
+                    aria-label="Filter sessions"
+                    value={sessionSearch}
+                    onChange={(e) => setSessionSearch(e.target.value)}
+                    placeholder="Filter conversations…"
+                    className="min-h-8 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+                  />
+                )}
+
+                <div className="flex flex-1 flex-col gap-2 overflow-y-auto">
+                  {filteredSessions.length === 0 ? (
+                    <p className="px-1 text-xs text-zinc-400">
+                      {sessions.length === 0
+                        ? "No sessions yet. Click + to create a session."
+                        : "No matching sessions."}
+                    </p>
+                  ) : (
+                    <div className="flex flex-col gap-1">
+                      {filteredSessions.map((session) => {
+                        const isSelected = session.id === activeSessionId;
+                        return (
+                          <button
+                            key={session.id}
+                            type="button"
+                            aria-pressed={isSelected}
+                            onClick={() => selectSession(session.id)}
+                            className={`flex min-h-11 w-full flex-col gap-0.5 rounded-xl border px-3 py-2 text-left text-xs transition focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                              isSelected
+                                ? "border-zinc-700 bg-zinc-800/85 text-zinc-50"
+                                : "border-transparent bg-transparent text-zinc-400 hover:bg-zinc-900/80 hover:text-zinc-200"
+                            }`}
+                          >
+                            <span className="truncate font-medium">{session.title}</span>
+                            <span className="font-mono text-[10px] text-zinc-400">
+                              {session.repoName ?? "read-only"} · {session.mode}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
+            {activeRailTab === "skills" && (
+              <>
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Skills
+                  </h2>
+                  <IconButton
+                    label="Close sidebar"
+                    tooltip="Close sidebar"
+                    size="sm"
+                    onClick={() => setSidebarOpen(false)}
+                    className="lg:hidden"
+                  >
+                    <XIcon />
+                  </IconButton>
+                </div>
+                <SidebarSkillsSection
+                  skills={activeProviderSkills}
+                  hasActiveSession={Boolean(activeSession)}
+                  onManageSkills={() => {
+                    setProviderInspectorTab("skills");
+                    setProviderInspectorOpen(true);
+                  }}
+                  onInsertSkill={(skillName) => {
+                    const nextVal = `/${skillName} `;
+                    setPromptInput(nextVal);
+                    if (activeSessionId) {
+                      writeSessionDraft(activeSessionId, nextVal);
+                    }
+                    promptTextareaRef.current?.focus();
+                  }}
+                />
+              </>
+            )}
+
+            {activeRailTab === "files" && (
+              <div className="flex flex-col gap-2.5 px-1">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Explorer
+                  </h2>
+                  <IconButton
+                    label="Close sidebar"
+                    tooltip="Close sidebar"
+                    size="sm"
+                    onClick={() => setSidebarOpen(false)}
+                    className="lg:hidden"
+                  >
+                    <XIcon />
+                  </IconButton>
+                </div>
+                <p className="text-xs text-zinc-400">
+                  Browse repository files, attached context folders, and documents.
+                </p>
+                {activeSession && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExplorerOpen(true);
+                      if (activeSession.repoName) {
+                        void syncRepository(activeSession.repoName, { allowAutoPull: false });
+                      }
+                    }}
+                    className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-500 hover:text-white"
+                  >
+                    Open Explorer
+                  </button>
+                )}
               </div>
             )}
-          </div>
 
-          <SidebarSkillsSection
-            skills={activeProviderSkills}
-            hasActiveSession={Boolean(activeSession)}
-            onManageSkills={() => {
-              setProviderInspectorTab("skills");
-              setProviderInspectorOpen(true);
-            }}
-            onInsertSkill={(skillName) => {
-              const nextVal = `/${skillName} `;
-              setPromptInput(nextVal);
-              if (activeSessionId) {
-                writeSessionDraft(activeSessionId, nextVal);
-              }
-              promptTextareaRef.current?.focus();
-            }}
-          />
-        </aside>
-      )}
+            {activeRailTab === "source-control" && (
+              <div className="flex flex-col gap-2.5 px-1">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Source Control
+                  </h2>
+                  <IconButton
+                    label="Close sidebar"
+                    tooltip="Close sidebar"
+                    size="sm"
+                    onClick={() => setSidebarOpen(false)}
+                    className="lg:hidden"
+                  >
+                    <XIcon />
+                  </IconButton>
+                </div>
+                {activeSession?.repoName ? (
+                  <>
+                    <div className="rounded-lg border border-zinc-800 bg-zinc-900/70 p-2.5 text-xs text-zinc-300">
+                      <div className="font-mono font-medium text-zinc-100">
+                        {activeSession.repoName}
+                      </div>
+                      <div className="mt-1 font-mono text-[11px] text-zinc-400">
+                        {repoSyncStatus?.branch ?? "branch loading"} · {dirtyCount} changed file
+                        {dirtyCount === 1 ? "" : "s"}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setGitInspectorOpen(true)}
+                      className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-500 hover:text-white"
+                    >
+                      Open Source Control
+                    </button>
+                  </>
+                ) : (
+                  <p className="text-xs text-zinc-400">
+                    Read-only context sessions have no writable Git repository.
+                  </p>
+                )}
+              </div>
+            )}
+          </aside>
+        )}
+      </div>
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/80 px-3 py-2 sm:px-3.5 sm:py-2.5">
@@ -1755,14 +1912,6 @@ export function ChatWorkspace() {
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={() => setDocumentLibraryOpen(true)}
-              className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
-            >
-              Documents
-            </button>
-
             {activeSession && (
               <>
                 <button
@@ -1786,17 +1935,6 @@ export function ChatWorkspace() {
                 </button>
               </>
             )}
-
-            <button
-              type="button"
-              onClick={() => {
-                setProviderInspectorTab("overview");
-                setProviderInspectorOpen(true);
-              }}
-              className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-8"
-            >
-              Provider
-            </button>
           </div>
         </div>
 
@@ -2404,6 +2542,7 @@ export function ChatWorkspace() {
             providers={providers}
             initialProviderId={activeProviderId}
             initialTab={providerInspectorTab}
+            hideSkillsTab={providerInspectorTab !== "skills"}
             activeSessionId={activeSession?.id ?? null}
             activeSessionTitle={activeSession?.title ?? null}
             contextUsage={contextUsage}
