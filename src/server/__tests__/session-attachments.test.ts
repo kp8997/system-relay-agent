@@ -325,7 +325,7 @@ describe("SessionAttachmentStore and HTTP routes", () => {
   it("deduplicates identical sha256 uploads within a session and reference-counts disk deletions", async () => {
     const reposRoot = makeTempDir("relay-att-dedup-repos-");
     const attachmentsRoot = makeTempDir("relay-att-dedup-store-");
-    fs.mkdirSync(path.join(reposRoot, "alpha"), { recursive: true });
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
     const baseConfig = loadServerConfig();
     const config = {
       ...baseConfig,
@@ -349,6 +349,9 @@ describe("SessionAttachmentStore and HTTP routes", () => {
         body: JSON.stringify({ repoName: "alpha" })
       });
       const { session } = (await createRes.json()) as { session: { id: string } };
+
+      console.log("session", session) 
+
       const sessionDir = path.join(attachmentsRoot, session.id);
 
       const pngBytes = await sharp({

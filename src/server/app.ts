@@ -1716,6 +1716,8 @@ function createRelayAppWithResolvedRuntime(
   });
 
   app.post("/api/sessions", async (c) => {
+    console.log("request come HERE", c)
+
     const body = await c.req.json<Partial<CreateSessionRequest>>().catch(() => null);
     if (!body || typeof body !== "object") {
       return c.json(errorBody("bad_request", "Invalid JSON payload"), 400);
@@ -1810,6 +1812,8 @@ function createRelayAppWithResolvedRuntime(
       title: typeof body.title === "string" ? body.title : undefined
     });
     const payload: CreateSessionResponse = { session };
+
+    console.log("response session", payload)
     return c.json(payload, 201);
   });
 
