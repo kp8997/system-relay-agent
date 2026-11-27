@@ -111,4 +111,43 @@ describe("ActivityTimeline (Antigravity formatting)", () => {
     await user.click(cmdBtn);
     expect(screen.getByText("pnpm typecheck && pnpm test")).toBeInTheDocument();
   });
+
+  it("renders delegated subagent steps and uses toolSummary on terminal steps", async () => {
+    const user = userEvent.setup();
+    render(
+      <ActivityTimeline
+        summaryLabel="Worked for 30s · 2 steps"
+        toolCalls={[
+          {
+            id: "sub-1",
+            kind: "subagent",
+            toolName: "invoke_subagent",
+            title: "Run invoke_subagent",
+            subagentType: "research",
+            subagentRole: "Security Auditor",
+            status: "completed",
+            detail: "Inspect attachment MIME validation"
+          },
+          {
+            id: "cmd-1",
+            kind: "execute",
+            toolName: "run_command",
+            title: "pnpm --filter web test -- BackgroundTasksBar",
+            toolSummary: "Run BackgroundTasksBar unit tests",
+            status: "completed"
+          }
+        ]}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: /Worked for 30s · 2 steps/i }));
+
+    const subBtn = screen.getByRole("button", { name: /Delegated.*research.*Security Auditor/i });
+    expect(screen.queryByText("Inspect attachment MIME validation")).not.toBeInTheDocument();
+    await user.click(subBtn);
+    expect(screen.getByText("Inspect attachment MIME validation")).toBeInTheDocument();
+
+    const termBtn = screen.getByRole("button", { name: /Ran.*Run BackgroundTasksBar unit tests/i });
+    expect(termBtn).toBeInTheDocument();
+  });
 });

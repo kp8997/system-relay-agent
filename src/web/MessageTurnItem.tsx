@@ -12,6 +12,9 @@ import type { ExplorerFileTarget } from "./workspaceLinks.js";
 const LazyActivityTimeline = lazy(() =>
   import("./ActivityTimeline.js").then((mod) => ({ default: mod.ActivityTimeline }))
 );
+const LazyBackgroundTasksBar = lazy(() =>
+  import("./BackgroundTasksBar.js").then((mod) => ({ default: mod.BackgroundTasksBar }))
+);
 const LazyPlanStepsCard = lazy(() =>
   import("./PlanStepsCard.js").then((mod) => ({ default: mod.PlanStepsCard }))
 );
@@ -129,6 +132,11 @@ export const MessageTurnItem = memo(function MessageTurnItem({
           />
         </Suspense>
       )}
+      {turnActivity?.backgroundTasks && turnActivity.backgroundTasks.length > 0 && (
+        <Suspense fallback={null}>
+          <LazyBackgroundTasksBar tasks={turnActivity.backgroundTasks} isLive={false} />
+        </Suspense>
+      )}
       {turnActivity?.thoughtText && (
         <ThoughtBlock thoughtText={turnActivity.thoughtText} isStreaming={false} />
       )}
@@ -184,10 +192,14 @@ export function LiveTurnView({
   onOpenExplorerFile
 }: LiveTurnViewProps) {
   const hasPlanSteps = Boolean(liveActivity.planSteps && liveActivity.planSteps.length > 0);
+  const hasBackgroundTasks = Boolean(
+    liveActivity.backgroundTasks && liveActivity.backgroundTasks.length > 0
+  );
   if (
     liveActivity.toolCalls.length === 0 &&
     liveActivity.receipts.length === 0 &&
     !hasPlanSteps &&
+    !hasBackgroundTasks &&
     !liveActivity.focusText &&
     !liveActivity.thoughtText &&
     !streamingText
@@ -234,6 +246,11 @@ export function LiveTurnView({
             onOpenExplorerFile={onOpenExplorerFile}
           />
         </article>
+      )}
+      {hasBackgroundTasks && (
+        <Suspense fallback={null}>
+          <LazyBackgroundTasksBar tasks={liveActivity.backgroundTasks} isLive={isSending} />
+        </Suspense>
       )}
     </div>
   );

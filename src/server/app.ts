@@ -90,6 +90,7 @@ import {
   uploadOriginalDocument
 } from "./documents.js";
 import { createSessionEventBus, type SessionEventBus } from "./eventBus.js";
+import { createBackgroundTaskTracker } from "./backgroundTaskTracker.js";
 import { extractMarkdownPathsFromToolText, extractTurnArtifacts } from "./artifacts.js";
 import { classifyPermissionRequest, type SessionPathScope } from "./pathGuard.js";
 import {
@@ -2264,6 +2265,14 @@ function createRelayAppWithResolvedRuntime(
           }
         }
       };
+      const tracker = createBackgroundTaskTracker({
+        onTaskUpdate(task) {
+          if (abortController.signal.aborted) {
+            return;
+          }
+          safeAppendAndPublish(sessionId, "background_task_update", { task });
+        }
+      });
 
       try {
         const { fullText, usage } = await activeRuntime.runTurn({
@@ -2281,10 +2290,12 @@ function createRelayAppWithResolvedRuntime(
           ...(turnImages.length > 0 ? { images: turnImages } : {}),
           priorMessages,
           signal: abortController.signal,
+          hasRunningBackgroundTasks: () => tracker.hasRunningTasks(),
           onDelta(delta) {
             if (!delta || abortController.signal.aborted) {
               return;
             }
+            tracker.onAssistantDelta();
             safeAppendAndPublish(sessionId, "assistant_delta", { delta });
           },
           onThoughtDelta(delta) {
@@ -2293,15 +2304,22 @@ function createRelayAppWithResolvedRuntime(
             }
             safeAppendAndPublish(sessionId, "thought_delta", { delta });
           },
-          onToolCall(update) {
+          onToolCall(update, rawMeta) {
             if (abortController.signal.aborted) {
               return;
             }
+            tracker.onToolCall(rawMeta ?? update);
             const combined = `${update.title} ${update.detail ?? ""}`;
             if (/write|edit|create|save|patch/i.test(combined)) {
               recordWrittenPaths(extractMarkdownPathsFromToolText(combined));
             }
             safeAppendAndPublish(sessionId, "tool_call", update);
+          },
+          onBackgroundTaskUpdate(task) {
+            if (abortController.signal.aborted) {
+              return;
+            }
+            tracker.onNativeBackgroundUpdate(task);
           },
           onPlanUpdate(planUpdate) {
             if (abortController.signal.aborted) {
@@ -2543,10 +2561,12 @@ function createRelayAppWithResolvedRuntime(
         if (abortController.signal.aborted) {
           rejectSessionWaiters(sessionId, new TurnCancelledError());
           expirePendingPrompts(sessionId);
+          tracker.onTurnSettled("cancelled");
           safeAppendAndPublish(sessionId, "turn_cancelled", { reason: "Cancelled by user" });
           return;
         }
 
+        tracker.onTurnSettled("completed");
         const assistantMessage = db.addMessage({
           sessionId,
           role: "assistant",
@@ -2586,11 +2606,14 @@ function createRelayAppWithResolvedRuntime(
         rejectSessionWaiters(sessionId, err);
         expirePendingPrompts(sessionId);
         if (error instanceof TurnCancelledError || abortController.signal.aborted) {
+          tracker.onTurnSettled("cancelled");
           safeAppendAndPublish(sessionId, "turn_cancelled", { reason: "Cancelled by user" });
           return;
         }
+        tracker.onTurnSettled("failed");
         safeAppendAndPublish(sessionId, "turn_error", { error: err.message });
       } finally {
+        tracker.dispose();
         activeTurns.delete(sessionId);
       }
     })();

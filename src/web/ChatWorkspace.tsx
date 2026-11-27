@@ -8,6 +8,7 @@ import {
   type ApprovalRecord,
   type ArtifactRecord,
   type AttachedResource,
+  type BackgroundTaskRecord,
   type ChatMessage,
   type ContextUsageSnapshot,
   type GitRepoStatusResponse,
@@ -265,6 +266,20 @@ function upsertReceipt(
     return [...existing, incoming];
   }
   const updated = [...existing];
+  updated[idx] = incoming;
+  return updated;
+}
+
+function upsertBackgroundTask(
+  existing: readonly BackgroundTaskRecord[] | undefined,
+  incoming: BackgroundTaskRecord
+): BackgroundTaskRecord[] {
+  const list = existing ?? [];
+  const idx = list.findIndex((item) => item.id === incoming.id);
+  if (idx === -1) {
+    return [...list, incoming];
+  }
+  const updated = [...list];
   updated[idx] = incoming;
   return updated;
 }
@@ -732,6 +747,14 @@ export function ChatWorkspace() {
             toolCalls: upsertToolCall(prev.toolCalls, event.payload)
           }));
         }
+      } else if (event.type === "background_task_update") {
+        if (!isHistoricalAlreadyLoaded) {
+          flushPendingDeltas();
+          updateLiveActivity((prev) => ({
+            ...prev,
+            backgroundTasks: upsertBackgroundTask(prev.backgroundTasks, event.payload.task)
+          }));
+        }
       } else if (event.type === "plan_update") {
         if (!isHistoricalAlreadyLoaded) {
           flushPendingDeltas();
@@ -860,6 +883,7 @@ export function ChatWorkspace() {
             snapshot.toolCalls.length > 0 ||
             snapshot.thoughtText.length > 0 ||
             snapshot.receipts.length > 0 ||
+            Boolean(snapshot.backgroundTasks && snapshot.backgroundTasks.length > 0) ||
             Boolean(snapshot.planSteps && snapshot.planSteps.length > 0) ||
             Boolean(snapshot.focusText)
           ) {

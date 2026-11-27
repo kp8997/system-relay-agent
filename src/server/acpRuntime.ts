@@ -11,6 +11,9 @@ import {
   type AcpConfigOptionChoice,
   type AcpModeInfo,
   type AttachedResource,
+  type BackgroundTaskKind,
+  type BackgroundTaskRecord,
+  type BackgroundTaskStatus,
   type ChatMessage,
   type ContextUsageSnapshot,
   type MessageAttachmentMimeType,
@@ -24,6 +27,7 @@ import {
   type TurnToolCallRecord,
   type TurnUsageSummary
 } from "../shared/chat.js";
+import type { RawToolCallMetadata } from "./backgroundTaskTracker.js";
 import { WarmAcpSessionPool, type WarmPoolEntrySnapshot } from "./sessionPool.js";
 
 export class TurnCancelledError extends Error {
@@ -98,7 +102,8 @@ export interface RunTurnInput {
   signal?: AbortSignal;
   onDelta: (delta: string) => void | Promise<void>;
   onThoughtDelta?: (delta: string) => void | Promise<void>;
-  onToolCall?: (update: ToolCallUpdate) => void | Promise<void>;
+  onToolCall?: (update: ToolCallUpdate, rawMeta?: RawToolCallMetadata) => void | Promise<void>;
+  onBackgroundTaskUpdate?: (task: BackgroundTaskRecord) => void | Promise<void>;
   onPlanUpdate?: (update: PlanUpdateEvent) => void | Promise<void>;
   onUsageUpdate?: (usage: ContextUsageSnapshot) => void | Promise<void>;
   onConfigOptionUpdate?: (update: {
@@ -108,6 +113,7 @@ export interface RunTurnInput {
   onAvailableCommandsUpdate?: (commands: AcpAvailableCommand[]) => void | Promise<void>;
   onSessionInfoUpdate?: (title: string) => void | Promise<void>;
   onCapabilitiesObserved?: (snapshot: AcpCapabilitiesSnapshot) => void;
+  hasRunningBackgroundTasks?: () => boolean;
   onPermissionRequest?: (
     params: Record<string, unknown> | undefined
   ) => Promise<PermissionRequestOutcome>;
@@ -147,11 +153,13 @@ export type AcpTurnProcessInput = Omit<
   | "onDelta"
   | "onThoughtDelta"
   | "onToolCall"
+  | "onBackgroundTaskUpdate"
   | "onUsageUpdate"
   | "onConfigOptionUpdate"
   | "onAvailableCommandsUpdate"
   | "onSessionInfoUpdate"
   | "onCapabilitiesObserved"
+  | "hasRunningBackgroundTasks"
   | "onPermissionRequest"
   | "onQuestionRequest"
   | "signal"
@@ -202,6 +210,7 @@ interface ActiveTurnExecution {
 }
 
 export const DEFAULT_ACP_TIMEOUT_MS = 180_000;
+export const BACKGROUND_TASK_TIMEOUT_MS = 900_000;
 const MAX_STDERR_BYTES = 16_384;
 const MAX_PRIOR_MESSAGES = 20;
 const MAX_PRIOR_MESSAGE_CHARS = 2_000;
@@ -308,7 +317,8 @@ export function resolveFakeAcpScriptPath(): string {
 type ParsedSessionUpdate =
   | { kind: "message"; delta: string }
   | { kind: "thought"; delta: string }
-  | { kind: "tool_call"; update: ToolCallUpdate }
+  | { kind: "tool_call"; update: ToolCallUpdate; rawMeta: RawToolCallMetadata }
+  | { kind: "background_task_update"; task: BackgroundTaskRecord }
   | { kind: "plan_update"; entries: PlanStepEntry[]; focus?: string }
   | { kind: "usage_update"; usage: ContextUsageSnapshot }
   | { kind: "config_option_update"; configOptions: AcpConfigOption[] }
@@ -669,8 +679,17 @@ function parsePlanEntries(rawEntries: unknown): PlanStepEntry[] {
 function normalizeToolCallKind(
   rawKind: unknown,
   title: string,
-  rawInput?: Record<string, unknown>
+  rawInput?: Record<string, unknown>,
+  toolName?: string
 ): ToolCallKind | undefined {
+  const normalizedTool = toolName?.trim().toLowerCase() ?? "";
+  if (
+    normalizedTool === "invoke_subagent" ||
+    normalizedTool === "run_workflow" ||
+    normalizedTool === "schedule"
+  ) {
+    return "subagent";
+  }
   const kindToken = typeof rawKind === "string" ? rawKind.trim().toLowerCase() : "";
   if (
     kindToken === "read" ||
@@ -678,6 +697,7 @@ function normalizeToolCallKind(
     kindToken === "execute" ||
     kindToken === "search" ||
     kindToken === "think" ||
+    kindToken === "subagent" ||
     kindToken === "other"
   ) {
     return kindToken;
@@ -909,6 +929,120 @@ function extractToolCallDiffStats(
   return sawDiff ? { linesAdded: totalAdded, linesRemoved: totalRemoved } : undefined;
 }
 
+function extractToolContentText(rawContent: unknown): string | undefined {
+  if (typeof rawContent === "string" && rawContent.trim().length > 0) {
+    return rawContent;
+  }
+  if (!Array.isArray(rawContent)) {
+    return undefined;
+  }
+  const parts: string[] = [];
+  for (const item of rawContent) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.text === "string" && obj.text.length > 0) {
+      parts.push(obj.text);
+      continue;
+    }
+    if (obj.content && typeof obj.content === "object") {
+      const inner = obj.content as Record<string, unknown>;
+      if (typeof inner.text === "string" && inner.text.length > 0) {
+        parts.push(inner.text);
+      }
+    }
+  }
+  const joined = parts.join("\n").trim();
+  return joined.length > 0 ? joined : undefined;
+}
+
+function parseNativeBackgroundTaskUpdate(
+  sessionUpdate: string,
+  updateObj: Record<string, unknown>
+): BackgroundTaskRecord | null {
+  const rawTask = isPlainRecord(updateObj.task) ? updateObj.task : updateObj;
+  const id =
+    (typeof rawTask.id === "string" && rawTask.id.trim()) ||
+    (typeof rawTask.taskId === "string" && rawTask.taskId.trim()) ||
+    (typeof rawTask.subagentId === "string" && rawTask.subagentId.trim()) ||
+    (typeof rawTask.toolCallId === "string" && rawTask.toolCallId.trim()) ||
+    (typeof rawTask.callId === "string" && rawTask.callId.trim()) ||
+    "";
+  if (!id) {
+    return null;
+  }
+  const rawKind = typeof rawTask.kind === "string" ? rawTask.kind.trim().toLowerCase() : "";
+  const kind: BackgroundTaskKind =
+    rawKind === "command" ||
+    rawKind === "subagent" ||
+    rawKind === "workflow" ||
+    rawKind === "schedule"
+      ? rawKind
+      : sessionUpdate === "subagent_update"
+        ? "subagent"
+        : sessionUpdate === "terminal_update"
+          ? "command"
+          : "other";
+  const rawStatus = typeof rawTask.status === "string" ? rawTask.status.trim().toLowerCase() : "running";
+  const status: BackgroundTaskStatus =
+    rawStatus === "completed" || rawStatus === "done" || rawStatus === "succeeded"
+      ? "completed"
+      : rawStatus === "failed" || rawStatus === "error"
+        ? "failed"
+        : rawStatus === "cancelled" || rawStatus === "canceled" || rawStatus === "killed"
+          ? "cancelled"
+          : "running";
+  const title =
+    (typeof rawTask.title === "string" && rawTask.title.trim()) ||
+    (typeof rawTask.role === "string" && rawTask.role.trim()) ||
+    (typeof rawTask.name === "string" && rawTask.name.trim()) ||
+    (kind === "subagent" ? "Subagent" : "Background task");
+  const subtitle =
+    typeof rawTask.subtitle === "string" && rawTask.subtitle.trim()
+      ? rawTask.subtitle.trim()
+      : typeof rawTask.typeName === "string" && rawTask.typeName.trim()
+        ? rawTask.typeName.trim()
+        : undefined;
+  const startedAt =
+    typeof rawTask.startedAt === "string" && rawTask.startedAt.trim()
+      ? rawTask.startedAt.trim()
+      : new Date().toISOString();
+  const completedAt =
+    typeof rawTask.completedAt === "string" && rawTask.completedAt.trim()
+      ? rawTask.completedAt.trim()
+      : status !== "running"
+        ? new Date().toISOString()
+        : undefined;
+  const exitCode =
+    typeof rawTask.exitCode === "number" && Number.isFinite(rawTask.exitCode)
+      ? rawTask.exitCode
+      : typeof rawTask.exit_code === "number" && Number.isFinite(rawTask.exit_code)
+        ? rawTask.exit_code
+        : undefined;
+  const detail =
+    typeof rawTask.detail === "string" && rawTask.detail.trim()
+      ? rawTask.detail.trim()
+      : typeof rawTask.output === "string" && rawTask.output.trim()
+        ? rawTask.output.trim()
+        : undefined;
+  return {
+    id,
+    kind,
+    title,
+    ...(subtitle ? { subtitle } : {}),
+    status,
+    startedAt,
+    ...(completedAt ? { completedAt } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(detail ? { detail } : {}),
+    ...(typeof rawTask.isDaemon === "boolean" ? { isDaemon: rawTask.isDaemon } : {}),
+    ...(typeof rawTask.parentCallId === "string" && rawTask.parentCallId.trim()
+      ? { parentCallId: rawTask.parentCallId.trim() }
+      : {})
+  };
+}
+
 export function extractSessionUpdate(
   params: Record<string, unknown> | undefined
 ): ParsedSessionUpdate | null {
@@ -922,6 +1056,15 @@ export function extractSessionUpdate(
     if (sessionUpdate === "agent_thought_chunk") {
       const text = extractTextFromUpdateObj(updateObj);
       return text !== null ? { kind: "thought", delta: text } : null;
+    }
+    if (
+      sessionUpdate === "background_task_update" ||
+      sessionUpdate === "subagent_update" ||
+      sessionUpdate === "task_update" ||
+      sessionUpdate === "terminal_update"
+    ) {
+      const task = parseNativeBackgroundTaskUpdate(sessionUpdate, updateObj);
+      return task ? { kind: "background_task_update", task } : null;
     }
     if (sessionUpdate === "plan") {
       const entries = parsePlanEntries(updateObj.entries);
@@ -939,10 +1082,8 @@ export function extractSessionUpdate(
       };
     }
     if (sessionUpdate === "tool_call" || sessionUpdate === "tool_call_update") {
-      const rawInput =
-        updateObj.rawInput && typeof updateObj.rawInput === "object"
-          ? (updateObj.rawInput as Record<string, unknown>)
-          : undefined;
+      const rawInput = isPlainRecord(updateObj.rawInput) ? updateObj.rawInput : undefined;
+      const rawOutput = isPlainRecord(updateObj.rawOutput) ? updateObj.rawOutput : undefined;
       const toolName =
         typeof updateObj.toolName === "string"
           ? updateObj.toolName
@@ -984,23 +1125,67 @@ export function extractSessionUpdate(
           : sessionUpdate === "tool_call"
             ? "in_progress"
             : "updated";
-      const kind = normalizeToolCallKind(updateObj.kind ?? toolName, title, rawInput);
+      const kind = normalizeToolCallKind(updateObj.kind ?? toolName, title, rawInput, toolName);
+      const detail = extractToolCallDetail(updateObj);
       const location = extractToolCallLocation(updateObj);
       const diffStats = extractToolCallDiffStats(updateObj);
+      const toolSummary =
+        typeof rawInput?.toolSummary === "string" && rawInput.toolSummary.trim().length > 0
+          ? rawInput.toolSummary.trim()
+          : undefined;
+      const subagentRole =
+        typeof rawInput?.Role === "string" && rawInput.Role.trim().length > 0
+          ? rawInput.Role.trim()
+          : undefined;
+      const subagentType =
+        typeof rawInput?.TypeName === "string" && rawInput.TypeName.trim().length > 0
+          ? rawInput.TypeName.trim()
+          : undefined;
+      const isBackground = Boolean(
+        rawInput?.IsDaemon === true ||
+          (typeof rawInput?.WaitMsBeforeAsync === "number" && rawInput.WaitMsBeforeAsync <= 1000) ||
+          toolName === "invoke_subagent"
+      );
+      const exitCode =
+        typeof rawOutput?.exit_code === "number" && Number.isFinite(rawOutput.exit_code)
+          ? rawOutput.exit_code
+          : undefined;
+      const contentText = extractToolContentText(updateObj.content);
+
+      const toolUpdate: ToolCallUpdate = {
+        callId,
+        title,
+        status,
+        detail,
+        ...(kind ? { kind } : {}),
+        ...(toolName ? { toolName } : {}),
+        ...(toolSummary ? { toolSummary } : {}),
+        ...(subagentRole ? { subagentRole } : {}),
+        ...(subagentType ? { subagentType } : {}),
+        ...(isBackground ? { isBackground } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(location.path ? { path: location.path } : {}),
+        ...(location.lineStart !== undefined ? { lineStart: location.lineStart } : {}),
+        ...(location.lineEnd !== undefined ? { lineEnd: location.lineEnd } : {}),
+        ...(diffStats ? diffStats : {})
+      };
+
+      const rawMeta: RawToolCallMetadata = {
+        callId,
+        ...(toolName ? { toolName } : {}),
+        title,
+        status,
+        ...(detail ? { detail } : {}),
+        ...(kind ? { kind } : {}),
+        ...(rawInput ? { rawInput } : {}),
+        ...(rawOutput ? { rawOutput } : {}),
+        ...(contentText ? { contentText } : {})
+      };
 
       return {
         kind: "tool_call",
-        update: {
-          callId,
-          title,
-          status,
-          detail: extractToolCallDetail(updateObj),
-          ...(kind ? { kind } : {}),
-          ...(location.path ? { path: location.path } : {}),
-          ...(location.lineStart !== undefined ? { lineStart: location.lineStart } : {}),
-          ...(location.lineEnd !== undefined ? { lineEnd: location.lineEnd } : {}),
-          ...(diffStats ? diffStats : {})
-        }
+        update: toolUpdate,
+        rawMeta
       };
     }
     if (sessionUpdate === "usage_update") {
@@ -1425,7 +1610,17 @@ export class LiveAcpConnection {
         }
       } else if (parsedUpdate.kind === "tool_call") {
         if (turn.input.onToolCall) {
-          turn.deltaChain = turn.deltaChain.then(() => turn.input.onToolCall!(parsedUpdate.update));
+          turn.deltaChain = turn.deltaChain.then(() =>
+            turn.input.onToolCall!(parsedUpdate.update, parsedUpdate.rawMeta)
+          );
+          turn.deltaChain.catch((err) => {
+            turn.fail(err instanceof Error ? err : new Error(String(err)));
+          });
+        }
+      } else if (parsedUpdate.kind === "background_task_update") {
+        if (turn.input.onBackgroundTaskUpdate) {
+          const task = parsedUpdate.task;
+          turn.deltaChain = turn.deltaChain.then(() => turn.input.onBackgroundTaskUpdate!(task));
           turn.deltaChain.catch((err) => {
             turn.fail(err instanceof Error ? err : new Error(String(err)));
           });
@@ -1735,6 +1930,16 @@ export class LiveAcpConnection {
             return;
           }
           turn.timeoutHandle = setTimeout(() => {
+            const elapsedMs = Date.now() - turnStartedAt;
+            if (
+              !turn.settled &&
+              turn.waitingForHumanCount === 0 &&
+              input.hasRunningBackgroundTasks?.() &&
+              elapsedMs < BACKGROUND_TASK_TIMEOUT_MS
+            ) {
+              turn.scheduleInactivityTimer();
+              return;
+            }
             this.broken = true;
             this.terminateChild(true);
             turn.fail(new Error(`ACP turn timed out after ${this.timeoutMs}ms`));
