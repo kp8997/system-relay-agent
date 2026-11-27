@@ -40,6 +40,7 @@ export interface NewSessionModalProps {
   canCreateSession: boolean;
   isCreatingSession: boolean;
   errorMessage?: string | null;
+  onOpenAddRepo?: () => void;
   onCreateSession: () => Promise<boolean>;
   onClose: () => void;
 }
@@ -72,6 +73,7 @@ export function NewSessionModal({
   canCreateSession,
   isCreatingSession,
   errorMessage = null,
+  onOpenAddRepo,
   onCreateSession,
   onClose
 }: NewSessionModalProps) {
@@ -122,9 +124,20 @@ export function NewSessionModal({
         )}
 
         <div className="flex flex-col gap-1">
-          <label htmlFor="repo-select" className="text-[11px] font-medium text-zinc-400">
-            Target Repository
-          </label>
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="repo-select" className="text-[11px] font-medium text-zinc-400">
+              Target Repository
+            </label>
+            {onOpenAddRepo && (
+              <button
+                type="button"
+                onClick={onOpenAddRepo}
+                className="text-[11px] font-medium text-sky-400 transition hover:text-sky-300 focus-visible:ring-2 focus-visible:ring-sky-400"
+              >
+                + Clone / Init Repo
+              </button>
+            )}
+          </div>
           <select
             id="repo-select"
             value={selectedRepo}

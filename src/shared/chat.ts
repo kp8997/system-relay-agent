@@ -906,6 +906,39 @@ export interface UpsertPullRequestResponse {
   pullRequest: GitHubPullRequestSummary;
 }
 
+export interface CloneRepoRequest {
+  url: string;
+  repoName?: string;
+  branch?: string;
+}
+
+export interface CloneRepoResponse {
+  repo: RepoSummary;
+  remoteUrl: string;
+  branch: string | null;
+}
+
+export interface InitRepoRequest {
+  repoName: string;
+  defaultBranch?: string;
+  createGitHubRepo?: boolean;
+  privateRepo?: boolean;
+  description?: string;
+  remoteUrl?: string;
+  initialCommit?: boolean;
+  pushInitial?: boolean;
+  confirmTier2?: boolean;
+}
+
+export interface InitRepoResponse {
+  repo: RepoSummary;
+  branch: string;
+  remoteUrl: string | null;
+  githubRepo: { owner: string; repo: string } | null;
+  initialCommitHash: string | null;
+  pushed: boolean;
+}
+
 export interface ProviderAuthFileStatus {
   name: string;
   exists: boolean;

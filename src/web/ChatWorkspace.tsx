@@ -100,6 +100,9 @@ const ArtifactsDrawer = lazy(() =>
 const NewSessionModal = lazy(() =>
   import("./NewSessionModal.js").then((mod) => ({ default: mod.NewSessionModal }))
 );
+const AddRepoModal = lazy(() =>
+  import("./AddRepoModal.js").then((mod) => ({ default: mod.AddRepoModal }))
+);
 const ProviderInspector = lazy(() =>
   import("./ProviderInspector.js").then((mod) => ({ default: mod.ProviderInspector }))
 );
@@ -373,6 +376,7 @@ export function ChatWorkspace() {
   const [draftEffort, setDraftEffort] = useState<ReasoningEffort | "">("");
   const [draftAttachments, setDraftAttachments] = useState<AttachedResource[]>([]);
   const [newSessionOpen, setNewSessionOpen] = useState<boolean>(false);
+  const [addRepoOpen, setAddRepoOpen] = useState<boolean>(false);
   const [activeRailTab, setActiveRailTab] = useState<ActivityRailTab>("sessions");
   const [sessionSearch, setSessionSearch] = useState<string>("");
   const [slashMenuOpen, setSlashMenuOpen] = useState<boolean>(false);
@@ -3720,8 +3724,31 @@ export function ChatWorkspace() {
             canCreateSession={canCreateSession}
             isCreatingSession={isCreatingSession}
             errorMessage={workspaceError}
+            onOpenAddRepo={() => setAddRepoOpen(true)}
             onCreateSession={handleCreateSession}
             onClose={() => setNewSessionOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {addRepoOpen && (
+        <Suspense fallback={null}>
+          <AddRepoModal
+            open={addRepoOpen}
+            onRepoAdded={async (repo) => {
+              const updatedRepos = await fetchRepos().catch(() => null);
+              if (updatedRepos) {
+                setRepos(updatedRepos);
+              } else {
+                setRepos((prev) =>
+                  prev.some((item) => item.name === repo.name)
+                    ? prev
+                    : [...prev, repo].sort((a, b) => a.name.localeCompare(b.name))
+                );
+              }
+              setSelectedRepo(repo.name);
+            }}
+            onClose={() => setAddRepoOpen(false)}
           />
         </Suspense>
       )}

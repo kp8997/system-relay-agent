@@ -511,4 +511,129 @@ describe("Host GitHub Action Broker", () => {
       db.close();
     }
   });
+
+  it("supports POST /api/repos/init and POST /api/repos/clone validation and GitHub repo creation", async () => {
+    const tmpDir = makeTempDir("relay-init-clone-");
+    const reposRoot = path.join(tmpDir, "repos");
+    fs.mkdirSync(reposRoot, { recursive: true });
+
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const transport: GitHubFetchTransport = async (url, init) => {
+      calls.push({ url, method: init.method, body: init.body });
+      if (url.endsWith("/user/repos") && init.method === "POST") {
+        const parsed = JSON.parse(init.body ?? "{}") as { name?: string };
+        return {
+          status: 201,
+          json: async <T>() =>
+            ({
+              name: parsed.name ?? "new-proj",
+              clone_url: `https://github.com/octo/${parsed.name ?? "new-proj"}.git`,
+              owner: { login: "octo" }
+            }) as T,
+          text: async () => ""
+        };
+      }
+      return { status: 404, json: async <T>() => ({}) as T, text: async () => "not found" };
+    };
+
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({
+      config: {
+        ...createTestConfig(reposRoot, "github_pat_secret_123456"),
+        github: {
+          pat: "github_pat_secret_123456",
+          apiBaseUrl: "https://api.github.test",
+          authorName: "Alice",
+          authorEmail: "alice@example.com"
+        }
+      },
+      db,
+      githubTransport: transport
+    });
+
+    try {
+      // Invalid repo name is rejected
+      const badInit = await app.request("/api/repos/init", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "../escape" })
+      });
+      expect(badInit.status).toBe(400);
+
+      // pushInitial without Tier-2 confirmation is rejected
+      const unconfirmedPushInit = await app.request("/api/repos/init", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repoName: "needs-confirm",
+          remoteUrl: "https://github.com/octo/needs-confirm.git",
+          initialCommit: true,
+          pushInitial: true,
+          confirmTier2: false
+        })
+      });
+      expect(unconfirmedPushInit.status).toBe(403);
+
+      // Init with GitHub repo creation (without push) succeeds
+      const createRes = await app.request("/api/repos/init", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repoName: "brand-new",
+          defaultBranch: "main",
+          createGitHubRepo: true,
+          privateRepo: true,
+          description: "Test repo",
+          initialCommit: true,
+          pushInitial: false
+        })
+      });
+      expect(createRes.status).toBe(201);
+      const createBody = (await createRes.json()) as {
+        repo: { name: string };
+        branch: string;
+        remoteUrl: string | null;
+        githubRepo: { owner: string; repo: string } | null;
+        initialCommitHash: string | null;
+        pushed: boolean;
+      };
+      expect(createBody.repo.name).toBe("brand-new");
+      expect(createBody.branch).toBe("main");
+      expect(createBody.remoteUrl).toBe("https://github.com/octo/brand-new.git");
+      expect(createBody.githubRepo).toEqual({ owner: "octo", repo: "brand-new" });
+      expect(createBody.initialCommitHash).toMatch(/^[0-9a-f]{40}$/);
+      expect(createBody.pushed).toBe(false);
+      expect(calls.some((c) => c.url === "https://api.github.test/user/repos")).toBe(true);
+
+      // Appears in GET /api/repos
+      const listRes = await app.request("/api/repos", { headers: AUTH_HEADERS });
+      const listBody = (await listRes.json()) as { repos: Array<{ name: string }> };
+      expect(listBody.repos.map((r) => r.name)).toContain("brand-new");
+
+      // Duplicate repo name returns 409 Conflict
+      const dupInit = await app.request("/api/repos/init", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "brand-new" })
+      });
+      expect(dupInit.status).toBe(409);
+
+      // Clone rejects SSH URLs and duplicate targets
+      const sshClone = await app.request("/api/repos/clone", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "git@github.com:octo/brand-new.git" })
+      });
+      expect(sshClone.status).toBe(400);
+
+      const dupClone = await app.request("/api/repos/clone", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "octo/brand-new" })
+      });
+      expect(dupClone.status).toBe(409);
+    } finally {
+      db.close();
+    }
+  });
 });

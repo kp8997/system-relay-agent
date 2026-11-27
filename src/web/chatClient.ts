@@ -6,6 +6,8 @@ import type {
   ArtifactKind,
   CancelTurnResponse,
   ChatApiErrorResponse,
+  CloneRepoRequest,
+  CloneRepoResponse,
   CreateSessionRequest,
   CreateSessionResponse,
   DeleteArtifactResponse,
@@ -33,6 +35,8 @@ import type {
   GitStageResponse,
   ImportExternalSkillRequest,
   ImportExternalSkillResponse,
+  InitRepoRequest,
+  InitRepoResponse,
   InstallGitHubSkillsRequest,
   InstallGitHubSkillsResponse,
   ListArtifactsResponse,
@@ -382,6 +386,28 @@ export async function upsertRepoPullRequest(
       body: JSON.stringify(input)
     },
     "Failed to open or update Pull Request"
+  );
+}
+
+export async function cloneGitHubRepo(input: CloneRepoRequest): Promise<CloneRepoResponse> {
+  return requestJson<CloneRepoResponse>(
+    "/api/repos/clone",
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to clone GitHub repository"
+  );
+}
+
+export async function initGitHubRepo(input: InitRepoRequest): Promise<InitRepoResponse> {
+  return requestJson<InitRepoResponse>(
+    "/api/repos/init",
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to initialize repository"
   );
 }
 

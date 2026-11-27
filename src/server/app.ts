@@ -66,6 +66,8 @@ import type {
   UpdateSkillRequest,
   UpdateSkillResponse,
   UploadSessionAttachmentResponse,
+  CloneRepoRequest,
+  InitRepoRequest,
   UpsertPullRequestRequest
 } from "../shared/chat.js";
 import type { HealthResponse } from "../shared/health.js";
@@ -118,11 +120,13 @@ import {
   stageGitFiles
 } from "./gitInspector.js";
 import {
+  cloneGitHubRepo,
   commitRepoChanges,
   fetchRepoRemote,
   getGitHubBrokerStatus,
   getRepoLastFetchedAt,
   GitHubBrokerError,
+  initGitHubRepo,
   pullRepoFastForward,
   pushRepoBranch,
   upsertGitHubPullRequest,
@@ -1074,6 +1078,54 @@ function createRelayAppWithResolvedRuntime(
     const message = error instanceof Error ? error.message : "GitHub broker failed";
     return c.json(errorBody("git_error", message), 500);
   };
+
+  app.post("/api/repos/clone", async (c) => {
+    const body = await c.req.json<CloneRepoRequest>().catch(() => null);
+    if (!body || typeof body.url !== "string") {
+      return c.json(errorBody("bad_request", "Field 'url' is required"), 400);
+    }
+    try {
+      const res = await cloneGitHubRepo(
+        config.reposRoot,
+        {
+          url: body.url,
+          repoName: typeof body.repoName === "string" ? body.repoName : undefined,
+          branch: typeof body.branch === "string" ? body.branch : undefined
+        },
+        githubBrokerOptions
+      );
+      return c.json(res, 201);
+    } catch (error) {
+      return respondGitHubBrokerError(c, error);
+    }
+  });
+
+  app.post("/api/repos/init", async (c) => {
+    const body = await c.req.json<InitRepoRequest>().catch(() => null);
+    if (!body || typeof body.repoName !== "string") {
+      return c.json(errorBody("bad_request", "Field 'repoName' is required"), 400);
+    }
+    try {
+      const res = await initGitHubRepo(
+        config.reposRoot,
+        {
+          repoName: body.repoName,
+          defaultBranch: typeof body.defaultBranch === "string" ? body.defaultBranch : undefined,
+          createGitHubRepo: Boolean(body.createGitHubRepo),
+          privateRepo: body.privateRepo,
+          description: typeof body.description === "string" ? body.description : undefined,
+          remoteUrl: typeof body.remoteUrl === "string" ? body.remoteUrl : undefined,
+          initialCommit: Boolean(body.initialCommit),
+          pushInitial: Boolean(body.pushInitial),
+          confirmTier2: Boolean(body.confirmTier2)
+        },
+        githubBrokerOptions
+      );
+      return c.json(res, 201);
+    } catch (error) {
+      return respondGitHubBrokerError(c, error);
+    }
+  });
 
   app.get("/api/repos/:name/github/status", async (c) => {
     const repoName = c.req.param("name");
