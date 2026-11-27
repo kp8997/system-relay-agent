@@ -374,6 +374,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       const repoSelect = await screen.findByLabelText(/repository/i);
       await waitFor(() => {
         expect(screen.getByRole("option", { name: "gomoku" })).toBeInTheDocument();
@@ -425,6 +426,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       await waitFor(() => {
         expect(screen.getByRole("option", { name: "english-app" })).toBeInTheDocument();
       });
@@ -473,6 +475,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       await waitFor(() => {
         expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
       });
@@ -637,6 +640,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       const { unmount } = render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       await waitFor(() => {
         expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
       });
@@ -685,6 +689,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       const repoSelect = await screen.findByLabelText(/repository/i);
       expect(repoSelect).toHaveValue("");
       const newSessionBtn = screen.getByRole("button", { name: /new session/i });
@@ -755,6 +760,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       const firstMount = render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       await waitFor(() => {
         expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
       });
@@ -871,6 +877,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       await waitFor(() => {
         expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
       });
@@ -911,6 +918,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       await waitFor(() => {
         expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
       });
@@ -979,6 +987,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       const firstMount = render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       await waitFor(() => {
         expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
       });
@@ -1069,19 +1078,24 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       // Skills pill strip appears once loaded
       expect(await screen.findByLabelText("Mounted read-only skills")).toHaveTextContent("tdd");
 
-      await user.selectOptions(screen.getByLabelText("Model"), "gemini-4-neon");
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
+      await user.selectOptions(await screen.findByLabelText("Model"), "gemini-4-neon");
       await user.selectOptions(screen.getByLabelText("Effort"), "high");
       await user.click(screen.getByRole("button", { name: /new session/i }));
 
-      expect(await screen.findByLabelText("Switch target repo")).toHaveValue("alpha");
-      expect(screen.getByLabelText("Session model")).toHaveValue("gemini-4-neon");
+      await waitFor(() => {
+        expect(screen.getByLabelText("Session model")).toHaveValue("gemini-4-neon");
+      });
       expect(screen.getByLabelText("Reasoning effort")).toHaveValue("high");
 
-      // Switch target repo from alpha -> beta and lower effort -> low mid-session
+      // Switch target repo from alpha -> beta via Workspace scope popover and lower effort -> low mid-session
+      await user.click(screen.getByRole("button", { name: "Workspace scope" }));
+      expect(await screen.findByLabelText("Switch target repo")).toHaveValue("alpha");
       await user.selectOptions(screen.getByLabelText("Switch target repo"), "beta");
       await waitFor(() => {
         expect(screen.getByLabelText("Switch target repo")).toHaveValue("beta");
       });
+      await user.click(screen.getByRole("button", { name: "Close workspace scope" }));
 
       await user.selectOptions(screen.getByLabelText("Reasoning effort"), "low");
       await waitFor(() => {
@@ -1136,6 +1150,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       await waitFor(() => {
         expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
       });
@@ -1194,6 +1209,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       await waitFor(() => {
         expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
       });
@@ -1232,7 +1248,9 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       await waitFor(() => {
         expect(screen.queryByRole("dialog", { name: "Document Library" })).not.toBeInTheDocument();
       });
+      await user.click(screen.getByRole("button", { name: "Workspace scope" }));
       expect(await screen.findByText("uploaded_documents/originals/api-spec.md")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Close workspace scope" }));
 
       // Reopen library and delete original behind confirmation
       await user.click(screen.getByRole("button", { name: "Documents" }));
@@ -1272,6 +1290,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       await waitFor(() => {
         expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
       });
@@ -1425,6 +1444,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       await waitFor(() => {
         expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
       });
@@ -1633,6 +1653,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       // Select Orchestrator (Neon) dynamically loaded from /api/providers/agy/capabilities
       expect(await screen.findByRole("option", { name: "Orchestrator (Neon)" })).toBeInTheDocument();
       await user.selectOptions(screen.getByLabelText("Model"), "gemini-pro-orchestrator-neon");
@@ -1648,8 +1669,9 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       await user.click(within(menu).getByRole("option", { name: /\/compact/i }));
       expect(screen.getByLabelText(/prompt/i)).toHaveValue("/compact ");
 
-      // Switch to non-agy custom provider -> dynamic provider-defined selector ("Sandbox Profile") appears
-      await user.selectOptions(screen.getByLabelText("Provider"), "custom-cli");
+      // Switch to non-agy custom provider inside New conversation modal -> dynamic provider-defined selector ("Sandbox Profile") appears
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
+      await user.selectOptions(await screen.findByLabelText("Provider"), "custom-cli");
       expect(await screen.findByRole("option", { name: "Custom Alpha" })).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: /new session/i }));
 
@@ -1676,6 +1698,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       const firstMount = render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       // Wait for capabilities (so /compact command is known) and create session
       expect(await screen.findByRole("option", { name: "Gemini 4 Neon" })).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: /new session/i }));
@@ -1835,6 +1858,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const user = userEvent.setup();
       render(<App />);
 
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
       expect(await screen.findByRole("option", { name: "Gemini 4 Neon" })).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: /new session/i }));
       await user.type(screen.getByLabelText(/prompt/i), "Run baseline turn");

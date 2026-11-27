@@ -45,15 +45,16 @@ import {
 } from "./chatClient.js";
 import { getCursorStore } from "./cursorStore.js";
 import { IconButton } from "./IconButton.js";
-import { PanelLeftIcon, RefreshCwIcon } from "./icons.js";
+import { PanelLeftIcon, PlusIcon, XIcon } from "./icons.js";
 import { PermissionCard, QuestionCard } from "./InteractiveCards.js";
 import { LiveTurnView, MessageTurnItem } from "./MessageTurnItem.js";
 import type { ExplorerTargetRequest } from "./ExplorerPanel.js";
 import type { ProviderInspectorTab } from "./ProviderInspector.js";
-import { isSameResource, ResourceChips } from "./ResourceChips.js";
+import { isSameResource } from "./ResourceChips.js";
 import { SidebarSkillsSection } from "./SidebarSkillsSection.js";
 import { getSkillPackInfo } from "./skillGroups.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
+import { WorkspaceScopePopover } from "./WorkspaceScopePopover.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
 const DiffViewer = lazy(() =>
@@ -68,11 +69,11 @@ const ArtifactsDrawer = lazy(() =>
 const ExplorerPanel = lazy(() =>
   import("./ExplorerPanel.js").then((mod) => ({ default: mod.ExplorerPanel }))
 );
+const NewSessionModal = lazy(() =>
+  import("./NewSessionModal.js").then((mod) => ({ default: mod.NewSessionModal }))
+);
 const ProviderInspector = lazy(() =>
   import("./ProviderInspector.js").then((mod) => ({ default: mod.ProviderInspector }))
-);
-const ResourcePicker = lazy(() =>
-  import("./ResourcePicker.js").then((mod) => ({ default: mod.ResourcePicker }))
 );
 
 const INITIAL_SSE_RECONNECT_DELAY_MS = 250;
@@ -277,13 +278,14 @@ export function ChatWorkspace() {
   const [draftModel, setDraftModel] = useState<string>("");
   const [draftEffort, setDraftEffort] = useState<ReasoningEffort | "">("");
   const [draftAttachments, setDraftAttachments] = useState<AttachedResource[]>([]);
-  const [showDraftPicker, setShowDraftPicker] = useState<boolean>(false);
+  const [newSessionOpen, setNewSessionOpen] = useState<boolean>(false);
   const [slashMenuOpen, setSlashMenuOpen] = useState<boolean>(false);
 
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [sessionTitleInput, setSessionTitleInput] = useState<string>("");
-  const [showActivePicker, setShowActivePicker] = useState<boolean>(false);
+  const [workspaceScopeOpen, setWorkspaceScopeOpen] = useState<boolean>(false);
+  const [workspacePickerOpen, setWorkspacePickerOpen] = useState<boolean>(false);
   const [gitInspectorOpen, setGitInspectorOpen] = useState<boolean>(false);
   const [documentLibraryOpen, setDocumentLibraryOpen] = useState<boolean>(false);
   const [artifactsOpen, setArtifactsOpen] = useState<boolean>(false);
@@ -435,7 +437,8 @@ export function ChatWorkspace() {
 
   const selectSession = useCallback((nextId: string | null) => {
     setActiveSessionId(nextId);
-    setShowActivePicker(false);
+    setWorkspaceScopeOpen(false);
+    setWorkspacePickerOpen(false);
     setSlashMenuOpen(false);
     if (typeof window !== "undefined" && window.innerWidth < 1024) {
       setSidebarOpen(false);
@@ -1038,9 +1041,9 @@ export function ChatWorkspace() {
     setDraftAttachments((prev) => prev.filter((item) => !isSameResource(item, resource)));
   };
 
-  const handleCreateSession = async () => {
+  const handleCreateSession = async (): Promise<boolean> => {
     if (!canCreateSession) {
-      return;
+      return false;
     }
     setWorkspaceError(null);
     setIsCreatingSession(true);
@@ -1058,7 +1061,6 @@ export function ChatWorkspace() {
       setDraftModel("");
       setDraftEffort("");
       setDraftAttachments([]);
-      setShowDraftPicker(false);
       setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
       selectSession(created.id);
       if (created.repoName) {
@@ -1068,8 +1070,10 @@ export function ChatWorkspace() {
           showErrors: false
         });
       }
+      return true;
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : "Failed to create session");
+      return false;
     } finally {
       setIsCreatingSession(false);
     }
@@ -1561,210 +1565,29 @@ export function ChatWorkspace() {
       {sidebarOpen && (
         <aside
           aria-label="Workspace sidebar"
-          className="fixed inset-y-0 left-0 z-40 flex w-[min(22rem,88vw)] shrink-0 flex-col gap-4 overflow-y-auto border-r border-zinc-800/80 bg-[#18181b] p-3.5 pt-[max(0.875rem,env(safe-area-inset-top))] pb-[max(0.875rem,env(safe-area-inset-bottom))] shadow-2xl lg:static lg:z-auto lg:w-80 lg:bg-zinc-900/40 lg:pt-3.5 lg:pb-3.5 lg:shadow-none"
+          className="fixed inset-y-0 left-0 z-40 flex w-[min(22rem,88vw)] shrink-0 flex-col gap-3 overflow-y-auto border-r border-zinc-800/80 bg-[#18181b] p-3.5 pt-[max(0.875rem,env(safe-area-inset-top))] pb-[max(0.875rem,env(safe-area-inset-bottom))] shadow-2xl lg:static lg:z-auto lg:w-76 lg:bg-zinc-900/40 lg:pt-3.5 lg:pb-3.5 lg:shadow-none"
         >
-          <div className="flex flex-col gap-2.5 rounded-xl border border-zinc-800/80 bg-zinc-950/70 p-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                New Conversation
-              </h2>
-              <button
-                type="button"
-                aria-label="Close sidebar"
+          <div className="flex items-center justify-between gap-2 px-1">
+            <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+              Sessions
+            </h2>
+            <div className="flex items-center gap-1">
+              <IconButton
+                label="Close sidebar"
+                tooltip="Close sidebar"
+                size="sm"
                 onClick={() => setSidebarOpen(false)}
-                className="min-h-10 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 lg:hidden"
+                className="lg:hidden"
               >
-                Close
-              </button>
+                <XIcon />
+              </IconButton>
             </div>
-
-            <div className="flex flex-col gap-1">
-              <label htmlFor="repo-select" className="text-[11px] font-medium text-zinc-400">
-                Target Repository
-              </label>
-              <select
-                id="repo-select"
-                value={selectedRepo}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setSelectedRepo(next);
-                  if (next === "") {
-                    setDraftMode("plan");
-                  }
-                }}
-                className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
-              >
-                <option value="">None (Read-Only Context/Docs)</option>
-                {repos.map((repo) => (
-                  <option key={repo.name} value={repo.name}>
-                    {repo.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <label htmlFor="session-title" className="text-[11px] font-medium text-zinc-400">
-                Session Title
-              </label>
-              <input
-                id="session-title"
-                type="text"
-                value={sessionTitleInput}
-                onChange={(e) => setSessionTitleInput(e.target.value)}
-                placeholder="Optional session title"
-                className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-base text-zinc-100 placeholder:text-zinc-400 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <div className="flex flex-col gap-1">
-                <label htmlFor="new-model-select" className="text-[11px] font-medium text-zinc-400">
-                  Model
-                </label>
-                <select
-                  id="new-model-select"
-                  value={draftModel}
-                  onChange={(e) => setDraftModel(e.target.value)}
-                  className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
-                >
-                  <option value="">Default Model</option>
-                  {draftModelChoices.map((choice) => (
-                    <option key={choice.value} value={choice.value}>
-                      {choice.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="flex flex-col gap-1">
-                <label htmlFor="new-effort-select" className="text-[11px] font-medium text-zinc-400">
-                  Effort
-                </label>
-                <select
-                  id="new-effort-select"
-                  value={draftEffort}
-                  onChange={(e) => setDraftEffort(e.target.value as ReasoningEffort | "")}
-                  className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
-                >
-                  <option value="">Default Effort</option>
-                  {draftEffortChoices.map((choice) => (
-                    <option key={choice.value} value={choice.value}>
-                      {choice.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {providers.length > 1 && (
-              <div className="flex flex-col gap-1">
-                <label htmlFor="provider-select" className="text-[11px] font-medium text-zinc-400">
-                  Provider
-                </label>
-                <select
-                  id="provider-select"
-                  value={selectedProviderId}
-                  onChange={(e) => setSelectedProviderId(e.target.value)}
-                  className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
-                >
-                  {providers.map((provider) => (
-                    <option key={provider.id} value={provider.id}>
-                      {provider.displayName}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-              <div
-                className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5"
-                role="group"
-                aria-label="New session mode"
-              >
-                <button
-                  type="button"
-                  aria-pressed={effectiveDraftMode === "plan"}
-                  onClick={() => setDraftMode("plan")}
-                  className={`min-h-10 rounded-md px-2.5 py-1 text-[11px] font-medium transition focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8 ${
-                    effectiveDraftMode === "plan"
-                      ? "bg-sky-500/20 text-sky-200"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  Plan
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={effectiveDraftMode === "execute"}
-                  disabled={selectedRepo === ""}
-                  onClick={() => setDraftMode("execute")}
-                  className={`min-h-10 rounded-md px-2.5 py-1 text-[11px] font-medium transition focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-8 ${
-                    effectiveDraftMode === "execute"
-                      ? "bg-emerald-500/20 text-emerald-200"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  Execute
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setShowDraftPicker((prev) => !prev)}
-                className="min-h-10 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9"
-              >
-                + Attach Folder / File
-              </button>
-            </div>
-
-            <ResourceChips resources={draftAttachments} onRemove={handleRemoveDraft} />
-
-            {showDraftPicker && (
-              <Suspense fallback={null}>
-                <ResourcePicker
-                  attachedResources={draftAttachments}
-                  onAttach={handleAttachDraft}
-                  onClose={() => setShowDraftPicker(false)}
-                />
-              </Suspense>
-            )}
-
-            <button
-              type="button"
-              onClick={() => void handleCreateSession()}
-              disabled={!canCreateSession}
-              className="min-h-11 w-full rounded-xl bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {isCreatingSession ? "Creating…" : "New Session"}
-            </button>
-
-            <SidebarSkillsSection
-              skills={activeProviderSkills}
-              hasActiveSession={Boolean(activeSession)}
-              onManageSkills={() => {
-                setProviderInspectorTab("skills");
-                setProviderInspectorOpen(true);
-              }}
-              onInsertSkill={(skillName) => {
-                const nextVal = `/${skillName} `;
-                setPromptInput(nextVal);
-                if (activeSessionId) {
-                  writeSessionDraft(activeSessionId, nextVal);
-                }
-                promptTextareaRef.current?.focus();
-              }}
-            />
           </div>
 
           <div className="flex flex-1 flex-col gap-2 overflow-y-auto">
-            <h2 className="px-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              Sessions
-            </h2>
             {sessions.length === 0 ? (
               <p className="px-1 text-xs text-zinc-400">
-                No sessions yet. Select a repository or attach a workspace folder and create a session.
+                No sessions yet. Click + to create a session.
               </p>
             ) : (
               <div className="flex flex-col gap-1">
@@ -1792,6 +1615,23 @@ export function ChatWorkspace() {
               </div>
             )}
           </div>
+
+          <SidebarSkillsSection
+            skills={activeProviderSkills}
+            hasActiveSession={Boolean(activeSession)}
+            onManageSkills={() => {
+              setProviderInspectorTab("skills");
+              setProviderInspectorOpen(true);
+            }}
+            onInsertSkill={(skillName) => {
+              const nextVal = `/${skillName} `;
+              setPromptInput(nextVal);
+              if (activeSessionId) {
+                writeSessionDraft(activeSessionId, nextVal);
+              }
+              promptTextareaRef.current?.focus();
+            }}
+          />
         </aside>
       )}
 
@@ -1813,76 +1653,44 @@ export function ChatWorkspace() {
                 <h2 className="truncate text-sm font-semibold text-zinc-100">
                   {activeSession.title}
                 </h2>
-                <select
-                  aria-label="Switch target repo"
-                  value={activeSession.repoName ?? ""}
+                <WorkspaceScopePopover
+                  repoName={activeSession.repoName}
+                  repos={repos}
+                  attachedResources={activeSession.attachedResources}
+                  repoSyncStatus={repoSyncStatus}
+                  isSyncingRepo={isSyncingRepo}
+                  syncNotice={syncNotice}
                   disabled={isSending || isUpdatingSession}
-                  onChange={(e) => {
-                    const nextRepo = e.target.value || null;
-                    if (nextRepo !== activeSession.repoName) {
-                      void handleUpdateActiveSession({ repoName: nextRepo });
+                  open={workspaceScopeOpen}
+                  onOpenChange={setWorkspaceScopeOpen}
+                  showPicker={workspacePickerOpen}
+                  onShowPickerChange={setWorkspacePickerOpen}
+                  onChangeRepo={(nextRepo) => {
+                    void handleUpdateActiveSession({ repoName: nextRepo });
+                  }}
+                  onSyncRepo={() => {
+                    if (activeSession.repoName) {
+                      void syncRepository(activeSession.repoName, {
+                        force: true,
+                        allowAutoPull: !isSending,
+                        showErrors: true
+                      });
                     }
                   }}
-                  className="min-h-11 rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-0.5 font-mono text-base text-zinc-300 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:text-[11px]"
-                >
-                  <option value="" disabled={activeSession.attachedResources.length === 0}>
-                    read-only
-                  </option>
-                  {repos.map((repo) => (
-                    <option key={repo.name} value={repo.name}>
-                      {repo.name}
-                    </option>
-                  ))}
-                </select>
-                {activeSession.repoName && (
-                  <div className="inline-flex items-center gap-1 rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
-                    {repoSyncStatus?.repoName === activeSession.repoName && (
-                      <>
-                        <span className="text-zinc-300">
-                          {repoSyncStatus.branch ?? "detached"}
-                        </span>
-                        {repoSyncStatus.ahead > 0 && (
-                          <span className="text-sky-300 tabular-nums">
-                            ↑{repoSyncStatus.ahead}
-                          </span>
-                        )}
-                        {repoSyncStatus.behind > 0 && (
-                          <span className="text-amber-300 tabular-nums">
-                            ↓{repoSyncStatus.behind}
-                          </span>
-                        )}
-                        {!repoSyncStatus.clean && (
-                          <span className="text-amber-300">· dirty</span>
-                        )}
-                      </>
-                    )}
-                    <IconButton
-                      label="Sync repository"
-                      tooltip={isSyncingRepo ? "Syncing repository…" : "Sync repository"}
-                      size="sm"
-                      disabled={isSyncingRepo || isSending}
-                      onClick={() =>
-                        void syncRepository(activeSession.repoName!, {
-                          force: true,
-                          allowAutoPull: !isSending,
-                          showErrors: true
-                        })
-                      }
-                      className="border-transparent bg-transparent"
-                    >
-                      <RefreshCwIcon
-                        className={`h-3.5 w-3.5 shrink-0 ${
-                          isSyncingRepo ? "motion-safe:animate-spin" : ""
-                        }`}
-                      />
-                    </IconButton>
-                  </div>
-                )}
-                {syncNotice && (
-                  <span role="status" className="text-[11px] text-zinc-400">
-                    {syncNotice}
-                  </span>
-                )}
+                  onAttachResource={handleAttachActive}
+                  onRemoveResource={handleRemoveActiveAttachment}
+                  onOpenResource={(resource) => {
+                    setExplorerTarget({
+                      zone: resource.zone,
+                      ...(resource.zone === "repos" && activeSession.repoName
+                        ? { repoName: activeSession.repoName }
+                        : {}),
+                      path: resource.path,
+                      requestId: Date.now()
+                    });
+                    setExplorerOpen(true);
+                  }}
+                />
                 {streamStatus === "reconnecting" && (
                   <span
                     role="status"
@@ -1928,6 +1736,14 @@ export function ChatWorkspace() {
                 )}
               </div>
             )}
+
+            <IconButton
+              label="New conversation"
+              tooltip="New conversation"
+              onClick={() => setNewSessionOpen(true)}
+            >
+              <PlusIcon />
+            </IconButton>
 
             {activeSession?.repoName && (
               <button
@@ -2026,27 +1842,6 @@ export function ChatWorkspace() {
               className="mx-auto min-h-0 w-full max-w-3xl flex-1 overflow-y-auto pr-1"
             >
               <div ref={contentRef} className="flex min-h-full flex-col gap-4">
-                <ResourceChips
-                  resources={activeSession.attachedResources}
-                  disabled={
-                    isSending ||
-                    isUpdatingSession ||
-                    (activeSession.repoName === null && activeSession.attachedResources.length <= 1)
-                  }
-                  onRemove={handleRemoveActiveAttachment}
-                />
-
-                {showActivePicker && (
-                  <Suspense fallback={null}>
-                    <ResourcePicker
-                      attachedResources={activeSession.attachedResources}
-                      disabled={isSending || isUpdatingSession}
-                      onAttach={handleAttachActive}
-                      onClose={() => setShowActivePicker(false)}
-                    />
-                  </Suspense>
-                )}
-
                 {hasMoreMessages && (
                   <div className="flex justify-center">
                     <button
@@ -2297,7 +2092,10 @@ export function ChatWorkspace() {
                       <button
                         type="button"
                         disabled={isSending || isUpdatingSession}
-                        onClick={() => setShowActivePicker((prev) => !prev)}
+                        onClick={() => {
+                          setWorkspaceScopeOpen(true);
+                          setWorkspacePickerOpen(true);
+                        }}
                         className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
                       >
                         + Attach
@@ -2460,11 +2258,50 @@ export function ChatWorkspace() {
             </div>
           </div>
         ) : (
-          <div className="flex flex-1 items-center justify-center p-8 text-center text-sm text-zinc-400">
-            Select a session from the sidebar or create a new conversation to start chatting.
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center text-sm text-zinc-400">
+            <p>Select a session from the sidebar or start a new conversation.</p>
+            <button
+              type="button"
+              onClick={() => setNewSessionOpen(true)}
+              className="min-h-10 cursor-pointer rounded-xl bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-white focus-visible:ring-2 focus-visible:ring-zinc-400"
+            >
+              + New Conversation
+            </button>
           </div>
         )}
       </div>
+
+      {newSessionOpen && (
+        <Suspense fallback={null}>
+          <NewSessionModal
+            open={newSessionOpen}
+            repos={repos}
+            providers={providers}
+            selectedRepo={selectedRepo}
+            onChangeSelectedRepo={setSelectedRepo}
+            sessionTitle={sessionTitleInput}
+            onChangeSessionTitle={setSessionTitleInput}
+            selectedProviderId={selectedProviderId}
+            onChangeProviderId={setSelectedProviderId}
+            draftMode={draftMode}
+            onChangeDraftMode={setDraftMode}
+            draftModel={draftModel}
+            onChangeDraftModel={setDraftModel}
+            draftEffort={draftEffort}
+            onChangeDraftEffort={setDraftEffort}
+            modelChoices={draftModelChoices}
+            effortChoices={draftEffortChoices}
+            draftAttachments={draftAttachments}
+            onAttachDraft={handleAttachDraft}
+            onRemoveDraft={handleRemoveDraft}
+            canCreateSession={canCreateSession}
+            isCreatingSession={isCreatingSession}
+            errorMessage={workspaceError}
+            onCreateSession={handleCreateSession}
+            onClose={() => setNewSessionOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {activeSession?.repoName && gitInspectorOpen && (
         <Suspense fallback={null}>
