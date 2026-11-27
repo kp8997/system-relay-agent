@@ -18,6 +18,8 @@ import {
   type DocumentSearchItem,
   type DocumentZone,
   type GetSessionResponse,
+  type MessageAttachmentMimeType,
+  type MessageAttachmentRecord,
   type QuestionAnswer,
   type QuestionOption,
   type QuestionRecord,
@@ -70,7 +72,30 @@ export interface AddMessageInput {
   sessionId: string;
   role: ChatRole;
   content: string;
+  attachmentIds?: readonly string[];
 }
+
+export interface CreatePendingAttachmentInput {
+  id?: string;
+  sessionId: string;
+  filename: string;
+  storedName: string;
+  mimeType: MessageAttachmentMimeType;
+  sizeBytes: number;
+  sha256: string;
+  createdAt?: string;
+}
+
+export interface StoredMessageAttachment {
+  record: MessageAttachmentRecord;
+  storedName: string;
+  sha256: string;
+}
+
+export type DeletePendingAttachmentOutcome =
+  | { outcome: "not_found" }
+  | { outcome: "already_bound" }
+  | { outcome: "deleted"; attachment: StoredMessageAttachment };
 
 export interface AppendEventInput<T extends SessionEventType = SessionEventType> {
   sessionId: string;
@@ -155,7 +180,12 @@ export interface RelayDatabase {
   updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null;
   listSessions(): SessionRecord[];
   getSession(sessionId: string, options?: GetSessionOptions): GetSessionResponse | null;
+  deleteSession(sessionId: string): boolean;
   addMessage(input: AddMessageInput): ChatMessage;
+  createPendingAttachment(input: CreatePendingAttachmentInput): MessageAttachmentRecord;
+  getAttachment(sessionId: string, attachmentId: string): StoredMessageAttachment | null;
+  deletePendingAttachment(sessionId: string, attachmentId: string): DeletePendingAttachmentOutcome;
+  listMessageAttachments(sessionId: string, messageId: string): StoredMessageAttachment[];
   appendEvent<T extends SessionEventType>(input: AppendEventInput<T>): SessionEvent<T>;
   listEventsAfter(sessionId: string, afterEventId?: number): SessionEvent[];
   createApproval(input: CreateApprovalInput): ApprovalRecord;
@@ -476,7 +506,55 @@ const AUXILIARY_TABLES_SQL = `
     content,
     tokenize = 'unicode61'
   );
+
+  CREATE TABLE IF NOT EXISTS message_attachments (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    message_id TEXT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    stored_name TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_message_attachments_session_msg
+    ON message_attachments(session_id, message_id, created_at);
 `;
+
+interface MessageAttachmentRow {
+  id: string;
+  session_id: string;
+  message_id: string | null;
+  filename: string;
+  stored_name: string;
+  mime_type: MessageAttachmentMimeType;
+  size_bytes: number;
+  sha256: string;
+  created_at: string;
+}
+
+function buildAttachmentUrl(sessionId: string, attachmentId: string): string {
+  return `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}`;
+}
+
+function mapAttachmentRow(row: MessageAttachmentRow): StoredMessageAttachment {
+  return {
+    record: {
+      id: row.id,
+      sessionId: row.session_id,
+      messageId: row.message_id ?? null,
+      filename: row.filename,
+      mimeType: row.mime_type,
+      sizeBytes: row.size_bytes,
+      url: buildAttachmentUrl(row.session_id, row.id),
+      createdAt: row.created_at
+    },
+    storedName: row.stored_name,
+    sha256: row.sha256
+  };
+}
 
 function parseAttachedResourcesJson(raw: string): AttachedResource[] {
   try {
@@ -855,7 +933,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
       CREATE TABLE sessions (${SESSIONS_TABLE_SQL});
       CREATE TABLE events (${EVENTS_TABLE_SQL});
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '8')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '9')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
     db.pragma("foreign_keys = ON");
@@ -872,13 +950,14 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     sessionColumns.has("effort");
 
   if (
-    version === "8" &&
+    version === "9" &&
     hasLatestColumns &&
     tableExists(db, "turn_usage") &&
     tableExists(db, "documents") &&
     tableExists(db, "documents_fts") &&
     tableExists(db, "artifacts") &&
-    tableExists(db, "artifacts_fts")
+    tableExists(db, "artifacts_fts") &&
+    tableExists(db, "message_attachments")
   ) {
     db.exec(AUXILIARY_TABLES_SQL);
     db.pragma("foreign_keys = ON");
@@ -939,7 +1018,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
 
     db.exec(`
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '8')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '9')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
   });
@@ -1027,6 +1106,46 @@ export function createDatabase(dbPath: string): RelayDatabase {
   const insertMessageStmt = db.prepare(`
     INSERT INTO messages (id, session_id, role, content, created_at)
     VALUES (?, ?, ?, ?, ?)
+  `);
+  const deleteSessionArtifactsFtsStmt = db.prepare(`
+    DELETE FROM artifacts_fts
+    WHERE artifact_id IN (SELECT id FROM artifacts WHERE session_id = ?)
+  `);
+  const deleteSessionStmt = db.prepare(`
+    DELETE FROM sessions
+    WHERE id = ?
+  `);
+  const insertAttachmentStmt = db.prepare(`
+    INSERT INTO message_attachments (
+      id, session_id, message_id, filename, stored_name, mime_type, size_bytes, sha256, created_at
+    )
+    VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)
+  `);
+  const getAttachmentStmt = db.prepare(`
+    SELECT id, session_id, message_id, filename, stored_name, mime_type, size_bytes, sha256, created_at
+    FROM message_attachments
+    WHERE id = ? AND session_id = ?
+  `);
+  const bindAttachmentToMessageStmt = db.prepare(`
+    UPDATE message_attachments
+    SET message_id = ?
+    WHERE id = ? AND session_id = ? AND message_id IS NULL
+  `);
+  const deletePendingAttachmentStmt = db.prepare(`
+    DELETE FROM message_attachments
+    WHERE id = ? AND session_id = ? AND message_id IS NULL
+  `);
+  const listBoundAttachmentsBySessionStmt = db.prepare(`
+    SELECT id, session_id, message_id, filename, stored_name, mime_type, size_bytes, sha256, created_at
+    FROM message_attachments
+    WHERE session_id = ? AND message_id IS NOT NULL
+    ORDER BY created_at ASC, rowid ASC
+  `);
+  const listAttachmentsByMessageStmt = db.prepare(`
+    SELECT id, session_id, message_id, filename, stored_name, mime_type, size_bytes, sha256, created_at
+    FROM message_attachments
+    WHERE session_id = ? AND message_id = ?
+    ORDER BY created_at ASC, rowid ASC
   `);
   const touchSessionStmt = db.prepare(`
     UPDATE sessions
@@ -1422,16 +1541,63 @@ export function createDatabase(dbPath: string): RelayDatabase {
   const addMessageTx = db.transaction((input: AddMessageInput): ChatMessage => {
     const id = randomUUID();
     const now = new Date().toISOString();
+    const attachmentIds = input.attachmentIds ? Array.from(new Set(input.attachmentIds)) : [];
+    if (attachmentIds.length > 4) {
+      throw new Error("A single message cannot include more than 4 image attachments");
+    }
+
+    const boundRecords: MessageAttachmentRecord[] = [];
+    for (const attachmentId of attachmentIds) {
+      const existing = getAttachmentStmt.get(attachmentId, input.sessionId) as
+        | MessageAttachmentRow
+        | undefined;
+      if (!existing) {
+        throw new Error(`Attachment "${attachmentId}" was not found for this session`);
+      }
+      if (existing.message_id !== null) {
+        throw new Error(`Attachment "${attachmentId}" is already attached to a message`);
+      }
+    }
+
     insertMessageStmt.run(id, input.sessionId, input.role, input.content, now);
+    for (const attachmentId of attachmentIds) {
+      bindAttachmentToMessageStmt.run(id, attachmentId, input.sessionId);
+      const updated = getAttachmentStmt.get(attachmentId, input.sessionId) as MessageAttachmentRow;
+      boundRecords.push(mapAttachmentRow(updated).record);
+    }
+
     touchSessionStmt.run(now, input.sessionId);
     return {
       id,
       sessionId: input.sessionId,
       role: input.role,
       content: input.content,
+      ...(boundRecords.length > 0 ? { attachments: boundRecords } : {}),
       createdAt: now
     };
   });
+
+  const deleteSessionTx = db.transaction((sessionId: string): boolean => {
+    deleteSessionArtifactsFtsStmt.run(sessionId);
+    const info = deleteSessionStmt.run(sessionId);
+    return info.changes > 0;
+  });
+
+  const deletePendingAttachmentTx = db.transaction(
+    (sessionId: string, attachmentId: string): DeletePendingAttachmentOutcome => {
+      const existing = getAttachmentStmt.get(attachmentId, sessionId) as
+        | MessageAttachmentRow
+        | undefined;
+      if (!existing) {
+        return { outcome: "not_found" };
+      }
+      if (existing.message_id !== null) {
+        return { outcome: "already_bound" };
+      }
+      deletePendingAttachmentStmt.run(attachmentId, sessionId);
+      return { outcome: "deleted", attachment: mapAttachmentRow(existing) };
+    }
+  );
 
   const resolveApprovalTx = db.transaction(
     (sessionId: string, approvalId: string, decision: ApprovalDecision): ResolveApprovalOutcome => {
@@ -1643,10 +1809,29 @@ export function createDatabase(dbPath: string): RelayDatabase {
         mapQuestionRow
       );
       const usageSummary = buildSessionUsageSummary(sessionId);
+      const attachmentRows = listBoundAttachmentsBySessionStmt.all(
+        sessionId
+      ) as MessageAttachmentRow[];
+      const attachmentsByMessageId = new Map<string, MessageAttachmentRecord[]>();
+      for (const attRow of attachmentRows) {
+        if (!attRow.message_id) {
+          continue;
+        }
+        const list = attachmentsByMessageId.get(attRow.message_id) ?? [];
+        list.push(mapAttachmentRow(attRow).record);
+        attachmentsByMessageId.set(attRow.message_id, list);
+      }
+      const hydratedMessages = messageRows.map((msgRow) => {
+        const msg = mapMessageRow(msgRow);
+        const msgAttachments = attachmentsByMessageId.get(msg.id);
+        return msgAttachments && msgAttachments.length > 0
+          ? { ...msg, attachments: msgAttachments }
+          : msg;
+      });
 
       return {
         session: mapSessionRow(row),
-        messages: messageRows.map(mapMessageRow),
+        messages: hydratedMessages,
         latestEventId: latestRow?.latest_id ?? 0,
         activeTurn: false,
         pendingApprovals,
@@ -1659,8 +1844,43 @@ export function createDatabase(dbPath: string): RelayDatabase {
         ...(isPaginated ? { hasMoreMessages, totalMessageCount } : {})
       };
     },
+    deleteSession(sessionId: string): boolean {
+      return deleteSessionTx(sessionId);
+    },
     addMessage(input: AddMessageInput): ChatMessage {
       return addMessageTx(input);
+    },
+    createPendingAttachment(input: CreatePendingAttachmentInput): MessageAttachmentRecord {
+      const id = input.id ?? randomUUID();
+      const createdAt = input.createdAt ?? new Date().toISOString();
+      insertAttachmentStmt.run(
+        id,
+        input.sessionId,
+        input.filename,
+        input.storedName,
+        input.mimeType,
+        input.sizeBytes,
+        input.sha256,
+        createdAt
+      );
+      const saved = getAttachmentStmt.get(id, input.sessionId) as MessageAttachmentRow;
+      return mapAttachmentRow(saved).record;
+    },
+    getAttachment(sessionId: string, attachmentId: string): StoredMessageAttachment | null {
+      const row = getAttachmentStmt.get(attachmentId, sessionId) as
+        | MessageAttachmentRow
+        | undefined;
+      return row ? mapAttachmentRow(row) : null;
+    },
+    deletePendingAttachment(sessionId: string, attachmentId: string): DeletePendingAttachmentOutcome {
+      return deletePendingAttachmentTx(sessionId, attachmentId);
+    },
+    listMessageAttachments(sessionId: string, messageId: string): StoredMessageAttachment[] {
+      const rows = listAttachmentsByMessageStmt.all(
+        sessionId,
+        messageId
+      ) as MessageAttachmentRow[];
+      return rows.map(mapAttachmentRow);
     },
     appendEvent<T extends SessionEventType>(input: AppendEventInput<T>): SessionEvent<T> {
       const now = new Date().toISOString();

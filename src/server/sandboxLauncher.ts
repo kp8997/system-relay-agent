@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import type { AttachedResource, SessionMode } from "../shared/chat.js";
 import { StdioAcpRuntime, type AgentRuntime, type BuildAcpProcessSpec } from "./acpRuntime.js";
@@ -56,12 +57,14 @@ export interface SandboxConfig {
 
 export interface DockerSandboxOptions extends Partial<SandboxConfig> {
   reposRoot: string;
+  sessionAttachmentsRoot?: string;
   timeoutMs?: number;
   provider?: AgentProviderAdapter;
   providerRegistry?: ProviderRegistry;
 }
 
 export interface SandboxTarget {
+  sessionId?: string;
   repoName: string | null;
   attachedResources?: AttachedResource[];
   mode?: SessionMode;
@@ -293,6 +296,31 @@ export function buildDockerSandboxArgs(
     `${uploadedDocsRoot}:${CONTAINER_WORKSPACE_ROOT}/uploaded_documents:ro`
   );
 
+  const rawSessionId =
+    typeof targetOrRepoName === "object" && targetOrRepoName !== null
+      ? targetOrRepoName.sessionId?.trim()
+      : undefined;
+  if (rawSessionId && options.sessionAttachmentsRoot) {
+    if (
+      rawSessionId.includes("/") ||
+      rawSessionId.includes("\\") ||
+      rawSessionId.includes("..") ||
+      rawSessionId.includes("\0") ||
+      rawSessionId.startsWith("-")
+    ) {
+      throw new Error("Invalid sessionId for sandbox attachment mount");
+    }
+    const attachmentsRoot = path.resolve(
+      assertNonEmptyOption(options.sessionAttachmentsRoot, "sessionAttachmentsRoot")
+    );
+    const sessionAttachmentsDir = path.join(attachmentsRoot, rawSessionId);
+    fs.mkdirSync(sessionAttachmentsDir, { recursive: true });
+    volumeArgs.push(
+      "-v",
+      `${sessionAttachmentsDir}:${CONTAINER_WORKSPACE_ROOT}/session_attachments:ro`
+    );
+  }
+
   if (options.skillsRoot !== undefined && launchSpec.skillsContainerDir) {
     const trimmedSkills = options.skillsRoot.trim();
     if (trimmedSkills.length > 0) {
@@ -413,6 +441,7 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
       knownProviderIds
     );
     const target: SandboxTarget = {
+      sessionId: input.sessionId,
       repoName: input.repoName,
       attachedResources: input.attachedResources,
       mode: input.mode

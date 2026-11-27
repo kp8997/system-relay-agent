@@ -91,6 +91,12 @@ describe("MarkdownContent Mermaid and Math extensions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.queryByRole("dialog", { name: "Expanded Mermaid diagram" })).toBeNull();
 
+    // Clicking the rendered diagram surface directly opens the lightbox as well.
+    fireEvent.click(screen.getByRole("button", { name: "Open Mermaid diagram viewer" }));
+    expect(screen.getByRole("dialog", { name: "Expanded Mermaid diagram" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog", { name: "Expanded Mermaid diagram" })).toBeNull();
+
     fireEvent.click(screen.getByRole("button", { name: "Download SVG" }));
     expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
     expect(anchorClickSpy).toHaveBeenCalledTimes(1);

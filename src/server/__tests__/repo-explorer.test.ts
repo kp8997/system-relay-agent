@@ -12,7 +12,7 @@ import type { AgentRuntime } from "../acpRuntime.js";
 import { createRelayApp } from "../app.js";
 import { loadSandboxConfig, type ServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
-import { MAX_EXPLORER_FILE_BYTES } from "../repoExplorer.js";
+import { MAX_EXPLORER_FILE_BYTES, inferLanguageFromPath } from "../repoExplorer.js";
 
 const AUTH_HEADERS = {
   "Tailscale-User-Login": "owner@example.com"
@@ -256,5 +256,15 @@ describe("Repo Explorer API (#38)", () => {
     releaseTurn();
     await new Promise((resolve) => setTimeout(resolve, 25));
     db.close();
+  });
+
+  it("infers CodeMirror languages for Ruby, YAML, SQL, Dockerfile, and Shell paths", () => {
+    expect(inferLanguageFromPath("Gemfile")).toBe("ruby");
+    expect(inferLanguageFromPath("Rakefile")).toBe("ruby");
+    expect(inferLanguageFromPath("app/services/tasks/generate_onboarding_tasks.rb")).toBe("ruby");
+    expect(inferLanguageFromPath("db/schema.sql")).toBe("sql");
+    expect(inferLanguageFromPath("config/deploy.yml")).toBe("yaml");
+    expect(inferLanguageFromPath("Dockerfile")).toBe("dockerfile");
+    expect(inferLanguageFromPath("scripts/setup.sh")).toBe("shell");
   });
 });

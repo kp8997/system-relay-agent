@@ -11,6 +11,7 @@ import {
   type ChatMessage,
   type ContextUsageSnapshot,
   type GitRepoStatusResponse,
+  type MessageAttachmentRecord,
   type ProviderCapabilitiesResponse,
   type ProviderSummary,
   type QuestionRecord,
@@ -30,6 +31,7 @@ import {
   answerSessionQuestion,
   cancelSessionTurn,
   createSession,
+  deleteSessionAttachment,
   fetchGitStatus,
   fetchProviderCapabilities,
   fetchProviders,
@@ -44,22 +46,31 @@ import {
   sendSessionMessage,
   stageGitFiles,
   subscribeToSessionEvents,
-  updateSession
+  updateSession,
+  uploadSessionAttachment
 } from "./chatClient.js";
 import { ActivityRail, type ActivityRailTab } from "./ActivityRail.js";
 import { getCursorStore } from "./cursorStore.js";
 import { IconButton } from "./IconButton.js";
-import { PanelLeftIcon, PlusIcon, XIcon } from "./icons.js";
+import { ImageIcon, PanelLeftIcon, PlusIcon, XIcon } from "./icons.js";
+import {
+  CLIENT_MAX_IMAGES_PER_MESSAGE,
+  formatBytesCompact,
+  isSupportedImageFile
+} from "./imageMeta.js";
 import { PermissionCard, QuestionCard } from "./InteractiveCards.js";
 import { LiveTurnView, MessageTurnItem } from "./MessageTurnItem.js";
 import type { WorkspaceEditorTarget } from "./WorkspaceEditorView.js";
 import type { ProviderInspectorTab } from "./ProviderInspector.js";
 import { isSameResource } from "./ResourceChips.js";
-import { SidebarSkillsSection } from "./SidebarSkillsSection.js";
 import { getSkillPackInfo } from "./skillGroups.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
 import { WorkspaceScopePopover } from "./WorkspaceScopePopover.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
+
+const SidebarSkillsSection = lazy(() =>
+  import("./SidebarSkillsSection.js").then((mod) => ({ default: mod.SidebarSkillsSection }))
+);
 
 const DocumentLibrary = lazy(() =>
   import("./DocumentLibrary.js").then((mod) => ({ default: mod.DocumentLibrary }))
@@ -85,6 +96,21 @@ const WorkspaceFilesSidebar = lazy(() =>
 const ChangedFilesSummaryBar = lazy(() =>
   import("./ChangedFilesSummaryBar.js").then((mod) => ({ default: mod.ChangedFilesSummaryBar }))
 );
+const LazyMediaLightbox = lazy(() =>
+  import("./MediaLightbox.js").then((mod) => ({ default: mod.MediaLightbox }))
+);
+
+interface DraftImageUpload {
+  localId: string;
+  filename: string;
+  previewUrl: string;
+  originalBytes: number;
+  optimizedBytes: number;
+  wasOptimized: boolean;
+  status: "uploading" | "ready" | "error";
+  attachment?: MessageAttachmentRecord;
+  error?: string;
+}
 
 const INITIAL_SSE_RECONNECT_DELAY_MS = 250;
 const MAX_SSE_RECONNECT_DELAY_MS = 10_000;
@@ -1126,24 +1152,174 @@ export function ChatWorkspace() {
     }
   };
 
+  const [draftImages, setDraftImages] = useState<DraftImageUpload[]>([]);
+  const [imageUploadError, setImageUploadError] = useState<string | null>(null);
+  const [isDraggingImages, setIsDraggingImages] = useState(false);
+  const [previewDraftImage, setPreviewDraftImage] = useState<DraftImageUpload | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const draftImagesRef = useRef<DraftImageUpload[]>(draftImages);
+  draftImagesRef.current = draftImages;
+
+  useEffect(() => {
+    setImageUploadError(null);
+    setPreviewDraftImage(null);
+    setDraftImages((prev) => {
+      for (const item of prev) {
+        if (item.previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+      return [];
+    });
+  }, [activeSessionId]);
+
+  const handleUploadImageFiles = useCallback(
+    async (files: readonly File[]) => {
+      const targetSessionId = activeSessionIdRef.current;
+      if (!targetSessionId || files.length === 0) {
+        return;
+      }
+      setImageUploadError(null);
+
+      const imageFiles = files.filter((file) => isSupportedImageFile(file));
+      if (imageFiles.length === 0) {
+        setImageUploadError("Only PNG, JPEG, and WebP images can be attached.");
+        return;
+      }
+
+      const existingCount = draftImagesRef.current.filter((item) => item.status !== "error").length;
+      const availableSlots = Math.max(0, CLIENT_MAX_IMAGES_PER_MESSAGE - existingCount);
+      if (availableSlots === 0) {
+        setImageUploadError(`Maximum ${CLIENT_MAX_IMAGES_PER_MESSAGE} images per message.`);
+        return;
+      }
+      if (imageFiles.length > availableSlots) {
+        setImageUploadError(
+          `Only attached the first ${availableSlots} image(s); max ${CLIENT_MAX_IMAGES_PER_MESSAGE} per message.`
+        );
+      }
+
+      for (const rawFile of imageFiles.slice(0, availableSlots)) {
+        const localId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        const previewUrl =
+          typeof URL.createObjectURL === "function" ? URL.createObjectURL(rawFile) : "";
+
+        setDraftImages((prev) => [
+          ...prev,
+          {
+            localId,
+            filename: rawFile.name,
+            previewUrl,
+            originalBytes: rawFile.size,
+            optimizedBytes: rawFile.size,
+            wasOptimized: false,
+            status: "uploading"
+          }
+        ]);
+
+        try {
+          const { optimizeImageForUpload } = await import("./imageOptimizer.js");
+          const optimized = await optimizeImageForUpload(rawFile);
+          if (activeSessionIdRef.current !== targetSessionId) {
+            if (previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
+              URL.revokeObjectURL(previewUrl);
+            }
+            return;
+          }
+          const uploaded = await uploadSessionAttachment(targetSessionId, optimized.file);
+          if (activeSessionIdRef.current !== targetSessionId) {
+            void deleteSessionAttachment(targetSessionId, uploaded.id).catch(() => {});
+            return;
+          }
+          setDraftImages((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? {
+                    ...item,
+                    filename: uploaded.filename,
+                    originalBytes: optimized.originalBytes,
+                    optimizedBytes: uploaded.sizeBytes,
+                    wasOptimized: optimized.wasOptimized,
+                    status: "ready",
+                    attachment: uploaded
+                  }
+                : item
+            )
+          );
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "Failed to upload image";
+          setImageUploadError(message);
+          setDraftImages((prev) =>
+            prev.map((item) =>
+              item.localId === localId ? { ...item, status: "error", error: message } : item
+            )
+          );
+        }
+      }
+    },
+    []
+  );
+
+  const handleRemoveDraftImage = useCallback((localId: string) => {
+    const targetSessionId = activeSessionIdRef.current;
+    const item = draftImagesRef.current.find((entry) => entry.localId === localId);
+    if (!item) {
+      return;
+    }
+    if (item.previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
+      URL.revokeObjectURL(item.previewUrl);
+    }
+    if (targetSessionId && item.attachment) {
+      void deleteSessionAttachment(targetSessionId, item.attachment.id).catch(() => {});
+    }
+    setDraftImages((prev) => prev.filter((entry) => entry.localId !== localId));
+  }, []);
+
+  const readyAttachmentIds = draftImages
+    .filter((entry): entry is DraftImageUpload & { attachment: MessageAttachmentRecord } =>
+      entry.status === "ready" && Boolean(entry.attachment)
+    )
+    .map((entry) => entry.attachment.id);
+  const hasUploadingImages = draftImages.some((entry) => entry.status === "uploading");
+
   const sendPromptText = async (rawContent: string, clearComposer = false) => {
     const content = rawContent.trim();
-    if (!activeSessionId || !content || isSending) {
+    const attachmentIdsToSend = clearComposer ? readyAttachmentIds : [];
+    if (
+      !activeSessionId ||
+      isSending ||
+      hasUploadingImages ||
+      (!content && attachmentIdsToSend.length === 0)
+    ) {
       return;
     }
 
     const targetSessionId = activeSessionId;
+    const previousDraftImages = draftImages;
     setTurnError(null);
+    setImageUploadError(null);
     setStreamingText("");
     resetLiveActivity();
     setIsSending(true);
     pinToBottom();
     if (clearComposer) {
       setPromptInput("");
+      setDraftImages([]);
     }
 
     try {
-      const result = await sendSessionMessage(targetSessionId, content);
+      const result = await sendSessionMessage(
+        targetSessionId,
+        content,
+        attachmentIdsToSend.length > 0 ? attachmentIdsToSend : undefined
+      );
+      if (clearComposer) {
+        for (const item of previousDraftImages) {
+          if (item.previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
+            URL.revokeObjectURL(item.previewUrl);
+          }
+        }
+      }
       writeSessionDraft(targetSessionId, "");
       if (activeSessionIdRef.current !== targetSessionId) {
         return;
@@ -1155,6 +1331,7 @@ export function ChatWorkspace() {
       }
       if (clearComposer) {
         setPromptInput(rawContent);
+        setDraftImages(previousDraftImages);
         writeSessionDraft(targetSessionId, rawContent);
       }
       const message = error instanceof Error ? error.message : "Failed to run turn";
@@ -1162,6 +1339,42 @@ export function ChatWorkspace() {
       setIsSending(false);
     }
   };
+  const sendPromptTextRef = useRef(sendPromptText);
+  sendPromptTextRef.current = sendPromptText;
+
+  const pendingFollowUpRef = useRef<{ sessionId: string; instruction: string } | null>(null);
+  const [hasPendingFollowUp, setHasPendingFollowUp] = useState(false);
+
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || !(event.metaKey || event.ctrlKey) || event.altKey) {
+        return;
+      }
+      const key = event.key.toLowerCase();
+      if (key === "b" && !event.shiftKey) {
+        event.preventDefault();
+        setSidebarOpen((prev) => !prev);
+      } else if (key === "o" && event.shiftKey) {
+        event.preventDefault();
+        setNewSessionOpen(true);
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
+
+  useEffect(() => {
+    const queued = pendingFollowUpRef.current;
+    if (!queued || isSending) {
+      return;
+    }
+    if (queued.sessionId !== activeSessionId) {
+      return;
+    }
+    pendingFollowUpRef.current = null;
+    setHasPendingFollowUp(false);
+    void sendPromptTextRef.current(queued.instruction, false);
+  }, [activeSessionId, hasPendingFollowUp, isSending]);
 
   const handleSubmitPrompt = async (event: FormEvent) => {
     event.preventDefault();
@@ -1506,6 +1719,16 @@ export function ChatWorkspace() {
     }
   };
 
+  const handleDenyAndInstruct = async (approvalId: string, instruction: string) => {
+    const trimmed = instruction.trim();
+    if (!activeSession || !trimmed) {
+      return;
+    }
+    pendingFollowUpRef.current = { sessionId: activeSession.id, instruction: trimmed };
+    setHasPendingFollowUp(true);
+    await handleResolveApproval(approvalId, "deny");
+  };
+
   const handleAnswerQuestion = async (questionId: string, answer: AnswerQuestionRequest) => {
     if (!activeSession) {
       return;
@@ -1771,22 +1994,24 @@ export function ChatWorkspace() {
                     <XIcon />
                   </IconButton>
                 </div>
-                <SidebarSkillsSection
-                  skills={activeProviderSkills}
-                  hasActiveSession={Boolean(activeSession)}
-                  onManageSkills={() => {
-                    setProviderInspectorTab("skills");
-                    setProviderInspectorOpen(true);
-                  }}
-                  onInsertSkill={(skillName) => {
-                    const nextVal = `/${skillName} `;
-                    setPromptInput(nextVal);
-                    if (activeSessionId) {
-                      writeSessionDraft(activeSessionId, nextVal);
-                    }
-                    promptTextareaRef.current?.focus();
-                  }}
-                />
+                <Suspense fallback={<p className="p-2 text-xs text-zinc-400">Loading skills…</p>}>
+                  <SidebarSkillsSection
+                    skills={activeProviderSkills}
+                    hasActiveSession={Boolean(activeSession)}
+                    onManageSkills={() => {
+                      setProviderInspectorTab("skills");
+                      setProviderInspectorOpen(true);
+                    }}
+                    onInsertSkill={(skillName) => {
+                      const nextVal = `/${skillName} `;
+                      setPromptInput(nextVal);
+                      if (activeSessionId) {
+                        writeSessionDraft(activeSessionId, nextVal);
+                      }
+                      promptTextareaRef.current?.focus();
+                    }}
+                  />
+                </Suspense>
               </>
             )}
 
@@ -1876,7 +2101,9 @@ export function ChatWorkspace() {
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <IconButton
               label="Toggle sidebar"
-              tooltip={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
+              tooltip={
+                sidebarOpen ? "Hide sidebar (⌘B / Ctrl+B)" : "Show sidebar (⌘B / Ctrl+B)"
+              }
               aria-expanded={sidebarOpen}
               active={sidebarOpen}
               onClick={() => setSidebarOpen((prev) => !prev)}
@@ -1977,7 +2204,7 @@ export function ChatWorkspace() {
 
             <IconButton
               label="New conversation"
-              tooltip="New conversation"
+              tooltip="New conversation (⌘⇧O / Ctrl+Shift+O)"
               onClick={() => setNewSessionOpen(true)}
             >
               <PlusIcon />
@@ -2183,20 +2410,25 @@ export function ChatWorkspace() {
                   aria-label="Pending decisions"
                   className="flex max-h-[45dvh] flex-col gap-2 overflow-y-auto pr-0.5"
                 >
-                  {pendingApprovals.map((approval) => (
+                  {pendingApprovals.map((approval, idx) => (
                     <PermissionCard
                       key={approval.id}
                       approval={approval}
                       busy={Boolean(resolvingPromptIds[approval.id])}
+                      shortcutsEnabled={idx === 0}
                       onResolve={(id, decision) => void handleResolveApproval(id, decision)}
+                      onDenyAndInstruct={(id, instruction) =>
+                        void handleDenyAndInstruct(id, instruction)
+                      }
                     />
                   ))}
 
-                  {pendingQuestions.map((question) => (
+                  {pendingQuestions.map((question, idx) => (
                     <QuestionCard
                       key={question.id}
                       question={question}
                       busy={Boolean(resolvingPromptIds[question.id])}
+                      shortcutsEnabled={idx === 0 && pendingApprovals.length === 0}
                       onSubmit={(id, answer) => void handleAnswerQuestion(id, answer)}
                     />
                   ))}
@@ -2286,7 +2518,113 @@ export function ChatWorkspace() {
                   </div>
                 )}
 
-                <div className="flex flex-col gap-2 rounded-2xl border border-zinc-700/80 bg-zinc-900/90 p-3 shadow-lg focus-within:border-sky-500/70">
+                <div
+                  onDragEnter={(e) => {
+                    if (e.dataTransfer?.types?.includes("Files")) {
+                      e.preventDefault();
+                      setIsDraggingImages(true);
+                    }
+                  }}
+                  onDragOver={(e) => {
+                    if (e.dataTransfer?.types?.includes("Files")) {
+                      e.preventDefault();
+                      setIsDraggingImages(true);
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setIsDraggingImages(false);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    setIsDraggingImages(false);
+                    const droppedFiles = Array.from(e.dataTransfer?.files ?? []);
+                    if (droppedFiles.some((file) => isSupportedImageFile(file))) {
+                      e.preventDefault();
+                      void handleUploadImageFiles(droppedFiles);
+                    }
+                  }}
+                  className={`flex flex-col gap-2 rounded-2xl border bg-zinc-900/90 p-3 shadow-lg transition focus-within:border-sky-500/70 ${
+                    isDraggingImages ? "border-sky-400 bg-sky-950/20" : "border-zinc-700/80"
+                  }`}
+                >
+                  {draftImages.length > 0 && (
+                    <div className="flex flex-wrap gap-2" aria-label="Pending image attachments">
+                      {draftImages.map((img) => {
+                        const imgSrc = img.attachment?.url || img.previewUrl;
+                        return (
+                          <div
+                            key={img.localId}
+                            className="group relative flex items-center gap-2 rounded-xl border border-zinc-700/80 bg-zinc-950/90 p-1.5 pr-7 text-[11px]"
+                          >
+                            {imgSrc ? (
+                              <button
+                                type="button"
+                                aria-label={`Preview ${img.filename}`}
+                                onClick={() => setPreviewDraftImage(img)}
+                                className="h-11 w-11 shrink-0 overflow-hidden rounded-lg border border-zinc-800 cursor-zoom-in"
+                              >
+                                <img
+                                  src={imgSrc}
+                                  alt={img.filename}
+                                  className="h-full w-full object-cover"
+                                />
+                              </button>
+                            ) : (
+                              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400">
+                                <ImageIcon className="h-4 w-4" />
+                              </div>
+                            )}
+                            <div className="flex min-w-0 max-w-36 flex-col">
+                              <span className="truncate font-medium text-zinc-200">
+                                {img.filename}
+                              </span>
+                              {img.status === "uploading" ? (
+                                <span className="text-[10px] text-sky-300">Optimizing…</span>
+                              ) : img.status === "error" ? (
+                                <span className="truncate text-[10px] text-rose-300">
+                                  {img.error ?? "Upload failed"}
+                                </span>
+                              ) : (
+                                <span className="font-mono text-[10px] text-zinc-400">
+                                  {img.wasOptimized && img.originalBytes !== img.optimizedBytes
+                                    ? `${formatBytesCompact(img.originalBytes)} → ${formatBytesCompact(img.optimizedBytes)}`
+                                    : formatBytesCompact(img.optimizedBytes)}
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${img.filename}`}
+                              onClick={() => handleRemoveDraftImage(img.localId)}
+                              className="absolute top-1 right-1 flex h-5 w-5 cursor-pointer items-center justify-center rounded-full bg-zinc-800/90 text-zinc-300 transition hover:bg-zinc-700 hover:text-white"
+                            >
+                              <XIcon className="h-3 w-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {imageUploadError && (
+                    <div
+                      role="status"
+                      className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-2.5 py-1.5 text-[11px] text-rose-200"
+                    >
+                      {imageUploadError}
+                    </div>
+                  )}
+
+                  {draftImages.length > 0 && activeCapabilities?.supportsImagePrompt === false && (
+                    <div
+                      role="status"
+                      className="rounded-lg border border-amber-500/30 bg-amber-950/20 px-2.5 py-1.5 text-[11px] text-amber-200/90"
+                    >
+                      Active provider does not advertise native vision input — images will be mounted read-only in sandbox.
+                    </div>
+                  )}
+
                   <label htmlFor="prompt-input" className="sr-only">
                     Prompt
                   </label>
@@ -2295,6 +2633,29 @@ export function ChatWorkspace() {
                     id="prompt-input"
                     rows={3}
                     value={promptInput}
+                    onPaste={(e) => {
+                      const pastedFiles: File[] = [];
+                      const items = Array.from(e.clipboardData?.items ?? []);
+                      for (const item of items) {
+                        if (item.kind === "file") {
+                          const file = item.getAsFile();
+                          if (file && isSupportedImageFile(file)) {
+                            pastedFiles.push(file);
+                          }
+                        }
+                      }
+                      if (pastedFiles.length === 0) {
+                        for (const file of Array.from(e.clipboardData?.files ?? [])) {
+                          if (isSupportedImageFile(file)) {
+                            pastedFiles.push(file);
+                          }
+                        }
+                      }
+                      if (pastedFiles.length > 0) {
+                        e.preventDefault();
+                        void handleUploadImageFiles(pastedFiles);
+                      }
+                    }}
                     aria-activedescendant={
                       isSlashMenuVisible && filteredCommands[safeSlashIndex]
                         ? `slash-option-${filteredCommands[safeSlashIndex]!.name}`
@@ -2346,7 +2707,11 @@ export function ChatWorkspace() {
 
                       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                         e.preventDefault();
-                        if (!isSending && promptInput.trim().length > 0) {
+                        if (
+                          !isSending &&
+                          !hasUploadingImages &&
+                          (promptInput.trim().length > 0 || readyAttachmentIds.length > 0)
+                        ) {
                           void sendPromptText(promptInput, true);
                         }
                       }
@@ -2369,6 +2734,34 @@ export function ChatWorkspace() {
                       >
                         + Attach
                       </button>
+
+                      <input
+                        ref={imageInputRef}
+                        type="file"
+                        aria-label="Upload image files"
+                        accept="image/png,image/jpeg,image/webp"
+                        multiple
+                        className="hidden"
+                        onChange={(e) => {
+                          const selected = Array.from(e.target.files ?? []);
+                          e.target.value = "";
+                          if (selected.length > 0) {
+                            void handleUploadImageFiles(selected);
+                          }
+                        }}
+                      />
+                      <IconButton
+                        label="Attach image"
+                        tooltip="Attach image (PNG, JPEG, WebP · up to 4 MB)"
+                        disabled={
+                          isSending ||
+                          draftImages.filter((entry) => entry.status !== "error").length >=
+                            CLIENT_MAX_IMAGES_PER_MESSAGE
+                        }
+                        onClick={() => imageInputRef.current?.click()}
+                      >
+                        <ImageIcon />
+                      </IconButton>
 
                       {mergedSlashItems.length > 0 && (
                         <button
@@ -2515,7 +2908,11 @@ export function ChatWorkspace() {
                       )}
                       <button
                         type="submit"
-                        disabled={isSending || promptInput.trim().length === 0}
+                        disabled={
+                          isSending ||
+                          hasUploadingImages ||
+                          (promptInput.trim().length === 0 && readyAttachmentIds.length === 0)
+                        }
                         className="min-h-11 rounded-lg bg-zinc-100 px-4 py-1 text-xs font-semibold text-zinc-950 transition hover:bg-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:px-3.5"
                       >
                         {isSending ? "Running…" : "Send"}
@@ -2662,6 +3059,21 @@ export function ChatWorkspace() {
                 ...prev,
                 [caps.providerId]: caps
               }));
+            }}
+          />
+        </Suspense>
+      )}
+      {previewDraftImage && (previewDraftImage.attachment?.url || previewDraftImage.previewUrl) && (
+        <Suspense fallback={null}>
+          <LazyMediaLightbox
+            open
+            onClose={() => setPreviewDraftImage(null)}
+            title={previewDraftImage.filename}
+            ariaLabel={`Image preview: ${previewDraftImage.filename}`}
+            media={{
+              kind: "image",
+              src: previewDraftImage.attachment?.url || previewDraftImage.previewUrl,
+              alt: previewDraftImage.filename
             }}
           />
         </Suspense>

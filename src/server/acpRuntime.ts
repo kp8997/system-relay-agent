@@ -13,6 +13,7 @@ import {
   type AttachedResource,
   type ChatMessage,
   type ContextUsageSnapshot,
+  type MessageAttachmentMimeType,
   type PlanStepEntry,
   type PlanStepStatus,
   type ProviderMeta,
@@ -73,6 +74,13 @@ export interface PermissionRequestOutcome {
       };
 }
 
+export interface TurnImageAttachment {
+  mimeType: MessageAttachmentMimeType;
+  dataBase64: string;
+  filename: string;
+  containerPath: string;
+}
+
 export interface RunTurnInput {
   sessionId: string;
   providerId?: string;
@@ -85,6 +93,7 @@ export interface RunTurnInput {
   effort?: ReasoningEffort | null;
   acpConfig?: Record<string, string>;
   prompt: string;
+  images?: TurnImageAttachment[];
   priorMessages?: ChatMessage[];
   signal?: AbortSignal;
   onDelta: (delta: string) => void | Promise<void>;
@@ -229,11 +238,25 @@ function formatHistoryLines(priorMessages?: readonly ChatMessage[]): string[] {
   return selectedLines;
 }
 
+export function extractSupportsImagePrompt(
+  agentCapabilities: Record<string, unknown> | null | undefined
+): boolean {
+  if (!agentCapabilities || typeof agentCapabilities !== "object" || Array.isArray(agentCapabilities)) {
+    return false;
+  }
+  const promptCaps = agentCapabilities.promptCapabilities;
+  if (!promptCaps || typeof promptCaps !== "object" || Array.isArray(promptCaps)) {
+    return false;
+  }
+  return (promptCaps as Record<string, unknown>).image === true;
+}
+
 export function formatPromptWithContext(input: {
   prompt: string;
   repoName: string | null;
   attachedScopePaths?: readonly string[];
   priorMessages?: readonly ChatMessage[];
+  fallbackImages?: readonly TurnImageAttachment[];
 }): string {
   const sections: string[] = [];
   const includeScope =
@@ -250,6 +273,15 @@ export function formatPromptWithContext(input: {
       scopeLines.push(`- Attached read-only resources: ${input.attachedScopePaths.join(", ")}`);
     }
     sections.push(scopeLines.join("\n"));
+  }
+
+  if (input.fallbackImages && input.fallbackImages.length > 0) {
+    sections.push(
+      [
+        "Attached images (read-only files in sandbox; vision prompt blocks unavailable for this provider):",
+        ...input.fallbackImages.map((img) => `- ${img.filename}: ${img.containerPath}`)
+      ].join("\n")
+    );
   }
 
   const historyLines = formatHistoryLines(input.priorMessages);
@@ -1753,15 +1785,29 @@ export class LiveAcpConnection {
             return;
           }
           input.onCapabilitiesObserved?.(this.getCapabilitiesSnapshot());
+          const turnImages = input.images ?? [];
+          const supportsImagePrompt = extractSupportsImagePrompt(this.agentCapabilities);
           const promptText = formatPromptWithContext({
             prompt: input.prompt,
             repoName: input.repoName,
             attachedScopePaths: input.attachedScopePaths,
-            priorMessages: options.includePriorHistory ? input.priorMessages : undefined
+            priorMessages: options.includePriorHistory ? input.priorMessages : undefined,
+            fallbackImages:
+              turnImages.length > 0 && !supportsImagePrompt ? turnImages : undefined
           });
+          const promptBlocks: Array<Record<string, unknown>> = [{ type: "text", text: promptText }];
+          if (turnImages.length > 0 && supportsImagePrompt) {
+            for (const image of turnImages) {
+              promptBlocks.push({
+                type: "image",
+                mimeType: image.mimeType,
+                data: image.dataBase64
+              });
+            }
+          }
           const promptResult = await this.sendRequest("session/prompt", {
             sessionId: this.activeAcpSessionId ?? input.sessionId,
-            prompt: [{ type: "text", text: promptText }]
+            prompt: promptBlocks
           });
           await turn.deltaChain;
           if (turn.settled) {

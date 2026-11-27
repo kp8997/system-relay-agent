@@ -13,6 +13,7 @@ import type {
   WarmPoolEntryStatus
 } from "../shared/chat.js";
 import {
+  extractSupportsImagePrompt,
   LiveAcpConnection,
   resolveFakeAcpScriptPath,
   type AcpCapabilitiesSnapshot,
@@ -254,6 +255,7 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
         providerId,
         agentInfo: snapshot.agentInfo,
         agentCapabilities: snapshot.agentCapabilities,
+        supportsImagePrompt: extractSupportsImagePrompt(snapshot.agentCapabilities),
         authMethods: snapshot.authMethods,
         configOptions: snapshot.configOptions,
         modes: snapshot.modes,

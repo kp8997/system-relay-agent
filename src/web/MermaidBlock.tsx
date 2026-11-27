@@ -1,4 +1,14 @@
 import { useCallback, useEffect, useId, useState } from "react";
+import { IconButton } from "./IconButton.js";
+import {
+  CheckIcon,
+  CodeIcon,
+  CopyIcon,
+  DownloadIcon,
+  EyeIcon,
+  MaximizeIcon
+} from "./icons.js";
+import { MediaLightbox } from "./MediaLightbox.js";
 
 const MAX_MERMAID_CACHE_ENTRIES = 50;
 const mermaidSvgCache = new Map<string, string>();
@@ -54,7 +64,6 @@ export function MermaidBlock({ code, isStreaming = false }: MermaidBlockProps) {
   const [viewMode, setViewMode] = useState<"diagram" | "source">("diagram");
   const [copied, setCopied] = useState(false);
   const [zoomOpen, setZoomOpen] = useState(false);
-  const [zoomLevel, setZoomLevel] = useState(1);
 
   useEffect(() => {
     if (isStreaming || !normalizedCode) {
@@ -117,18 +126,16 @@ export function MermaidBlock({ code, isStreaming = false }: MermaidBlockProps) {
     };
   }, [isStreaming, normalizedCode, reactId]);
 
-  useEffect(() => {
-    if (!zoomOpen) {
+  const openDiagramLightbox = useCallback(() => {
+    if (!svg || isStreaming || error) {
       return;
     }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setZoomOpen(false);
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [zoomOpen]);
+    const selection = typeof window !== "undefined" ? window.getSelection()?.toString() : "";
+    if (selection && selection.trim().length > 0) {
+      return;
+    }
+    setZoomOpen(true);
+  }, [svg, isStreaming, error]);
 
   const handleCopy = useCallback(async () => {
     try {
@@ -173,57 +180,58 @@ export function MermaidBlock({ code, isStreaming = false }: MermaidBlockProps) {
               </span>
             ) : null}
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
             {svg && !isStreaming && !error ? (
               <>
-                <button
-                  type="button"
+                <IconButton
+                  label="Diagram"
+                  tooltip="Show rendered diagram"
+                  size="sm"
+                  active={viewMode === "diagram"}
                   onClick={() => setViewMode("diagram")}
-                  className={`cursor-pointer rounded border px-2 py-0.5 transition ${
-                    viewMode === "diagram"
-                      ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
-                      : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500"
-                  }`}
                 >
-                  Diagram
-                </button>
-                <button
-                  type="button"
+                  <EyeIcon className="h-3.5 w-3.5" />
+                </IconButton>
+                <IconButton
+                  label="Source"
+                  tooltip="Show Mermaid source"
+                  size="sm"
+                  active={viewMode === "source"}
                   onClick={() => setViewMode("source")}
-                  className={`cursor-pointer rounded border px-2 py-0.5 transition ${
-                    viewMode === "source"
-                      ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
-                      : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500"
-                  }`}
                 >
-                  Source
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setZoomLevel(1);
-                    setZoomOpen(true);
-                  }}
-                  className="cursor-pointer rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-zinc-300 transition hover:border-zinc-500"
+                  <CodeIcon className="h-3.5 w-3.5" />
+                </IconButton>
+                <IconButton
+                  label="Zoom"
+                  tooltip="Expand and pan diagram"
+                  size="sm"
+                  onClick={() => setZoomOpen(true)}
                 >
-                  Zoom
-                </button>
-                <button
-                  type="button"
+                  <MaximizeIcon className="h-3.5 w-3.5" />
+                </IconButton>
+                <IconButton
+                  label="Download SVG"
+                  tooltip="Download SVG"
+                  size="sm"
                   onClick={handleDownloadSvg}
-                  className="cursor-pointer rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-zinc-300 transition hover:border-zinc-500"
                 >
-                  Download SVG
-                </button>
+                  <DownloadIcon className="h-3.5 w-3.5" />
+                </IconButton>
               </>
             ) : null}
-            <button
-              type="button"
-              onClick={handleCopy}
-              className="cursor-pointer rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-zinc-300 transition hover:border-zinc-500"
+            <IconButton
+              label={copied ? "Copied" : "Copy"}
+              tooltip={copied ? "Copied Mermaid source" : "Copy Mermaid source"}
+              size="sm"
+              active={copied}
+              onClick={() => void handleCopy()}
             >
-              {copied ? "Copied" : "Copy"}
-            </button>
+              {copied ? (
+                <CheckIcon className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <CopyIcon className="h-3.5 w-3.5" />
+              )}
+            </IconButton>
           </div>
         </div>
 
@@ -239,71 +247,35 @@ export function MermaidBlock({ code, isStreaming = false }: MermaidBlockProps) {
           </pre>
         ) : (
           <div
-            className="mermaid-svg-container overflow-x-auto bg-zinc-950/60 p-3 text-center [&_svg]:mx-auto [&_svg]:max-w-full"
+            role="button"
+            tabIndex={0}
+            aria-label="Open Mermaid diagram viewer"
+            title="Click to zoom and pan diagram"
+            onClick={openDiagramLightbox}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                openDiagramLightbox();
+              }
+            }}
+            className="mermaid-svg-container cursor-zoom-in overflow-x-auto bg-zinc-950/60 p-3 text-center transition hover:bg-zinc-900/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 [&_svg]:mx-auto [&_svg]:max-w-full"
             dangerouslySetInnerHTML={{ __html: svg }}
           />
         )}
       </div>
 
-      {zoomOpen && svg ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Expanded Mermaid diagram"
-          className="fixed inset-0 z-50 flex flex-col bg-black/80 p-4 backdrop-blur-sm"
-          onClick={() => setZoomOpen(false)}
-        >
-          <div
-            className="mx-auto flex h-full w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-2 border-b border-zinc-800 px-4 py-2.5 text-xs text-zinc-300">
-              <span className="font-mono uppercase tracking-wider text-zinc-200">
-                Mermaid Diagram ({Math.round(zoomLevel * 100)}%)
-              </span>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  aria-label="Zoom out"
-                  onClick={() => setZoomLevel((prev) => Math.max(0.5, Number((prev - 0.25).toFixed(2))))}
-                  className="cursor-pointer rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-zinc-200 hover:border-zinc-500"
-                >
-                  -
-                </button>
-                <button
-                  type="button"
-                  aria-label="Reset zoom"
-                  onClick={() => setZoomLevel(1)}
-                  className="cursor-pointer rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-zinc-200 hover:border-zinc-500"
-                >
-                  Reset
-                </button>
-                <button
-                  type="button"
-                  aria-label="Zoom in"
-                  onClick={() => setZoomLevel((prev) => Math.min(2.5, Number((prev + 0.25).toFixed(2))))}
-                  className="cursor-pointer rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-zinc-200 hover:border-zinc-500"
-                >
-                  +
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setZoomOpen(false)}
-                  className="ml-2 cursor-pointer rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:border-zinc-500"
-                >
-                  Close
-                </button>
-              </div>
-            </div>
-            <div className="flex-1 overflow-auto p-6">
-              <div
-                className="inline-block min-w-full origin-top-left transition-transform"
-                style={{ transform: `scale(${zoomLevel})` }}
-                dangerouslySetInnerHTML={{ __html: svg }}
-              />
-            </div>
-          </div>
-        </div>
+      {svg ? (
+        <MediaLightbox
+          open={zoomOpen}
+          onClose={() => setZoomOpen(false)}
+          title="Mermaid Diagram"
+          ariaLabel="Expanded Mermaid diagram"
+          media={{ kind: "svg", svg }}
+          onCopy={() => void handleCopy()}
+          copied={copied}
+          onDownload={handleDownloadSvg}
+          downloadLabel="Download SVG"
+        />
       ) : null}
     </>
   );
