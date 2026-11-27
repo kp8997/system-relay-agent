@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
-import { render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActivityTimeline } from "../ActivityTimeline.js";
 import { PlanStepsCard } from "../PlanStepsCard.js";
+
+afterEach(() => {
+  cleanup();
+});
 
 describe("PlanStepsCard", () => {
   it("renders completed, in_progress, and pending steps with live focus", () => {

@@ -4,11 +4,13 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage, RevertMessageResponse } from "../../shared/chat.js";
 import { ChatWorkspace } from "../ChatWorkspace.js";
+import { getCursorStore, resetCursorStoreForTests } from "../cursorStore.js";
 import { isAssistantErrorReply, MessageTurnItem } from "../MessageTurnItem.js";
 
 describe("Message retry & revert controls", () => {
   afterEach(() => {
     cleanup();
+    resetCursorStoreForTests();
     vi.restoreAllMocks();
     window.localStorage?.clear();
   });
@@ -109,7 +111,14 @@ describe("Message retry & revert controls", () => {
     let sentAttachmentIds: unknown = null;
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input instanceof Request ? input.url : "";
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input instanceof Request
+              ? input.url
+              : "";
       if (url === "/api/repos") {
         return new Response(JSON.stringify({ repos: [{ name: "alpha" }] }), { status: 200 });
       }
@@ -284,7 +293,7 @@ describe("Message retry & revert controls", () => {
       return new Response("{}", { status: 200 });
     });
 
-    window.localStorage.setItem("relay:activeSessionId", "sess-rr-1");
+    await getCursorStore().setActiveSessionId("sess-rr-1");
     render(<ChatWorkspace />);
 
     await waitFor(() => {

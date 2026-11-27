@@ -203,13 +203,17 @@ describe("Cross-session NotificationHub and HTTP/SSE API", () => {
       });
       expect(approveRes.status).toBe(200);
 
-      // Wait for session A turn to finish
+      // Wait for session A approval to resolve and its resumed turn to finish
       const finishDeadline = Date.now() + 5000;
       while (Date.now() < finishDeadline) {
         const afterRes = await app.request("/api/notifications", { headers: AUTH_HEADERS });
         const afterBody = (await afterRes.json()) as ListNotificationsResponse;
         const resolvedNotif = afterBody.notifications.find((n) => n.id === approvalEvent.notification.id);
-        if (resolvedNotif?.approval?.status === "approved_session" && afterBody.pendingApprovalCount === 0) {
+        if (
+          resolvedNotif?.approval?.status === "approved_session" &&
+          afterBody.pendingApprovalCount === 0 &&
+          afterBody.notifications.some((n) => n.sessionId === sessA.id && n.kind === "turn_done")
+        ) {
           break;
         }
         await new Promise((r) => setTimeout(r, 40));
@@ -219,6 +223,9 @@ describe("Cross-session NotificationHub and HTTP/SSE API", () => {
         await app.request("/api/notifications", { headers: AUTH_HEADERS })
       ).json()) as ListNotificationsResponse;
       expect(finalCheck.pendingApprovalCount).toBe(0);
+      expect(
+        finalCheck.notifications.some((n) => n.sessionId === sessA.id && n.kind === "turn_done")
+      ).toBe(true);
 
       // Mark all read & clear resolved
       const readAllRes = await app.request("/api/notifications/read-all", {

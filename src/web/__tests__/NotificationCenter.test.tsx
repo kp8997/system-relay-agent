@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { NotificationRecord } from "../../shared/chat.js";
 import { ChatWorkspace } from "../ChatWorkspace.js";
+import { getCursorStore, resetCursorStoreForTests } from "../cursorStore.js";
 import { NotificationCenter } from "../NotificationCenter.js";
 
 function makeTierNotification(
@@ -43,6 +44,7 @@ function makeTierNotification(
 describe("NotificationCenter & hover/tap permission dropdown", () => {
   afterEach(() => {
     cleanup();
+    resetCursorStoreForTests();
     vi.restoreAllMocks();
     window.localStorage?.clear();
   });
@@ -134,7 +136,14 @@ describe("NotificationCenter & hover/tap permission dropdown", () => {
     });
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input instanceof Request ? input.url : "";
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input instanceof Request
+              ? input.url
+              : "";
       if (url === "/api/repos") {
         return new Response(JSON.stringify({ repos: [{ name: "alpha" }] }), { status: 200 });
       }
@@ -258,7 +267,7 @@ describe("NotificationCenter & hover/tap permission dropdown", () => {
       return new Response("{}", { status: 200 });
     });
 
-    window.localStorage.setItem("relay:activeSessionId", "sess-active");
+    await getCursorStore().setActiveSessionId("sess-active");
     render(<ChatWorkspace />);
 
     await waitFor(() => {

@@ -110,7 +110,14 @@ function ToastItem({
             approval={item.approval}
             busy={busy}
             hovered={hovered}
-            onResolve={onResolveApproval}
+            onResolve={(sessionId, approvalId, decision) => {
+              if (leaveTimerRef.current !== null) {
+                window.clearTimeout(leaveTimerRef.current);
+                leaveTimerRef.current = null;
+              }
+              setHovered(false);
+              onResolveApproval(sessionId, approvalId, decision);
+            }}
           />
         </div>
       )}

@@ -121,7 +121,8 @@ describe("Modular AgentProviderAdapter & ProviderRegistry", () => {
         transport: "acp",
         isDefault: true,
         supportsSettings: true,
-        supportsSlashCommands: true
+        supportsSlashCommands: true,
+        supportsQuota: true
       }
     ]);
 

@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
-import { render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { BackgroundTasksBar } from "../BackgroundTasksBar.js";
 
 describe("BackgroundTasksBar", () => {
+  afterEach(() => {
+    cleanup();
+  });
   it("renders live running count, opens Background Tasks popover, expands details, and closes on Escape", async () => {
     const user = userEvent.setup();
     render(
