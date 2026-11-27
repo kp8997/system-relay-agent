@@ -2024,8 +2024,7 @@ function createRelayAppWithResolvedRuntime(
 
   app.get("/api/sessions/:id/events", (c) => {
     const sessionId = c.req.param("id");
-    const detail = db.getSession(sessionId);
-    if (!detail) {
+    if (!db.sessionExists(sessionId)) {
       return c.json(errorBody("not_found", "Session not found"), 404);
     }
 
@@ -2894,6 +2893,17 @@ export async function startRelayServer({
         });
       }
     );
+
+    // Prevent Node's default 5-minute requestTimeout from tearing down healthy long-lived SSE streams.
+    if ("requestTimeout" in server) {
+      server.requestTimeout = 0;
+    }
+    if ("headersTimeout" in server) {
+      server.headersTimeout = 60_000;
+    }
+    if ("keepAliveTimeout" in server) {
+      server.keepAliveTimeout = 65_000;
+    }
 
     server.on("error", reject);
   });

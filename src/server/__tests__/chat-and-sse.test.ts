@@ -9,7 +9,7 @@ import type {
   SessionEvent
 } from "../../shared/chat.js";
 import { createFakeAcpRuntime } from "../acpRuntime.js";
-import { createRelayApp } from "../app.js";
+import { createRelayApp, startRelayServer } from "../app.js";
 import { loadSandboxConfig, loadServerConfig, type ServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
 import { createSessionEventBus } from "../eventBus.js";
@@ -1370,6 +1370,59 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       expect(usageBody.latestContext?.percent).toBeGreaterThan(75);
     } finally {
       db.close();
+    }
+  });
+
+  it("checks session existence without full hydration on /events and configures server requestTimeout=0 for SSE", async () => {
+    const reposRoot = createWorkspaceWithRepos(["sse-perf"]);
+    const db = createDatabase(":memory:");
+    const config = createTestConfig(reposRoot, { port: 0 });
+
+    const created = db.createSession({
+      repoName: "sse-perf",
+      title: "SSE perf session",
+      mode: "execute"
+    });
+    expect(db.sessionExists(created.id)).toBe(true);
+    expect(db.sessionExists("missing-session-id")).toBe(false);
+
+    const getSessionSpy = vi.spyOn(db, "getSession");
+    const app = createRelayApp({
+      config,
+      db,
+      runtime: createFakeAcpRuntime()
+    });
+
+    const sseRes = await app.request(`/api/sessions/${created.id}/events`, {
+      headers: AUTH_HEADERS
+    });
+    expect(sseRes.status).toBe(200);
+    expect(getSessionSpy).toHaveBeenCalledTimes(0);
+    await sseRes.body?.cancel();
+
+    const notFoundRes = await app.request("/api/sessions/missing-session-id/events", {
+      headers: AUTH_HEADERS
+    });
+    expect(notFoundRes.status).toBe(404);
+    expect(getSessionSpy).toHaveBeenCalledTimes(0);
+
+    const running = await startRelayServer({
+      config,
+      db,
+      runtime: createFakeAcpRuntime()
+    });
+    try {
+      if ("requestTimeout" in running.server) {
+        expect(running.server.requestTimeout).toBe(0);
+      }
+      if ("headersTimeout" in running.server) {
+        expect(running.server.headersTimeout).toBe(60_000);
+      }
+      if ("keepAliveTimeout" in running.server) {
+        expect(running.server.keepAliveTimeout).toBe(65_000);
+      }
+    } finally {
+      await running.close();
     }
   });
 });

@@ -180,6 +180,7 @@ export interface RelayDatabase {
   updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null;
   listSessions(): SessionRecord[];
   getSession(sessionId: string, options?: GetSessionOptions): GetSessionResponse | null;
+  sessionExists(sessionId: string): boolean;
   deleteSession(sessionId: string): boolean;
   addMessage(input: AddMessageInput): ChatMessage;
   createPendingAttachment(input: CreatePendingAttachmentInput): MessageAttachmentRecord;
@@ -1163,6 +1164,9 @@ export function createDatabase(dbPath: string): RelayDatabase {
     WHERE session_id = ? AND id > ?
     ORDER BY id ASC
   `);
+  const sessionExistsStmt = db.prepare(`
+    SELECT 1 FROM sessions WHERE id = ? LIMIT 1
+  `);
   const getLatestEventIdStmt = db.prepare(`
     SELECT COALESCE(MAX(id), 0) AS latest_id
     FROM events
@@ -1901,6 +1905,9 @@ export function createDatabase(dbPath: string): RelayDatabase {
     listEventsAfter(sessionId: string, afterEventId = 0): SessionEvent[] {
       const rows = listEventsAfterStmt.all(sessionId, afterEventId) as EventRow[];
       return rows.map(mapEventRow);
+    },
+    sessionExists(sessionId: string): boolean {
+      return Boolean(sessionExistsStmt.get(sessionId));
     },
     createApproval(input: CreateApprovalInput): ApprovalRecord {
       const id = input.id ?? randomUUID();
