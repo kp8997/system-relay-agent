@@ -12,7 +12,9 @@ import {
   type ChatMessage,
   type ContextUsageSnapshot,
   type GitRepoStatusResponse,
+  type ListNotificationsResponse,
   type MessageAttachmentRecord,
+  type NotificationRecord,
   type ProviderCapabilitiesResponse,
   type ProviderSummary,
   type QuestionRecord,
@@ -31,9 +33,12 @@ import {
 import {
   answerSessionQuestion,
   cancelSessionTurn,
+  clearResolvedNotifications,
   createSession,
   deleteSessionAttachment,
+  dismissNotification,
   fetchGitStatus,
+  fetchNotifications,
   fetchProviderCapabilities,
   fetchProviders,
   fetchRepoRemote,
@@ -41,6 +46,8 @@ import {
   fetchSessionDetail,
   fetchSessions,
   fetchSkills,
+  markAllNotificationsRead,
+  markNotificationRead,
   pullRepoFastForward,
   resolveSessionApproval,
   retrySessionMessage,
@@ -48,6 +55,7 @@ import {
   revertSessionMessage,
   sendSessionMessage,
   stageGitFiles,
+  subscribeToNotifications,
   subscribeToSessionEvents,
   updateSession,
   uploadSessionAttachment
@@ -56,6 +64,7 @@ import { ActivityRail, type ActivityRailTab } from "./ActivityRail.js";
 import { getCursorStore } from "./cursorStore.js";
 import { IconButton } from "./IconButton.js";
 import {
+  BellIcon,
   ImageIcon,
   PanelLeftIcon,
   PlusIcon,
@@ -109,6 +118,12 @@ const ChangedFilesSummaryBar = lazy(() =>
 );
 const LazyMediaLightbox = lazy(() =>
   import("./MediaLightbox.js").then((mod) => ({ default: mod.MediaLightbox }))
+);
+const LazyNotificationCenter = lazy(() =>
+  import("./NotificationCenter.js").then((mod) => ({ default: mod.NotificationCenter }))
+);
+const LazyNotificationToastStack = lazy(() =>
+  import("./NotificationToastStack.js").then((mod) => ({ default: mod.NotificationToastStack }))
 );
 
 interface DraftImageUpload {
@@ -415,17 +430,40 @@ export function ChatWorkspace() {
   const [isSending, setIsSending] = useState<boolean>(false);
   const [isCancelling, setIsCancelling] = useState<boolean>(false);
   const [isRetryingOrReverting, setIsRetryingOrReverting] = useState<boolean>(false);
+  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [notificationUnreadCount, setNotificationUnreadCount] = useState<number>(0);
+  const [pendingApprovalCount, setPendingApprovalCount] = useState<number>(0);
+  const [notificationsOpen, setNotificationsOpen] = useState<boolean>(false);
+  const [notificationToasts, setNotificationToasts] = useState<NotificationRecord[]>([]);
+  const [resolvingNotificationIds, setResolvingNotificationIds] = useState<Record<string, boolean>>({});
+  const [browserAlertsEnabled, setBrowserAlertsEnabled] = useState<boolean>(() => {
+    try {
+      return (
+        typeof Notification !== "undefined" &&
+        Notification.permission === "granted" &&
+        window.localStorage?.getItem("relay:browserAlerts") === "1"
+      );
+    } catch {
+      return false;
+    }
+  });
 
   const lastEventIdRef = useRef<number>(0);
   const activeSessionIdRef = useRef<string | null>(null);
   const isSendingRef = useRef<boolean>(false);
   const promptInputRef = useRef<string>(promptInput);
+  const mainViewRef = useRef<"chat" | "editor">(mainView);
+  const browserAlertsEnabledRef = useRef<boolean>(browserAlertsEnabled);
+  const notificationBellRef = useRef<HTMLButtonElement | null>(null);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
   const lastHiddenAtRef = useRef<number | null>(null);
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const liveActivityRef = useRef<TurnActivityRecord>(EMPTY_TURN_ACTIVITY);
   activeSessionIdRef.current = activeSessionId;
   isSendingRef.current = isSending;
   promptInputRef.current = promptInput;
+  mainViewRef.current = mainView;
+  browserAlertsEnabledRef.current = browserAlertsEnabled;
 
   const {
     scrollContainerRef,
@@ -536,6 +574,273 @@ export function ChatWorkspace() {
     }
     void getCursorStore().setActiveSessionId(nextId);
   }, []);
+  const selectSessionRef = useRef(selectSession);
+  selectSessionRef.current = selectSession;
+
+  const refreshNotificationSummary = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const summary = await fetchNotifications(50, signal);
+      if (!summary || !Array.isArray(summary.notifications)) {
+        return;
+      }
+      setNotifications(summary.notifications);
+      setNotificationUnreadCount(
+        typeof summary.unreadCount === "number" ? summary.unreadCount : 0
+      );
+      setPendingApprovalCount(
+        typeof summary.pendingApprovalCount === "number" ? summary.pendingApprovalCount : 0
+      );
+    } catch {
+      // Notifications API is optional during partial mocks or reconnect backoff.
+    }
+  }, []);
+
+  const handleDismissNotificationToast = useCallback((notificationId: string) => {
+    const existingTimer = toastTimersRef.current.get(notificationId);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      toastTimersRef.current.delete(notificationId);
+    }
+    setNotificationToasts((prev) => prev.filter((item) => item.id !== notificationId));
+  }, []);
+
+  const handleMarkNotificationRead = useCallback(async (notificationId: string) => {
+    try {
+      const updated = await markNotificationRead(notificationId);
+      setNotifications((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item))
+      );
+      setNotificationUnreadCount((prev) => Math.max(0, prev - 1));
+    } catch {
+      // Ignore transient mark-read failures.
+    }
+  }, []);
+
+  const handleMarkAllNotificationsRead = useCallback(async () => {
+    try {
+      await markAllNotificationsRead();
+      const nowIso = new Date().toISOString();
+      setNotifications((prev) =>
+        prev.map((item) =>
+          item.status === "unread" ? { ...item, status: "read", readAt: item.readAt ?? nowIso } : item
+        )
+      );
+      setNotificationUnreadCount(0);
+    } catch {
+      // Ignore transient mark-all failures.
+    }
+  }, []);
+
+  const handleDismissNotification = useCallback(
+    async (notificationId: string) => {
+      try {
+        await dismissNotification(notificationId);
+        setNotifications((prev) => {
+          const target = prev.find((item) => item.id === notificationId);
+          if (target?.status === "unread") {
+            setNotificationUnreadCount((count) => Math.max(0, count - 1));
+          }
+          return prev.filter((item) => item.id !== notificationId);
+        });
+        handleDismissNotificationToast(notificationId);
+      } catch {
+        // Pending approval conflict or missing item keeps list intact.
+      }
+    },
+    [handleDismissNotificationToast]
+  );
+
+  const handleClearResolvedNotifications = useCallback(async () => {
+    try {
+      await clearResolvedNotifications();
+      await refreshNotificationSummary();
+    } catch {
+      // Ignore transient clear failures.
+    }
+  }, [refreshNotificationSummary]);
+
+  const handleResolveNotificationApproval = useCallback(
+    async (targetSessionId: string, approvalId: string, decision: ApprovalDecision) => {
+      setResolvingNotificationIds((prev) => ({ ...prev, [approvalId]: true }));
+      try {
+        const updatedApproval = await resolveSessionApproval(targetSessionId, approvalId, decision);
+        const nowIso = updatedApproval.resolvedAt ?? new Date().toISOString();
+        setNotifications((prev) =>
+          prev.map((item) =>
+            item.approval?.id === updatedApproval.id
+              ? {
+                  ...item,
+                  status: "read",
+                  readAt: item.readAt ?? nowIso,
+                  resolvedAt: nowIso,
+                  approval: updatedApproval
+                }
+              : item
+          )
+        );
+        setNotificationToasts((prev) =>
+          prev.filter((item) => item.approval?.id !== updatedApproval.id)
+        );
+        if (targetSessionId === activeSessionIdRef.current) {
+          setPendingApprovals((prev) => prev.filter((item) => item.id !== updatedApproval.id));
+          const label = formatApprovalReceiptLabel(updatedApproval);
+          updateLiveActivity((prev) => ({
+            ...prev,
+            receipts: upsertReceipt(prev.receipts, {
+              id: updatedApproval.id,
+              kind: "approval",
+              label,
+              ...(updatedApproval.decision ? { decision: updatedApproval.decision } : {})
+            })
+          }));
+        }
+        await refreshNotificationSummary();
+      } catch (error) {
+        setTurnError(error instanceof Error ? error.message : "Failed to resolve approval");
+      } finally {
+        setResolvingNotificationIds((prev) => ({ ...prev, [approvalId]: false }));
+      }
+    },
+    [refreshNotificationSummary, updateLiveActivity]
+  );
+
+  const handleToggleBrowserAlerts = useCallback(async () => {
+    if (typeof Notification === "undefined") {
+      return;
+    }
+    if (browserAlertsEnabledRef.current) {
+      setBrowserAlertsEnabled(false);
+      try {
+        window.localStorage?.setItem("relay:browserAlerts", "0");
+      } catch {
+        // Ignore storage restrictions.
+      }
+      return;
+    }
+    let permission = Notification.permission;
+    if (permission === "default" && typeof Notification.requestPermission === "function") {
+      permission = await Notification.requestPermission();
+    }
+    const enabled = permission === "granted";
+    setBrowserAlertsEnabled(enabled);
+    try {
+      window.localStorage?.setItem("relay:browserAlerts", enabled ? "1" : "0");
+    } catch {
+      // Ignore storage restrictions.
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let reconnectAttempt = 0;
+
+    void refreshNotificationSummary(controller.signal);
+
+    void (async () => {
+      let unsupported = false;
+      while (!controller.signal.aborted && !unsupported) {
+        await subscribeToNotifications({
+          signal: controller.signal,
+          onUnsupported: () => {
+            unsupported = true;
+          },
+          onEvent: (event) => {
+            reconnectAttempt = 0;
+            if (event.type === "notifications_bulk_updated") {
+              setNotificationUnreadCount(event.unreadCount);
+              setPendingApprovalCount(event.pendingApprovalCount);
+              void refreshNotificationSummary(controller.signal);
+              return;
+            }
+            const record = event.notification;
+            setNotifications((prev) => [record, ...prev.filter((n) => n.id !== record.id)]);
+            setNotificationUnreadCount(event.unreadCount);
+            setPendingApprovalCount(event.pendingApprovalCount);
+
+            if (event.type === "notification_updated") {
+              setNotificationToasts((prev) => {
+                if (record.kind === "approval_required" && record.approval?.status !== "pending") {
+                  return prev.filter((item) => item.id !== record.id);
+                }
+                return prev.map((item) => (item.id === record.id ? record : item));
+              });
+              if (
+                record.sessionId === activeSessionIdRef.current &&
+                record.approval &&
+                record.approval.status !== "pending"
+              ) {
+                const resolvedApprovalId = record.approval.id;
+                setPendingApprovals((prev) =>
+                  prev.filter((item) => item.id !== resolvedApprovalId)
+                );
+              }
+              return;
+            }
+
+            if (
+              record.sessionId !== activeSessionIdRef.current ||
+              mainViewRef.current !== "chat"
+            ) {
+              setNotificationToasts((prev) =>
+                [record, ...prev.filter((item) => item.id !== record.id)].slice(0, 2)
+              );
+              if (record.kind === "turn_done" || record.kind === "turn_error") {
+                const existingTimer = toastTimersRef.current.get(record.id);
+                if (existingTimer !== undefined) {
+                  window.clearTimeout(existingTimer);
+                }
+                const timerId = window.setTimeout(() => {
+                  toastTimersRef.current.delete(record.id);
+                  setNotificationToasts((prev) => prev.filter((item) => item.id !== record.id));
+                }, 6_000);
+                toastTimersRef.current.set(record.id, timerId);
+              }
+            }
+
+            if (
+              browserAlertsEnabledRef.current &&
+              typeof Notification !== "undefined" &&
+              Notification.permission === "granted" &&
+              typeof document !== "undefined" &&
+              document.hidden
+            ) {
+              try {
+                const nativeNotice = new Notification(record.title, {
+                  body: `${record.sessionTitle}: ${record.body}`
+                });
+                nativeNotice.onclick = () => {
+                  window.focus();
+                  selectSessionRef.current(record.sessionId);
+                  void handleMarkNotificationRead(record.id);
+                };
+              } catch {
+                // Ignore Notification constructor errors in restricted browsers.
+              }
+            }
+          }
+        });
+
+        if (controller.signal.aborted || unsupported) {
+          break;
+        }
+        const delayMs = Math.min(
+          INITIAL_SSE_RECONNECT_DELAY_MS * 2 ** reconnectAttempt,
+          MAX_SSE_RECONNECT_DELAY_MS
+        );
+        reconnectAttempt = Math.min(reconnectAttempt + 1, 10);
+        await waitWithAbortAndWake(delayMs, controller.signal, () => {});
+      }
+    })();
+
+    const timersMap = toastTimersRef.current;
+    return () => {
+      controller.abort();
+      for (const timerId of timersMap.values()) {
+        window.clearTimeout(timerId);
+      }
+      timersMap.clear();
+    };
+  }, [handleMarkNotificationRead, refreshNotificationSummary]);
 
   useEffect(() => {
     const timerId = window.setInterval(() => {
@@ -2199,6 +2504,22 @@ export function ChatWorkspace() {
                         const isSelected = session.id === activeSessionId;
                         const timestamp = session.updatedAt || session.createdAt;
                         const relativeLabel = formatRelativeTimeShort(timestamp, nowMs);
+                        const hasPendingSessionAlert = notifications.some(
+                          (item) =>
+                            item.sessionId === session.id &&
+                            ((item.kind === "approval_required" &&
+                              item.approval?.status === "pending") ||
+                              (item.kind === "question_required" &&
+                                item.question?.status === "pending"))
+                        );
+                        const hasUnreadResult =
+                          !isSelected &&
+                          notifications.some(
+                            (item) =>
+                              item.sessionId === session.id &&
+                              item.kind === "turn_done" &&
+                              item.status === "unread"
+                          );
                         return (
                           <button
                             key={session.id}
@@ -2212,8 +2533,21 @@ export function ChatWorkspace() {
                             }`}
                           >
                             <div className="flex w-full items-center justify-between gap-2">
-                              <span className="min-w-0 flex-1 truncate font-medium">
-                                {session.title}
+                              <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                                {hasPendingSessionAlert ? (
+                                  <span
+                                    aria-label="Session awaiting approval"
+                                    className="h-2 w-2 shrink-0 rounded-full bg-amber-400 motion-safe:animate-pulse"
+                                  />
+                                ) : hasUnreadResult ? (
+                                  <span
+                                    aria-label="Session has unread result"
+                                    className="h-2 w-2 shrink-0 rounded-full bg-emerald-400"
+                                  />
+                                ) : null}
+                                <span className="min-w-0 flex-1 truncate font-medium">
+                                  {session.title}
+                                </span>
                               </span>
                               {relativeLabel && (
                                 <time
@@ -2460,6 +2794,37 @@ export function ChatWorkspace() {
                 )}
               </div>
             )}
+
+            <button
+              ref={notificationBellRef}
+              type="button"
+              aria-label="Notifications"
+              aria-expanded={notificationsOpen}
+              title="Notifications"
+              onClick={() => setNotificationsOpen((prev) => !prev)}
+              className={`relative inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8 sm:min-w-8 ${
+                notificationsOpen
+                  ? "border-zinc-600 bg-zinc-800 text-zinc-100"
+                  : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+              }`}
+            >
+              <BellIcon />
+              {pendingApprovalCount > 0 ? (
+                <span
+                  aria-label={`${pendingApprovalCount} pending approvals`}
+                  className="absolute -top-1 -right-1 flex min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-zinc-950 tabular-nums motion-safe:animate-pulse"
+                >
+                  {pendingApprovalCount > 9 ? "9+" : pendingApprovalCount}
+                </span>
+              ) : notificationUnreadCount > 0 ? (
+                <span
+                  aria-label={`${notificationUnreadCount} unread notifications`}
+                  className="absolute -top-1 -right-1 flex min-w-4 items-center justify-center rounded-full bg-sky-500 px-1 text-[10px] font-bold text-zinc-950 tabular-nums"
+                >
+                  {notificationUnreadCount > 9 ? "9+" : notificationUnreadCount}
+                </span>
+              ) : null}
+            </button>
 
             <IconButton
               label="New conversation"
@@ -3427,6 +3792,46 @@ export function ChatWorkspace() {
               src: previewDraftImage.attachment?.url || previewDraftImage.previewUrl,
               alt: previewDraftImage.filename
             }}
+          />
+        </Suspense>
+      )}
+      {notificationsOpen && (
+        <Suspense fallback={null}>
+          <LazyNotificationCenter
+            open={notificationsOpen}
+            notifications={notifications}
+            unreadCount={notificationUnreadCount}
+            pendingApprovalCount={pendingApprovalCount}
+            resolvingIds={resolvingNotificationIds}
+            browserAlertsEnabled={browserAlertsEnabled}
+            triggerRef={notificationBellRef}
+            onClose={() => setNotificationsOpen(false)}
+            onSelectSession={(targetSessionId) => selectSession(targetSessionId)}
+            onMarkRead={(notificationId) => void handleMarkNotificationRead(notificationId)}
+            onMarkAllRead={() => void handleMarkAllNotificationsRead()}
+            onDismiss={(notificationId) => void handleDismissNotification(notificationId)}
+            onClearResolved={() => void handleClearResolvedNotifications()}
+            onResolveApproval={(targetSessionId, approvalId, decision) =>
+              void handleResolveNotificationApproval(targetSessionId, approvalId, decision)
+            }
+            onToggleBrowserAlerts={() => void handleToggleBrowserAlerts()}
+          />
+        </Suspense>
+      )}
+      {notificationToasts.length > 0 && (
+        <Suspense fallback={null}>
+          <LazyNotificationToastStack
+            toasts={notificationToasts}
+            resolvingIds={resolvingNotificationIds}
+            onDismissToast={handleDismissNotificationToast}
+            onSelectSession={(targetSessionId, notificationId) => {
+              handleDismissNotificationToast(notificationId);
+              void handleMarkNotificationRead(notificationId);
+              selectSession(targetSessionId);
+            }}
+            onResolveApproval={(targetSessionId, approvalId, decision) =>
+              void handleResolveNotificationApproval(targetSessionId, approvalId, decision)
+            }
           />
         </Suspense>
       )}

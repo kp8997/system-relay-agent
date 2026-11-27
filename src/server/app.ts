@@ -36,10 +36,12 @@ import type {
   InstallGitHubSkillsRequest,
   ListArtifactsResponse,
   ListDocumentsResponse,
+  ListNotificationsResponse,
   ListProvidersResponse,
   ListReposResponse,
   ListSessionsResponse,
   ListSkillsResponse,
+  NotificationStreamEvent,
   PreviewGitHubSkillsRequest,
   QuestionAnswer,
   QuestionOption,
@@ -94,6 +96,7 @@ import {
   uploadOriginalDocument
 } from "./documents.js";
 import { createSessionEventBus, type SessionEventBus } from "./eventBus.js";
+import { createNotificationHub } from "./notificationHub.js";
 import { createBackgroundTaskTracker } from "./backgroundTaskTracker.js";
 import { extractMarkdownPathsFromToolText, extractTurnArtifacts } from "./artifacts.js";
 import { classifyPermissionRequest, type SessionPathScope } from "./pathGuard.js";
@@ -481,6 +484,7 @@ function createRelayAppWithResolvedRuntime(
       db
     });
   const eventBus = providedEventBus ?? createSessionEventBus();
+  const notificationHub = createNotificationHub({ db, eventBus });
   const activeTurns = new Map<string, ActiveTurnState>();
   const pendingApprovalWaiters = new Map<string, PendingApprovalWaiter>();
   const pendingQuestionWaiters = new Map<string, PendingQuestionWaiter>();
@@ -510,6 +514,148 @@ function createRelayAppWithResolvedRuntime(
       repos: discoverRepos(config.reposRoot)
     };
     return c.json(payload);
+  });
+
+  app.get("/api/notifications", (c) => {
+    const rawLimit = c.req.query("limit");
+    let limit = 50;
+    if (rawLimit !== undefined) {
+      if (!/^\d+$/.test(rawLimit.trim())) {
+        return c.json(
+          errorBody("bad_request", "Query parameter 'limit' must be a positive integer"),
+          400
+        );
+      }
+      const parsed = Number(rawLimit.trim());
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        return c.json(
+          errorBody("bad_request", "Query parameter 'limit' must be at least 1"),
+          400
+        );
+      }
+      limit = Math.min(100, parsed);
+    }
+    const payload: ListNotificationsResponse = db.listNotifications({ limit });
+    return c.json(payload);
+  });
+
+  app.get("/api/notifications/stream", (c) => {
+    return streamSSE(c, async (stream) => {
+      let closed = false;
+      let writeQueue: Promise<void> = Promise.resolve();
+      const enqueueEvent = (event: NotificationStreamEvent) => {
+        if (closed) {
+          return;
+        }
+        writeQueue = writeQueue
+          .then(async () => {
+            if (closed) {
+              return;
+            }
+            await stream.writeSSE({
+              event: event.type,
+              data: JSON.stringify(event)
+            });
+          })
+          .catch(() => {
+            // Ignore write failures when client disconnects mid-flush.
+          });
+      };
+
+      const unsubscribe = notificationHub.subscribe(enqueueEvent);
+      let cleanedUp = false;
+      let heartbeatTimer: NodeJS.Timeout | undefined;
+      const cleanup = () => {
+        if (cleanedUp) {
+          return;
+        }
+        cleanedUp = true;
+        closed = true;
+        if (heartbeatTimer) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = undefined;
+        }
+        unsubscribe();
+      };
+
+      try {
+        await stream.write(": connected\n\n");
+        await writeQueue;
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            cleanup();
+            c.req.raw.signal?.removeEventListener("abort", onReqAbort);
+            resolve();
+          };
+          const onReqAbort = () => {
+            stream.abort();
+            finish();
+          };
+          c.req.raw.signal?.addEventListener("abort", onReqAbort, { once: true });
+          stream.onAbort(finish);
+          heartbeatTimer = setInterval(() => {
+            if (closed) {
+              return;
+            }
+            writeQueue = writeQueue
+              .then(async () => {
+                if (!closed) {
+                  await stream.write(": heartbeat\n\n");
+                }
+              })
+              .catch(() => {
+                // Ignore heartbeat write failures on closed socket.
+              });
+          }, SSE_HEARTBEAT_INTERVAL_MS);
+          heartbeatTimer.unref?.();
+        });
+      } finally {
+        cleanup();
+      }
+    });
+  });
+
+  app.post("/api/notifications/read-all", (c) => {
+    const updatedCount = db.markAllNotificationsRead();
+    notificationHub.emitBulkUpdate();
+    return c.json({ updatedCount }, 200);
+  });
+
+  app.post("/api/notifications/clear", (c) => {
+    const deletedCount = db.clearResolvedNotifications();
+    notificationHub.emitBulkUpdate();
+    return c.json({ deletedCount }, 200);
+  });
+
+  app.post("/api/notifications/:id/read", (c) => {
+    const notificationId = c.req.param("id");
+    const updated = db.markNotificationRead(notificationId);
+    if (!updated) {
+      return c.json(errorBody("not_found", "Notification not found"), 404);
+    }
+    notificationHub.emitUpdated(updated);
+    return c.json({ notification: updated }, 200);
+  });
+
+  app.delete("/api/notifications/:id", (c) => {
+    const notificationId = c.req.param("id");
+    const outcome = db.dismissNotification(notificationId);
+    if (outcome === "not_found") {
+      return c.json(errorBody("not_found", "Notification not found"), 404);
+    }
+    if (outcome === "pending_conflict") {
+      return c.json(
+        errorBody("conflict", "Pending approvals or questions must be resolved before dismissing"),
+        409
+      );
+    }
+    notificationHub.emitBulkUpdate();
+    return c.json({ deleted: true, id: notificationId }, 200);
   });
 
   app.get("/api/providers", (c) => {

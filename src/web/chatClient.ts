@@ -37,6 +37,7 @@ import type {
   InstallGitHubSkillsResponse,
   ListArtifactsResponse,
   ListDocumentsResponse,
+  ListNotificationsResponse,
   ListProvidersResponse,
   ListReposResponse,
   ListResourcesResponse,
@@ -46,6 +47,8 @@ import type {
   NoteDiffResponse,
   NoteHistoryResponse,
   NoteRecordResponse,
+  NotificationRecord,
+  NotificationStreamEvent,
   PreviewGitHubSkillsRequest,
   PreviewGitHubSkillsResponse,
   ProviderCapabilitiesResponse,
@@ -727,7 +730,7 @@ export async function answerSessionQuestion(
   return data.question;
 }
 
-function parseSseDataBlock(block: string): SessionEvent | null {
+function parseSseDataBlock<T>(block: string): T | null {
   const lines = block.split(/\r?\n/);
   const dataLines: string[] = [];
 
@@ -743,7 +746,54 @@ function parseSseDataBlock(block: string): SessionEvent | null {
   if (dataLines.length === 0) {
     return null;
   }
-  return JSON.parse(dataLines.join("\n")) as SessionEvent;
+  return JSON.parse(dataLines.join("\n")) as T;
+}
+
+async function consumeSseBody<T>(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  onEvent: (event: T) => void
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  const abortReader = () => {
+    void reader.cancel().catch(() => {});
+  };
+
+  if (signal.aborted) {
+    abortReader();
+    return;
+  }
+  signal.addEventListener("abort", abortReader, { once: true });
+
+  try {
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+
+      let boundary = buffer.search(/\r?\n\r?\n/);
+      while (boundary !== -1) {
+        const match = buffer.slice(boundary).match(/^\r?\n\r?\n/);
+        const separatorLength = match ? match[0].length : 2;
+        const block = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + separatorLength);
+        boundary = buffer.search(/\r?\n\r?\n/);
+
+        const event = parseSseDataBlock<T>(block);
+        if (event) {
+          onEvent(event);
+        }
+      }
+    }
+  } finally {
+    signal.removeEventListener("abort", abortReader);
+    await reader.cancel().catch(() => {});
+  }
 }
 
 export interface SubscribeSessionEventsOptions {
@@ -782,46 +832,91 @@ export async function subscribeToSessionEvents({
       return;
     }
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    const abortReader = () => {
-      void reader.cancel().catch(() => {});
-    };
-
-    if (signal.aborted) {
-      abortReader();
+    await consumeSseBody<SessionEvent>(response.body, signal, onEvent);
+  } catch (error) {
+    if (signal.aborted || (error instanceof DOMException && error.name === "AbortError")) {
       return;
     }
-    signal.addEventListener("abort", abortReader, { once: true });
+    onError?.(error instanceof Error ? error : new Error(String(error)));
+  }
+}
 
-    try {
-      while (!signal.aborted) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
-        buffer += decoder.decode(value, { stream: true });
+export async function fetchNotifications(
+  limit = 50,
+  signal?: AbortSignal
+): Promise<ListNotificationsResponse> {
+  return requestJson<ListNotificationsResponse>(
+    `/api/notifications?limit=${limit}`,
+    {
+      headers: { Accept: "application/json" },
+      signal
+    },
+    "Failed to load notifications"
+  );
+}
 
-        let boundary = buffer.search(/\r?\n\r?\n/);
-        while (boundary !== -1) {
-          const match = buffer.slice(boundary).match(/^\r?\n\r?\n/);
-          const separatorLength = match ? match[0].length : 2;
-          const block = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + separatorLength);
-          boundary = buffer.search(/\r?\n\r?\n/);
+export async function markNotificationRead(notificationId: string): Promise<NotificationRecord> {
+  const data = await requestJson<{ notification: NotificationRecord }>(
+    `/api/notifications/${encodeURIComponent(notificationId)}/read`,
+    { method: "POST" },
+    "Failed to mark notification read"
+  );
+  return data.notification;
+}
 
-          const event = parseSseDataBlock(block);
-          if (event) {
-            onEvent(event);
-          }
-        }
-      }
-    } finally {
-      signal.removeEventListener("abort", abortReader);
-      await reader.cancel().catch(() => {});
+export async function markAllNotificationsRead(): Promise<void> {
+  await requestJson<{ updatedCount: number }>(
+    "/api/notifications/read-all",
+    { method: "POST" },
+    "Failed to mark all notifications read"
+  );
+}
+
+export async function dismissNotification(notificationId: string): Promise<void> {
+  await requestJson<{ deleted: boolean }>(
+    `/api/notifications/${encodeURIComponent(notificationId)}`,
+    { method: "DELETE" },
+    "Failed to dismiss notification"
+  );
+}
+
+export async function clearResolvedNotifications(): Promise<void> {
+  await requestJson<{ deletedCount: number }>(
+    "/api/notifications/clear",
+    { method: "POST" },
+    "Failed to clear notifications"
+  );
+}
+
+export interface SubscribeNotificationsOptions {
+  signal: AbortSignal;
+  onEvent: (event: NotificationStreamEvent) => void;
+  onUnsupported?: () => void;
+  onError?: (error: Error) => void;
+}
+
+export async function subscribeToNotifications({
+  signal,
+  onEvent,
+  onUnsupported,
+  onError
+}: SubscribeNotificationsOptions): Promise<void> {
+  try {
+    const response = await fetch("/api/notifications/stream", {
+      headers: { Accept: "text/event-stream" },
+      signal
+    });
+    if (response.status === 404) {
+      onUnsupported?.();
+      return;
     }
+    if (!response.ok) {
+      throw new Error(await readErrorMessage(response, "Failed to open notification stream"));
+    }
+    if (!response.body) {
+      return;
+    }
+    await consumeSseBody<NotificationStreamEvent>(response.body, signal, onEvent);
   } catch (error) {
     if (signal.aborted || (error instanceof DOMException && error.name === "AbortError")) {
       return;
