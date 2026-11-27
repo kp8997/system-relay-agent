@@ -239,9 +239,11 @@ describe("Chat image attachments UI & MessageTurnItem lightbox", () => {
       )
     ).toBeTruthy();
 
-    // Send image-only prompt (without typing text).
+    // Send image-only prompt (without typing text) once async upload finishes.
     const sendBtn = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
-    expect(sendBtn.disabled).toBe(false);
+    await waitFor(() => {
+      expect(sendBtn.disabled).toBe(false);
+    });
     fireEvent.click(sendBtn);
 
     await waitFor(() => {
