@@ -1,7 +1,7 @@
 # Phase 9 Spec: Interactive Media Lightbox, Multimodal Chat Images (ACP + Persistence), Layered Keyboard UX, and Virtualized High-Contrast Explorer
 
 - **Target Modules:** `package.json`, `src/shared/chat.ts`, `src/server/sessionAttachments.ts`, `src/server/db.ts`, `src/server/acpRuntime.ts`, `src/server/sandboxLauncher.ts`, `src/server/app.ts`, `src/server/config.ts`, `src/server/repoExplorer.ts`, `scripts/fake-acp-agent.mjs`, `src/web/icons.tsx`, `src/web/FileTypeIcon.tsx`, `src/web/MediaLightbox.tsx`, `src/web/MermaidBlock.tsx`, `src/web/keyboardLayers.ts`, `src/web/InteractiveCards.tsx`, `src/web/DrawerSheet.tsx`, `src/web/ArtifactsDrawer.tsx`, `src/web/MessageTurnItem.tsx`, `src/web/imageOptimizer.ts`, `src/web/ChatWorkspace.tsx`, `src/web/chatClient.ts`, `src/web/WorkspaceFilesSidebar.tsx`, `src/web/CodeMirrorViewer.tsx`, `src/web/WorkspaceEditorView.tsx`
-- **Status:** In Progress — PR Branch (`feat/phase-9-media-lightbox-images-keyboard-explorer`)
+- **Status:** Implemented — PR Open
 
 ---
 
