@@ -217,3 +217,132 @@ export function TrashIcon(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function CodeIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="m5.5 4.5-3 3.5 3 3.5" />
+      <path d="m10.5 4.5 3 3.5-3 3.5" />
+      <path d="m9 3-2 10" />
+    </BaseIcon>
+  );
+}
+
+export function EyeIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8Z" />
+      <circle cx="8" cy="8" r="1.8" />
+    </BaseIcon>
+  );
+}
+
+export function MaximizeIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M10 2.5h3.5V6" />
+      <path d="M6 13.5H2.5V10" />
+      <path d="M13.5 2.5 9.3 6.7" />
+      <path d="M2.5 13.5 6.7 9.3" />
+    </BaseIcon>
+  );
+}
+
+export function DownloadIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M8 2.5v7.5" />
+      <path d="m5 7.2 3 3 3-3" />
+      <path d="M3 12.8h10" />
+    </BaseIcon>
+  );
+}
+
+export function CopyIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+      <path d="M3 10.5V3.5A1 1 0 0 1 4 2.5h7" />
+    </BaseIcon>
+  );
+}
+
+export function CheckIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="m3.5 8.5 3 3 6-6.5" />
+    </BaseIcon>
+  );
+}
+
+export function ImageIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="2" y="3" width="12" height="10" rx="1.8" />
+      <circle cx="5.5" cy="6.2" r="1.1" fill="currentColor" stroke="none" />
+      <path d="m3.2 11.5 3.3-3.2 2.4 2.2 2.1-2 2.5 3" />
+    </BaseIcon>
+  );
+}
+
+export function ZoomInIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <circle cx="7.2" cy="7.2" r="4.5" />
+      <path d="m10.6 10.6 2.9 2.9" />
+      <path d="M7.2 5.2v4" />
+      <path d="M5.2 7.2h4" />
+    </BaseIcon>
+  );
+}
+
+export function ZoomOutIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <circle cx="7.2" cy="7.2" r="4.5" />
+      <path d="m10.6 10.6 2.9 2.9" />
+      <path d="M5.2 7.2h4" />
+    </BaseIcon>
+  );
+}
+
+export function FolderIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
+    </BaseIcon>
+  );
+}
+
+export function FolderOpenIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.2 1.4h4.5a1.5 1.5 0 0 1 1.5 1.5v1.1" />
+      <path d="M2 6.8h10.7a1.3 1.3 0 0 1 1.25 1.66l-1.15 4a1.3 1.3 0 0 1-1.25.94H3.2A1.2 1.2 0 0 1 2 12.2V6.8Z" />
+    </BaseIcon>
+  );
+}
+
+export function CrosshairIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <circle cx="8" cy="8" r="4.5" />
+      <circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none" />
+      <path d="M8 1.5v2" />
+      <path d="M8 12.5v2" />
+      <path d="M1.5 8h2" />
+      <path d="M12.5 8h2" />
+    </BaseIcon>
+  );
+}
+
+export function CollapseAllIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="3" y="2.5" width="10" height="4" rx="1" />
+      <rect x="3" y="9.5" width="10" height="4" rx="1" />
+      <path d="M5.5 6.5 8 4.2l2.5 2.3" />
+      <path d="M5.5 9.5 8 11.8l2.5-2.3" />
+    </BaseIcon>
+  );
+}
