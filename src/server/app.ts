@@ -644,6 +644,10 @@ function createRelayAppWithResolvedRuntime(
             stream.abort();
             finish();
           };
+          if (stream.aborted || stream.closed || c.req.raw.signal?.aborted) {
+            finish();
+            return;
+          }
           c.req.raw.signal?.addEventListener("abort", onReqAbort, { once: true });
           stream.onAbort(finish);
           heartbeatTimer = setInterval(() => {

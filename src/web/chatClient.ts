@@ -943,16 +943,22 @@ export async function fetchProviderStatus(
 export async function fetchProviderQuota(
   providerId: string,
   options: { refresh?: boolean; signal?: AbortSignal } = {}
-): Promise<ProviderQuotaResponse> {
+): Promise<ProviderQuotaResponse | null> {
   const suffix = options.refresh ? "?refresh=1" : "";
-  return requestJson<ProviderQuotaResponse>(
+  const response = await fetch(
     `/api/providers/${encodeURIComponent(providerId)}/quota${suffix}`,
     {
       headers: { Accept: "application/json" },
       signal: options.signal
-    },
-    "Failed to load provider quota"
+    }
   );
+  if (response.status === 404) {
+    return null;
+  }
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "Failed to load provider quota"));
+  }
+  return (await response.json()) as ProviderQuotaResponse;
 }
 
 export async function recycleProviderPool(

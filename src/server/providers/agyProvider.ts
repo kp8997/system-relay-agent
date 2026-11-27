@@ -545,12 +545,18 @@ export function createAgyProviderAdapter(
   const runQuotaExec: QuotaExecImpl =
     options.quotaExecImpl ??
     (async (file, args, execOpts) => {
-      const result = await execFileAsync(file, args, {
-        encoding: "utf8",
-        timeout: execOpts.timeout,
-        maxBuffer: execOpts.maxBuffer,
-        ...(execOpts.signal ? { signal: execOpts.signal } : {})
-      });
+      const result = execOpts.signal
+        ? await execFileAsync(file, args, {
+            encoding: "utf8",
+            timeout: execOpts.timeout,
+            maxBuffer: execOpts.maxBuffer,
+            signal: execOpts.signal
+          })
+        : await execFileAsync(file, args, {
+            encoding: "utf8",
+            timeout: execOpts.timeout,
+            maxBuffer: execOpts.maxBuffer
+          });
       return {
         stdout: String(result.stdout),
         stderr: String(result.stderr)
