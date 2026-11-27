@@ -63,6 +63,7 @@ import { LiveTurnView, MessageTurnItem } from "./MessageTurnItem.js";
 import type { WorkspaceEditorTarget } from "./WorkspaceEditorView.js";
 import type { ProviderInspectorTab } from "./ProviderInspector.js";
 import { isSameResource } from "./ResourceChips.js";
+import { formatFullTimestamp, formatRelativeTimeShort } from "./relativeTime.js";
 import { getSkillPackInfo } from "./skillGroups.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
 import { WorkspaceScopePopover } from "./WorkspaceScopePopover.js";
@@ -339,6 +340,7 @@ export function ChatWorkspace() {
   const [slashMenuOpen, setSlashMenuOpen] = useState<boolean>(false);
 
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [sessionTitleInput, setSessionTitleInput] = useState<string>("");
   const [workspaceScopeOpen, setWorkspaceScopeOpen] = useState<boolean>(false);
@@ -506,6 +508,13 @@ export function ChatWorkspace() {
       setSidebarOpen(false);
     }
     void getCursorStore().setActiveSessionId(nextId);
+  }, []);
+
+  useEffect(() => {
+    const timerId = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 60_000);
+    return () => window.clearInterval(timerId);
   }, []);
 
   useEffect(() => {
@@ -1953,6 +1962,8 @@ export function ChatWorkspace() {
                     <div className="flex flex-col gap-1">
                       {filteredSessions.map((session) => {
                         const isSelected = session.id === activeSessionId;
+                        const timestamp = session.updatedAt || session.createdAt;
+                        const relativeLabel = formatRelativeTimeShort(timestamp, nowMs);
                         return (
                           <button
                             key={session.id}
@@ -1965,7 +1976,20 @@ export function ChatWorkspace() {
                                 : "border-transparent bg-transparent text-zinc-400 hover:bg-zinc-900/80 hover:text-zinc-200"
                             }`}
                           >
-                            <span className="truncate font-medium">{session.title}</span>
+                            <div className="flex w-full items-center justify-between gap-2">
+                              <span className="min-w-0 flex-1 truncate font-medium">
+                                {session.title}
+                              </span>
+                              {relativeLabel && (
+                                <time
+                                  dateTime={timestamp}
+                                  title={formatFullTimestamp(timestamp)}
+                                  className="shrink-0 font-mono text-[10px] tabular-nums text-zinc-400"
+                                >
+                                  {relativeLabel}
+                                </time>
+                              )}
+                            </div>
                             <span className="font-mono text-[10px] text-zinc-400">
                               {session.repoName ?? "read-only"} · {session.mode}
                             </span>

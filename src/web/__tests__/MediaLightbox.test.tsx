@@ -83,4 +83,46 @@ describe("MediaLightbox", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("renders via portal with translucent backdrop, fit-to-popup normalized SVG sizing, and zooms up to 800%", () => {
+    const denseSvg =
+      '<svg width="100%" height="24" style="max-width: 1800px; background-color: #18181b;" viewBox="0 0 1800 900"><rect x="0" y="0" width="1800" height="900"/></svg>';
+
+    const { container } = render(
+      <MediaLightbox
+        open
+        onClose={vi.fn()}
+        title="Mermaid Diagram"
+        media={{ kind: "svg", svg: denseSvg }}
+      />
+    );
+
+    // Portaled to document.body outside component mount container.
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    const dialog = screen.getByRole("dialog", { name: "Mermaid Diagram" });
+    expect(dialog.parentElement).toBe(document.body);
+    expect(dialog.className).toContain("bg-black/55");
+
+    // SVG container receives explicit fit-to-popup dimensions preserving aspect ratio,
+    // and inline width/max-width constraints on the <svg> are stripped.
+    const svgBox = screen.getByTestId("media-lightbox-svg-box");
+    const boxWidth = Number.parseFloat(svgBox.style.width);
+    const boxHeight = Number.parseFloat(svgBox.style.height);
+    expect(boxWidth).toBeGreaterThan(200);
+    expect(boxHeight).toBeGreaterThan(100);
+    expect(Math.round(boxWidth / boxHeight)).toBe(2);
+
+    const renderedSvg = svgBox.querySelector("svg");
+    expect(renderedSvg?.getAttribute("width")).toBeNull();
+    expect(renderedSvg?.getAttribute("height")).toBeNull();
+    expect(renderedSvg?.getAttribute("preserveAspectRatio")).toBe("xMidYMid meet");
+
+    // Supports zooming beyond 400% all the way to 800%.
+    const zoomInBtn = screen.getByRole("button", { name: "Zoom in" }) as HTMLButtonElement;
+    for (let i = 0; i < 28; i += 1) {
+      fireEvent.click(zoomInBtn);
+    }
+    expect(screen.getByText("Mermaid Diagram (800%)")).toBeTruthy();
+    expect(zoomInBtn.disabled).toBe(true);
+  });
 });
