@@ -120,6 +120,7 @@ export interface TurnUsageSummary {
 export interface TurnUsageRecord extends TurnUsageSummary {
   id: string;
   sessionId: string;
+  messageId?: string | null;
   providerId: string;
   modelId: string | null;
   createdAt: string;

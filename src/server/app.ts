@@ -444,6 +444,53 @@ function resolveActiveRuntime(
   return undefined;
 }
 
+const MAX_ATTACHMENT_BODY_BYTES = MAX_RAW_UPLOAD_BYTES + 256 * 1024;
+
+async function readBoundedRequestBuffer(req: Request, maxBytes: number): Promise<Buffer> {
+  const rawLength = req.headers.get("content-length");
+  if (rawLength !== null) {
+    const parsedLength = Number.parseInt(rawLength, 10);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      throw new SessionAttachmentError(
+        "payload_too_large",
+        `Raw image (${parsedLength} bytes) exceeds 15 MB maximum upload ceiling`,
+        413
+      );
+    }
+  }
+  const body = req.body;
+  if (!body) {
+    return Buffer.alloc(0);
+  }
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        void reader.cancel().catch(() => {});
+        throw new SessionAttachmentError(
+          "payload_too_large",
+          `Raw image (${totalBytes} bytes) exceeds 15 MB maximum upload ceiling`,
+          413
+        );
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes);
+}
+
 export function createRelayApp(dependencies: RelayAppDependencies): Hono<{
   Variables: AuthVariables;
 }> {
@@ -456,7 +503,7 @@ export function createRelayApp(dependencies: RelayAppDependencies): Hono<{
   return createRelayAppWithResolvedRuntime(
     { ...dependencies, providerRegistry },
     activeRuntime
-  );
+  ).app;
 }
 
 function createRelayAppWithResolvedRuntime(
@@ -470,9 +517,10 @@ function createRelayAppWithResolvedRuntime(
     skillsGitCloneImpl
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
-): Hono<{
-  Variables: AuthVariables;
-}> {
+): {
+  app: Hono<{ Variables: AuthVariables }>;
+  dispose: () => void;
+} {
   const app = new Hono<{ Variables: AuthVariables }>();
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
   const providerControl =
@@ -2055,7 +2103,22 @@ function createRelayAppWithResolvedRuntime(
     }
 
     const contentType = c.req.header("content-type") ?? "";
-    const rawClone = c.req.raw.clone();
+    const contentLengthHeader = c.req.header("content-length");
+    if (contentLengthHeader !== undefined) {
+      const parsedLength = Number.parseInt(contentLengthHeader, 10);
+      const ceiling = contentType.toLowerCase().startsWith("image/")
+        ? MAX_RAW_UPLOAD_BYTES
+        : MAX_ATTACHMENT_BODY_BYTES;
+      if (Number.isFinite(parsedLength) && parsedLength > ceiling) {
+        return c.json(
+          errorBody(
+            "payload_too_large",
+            `Raw image (${parsedLength} bytes) exceeds 15 MB maximum upload ceiling`
+          ),
+          413
+        );
+      }
+    }
 
     let filename = "";
     let declaredMime = "";
@@ -2064,12 +2127,22 @@ function createRelayAppWithResolvedRuntime(
     if (contentType.toLowerCase().startsWith("image/")) {
       declaredMime = contentType.split(";")[0]?.trim() ?? "";
       filename = c.req.header("x-filename")?.trim() ?? "";
-      buffer = Buffer.from(await c.req.arrayBuffer());
-      void rawClone.body?.cancel().catch(() => {});
-    } else {
       try {
-        const formData = await c.req.formData();
-        void rawClone.body?.cancel().catch(() => {});
+        buffer = await readBoundedRequestBuffer(c.req.raw, MAX_RAW_UPLOAD_BYTES);
+      } catch (err) {
+        return respondAttachmentError(c, err);
+      }
+    } else if (contentType.toLowerCase().includes("multipart/form-data")) {
+      let rawBuf: Buffer;
+      try {
+        rawBuf = await readBoundedRequestBuffer(c.req.raw, MAX_ATTACHMENT_BODY_BYTES);
+      } catch (err) {
+        return respondAttachmentError(c, err);
+      }
+      try {
+        const formData = await new Response(new Uint8Array(rawBuf), {
+          headers: { "content-type": contentType }
+        }).formData();
         const fileEntry = formData.get("file");
         if (!fileEntry || typeof fileEntry === "string") {
           return c.json(errorBody("bad_request", "Multipart field 'file' is required"), 400);
@@ -2087,15 +2160,7 @@ function createRelayAppWithResolvedRuntime(
         declaredMime = fileEntry.type;
         buffer = Buffer.from(await fileEntry.arrayBuffer());
       } catch {
-        if (!contentType.toLowerCase().includes("multipart/form-data")) {
-          void rawClone.body?.cancel().catch(() => {});
-          return c.json(
-            errorBody("bad_request", "Expected multipart/form-data or image/* upload body"),
-            400
-          );
-        }
         try {
-          const rawBuf = Buffer.from(await rawClone.arrayBuffer());
           const parsed = parseMultipartBuffer(rawBuf, contentType);
           if (!parsed.file) {
             return c.json(errorBody("bad_request", "Multipart field 'file' is required"), 400);
@@ -2107,6 +2172,11 @@ function createRelayAppWithResolvedRuntime(
           return respondAttachmentError(c, err);
         }
       }
+    } else {
+      return c.json(
+        errorBody("bad_request", "Expected multipart/form-data or image/* upload body"),
+        400
+      );
     }
 
     if (!buffer) {
@@ -3083,6 +3153,15 @@ function createRelayAppWithResolvedRuntime(
     if (outcome.outcome === "already_resolved") {
       return c.json(errorBody("conflict", "Approval has already been resolved"), 409);
     }
+    if (outcome.outcome === "session_not_allowed") {
+      return c.json(
+        errorBody(
+          "bad_request",
+          "Tier 2 approvals require explicit per-call approval and cannot be approved for the session"
+        ),
+        400
+      );
+    }
 
     safeAppendAndPublish(sessionId, "approval_resolved", { approval: outcome.approval });
     pendingApprovalWaiters.get(approvalId)?.resolve(body.decision);
@@ -3208,7 +3287,12 @@ function createRelayAppWithResolvedRuntime(
     });
   }
 
-  return app;
+  return {
+    app,
+    dispose: () => {
+      notificationHub.dispose();
+    }
+  };
 }
 
 export async function startRelayServer({
@@ -3223,7 +3307,7 @@ export async function startRelayServer({
 }: RelayAppDependencies): Promise<RunningRelayServer> {
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
   const activeRuntime = resolveActiveRuntime(config, runtime, providerRegistry);
-  const app = createRelayAppWithResolvedRuntime(
+  const { app, dispose } = createRelayAppWithResolvedRuntime(
     { config, db, runtime: activeRuntime, providerRegistry, eventBus, githubTransport },
     activeRuntime
   );
@@ -3248,6 +3332,11 @@ export async function startRelayServer({
           close: () =>
             new Promise<void>((resolveClose) => {
               const finishClose = () => {
+                try {
+                  dispose();
+                } catch {
+                  // Ignore notification hub teardown errors on shutdown.
+                }
                 void terminalManager
                   .closeAll()
                   .catch(() => {})

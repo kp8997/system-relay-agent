@@ -158,6 +158,7 @@ export interface CreateApprovalInput {
 export type ResolveApprovalOutcome =
   | { outcome: "not_found" }
   | { outcome: "already_resolved"; approval: ApprovalRecord }
+  | { outcome: "session_not_allowed"; approval: ApprovalRecord }
   | { outcome: "resolved"; approval: ApprovalRecord };
 
 export interface CreateQuestionInput {
@@ -695,6 +696,7 @@ function mapTurnUsageRow(row: TurnUsageRow): TurnUsageRecord {
   return {
     id: row.id,
     sessionId: row.session_id,
+    messageId: row.message_id ?? null,
     providerId: row.provider_id || DEFAULT_PROVIDER_ID,
     modelId: row.model_id ?? null,
     inputTokens: row.input_tokens,
@@ -2257,6 +2259,9 @@ export function createDatabase(dbPath: string): RelayDatabase {
       if (existing.status !== "pending") {
         return { outcome: "already_resolved", approval: mapApprovalRow(existing) };
       }
+      if (decision === "approve_session" && existing.tier >= 2) {
+        return { outcome: "session_not_allowed", approval: mapApprovalRow(existing) };
+      }
 
       const now = new Date().toISOString();
       const nextStatus: ApprovalStatus =
@@ -2881,6 +2886,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
       return {
         id,
         sessionId: input.sessionId,
+        messageId,
         providerId,
         modelId,
         inputTokens: input.inputTokens,

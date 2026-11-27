@@ -242,4 +242,39 @@ describe("Cross-session NotificationHub and HTTP/SSE API", () => {
       db.close();
     }
   });
+
+  it("rejects approve_session on Tier 2 approvals server-side and leaves them pending", async () => {
+    const reposRoot = createWorkspaceWithRepos(["alpha"]);
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({
+      config: createTestConfig(reposRoot),
+      db,
+      runtime: createFakeAcpRuntime()
+    });
+
+    try {
+      const session = db.createSession({ repoName: "alpha", mode: "execute", title: "Tier 2 Guard" });
+      const tier2Approval = db.createApproval({
+        sessionId: session.id,
+        toolName: "git_push",
+        tier: 2,
+        title: "Push branch",
+        detail: { command: "git push origin feature" }
+      });
+
+      const forbiddenSessionApprove = await app.request(
+        `/api/sessions/${session.id}/approvals/${tier2Approval.id}`,
+        {
+          method: "POST",
+          headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "approve_session" })
+        }
+      );
+      expect(forbiddenSessionApprove.status).toBe(400);
+      expect(db.listPendingApprovals(session.id).map((item) => item.id)).toEqual([tier2Approval.id]);
+      expect(db.isToolApprovedForSession(session.id, "git_push")).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -116,10 +116,12 @@ describe("ActivityTimeline (Antigravity formatting)", () => {
     const user = userEvent.setup();
     render(
       <ActivityTimeline
-        summaryLabel="Worked for 30s · 2 steps"
+        isLive={false}
+        repoName="alpha"
+        durationMs={30_000}
         toolCalls={[
           {
-            id: "sub-1",
+            callId: "sub-1",
             kind: "subagent",
             toolName: "invoke_subagent",
             title: "Run invoke_subagent",
@@ -129,7 +131,7 @@ describe("ActivityTimeline (Antigravity formatting)", () => {
             detail: "Inspect attachment MIME validation"
           },
           {
-            id: "cmd-1",
+            callId: "cmd-1",
             kind: "execute",
             toolName: "run_command",
             title: "pnpm --filter web test -- BackgroundTasksBar",

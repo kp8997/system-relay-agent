@@ -523,6 +523,8 @@ describe("provider status, warm pool control, and allowlisted settings", () => {
     expect(dockerResult.status).toBe("available");
     expect(capturedBin).toBe("docker");
     expect(capturedArgs).toContain("--read-only");
+    expect(capturedArgs).toContain("--memory");
+    expect(capturedArgs).toContain("--pids-limit");
     expect(capturedArgs).toContain("--cap-drop=ALL");
     expect(capturedArgs).toContain("--security-opt=no-new-privileges:true");
     expect(capturedArgs).toContain("oauth-vol-test:/home/relay-agent/.gemini:rw");

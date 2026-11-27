@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ApprovalDecision, ApprovalRecord } from "../shared/chat.js";
 import { ChevronDownIcon } from "./icons.js";
+import { useEscapeLayer } from "./keyboardLayers.js";
 
 export interface ApprovalActionMenuProps {
   approval: ApprovalRecord;
@@ -43,6 +44,8 @@ export function ApprovalActionMenu({
   const [tapOpen, setTapOpen] = useState(false);
   const [focusWithin, setFocusWithin] = useState(false);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
+
+  useEscapeLayer(tapOpen, () => setTapOpen(false), 250);
 
   useEffect(() => {
     if (!tapOpen) {

@@ -5,11 +5,14 @@ import {
   CLIENT_MAX_RAW_IMAGE_BYTES,
   CLIENT_MAX_UPLOAD_IMAGE_BYTES,
   computeScaledDimensions,
-  optimizeImageForUpload
+  optimizeImageForUpload,
+  resetCanvasWebpSupportCache,
+  supportsCanvasWebp
 } from "../imageOptimizer.js";
 
 describe("imageOptimizer", () => {
   afterEach(() => {
+    resetCanvasWebpSupportCache();
     vi.restoreAllMocks();
   });
 
@@ -99,6 +102,7 @@ describe("imageOptimizer", () => {
     });
 
     // 1. Native <= 4 MB PNG screenshot on Safari passes original PNG straight to server sharp (no .webp lie).
+    expect(await supportsCanvasWebp()).toBe(false);
     const ipadPng = new File([new Uint8Array(64)], "IMG_1622.png", { type: "image/png" });
     Object.defineProperty(ipadPng, "size", { value: 900 * 1024 });
     const nativeRes = await optimizeImageForUpload(ipadPng);

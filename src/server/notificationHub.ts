@@ -105,7 +105,7 @@ export function createNotificationHub({
           approvalId: approval.id,
           title: approval.title || approval.toolName,
           body: formatApprovalNotificationBody(approval),
-          createdAt: event.timestamp
+          createdAt: event.createdAt
         });
         if (created) {
           broadcast({
@@ -121,7 +121,7 @@ export function createNotificationHub({
         const { approval } = event.payload;
         const updated = db.resolveApprovalNotification(
           approval.id,
-          approval.resolvedAt ?? event.timestamp
+          approval.resolvedAt ?? event.createdAt
         );
         if (updated) {
           broadcast({
@@ -141,7 +141,7 @@ export function createNotificationHub({
           questionId: question.id,
           title: "Clarification requested",
           body: truncateSnippet(question.prompt) || "Agent requested clarification.",
-          createdAt: event.timestamp
+          createdAt: event.createdAt
         });
         if (created) {
           broadcast({
@@ -157,7 +157,7 @@ export function createNotificationHub({
         const { question } = event.payload;
         const updated = db.resolveQuestionNotification(
           question.id,
-          question.resolvedAt ?? event.timestamp
+          question.resolvedAt ?? event.createdAt
         );
         if (updated) {
           broadcast({
@@ -184,7 +184,7 @@ export function createNotificationHub({
             ...(usage?.durationMs !== undefined ? { durationMs: usage.durationMs } : {}),
             ...(preview ? { preview } : {})
           },
-          createdAt: event.timestamp
+          createdAt: event.createdAt
         });
         if (created) {
           broadcast({
@@ -203,7 +203,7 @@ export function createNotificationHub({
           kind: "turn_error",
           title: "Session turn failed",
           body: errorText,
-          createdAt: event.timestamp
+          createdAt: event.createdAt
         });
         if (created) {
           broadcast({
@@ -218,7 +218,7 @@ export function createNotificationHub({
       if (event.type === "turn_cancelled" || event.type === "session_reverted") {
         const updatedRows = db.resolveSessionPendingNotifications(
           event.sessionId,
-          event.timestamp
+          event.createdAt
         );
         if (updatedRows.length > 0) {
           const counts = readCounts();

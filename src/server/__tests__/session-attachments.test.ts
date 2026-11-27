@@ -115,7 +115,12 @@ describe("SessionAttachmentStore and HTTP routes", () => {
     expect(transcodedGif.extension).toBe(".webp");
     expect(transcodedGif.wasOptimized).toBe(true);
 
-    // Fake ISO BMFF HEIC header detects as image/heic and throws clear 415 if stream is invalid.
+    // Fake ISO BMFF AVIF and HEIC headers detect cleanly and throw clear 415 if streams are invalid.
+    const fakeAvifHeader = Buffer.from("000000186674797061766966000000006d69663161766966", "hex");
+    const fakeAvisHeader = Buffer.from("000000186674797061766973000000006d69663161766973", "hex");
+    expect(detectActualImageMime(fakeAvifHeader)).toBe("image/avif");
+    expect(detectActualImageMime(fakeAvisHeader)).toBe("image/avif");
+
     const fakeHeicHeader = Buffer.from("000000186674797068656963000000006d69663168656963", "hex");
     expect(detectActualImageMime(fakeHeicHeader)).toBe("image/heic");
     await expect(

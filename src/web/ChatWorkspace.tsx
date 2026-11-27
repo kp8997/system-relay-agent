@@ -453,6 +453,7 @@ export function ChatWorkspace() {
   const promptInputRef = useRef<string>(promptInput);
   const mainViewRef = useRef<"chat" | "editor">(mainView);
   const browserAlertsEnabledRef = useRef<boolean>(browserAlertsEnabled);
+  const notificationsRef = useRef<NotificationRecord[]>(notifications);
   const notificationBellRef = useRef<HTMLButtonElement | null>(null);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
   const lastHiddenAtRef = useRef<number | null>(null);
@@ -463,6 +464,7 @@ export function ChatWorkspace() {
   promptInputRef.current = promptInput;
   mainViewRef.current = mainView;
   browserAlertsEnabledRef.current = browserAlertsEnabled;
+  notificationsRef.current = notifications;
 
   const {
     scrollContainerRef,
@@ -604,12 +606,17 @@ export function ChatWorkspace() {
   }, []);
 
   const handleMarkNotificationRead = useCallback(async (notificationId: string) => {
+    const wasUnread = notificationsRef.current.some(
+      (item) => item.id === notificationId && item.status === "unread"
+    );
     try {
       const updated = await markNotificationRead(notificationId);
       setNotifications((prev) =>
         prev.map((item) => (item.id === updated.id ? updated : item))
       );
-      setNotificationUnreadCount((prev) => Math.max(0, prev - 1));
+      if (wasUnread) {
+        setNotificationUnreadCount((prev) => Math.max(0, prev - 1));
+      }
     } catch {
       // Ignore transient mark-read failures.
     }
@@ -690,7 +697,9 @@ export function ChatWorkspace() {
         }
         await refreshNotificationSummary();
       } catch (error) {
-        setTurnError(error instanceof Error ? error.message : "Failed to resolve approval");
+        if (targetSessionId === activeSessionIdRef.current) {
+          setTurnError(error instanceof Error ? error.message : "Failed to resolve approval");
+        }
       } finally {
         setResolvingNotificationIds((prev) => ({ ...prev, [approvalId]: false }));
       }
@@ -1565,19 +1574,37 @@ export function ChatWorkspace() {
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const draftImagesRef = useRef<DraftImageUpload[]>(draftImages);
   draftImagesRef.current = draftImages;
+  const activeBlobUrlsRef = useRef<Set<string>>(new Set());
+
+  const revokeDraftBlobUrl = useCallback((url: string) => {
+    if (url.startsWith("blob:")) {
+      activeBlobUrlsRef.current.delete(url);
+      if (typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(url);
+      }
+    }
+  }, []);
 
   useEffect(() => {
+    for (const item of draftImagesRef.current) {
+      revokeDraftBlobUrl(item.previewUrl);
+    }
     setImageUploadError(null);
     setPreviewDraftImage(null);
-    setDraftImages((prev) => {
-      for (const item of prev) {
-        if (item.previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
-          URL.revokeObjectURL(item.previewUrl);
+    setDraftImages([]);
+  }, [activeSessionId, revokeDraftBlobUrl]);
+
+  useEffect(() => {
+    const blobUrls = activeBlobUrlsRef.current;
+    return () => {
+      for (const url of blobUrls) {
+        if (typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(url);
         }
       }
-      return [];
-    });
-  }, [activeSessionId]);
+      blobUrls.clear();
+    };
+  }, []);
 
   const handleUploadImageFiles = useCallback(
     async (files: readonly File[]) => {
@@ -1609,6 +1636,9 @@ export function ChatWorkspace() {
         const localId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
         const previewUrl =
           typeof URL.createObjectURL === "function" ? URL.createObjectURL(rawFile) : "";
+        if (previewUrl.startsWith("blob:")) {
+          activeBlobUrlsRef.current.add(previewUrl);
+        }
 
         setDraftImages((prev) => [
           ...prev,
@@ -1627,22 +1657,32 @@ export function ChatWorkspace() {
           const { optimizeImageForUpload, isDirectAcpImageFile } = await import("./imageOptimizer.js");
           const optimized = await optimizeImageForUpload(rawFile);
           if (activeSessionIdRef.current !== targetSessionId) {
-            if (previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
-              URL.revokeObjectURL(previewUrl);
-            }
+            revokeDraftBlobUrl(previewUrl);
             return;
           }
           const uploaded = await uploadSessionAttachment(targetSessionId, optimized.file);
           if (activeSessionIdRef.current !== targetSessionId) {
+            revokeDraftBlobUrl(previewUrl);
             void deleteSessionAttachment(targetSessionId, uploaded.id).catch(() => {});
             return;
           }
-          const needsServerPreviewUrl = !isDirectAcpImageFile(rawFile);
-          if (needsServerPreviewUrl && previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
-            URL.revokeObjectURL(previewUrl);
+          const isDuplicatePending = draftImagesRef.current.some(
+            (item) => item.localId !== localId && item.attachment?.id === uploaded.id
+          );
+          if (isDuplicatePending) {
+            revokeDraftBlobUrl(previewUrl);
+            setDraftImages((prev) => prev.filter((item) => item.localId !== localId));
+            continue;
           }
-          setDraftImages((prev) =>
-            prev.map((item) =>
+          const needsServerPreviewUrl = !isDirectAcpImageFile(rawFile);
+          if (needsServerPreviewUrl) {
+            revokeDraftBlobUrl(previewUrl);
+          }
+          setDraftImages((prev) => {
+            if (prev.some((item) => item.localId !== localId && item.attachment?.id === uploaded.id)) {
+              return prev.filter((item) => item.localId !== localId);
+            }
+            return prev.map((item) =>
               item.localId === localId
                 ? {
                     ...item,
@@ -1655,9 +1695,13 @@ export function ChatWorkspace() {
                     attachment: uploaded
                   }
                 : item
-            )
-          );
+            );
+          });
         } catch (error) {
+          if (activeSessionIdRef.current !== targetSessionId) {
+            revokeDraftBlobUrl(previewUrl);
+            return;
+          }
           const message = error instanceof Error ? error.message : "Failed to upload image";
           setImageUploadError(message);
           setDraftImages((prev) =>
@@ -1668,29 +1712,34 @@ export function ChatWorkspace() {
         }
       }
     },
-    []
+    [revokeDraftBlobUrl]
   );
 
-  const handleRemoveDraftImage = useCallback((localId: string) => {
-    const targetSessionId = activeSessionIdRef.current;
-    const item = draftImagesRef.current.find((entry) => entry.localId === localId);
-    if (!item) {
-      return;
-    }
-    if (item.previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
-      URL.revokeObjectURL(item.previewUrl);
-    }
-    if (targetSessionId && item.attachment) {
-      void deleteSessionAttachment(targetSessionId, item.attachment.id).catch(() => {});
-    }
-    setDraftImages((prev) => prev.filter((entry) => entry.localId !== localId));
-  }, []);
+  const handleRemoveDraftImage = useCallback(
+    (localId: string) => {
+      const targetSessionId = activeSessionIdRef.current;
+      const item = draftImagesRef.current.find((entry) => entry.localId === localId);
+      if (!item) {
+        return;
+      }
+      revokeDraftBlobUrl(item.previewUrl);
+      if (targetSessionId && item.attachment) {
+        void deleteSessionAttachment(targetSessionId, item.attachment.id).catch(() => {});
+      }
+      setDraftImages((prev) => prev.filter((entry) => entry.localId !== localId));
+    },
+    [revokeDraftBlobUrl]
+  );
 
-  const readyAttachmentIds = draftImages
-    .filter((entry): entry is DraftImageUpload & { attachment: MessageAttachmentRecord } =>
-      entry.status === "ready" && Boolean(entry.attachment)
+  const readyAttachmentIds = Array.from(
+    new Set(
+      draftImages
+        .filter((entry): entry is DraftImageUpload & { attachment: MessageAttachmentRecord } =>
+          entry.status === "ready" && Boolean(entry.attachment)
+        )
+        .map((entry) => entry.attachment.id)
     )
-    .map((entry) => entry.attachment.id);
+  );
   const hasUploadingImages = draftImages.some((entry) => entry.status === "uploading");
 
   const sendPromptText = async (rawContent: string, clearComposer = false) => {
@@ -1726,9 +1775,7 @@ export function ChatWorkspace() {
       );
       if (clearComposer) {
         for (const item of previousDraftImages) {
-          if (item.previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
-            URL.revokeObjectURL(item.previewUrl);
-          }
+          revokeDraftBlobUrl(item.previewUrl);
         }
       }
       writeSessionDraft(targetSessionId, "");
@@ -2305,12 +2352,8 @@ export function ChatWorkspace() {
         }
       }
       for (const item of previousDrafts) {
-        if (
-          !keptLocalIds.has(item.localId) &&
-          item.previewUrl.startsWith("blob:") &&
-          typeof URL.revokeObjectURL === "function"
-        ) {
-          URL.revokeObjectURL(item.previewUrl);
+        if (!keptLocalIds.has(item.localId)) {
+          revokeDraftBlobUrl(item.previewUrl);
         }
       }
       setDraftImages(nextDrafts.slice(0, CLIENT_MAX_IMAGES_PER_MESSAGE));
@@ -2323,7 +2366,7 @@ export function ChatWorkspace() {
     } finally {
       setIsRetryingOrReverting(false);
     }
-  }, []);
+  }, [revokeDraftBlobUrl]);
 
   const handleLoadEarlierMessages = useCallback(async () => {
     if (!activeSessionId || isLoadingEarlier || messages.length === 0) {
@@ -2956,16 +2999,10 @@ export function ChatWorkspace() {
                   (() => {
                     let assistantIndex = 0;
                     let latestUserMessageId: string | null = null;
-                    let latestAssistantMessageId: string | null = null;
                     for (let i = messages.length - 1; i >= 0; i -= 1) {
                       const candidate = messages[i]!;
-                      if (!latestUserMessageId && candidate.role === "user") {
+                      if (candidate.role === "user") {
                         latestUserMessageId = candidate.id;
-                      }
-                      if (!latestAssistantMessageId && candidate.role === "assistant") {
-                        latestAssistantMessageId = candidate.id;
-                      }
-                      if (latestUserMessageId && latestAssistantMessageId) {
                         break;
                       }
                     }
@@ -2975,7 +3012,7 @@ export function ChatWorkspace() {
                         msg.role === "assistant" ? (turnUsages[assistantIndex++] ?? null) : null;
                       const isLatestUserTurn = msg.role === "user" && msg.id === latestUserMessageId;
                       const isLatestAssistantTurn =
-                        msg.role === "assistant" && msg.id === latestAssistantMessageId;
+                        msg.role === "assistant" && idx === messages.length - 1;
                       const nextMessage = messages[idx + 1];
                       const hasFollowingAssistantReply =
                         msg.role === "user" && nextMessage?.role === "assistant";
@@ -3471,7 +3508,7 @@ export function ChatWorkspace() {
                       />
                       <IconButton
                         label="Attach image"
-                        tooltip="Attach image (PNG, JPEG, WebP, HEIC, AVIF, GIF · up to 4 MB)"
+                        tooltip="Attach image (PNG, JPEG, WebP, HEIC, AVIF, GIF · up to 4 MB stored)"
                         disabled={
                           isSending ||
                           draftImages.filter((entry) => entry.status !== "error").length >=

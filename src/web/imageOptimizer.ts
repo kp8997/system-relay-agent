@@ -38,6 +38,38 @@ const JPEG_QUALITY_LADDER: ReadonlyArray<{ maxEdge: number; quality: number }> =
   { maxEdge: 2048, quality: 0.72 }
 ];
 
+let cachedCanvasWebpSupport: boolean | null = null;
+
+export function resetCanvasWebpSupportCache(): void {
+  cachedCanvasWebpSupport = null;
+}
+
+/**
+ * Probes once per page lifecycle whether `HTMLCanvasElement.toBlob("image/webp")`
+ * actually emits `image/webp` bytes (false on iPadOS/iOS Safari, which falls back to PNG).
+ */
+export async function supportsCanvasWebp(): Promise<boolean> {
+  if (cachedCanvasWebpSupport !== null) {
+    return cachedCanvasWebpSupport;
+  }
+  if (typeof document === "undefined") {
+    cachedCanvasWebpSupport = false;
+    return false;
+  }
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    const probe = await encodeCanvasToBlob(canvas, "image/webp", 0.8);
+    const actualMime = probe ? normalizeBlobMime(probe, "") : "";
+    cachedCanvasWebpSupport = actualMime === "image/webp";
+    return cachedCanvasWebpSupport;
+  } catch {
+    cachedCanvasWebpSupport = false;
+    return false;
+  }
+}
+
 export interface OptimizedImageResult {
   file: File;
   originalBytes: number;
@@ -249,12 +281,17 @@ export async function optimizeImageForUpload(file: File): Promise<OptimizedImage
     let bestBlob: Blob | null = null;
     let outMime = "image/webp";
 
+    const webpCapable = await supportsCanvasWebp();
     const firstStep = WEBP_QUALITY_LADDER[0]!;
-    renderStep(firstStep.maxEdge);
-    const probeWebp = await encodeCanvasToBlob(canvas, "image/webp", firstStep.quality);
-    const probeMime = probeWebp ? normalizeBlobMime(probeWebp, "image/webp") : null;
+    let probeWebp: Blob | null = null;
+    let probeMime: string | null = null;
+    if (webpCapable) {
+      renderStep(firstStep.maxEdge);
+      probeWebp = await encodeCanvasToBlob(canvas, "image/webp", firstStep.quality);
+      probeMime = probeWebp ? normalizeBlobMime(probeWebp, "image/webp") : null;
+    }
 
-    if (probeWebp && probeMime === "image/webp") {
+    if (webpCapable && probeWebp && probeMime === "image/webp") {
       bestBlob = probeWebp;
       outMime = "image/webp";
       if (probeWebp.size > CLIENT_MAX_UPLOAD_IMAGE_BYTES) {

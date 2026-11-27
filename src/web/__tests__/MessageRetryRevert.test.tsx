@@ -34,8 +34,11 @@ describe("Message retry & revert controls", () => {
       isAssistantErrorReply(normalReply, {
         id: "u-1",
         sessionId: "sess-1",
+        providerId: "agy",
+        modelId: null,
         inputTokens: 10,
         cachedReadTokens: 0,
+        cachedWriteTokens: 0,
         thoughtTokens: 0,
         outputTokens: 5,
         totalTokens: 15,
@@ -128,9 +131,15 @@ describe("Message retry & revert controls", () => {
           { status: 200 }
         );
       }
-      if (url === "/api/skills" || url === "/api/notifications") {
+      if (url === "/api/skills" || url === "/api/notifications" || url.startsWith("/api/notifications?")) {
         return new Response(JSON.stringify({ skills: [], notifications: [], unreadCount: 0, pendingApprovalCount: 0 }), {
           status: 200
+        });
+      }
+      if (url === "/api/notifications/stream") {
+        return new Response("", {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" }
         });
       }
       if (url === "/api/sessions") {

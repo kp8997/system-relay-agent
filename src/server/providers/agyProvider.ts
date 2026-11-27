@@ -110,6 +110,30 @@ const DEFAULT_QUOTA_UID = 1001;
 const DEFAULT_QUOTA_GID = 1001;
 const DEFAULT_QUOTA_TIMEOUT_MS = 20_000;
 
+function validateQuotaNonFlagOption(value: string, name: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith("-") || trimmed.includes("\0") || trimmed.includes("\n") || trimmed.includes("\r")) {
+    throw new Error(`Invalid ${name} quota sandbox option`);
+  }
+  return trimmed;
+}
+
+function validateQuotaProxyUrl(value: string): string {
+  const trimmed = validateQuotaNonFlagOption(value, "proxyUrl");
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Invalid proxyUrl protocol: "${parsed.protocol}"`);
+  }
+  return trimmed;
+}
+
+function validateQuotaNonNegativeInt(value: number, name: string): number {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`Invalid ${name} value: ${value}`);
+  }
+  return value;
+}
+
 function slugifyGroupName(name: string): string {
   return name
     .trim()
@@ -656,13 +680,41 @@ export function createAgyProviderAdapter(
         };
       }
 
-      const dockerBin = ctx.dockerBin?.trim() || "docker";
-      const image = ctx.image?.trim() || options.defaultImage?.trim() || DEFAULT_QUOTA_IMAGE;
-      const network = ctx.network?.trim() || DEFAULT_QUOTA_NETWORK;
-      const proxyUrl = ctx.proxyUrl?.trim() || DEFAULT_QUOTA_PROXY_URL;
-      const oauthVolume = ctx.oauthVolume?.trim() || fallbackOAuthVolume;
-      const uid = ctx.uid ?? DEFAULT_QUOTA_UID;
-      const gid = ctx.gid ?? DEFAULT_QUOTA_GID;
+      let dockerBin: string;
+      let image: string;
+      let network: string;
+      let proxyUrl: string;
+      let oauthVolume: string;
+      let uid: number;
+      let gid: number;
+      try {
+        dockerBin = validateQuotaNonFlagOption(ctx.dockerBin?.trim() || "docker", "dockerBin");
+        image = validateQuotaNonFlagOption(
+          ctx.image?.trim() || options.defaultImage?.trim() || DEFAULT_QUOTA_IMAGE,
+          "image"
+        );
+        network = validateQuotaNonFlagOption(
+          ctx.network?.trim() || DEFAULT_QUOTA_NETWORK,
+          "network"
+        );
+        proxyUrl = validateQuotaProxyUrl(ctx.proxyUrl?.trim() || DEFAULT_QUOTA_PROXY_URL);
+        oauthVolume = validateQuotaNonFlagOption(
+          ctx.oauthVolume?.trim() || fallbackOAuthVolume,
+          "oauthVolume"
+        );
+        uid = validateQuotaNonNegativeInt(ctx.uid ?? DEFAULT_QUOTA_UID, "uid");
+        gid = validateQuotaNonNegativeInt(ctx.gid ?? DEFAULT_QUOTA_GID, "gid");
+      } catch (err) {
+        return {
+          status: "error",
+          tier: ctx.cachedTier ?? null,
+          summaryNote: null,
+          groups: [],
+          source: "cli_usage",
+          fetchedAt,
+          error: err instanceof Error ? err.message : "Invalid quota sandbox configuration."
+        };
+      }
 
       const args = [
         "run",
@@ -673,12 +725,26 @@ export function createAgyProviderAdapter(
         "--read-only",
         "--tmpfs",
         "/tmp:rw,noexec,nosuid,size=64m",
+        "--memory",
+        "512m",
+        "--memory-swap",
+        "512m",
+        "--cpus",
+        "1",
+        "--pids-limit",
+        "128",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges:true",
         "--network",
         network,
         "-e",
         `HOME=${AGY_CONTAINER_HOME_DIR}`,
+        "-e",
+        "XDG_CONFIG_HOME=/tmp/.config",
+        "-e",
+        "XDG_CACHE_HOME=/tmp/.cache",
+        "-e",
+        "XDG_STATE_HOME=/tmp/.local/state",
         "-e",
         `HTTP_PROXY=${proxyUrl}`,
         "-e",
@@ -687,6 +753,10 @@ export function createAgyProviderAdapter(
         `http_proxy=${proxyUrl}`,
         "-e",
         `https_proxy=${proxyUrl}`,
+        "-e",
+        "NO_PROXY=",
+        "-e",
+        "no_proxy=",
         "-e",
         "AGY_CLI_DISABLE_AUTO_UPDATE=true",
         "-v",
@@ -735,8 +805,19 @@ export function createAgyProviderAdapter(
           error: "Unable to parse quota output from `agy -p /usage`."
         };
       } catch (err) {
-        const errWithStreams = err as Error & { stderr?: string; stdout?: string };
-        const details = `${errWithStreams.message ?? ""} ${errWithStreams.stderr ?? ""} ${errWithStreams.stdout ?? ""}`;
+        const errObj =
+          typeof err === "object" && err !== null
+            ? (err as { message?: unknown; stderr?: unknown; stdout?: unknown })
+            : null;
+        const errMessage =
+          typeof errObj?.message === "string"
+            ? errObj.message
+            : typeof err === "string"
+              ? err
+              : "";
+        const errStderr = typeof errObj?.stderr === "string" ? errObj.stderr : "";
+        const errStdout = typeof errObj?.stdout === "string" ? errObj.stdout : "";
+        const details = `${errMessage} ${errStderr} ${errStdout}`;
         if (isAuthErrorText(details)) {
           return {
             status: "unauthenticated",
@@ -755,7 +836,7 @@ export function createAgyProviderAdapter(
           groups: [],
           source: "cli_usage",
           fetchedAt,
-          error: errWithStreams.message || "Quota query failed."
+          error: errMessage || "Quota query failed."
         };
       }
     },

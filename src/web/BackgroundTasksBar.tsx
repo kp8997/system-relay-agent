@@ -76,14 +76,14 @@ export function BackgroundTasksBar({ tasks = [], isLive = false }: BackgroundTas
     if (!open) {
       return;
     }
-    const handlePointerDown = (event: MouseEvent) => {
+    const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (containerRef.current && target && !containerRef.current.contains(target)) {
         setOpen(false);
       }
     };
-    document.addEventListener("mousedown", handlePointerDown);
-    return () => document.removeEventListener("mousedown", handlePointerDown);
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => document.removeEventListener("pointerdown", handlePointerDown);
   }, [open]);
 
   if (tasks.length === 0) {
