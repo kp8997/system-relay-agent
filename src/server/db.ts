@@ -11,6 +11,8 @@ import {
   type ArtifactKind,
   type ArtifactRecord,
   type AttachedResource,
+  type BackgroundTaskRecord,
+  type BackgroundTaskStatus,
   type ChatMessage,
   type ChatRole,
   type DocumentExtractionStatus,
@@ -18,8 +20,13 @@ import {
   type DocumentSearchItem,
   type DocumentZone,
   type GetSessionResponse,
+  type ListNotificationsResponse,
   type MessageAttachmentMimeType,
   type MessageAttachmentRecord,
+  type NotificationKind,
+  type NotificationRecord,
+  type NotificationStatus,
+  type NotificationTurnSummary,
   type QuestionAnswer,
   type QuestionOption,
   type QuestionRecord,
@@ -64,8 +71,44 @@ export interface UpdateSessionInput {
 export interface RecordTurnUsageInput extends TurnUsageSummary {
   id?: string;
   sessionId: string;
+  messageId?: string | null;
   providerId?: string;
   modelId?: string | null;
+}
+
+export type PrepareRetryOutcome =
+  | { outcome: "not_found" }
+  | { outcome: "not_latest_turn" }
+  | {
+      outcome: "ready";
+      userMessage: ChatMessage;
+      attachments: StoredMessageAttachment[];
+      priorMessages: ChatMessage[];
+      removedMessageIds: string[];
+    };
+
+export type RevertMessageOutcome =
+  | { outcome: "not_found" }
+  | {
+      outcome: "reverted";
+      revertedMessageId: string;
+      removedMessageIds: string[];
+      restoredContent: string;
+      restoredAttachments: MessageAttachmentRecord[];
+      candidateDiskDeletes: string[];
+    };
+
+export interface UpsertNotificationInput {
+  id?: string;
+  sessionId: string;
+  kind: NotificationKind;
+  approvalId?: string | null;
+  questionId?: string | null;
+  title: string;
+  body: string;
+  turnSummary?: NotificationTurnSummary;
+  status?: NotificationStatus;
+  createdAt?: string;
 }
 
 export interface AddMessageInput {
@@ -115,6 +158,7 @@ export interface CreateApprovalInput {
 export type ResolveApprovalOutcome =
   | { outcome: "not_found" }
   | { outcome: "already_resolved"; approval: ApprovalRecord }
+  | { outcome: "session_not_allowed"; approval: ApprovalRecord }
   | { outcome: "resolved"; approval: ApprovalRecord };
 
 export interface CreateQuestionInput {
@@ -185,8 +229,22 @@ export interface RelayDatabase {
   addMessage(input: AddMessageInput): ChatMessage;
   createPendingAttachment(input: CreatePendingAttachmentInput): MessageAttachmentRecord;
   getAttachment(sessionId: string, attachmentId: string): StoredMessageAttachment | null;
+  listPendingAttachments(sessionId: string): MessageAttachmentRecord[];
+  findAttachmentBySha256(sessionId: string, sha256: string): StoredMessageAttachment | null;
+  countStoredNameReferences(sessionId: string, storedName: string): number;
   deletePendingAttachment(sessionId: string, attachmentId: string): DeletePendingAttachmentOutcome;
   listMessageAttachments(sessionId: string, messageId: string): StoredMessageAttachment[];
+  prepareMessageRetry(sessionId: string, userMessageId: string): PrepareRetryOutcome;
+  revertToMessage(sessionId: string, userMessageId: string): RevertMessageOutcome;
+  upsertNotification(input: UpsertNotificationInput): NotificationRecord | null;
+  resolveApprovalNotification(approvalId: string, resolvedAt?: string): NotificationRecord | null;
+  resolveQuestionNotification(questionId: string, resolvedAt?: string): NotificationRecord | null;
+  resolveSessionPendingNotifications(sessionId: string, resolvedAt?: string): NotificationRecord[];
+  markNotificationRead(notificationId: string): NotificationRecord | null;
+  markAllNotificationsRead(): number;
+  dismissNotification(notificationId: string): "not_found" | "pending_conflict" | "dismissed";
+  clearResolvedNotifications(): number;
+  listNotifications(options?: { limit?: number }): ListNotificationsResponse;
   appendEvent<T extends SessionEventType>(input: AppendEventInput<T>): SessionEvent<T>;
   listEventsAfter(sessionId: string, afterEventId?: number): SessionEvent[];
   createApproval(input: CreateApprovalInput): ApprovalRecord;
@@ -245,6 +303,7 @@ interface SessionRow {
 interface TurnUsageRow {
   id: string;
   session_id: string;
+  message_id?: string | null;
   provider_id: string;
   model_id: string | null;
   input_tokens: number;
@@ -360,6 +419,7 @@ const EVENTS_TABLE_SQL = `
       'assistant_delta',
       'thought_delta',
       'tool_call',
+      'background_task_update',
       'plan_update',
       'approval_required',
       'approval_resolved',
@@ -370,6 +430,7 @@ const EVENTS_TABLE_SQL = `
       'available_commands_update',
       'session_info_update',
       'artifact_saved',
+      'session_reverted',
       'turn_done',
       'turn_error',
       'turn_cancelled'
@@ -463,6 +524,7 @@ const AUXILIARY_TABLES_SQL = `
   CREATE TABLE IF NOT EXISTS turn_usage (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    message_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
     provider_id TEXT NOT NULL DEFAULT 'agy',
     model_id TEXT,
     input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -522,6 +584,36 @@ const AUXILIARY_TABLES_SQL = `
 
   CREATE INDEX IF NOT EXISTS idx_message_attachments_session_msg
     ON message_attachments(session_id, message_id, created_at);
+
+  CREATE INDEX IF NOT EXISTS idx_message_attachments_session_sha256
+    ON message_attachments(session_id, sha256);
+
+  CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('approval_required', 'question_required', 'turn_done', 'turn_error')),
+    approval_id TEXT REFERENCES approvals(id) ON DELETE CASCADE,
+    question_id TEXT REFERENCES questions(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'unread' CHECK (status IN ('unread', 'read', 'dismissed')),
+    created_at TEXT NOT NULL,
+    read_at TEXT,
+    resolved_at TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_notifications_created
+    ON notifications(created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_notifications_status_created
+    ON notifications(status, created_at DESC);
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_approval_id
+    ON notifications(approval_id) WHERE approval_id IS NOT NULL;
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_question_id
+    ON notifications(question_id) WHERE question_id IS NOT NULL;
 `;
 
 interface MessageAttachmentRow {
@@ -604,6 +696,7 @@ function mapTurnUsageRow(row: TurnUsageRow): TurnUsageRecord {
   return {
     id: row.id,
     sessionId: row.session_id,
+    messageId: row.message_id ?? null,
     providerId: row.provider_id || DEFAULT_PROVIDER_ID,
     modelId: row.model_id ?? null,
     inputTokens: row.input_tokens,
@@ -702,6 +795,115 @@ function mapArtifactRow(row: ArtifactRow): ArtifactRecord {
   };
 }
 
+interface NotificationJoinRow {
+  id: string;
+  session_id: string;
+  session_title: string;
+  repo_name: string | null;
+  provider_id: string;
+  kind: NotificationKind;
+  approval_id: string | null;
+  question_id: string | null;
+  title: string;
+  body: string;
+  metadata_json: string;
+  status: NotificationStatus;
+  created_at: string;
+  read_at: string | null;
+  resolved_at: string | null;
+  appr_id: string | null;
+  appr_tool_name: string | null;
+  appr_tier: ApprovalTier | null;
+  appr_title: string | null;
+  appr_detail_json: string | null;
+  appr_status: ApprovalStatus | null;
+  appr_decision: ApprovalDecision | null;
+  appr_created_at: string | null;
+  appr_resolved_at: string | null;
+  q_id: string | null;
+  q_prompt: string | null;
+  q_options_json: string | null;
+  q_allow_free_text: number | null;
+  q_status: QuestionStatus | null;
+  q_answer_json: string | null;
+  q_created_at: string | null;
+  q_resolved_at: string | null;
+}
+
+function mapNotificationRow(row: NotificationJoinRow): NotificationRecord {
+  let turnSummary: NotificationTurnSummary | undefined;
+  try {
+    const parsedMeta = JSON.parse(row.metadata_json) as unknown;
+    if (
+      parsedMeta &&
+      typeof parsedMeta === "object" &&
+      !Array.isArray(parsedMeta) &&
+      "turnSummary" in parsedMeta &&
+      parsedMeta.turnSummary &&
+      typeof parsedMeta.turnSummary === "object"
+    ) {
+      turnSummary = parsedMeta.turnSummary as NotificationTurnSummary;
+    }
+  } catch {
+    turnSummary = undefined;
+  }
+
+  const approval: ApprovalRecord | undefined =
+    row.appr_id &&
+    row.appr_tool_name &&
+    row.appr_tier !== null &&
+    row.appr_title &&
+    row.appr_detail_json &&
+    row.appr_status &&
+    row.appr_created_at
+      ? {
+          id: row.appr_id,
+          sessionId: row.session_id,
+          toolName: row.appr_tool_name,
+          tier: row.appr_tier,
+          title: row.appr_title,
+          detail: JSON.parse(row.appr_detail_json) as Record<string, unknown>,
+          status: row.appr_status,
+          decision: row.appr_decision ?? null,
+          createdAt: row.appr_created_at,
+          resolvedAt: row.appr_resolved_at ?? null
+        }
+      : undefined;
+
+  const question: QuestionRecord | undefined =
+    row.q_id && row.q_prompt && row.q_options_json && row.q_status && row.q_created_at
+      ? {
+          id: row.q_id,
+          sessionId: row.session_id,
+          prompt: row.q_prompt,
+          options: JSON.parse(row.q_options_json) as QuestionOption[],
+          allowFreeText: row.q_allow_free_text !== 0,
+          status: row.q_status,
+          answer: row.q_answer_json ? (JSON.parse(row.q_answer_json) as QuestionAnswer) : null,
+          createdAt: row.q_created_at,
+          resolvedAt: row.q_resolved_at ?? null
+        }
+      : undefined;
+
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    sessionTitle: row.session_title,
+    repoName: row.repo_name ?? null,
+    providerId: row.provider_id || DEFAULT_PROVIDER_ID,
+    kind: row.kind,
+    title: row.title,
+    body: row.body,
+    status: row.status,
+    createdAt: row.created_at,
+    readAt: row.read_at ?? null,
+    resolvedAt: row.resolved_at ?? null,
+    ...(approval ? { approval } : {}),
+    ...(question ? { question } : {}),
+    ...(turnSummary ? { turnSummary } : {})
+  };
+}
+
 function formatApprovalReceiptLabel(approval: ApprovalRecord): string {
   if (approval.decision === "approve_session") {
     return `Approved for session · ${approval.toolName}`;
@@ -732,7 +934,8 @@ function isTurnActivityNonEmpty(activity: TurnActivityRecord): boolean {
     activity.thoughtText.length > 0 ||
     activity.receipts.length > 0 ||
     Boolean(activity.planSteps && activity.planSteps.length > 0) ||
-    Boolean(activity.focusText)
+    Boolean(activity.focusText) ||
+    Boolean(activity.backgroundTasks && activity.backgroundTasks.length > 0)
   );
 }
 
@@ -753,6 +956,24 @@ function upsertTurnToolCall(
     ...(incoming.kind !== undefined || prev.kind !== undefined
       ? { kind: incoming.kind ?? prev.kind }
       : {}),
+    ...(incoming.toolName !== undefined || prev.toolName !== undefined
+      ? { toolName: incoming.toolName ?? prev.toolName }
+      : {}),
+    ...(incoming.toolSummary !== undefined || prev.toolSummary !== undefined
+      ? { toolSummary: incoming.toolSummary ?? prev.toolSummary }
+      : {}),
+    ...(incoming.subagentRole !== undefined || prev.subagentRole !== undefined
+      ? { subagentRole: incoming.subagentRole ?? prev.subagentRole }
+      : {}),
+    ...(incoming.subagentType !== undefined || prev.subagentType !== undefined
+      ? { subagentType: incoming.subagentType ?? prev.subagentType }
+      : {}),
+    ...(incoming.isBackground !== undefined || prev.isBackground !== undefined
+      ? { isBackground: incoming.isBackground ?? prev.isBackground }
+      : {}),
+    ...(incoming.exitCode !== undefined || prev.exitCode !== undefined
+      ? { exitCode: incoming.exitCode ?? prev.exitCode }
+      : {}),
     ...(incoming.path !== undefined || prev.path !== undefined
       ? { path: incoming.path ?? prev.path }
       : {}),
@@ -772,6 +993,44 @@ function upsertTurnToolCall(
   return next;
 }
 
+function upsertTurnBackgroundTask(
+  existing: BackgroundTaskRecord[] | undefined,
+  incoming: BackgroundTaskRecord
+): BackgroundTaskRecord[] {
+  const list = existing ? [...existing] : [];
+  const index = list.findIndex((item) => item.id === incoming.id);
+  if (index === -1) {
+    return [...list, incoming];
+  }
+  const prev = list[index]!;
+  list[index] = {
+    ...prev,
+    ...incoming,
+    detail: incoming.detail ?? prev.detail,
+    subtitle: incoming.subtitle ?? prev.subtitle
+  };
+  return list;
+}
+
+function settleBackgroundTasks(
+  tasks: readonly BackgroundTaskRecord[] | undefined,
+  terminalStatus: Exclude<BackgroundTaskStatus, "running">,
+  completedAt: string
+): BackgroundTaskRecord[] | undefined {
+  if (!tasks || tasks.length === 0) {
+    return undefined;
+  }
+  return tasks.map((task) =>
+    task.status === "running"
+      ? {
+          ...task,
+          status: terminalStatus,
+          completedAt: task.completedAt ?? completedAt
+        }
+      : task
+  );
+}
+
 function upsertTurnReceipt(
   existing: TurnApprovalReceipt[],
   incoming: TurnApprovalReceipt
@@ -786,20 +1045,23 @@ function upsertTurnReceipt(
 }
 
 /**
- * Reconstructs per-turn tool calls, reasoning text, and resolved decision receipts
- * from ordered `events` rows without requiring any SQLite schema migration.
+ * Reconstructs per-turn tool calls, reasoning text, background tasks, resolved decision receipts,
+ * and trailing error status from ordered `events` rows.
  */
 export function reconstructTurnActivities(events: readonly SessionEvent[]): {
   turnActivities: Record<string, TurnActivityRecord>;
   activeTurnActivity: TurnActivityRecord | null;
+  lastTurnError: string | null;
 } {
   const turnActivities: Record<string, TurnActivityRecord> = {};
   let current = createEmptyTurnActivity();
+  let lastTurnError: string | null = null;
 
   for (const event of events) {
     switch (event.type) {
       case "user_message": {
         current = createEmptyTurnActivity();
+        lastTurnError = null;
         break;
       }
       case "thought_delta": {
@@ -810,6 +1072,15 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
       }
       case "tool_call": {
         current.toolCalls = upsertTurnToolCall(current.toolCalls, event.payload);
+        break;
+      }
+      case "background_task_update": {
+        if (event.payload.task) {
+          current.backgroundTasks = upsertTurnBackgroundTask(
+            current.backgroundTasks,
+            event.payload.task
+          );
+        }
         break;
       }
       case "plan_update": {
@@ -843,7 +1114,23 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
         });
         break;
       }
+      case "session_reverted": {
+        for (const removedId of event.payload.removedMessageIds ?? []) {
+          delete turnActivities[removedId];
+        }
+        current = createEmptyTurnActivity();
+        lastTurnError = null;
+        break;
+      }
       case "turn_done": {
+        const settledTasks = settleBackgroundTasks(
+          current.backgroundTasks,
+          "completed",
+          event.createdAt
+        );
+        if (settledTasks) {
+          current.backgroundTasks = settledTasks;
+        }
         const messageId = event.payload.message?.id;
         if (messageId && isTurnActivityNonEmpty(current)) {
           turnActivities[messageId] = {
@@ -851,15 +1138,24 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
             thoughtText: current.thoughtText,
             receipts: [...current.receipts],
             ...(current.planSteps ? { planSteps: [...current.planSteps] } : {}),
-            ...(current.focusText ? { focusText: current.focusText } : {})
+            ...(current.focusText ? { focusText: current.focusText } : {}),
+            ...(current.backgroundTasks && current.backgroundTasks.length > 0
+              ? { backgroundTasks: [...current.backgroundTasks] }
+              : {})
           };
         }
         current = createEmptyTurnActivity();
+        lastTurnError = null;
         break;
       }
-      case "turn_error":
+      case "turn_error": {
+        current = createEmptyTurnActivity();
+        lastTurnError = typeof event.payload.error === "string" ? event.payload.error : "Turn error";
+        break;
+      }
       case "turn_cancelled": {
         current = createEmptyTurnActivity();
+        lastTurnError = null;
         break;
       }
       default:
@@ -869,7 +1165,8 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
 
   return {
     turnActivities,
-    activeTurnActivity: isTurnActivityNonEmpty(current) ? current : null
+    activeTurnActivity: isTurnActivityNonEmpty(current) ? current : null,
+    lastTurnError
   };
 }
 
@@ -934,7 +1231,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
       CREATE TABLE sessions (${SESSIONS_TABLE_SQL});
       CREATE TABLE events (${EVENTS_TABLE_SQL});
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '9')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '10')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
     db.pragma("foreign_keys = ON");
@@ -951,14 +1248,16 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     sessionColumns.has("effort");
 
   if (
-    version === "9" &&
+    version === "10" &&
     hasLatestColumns &&
     tableExists(db, "turn_usage") &&
+    getColumnNames(db, "turn_usage").has("message_id") &&
     tableExists(db, "documents") &&
     tableExists(db, "documents_fts") &&
     tableExists(db, "artifacts") &&
     tableExists(db, "artifacts_fts") &&
-    tableExists(db, "message_attachments")
+    tableExists(db, "message_attachments") &&
+    tableExists(db, "notifications")
   ) {
     db.exec(AUXILIARY_TABLES_SQL);
     db.pragma("foreign_keys = ON");
@@ -1017,9 +1316,17 @@ function initializeOrMigrateSchema(db: Database.Database): void {
       db.exec(`CREATE TABLE events (${EVENTS_TABLE_SQL});`);
     }
 
+    db.exec(`${AUXILIARY_TABLES_SQL}`);
+
+    const turnUsageColumns = getColumnNames(db, "turn_usage");
+    if (!turnUsageColumns.has("message_id")) {
+      db.exec(`
+        ALTER TABLE turn_usage ADD COLUMN message_id TEXT REFERENCES messages(id) ON DELETE CASCADE;
+      `);
+    }
+
     db.exec(`
-      ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '9')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '10')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
   });
@@ -1029,7 +1336,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
 
   const fkViolations = db.pragma("foreign_key_check") as unknown[];
   if (fkViolations.length > 0) {
-    throw new Error(`SQLite v6 migration foreign key integrity failure: ${JSON.stringify(fkViolations)}`);
+    throw new Error(`SQLite v10 migration foreign key integrity failure: ${JSON.stringify(fkViolations)}`);
   }
 }
 
@@ -1112,6 +1419,182 @@ export function createDatabase(dbPath: string): RelayDatabase {
     DELETE FROM artifacts_fts
     WHERE artifact_id IN (SELECT id FROM artifacts WHERE session_id = ?)
   `);
+  const getMessageWithRowIdStmt = db.prepare(`
+    SELECT rowid, id, session_id, role, content, created_at
+    FROM messages
+    WHERE session_id = ? AND id = ?
+  `);
+  const listMessagesAfterRowIdStmt = db.prepare(`
+    SELECT rowid, id, session_id, role, content, created_at
+    FROM messages
+    WHERE session_id = ? AND rowid > ?
+    ORDER BY rowid ASC
+  `);
+  const listMessagesAtOrAfterRowIdStmt = db.prepare(`
+    SELECT rowid, id, session_id, role, content, created_at
+    FROM messages
+    WHERE session_id = ? AND rowid >= ?
+    ORDER BY rowid ASC
+  `);
+  const listPriorMessagesStmt = db.prepare(`
+    SELECT id, session_id, role, content, created_at
+    FROM messages
+    WHERE session_id = ? AND rowid < ?
+    ORDER BY rowid ASC
+  `);
+  const deleteMessageByIdStmt = db.prepare(`
+    DELETE FROM messages
+    WHERE session_id = ? AND id = ?
+  `);
+  const deleteMessagesFromRowIdStmt = db.prepare(`
+    DELETE FROM messages
+    WHERE session_id = ? AND rowid >= ?
+  `);
+  const unbindMessageAttachmentsStmt = db.prepare(`
+    UPDATE message_attachments
+    SET message_id = NULL
+    WHERE session_id = ? AND message_id = ?
+  `);
+  const listStoredNamesAfterRowIdStmt = db.prepare(`
+    SELECT DISTINCT ma.stored_name
+    FROM message_attachments ma
+    JOIN messages m ON m.id = ma.message_id
+    WHERE ma.session_id = ? AND m.session_id = ? AND m.rowid > ?
+  `);
+  const NOTIFICATION_SELECT_SQL = `
+    SELECT n.id, n.session_id, s.title AS session_title, s.repo_name, s.provider_id,
+           n.kind, n.approval_id, n.question_id, n.title, n.body, n.metadata_json,
+           n.status, n.created_at, n.read_at, n.resolved_at,
+           a.id AS appr_id, a.tool_name AS appr_tool_name, a.tier AS appr_tier,
+           a.title AS appr_title, a.detail_json AS appr_detail_json,
+           a.status AS appr_status, a.decision AS appr_decision,
+           a.created_at AS appr_created_at, a.resolved_at AS appr_resolved_at,
+           q.id AS q_id, q.prompt AS q_prompt, q.options_json AS q_options_json,
+           q.allow_free_text AS q_allow_free_text, q.status AS q_status,
+           q.answer_json AS q_answer_json, q.created_at AS q_created_at, q.resolved_at AS q_resolved_at
+    FROM notifications n
+    JOIN sessions s ON s.id = n.session_id
+    LEFT JOIN approvals a ON a.id = n.approval_id
+    LEFT JOIN questions q ON q.id = n.question_id
+  `;
+  const getNotificationByIdStmt = db.prepare(`${NOTIFICATION_SELECT_SQL} WHERE n.id = ?`);
+  const getNotificationByApprovalIdStmt = db.prepare(
+    `${NOTIFICATION_SELECT_SQL} WHERE n.approval_id = ?`
+  );
+  const getNotificationByQuestionIdStmt = db.prepare(
+    `${NOTIFICATION_SELECT_SQL} WHERE n.question_id = ?`
+  );
+  const insertNotificationStmt = db.prepare(`
+    INSERT INTO notifications (
+      id, session_id, kind, approval_id, question_id, title, body, metadata_json, status, created_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const upsertApprovalNotificationStmt = db.prepare(`
+    INSERT INTO notifications (
+      id, session_id, kind, approval_id, question_id, title, body, metadata_json, status, created_at
+    )
+    VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
+    ON CONFLICT(approval_id) WHERE approval_id IS NOT NULL DO UPDATE SET
+      title = excluded.title,
+      body = excluded.body,
+      metadata_json = excluded.metadata_json
+  `);
+  const upsertQuestionNotificationStmt = db.prepare(`
+    INSERT INTO notifications (
+      id, session_id, kind, approval_id, question_id, title, body, metadata_json, status, created_at
+    )
+    VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(question_id) WHERE question_id IS NOT NULL DO UPDATE SET
+      title = excluded.title,
+      body = excluded.body,
+      metadata_json = excluded.metadata_json
+  `);
+  const resolveApprovalNotificationStmt = db.prepare(`
+    UPDATE notifications
+    SET resolved_at = ?, status = 'read', read_at = COALESCE(read_at, ?)
+    WHERE approval_id = ?
+  `);
+  const resolveQuestionNotificationStmt = db.prepare(`
+    UPDATE notifications
+    SET resolved_at = ?, status = 'read', read_at = COALESCE(read_at, ?)
+    WHERE question_id = ?
+  `);
+  const listPendingSessionNotificationIdsStmt = db.prepare(`
+    SELECT id FROM notifications
+    WHERE session_id = ? AND resolved_at IS NULL AND kind IN ('approval_required', 'question_required')
+  `);
+  const resolveSessionPendingNotificationsStmt = db.prepare(`
+    UPDATE notifications
+    SET resolved_at = ?, status = 'read', read_at = COALESCE(read_at, ?)
+    WHERE session_id = ? AND resolved_at IS NULL AND kind IN ('approval_required', 'question_required')
+  `);
+  const markNotificationReadStmt = db.prepare(`
+    UPDATE notifications
+    SET status = 'read', read_at = COALESCE(read_at, ?)
+    WHERE id = ? AND status != 'dismissed'
+  `);
+  const markAllNotificationsReadStmt = db.prepare(`
+    UPDATE notifications
+    SET status = 'read', read_at = COALESCE(read_at, ?)
+    WHERE status = 'unread'
+  `);
+  const deleteNotificationByIdStmt = db.prepare(`
+    DELETE FROM notifications WHERE id = ?
+  `);
+  const clearResolvedNotificationsStmt = db.prepare(`
+    DELETE FROM notifications
+    WHERE id IN (
+      SELECT n.id
+      FROM notifications n
+      LEFT JOIN approvals a ON a.id = n.approval_id
+      LEFT JOIN questions q ON q.id = n.question_id
+      WHERE (n.approval_id IS NULL OR COALESCE(a.status, 'expired') != 'pending')
+        AND (n.question_id IS NULL OR COALESCE(q.status, 'expired') != 'pending')
+    )
+  `);
+  const pruneResolvedNotificationsStmt = db.prepare(`
+    DELETE FROM notifications
+    WHERE id IN (
+      SELECT n.id
+      FROM notifications n
+      LEFT JOIN approvals a ON a.id = n.approval_id
+      LEFT JOIN questions q ON q.id = n.question_id
+      WHERE (n.approval_id IS NULL OR COALESCE(a.status, 'expired') != 'pending')
+        AND (n.question_id IS NULL OR COALESCE(q.status, 'expired') != 'pending')
+      ORDER BY n.created_at DESC, n.rowid DESC
+      LIMIT -1 OFFSET 100
+    )
+  `);
+  const listNotificationsStmt = db.prepare(`
+    ${NOTIFICATION_SELECT_SQL}
+    WHERE n.status != 'dismissed'
+    ORDER BY
+      CASE
+        WHEN (n.kind = 'approval_required' AND a.status = 'pending')
+          OR (n.kind = 'question_required' AND q.status = 'pending')
+        THEN 0 ELSE 1
+      END ASC,
+      n.created_at DESC,
+      n.rowid DESC
+    LIMIT ?
+  `);
+  const countUnreadNotificationsStmt = db.prepare(`
+    SELECT COUNT(*) AS count
+    FROM notifications
+    WHERE status = 'unread'
+  `);
+  const countPendingApprovalNotificationsStmt = db.prepare(`
+    SELECT COUNT(*) AS count
+    FROM notifications n
+    LEFT JOIN approvals a ON a.id = n.approval_id
+    LEFT JOIN questions q ON q.id = n.question_id
+    WHERE n.status != 'dismissed'
+      AND (
+        (n.kind = 'approval_required' AND a.status = 'pending')
+        OR (n.kind = 'question_required' AND q.status = 'pending')
+      )
+  `);
   const deleteSessionStmt = db.prepare(`
     DELETE FROM sessions
     WHERE id = ?
@@ -1147,6 +1630,24 @@ export function createDatabase(dbPath: string): RelayDatabase {
     FROM message_attachments
     WHERE session_id = ? AND message_id = ?
     ORDER BY created_at ASC, rowid ASC
+  `);
+  const listPendingAttachmentsStmt = db.prepare(`
+    SELECT id, session_id, message_id, filename, stored_name, mime_type, size_bytes, sha256, created_at
+    FROM message_attachments
+    WHERE session_id = ? AND message_id IS NULL
+    ORDER BY created_at ASC, rowid ASC
+  `);
+  const findAttachmentBySha256Stmt = db.prepare(`
+    SELECT id, session_id, message_id, filename, stored_name, mime_type, size_bytes, sha256, created_at
+    FROM message_attachments
+    WHERE session_id = ? AND sha256 = ?
+    ORDER BY CASE WHEN message_id IS NULL THEN 0 ELSE 1 END ASC, created_at DESC, rowid DESC
+    LIMIT 1
+  `);
+  const countStoredNameRefsStmt = db.prepare(`
+    SELECT COUNT(*) AS count
+    FROM message_attachments
+    WHERE session_id = ? AND stored_name = ?
   `);
   const touchSessionStmt = db.prepare(`
     UPDATE sessions
@@ -1326,15 +1827,15 @@ export function createDatabase(dbPath: string): RelayDatabase {
   `);
   const insertTurnUsageStmt = db.prepare(`
     INSERT INTO turn_usage (
-      id, session_id, provider_id, model_id,
+      id, session_id, message_id, provider_id, model_id,
       input_tokens, output_tokens, cached_read_tokens, cached_write_tokens,
       thought_tokens, total_tokens, context_used, context_size,
       stop_reason, duration_ms, created_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const listTurnUsageStmt = db.prepare(`
-    SELECT id, session_id, provider_id, model_id,
+    SELECT id, session_id, message_id, provider_id, model_id,
            input_tokens, output_tokens, cached_read_tokens, cached_write_tokens,
            thought_tokens, total_tokens, context_used, context_size,
            stop_reason, duration_ms, created_at
@@ -1587,6 +2088,152 @@ export function createDatabase(dbPath: string): RelayDatabase {
     return info.changes > 0;
   });
 
+  const hydrateMessagesWithAttachments = (
+    sessionId: string,
+    rows: readonly MessageRow[]
+  ): ChatMessage[] => {
+    if (rows.length === 0) {
+      return [];
+    }
+    const attachmentRows = listBoundAttachmentsBySessionStmt.all(
+      sessionId
+    ) as MessageAttachmentRow[];
+    const attachmentsByMessageId = new Map<string, MessageAttachmentRecord[]>();
+    for (const attRow of attachmentRows) {
+      if (!attRow.message_id) {
+        continue;
+      }
+      const list = attachmentsByMessageId.get(attRow.message_id) ?? [];
+      list.push(mapAttachmentRow(attRow).record);
+      attachmentsByMessageId.set(attRow.message_id, list);
+    }
+    return rows.map((msgRow) => {
+      const msg = mapMessageRow(msgRow);
+      const msgAttachments = attachmentsByMessageId.get(msg.id);
+      return msgAttachments && msgAttachments.length > 0
+        ? { ...msg, attachments: msgAttachments }
+        : msg;
+    });
+  };
+
+  const deleteArtifactsAndUsageForMessages = (
+    sessionId: string,
+    messageIds: readonly string[],
+    legacyStartCreatedAt: string
+  ): void => {
+    if (messageIds.length === 0) {
+      return;
+    }
+    const placeholders = messageIds.map(() => "?").join(", ");
+    db.prepare(
+      `DELETE FROM artifacts_fts WHERE artifact_id IN (SELECT id FROM artifacts WHERE session_id = ? AND message_id IN (${placeholders}))`
+    ).run(sessionId, ...messageIds);
+    db.prepare(
+      `DELETE FROM artifacts WHERE session_id = ? AND message_id IN (${placeholders})`
+    ).run(sessionId, ...messageIds);
+    db.prepare(
+      `DELETE FROM turn_usage WHERE session_id = ? AND (message_id IN (${placeholders}) OR (message_id IS NULL AND created_at >= ?))`
+    ).run(sessionId, ...messageIds, legacyStartCreatedAt);
+  };
+
+  const prepareMessageRetryTx = db.transaction(
+    (sessionId: string, userMessageId: string): PrepareRetryOutcome => {
+      const targetRow = getMessageWithRowIdStmt.get(sessionId, userMessageId) as
+        | (MessageRow & { rowid: number })
+        | undefined;
+      if (!targetRow || targetRow.role !== "user") {
+        return { outcome: "not_found" };
+      }
+
+      const afterRows = listMessagesAfterRowIdStmt.all(sessionId, targetRow.rowid) as Array<
+        MessageRow & { rowid: number }
+      >;
+      if (afterRows.some((row) => row.role === "user") || afterRows.length > 1) {
+        return { outcome: "not_latest_turn" };
+      }
+
+      const removedMessageIds: string[] = [];
+      if (afterRows.length === 1) {
+        const trailingAssistant = afterRows[0]!;
+        removedMessageIds.push(trailingAssistant.id);
+        deleteArtifactsAndUsageForMessages(
+          sessionId,
+          [trailingAssistant.id],
+          targetRow.created_at
+        );
+        deleteMessageByIdStmt.run(sessionId, trailingAssistant.id);
+      }
+
+      const priorRows = listPriorMessagesStmt.all(sessionId, targetRow.rowid) as MessageRow[];
+      const priorMessages = hydrateMessagesWithAttachments(sessionId, priorRows);
+      const attachments = (
+        listAttachmentsByMessageStmt.all(sessionId, targetRow.id) as MessageAttachmentRow[]
+      ).map(mapAttachmentRow);
+      const userMessage: ChatMessage = {
+        ...mapMessageRow(targetRow),
+        ...(attachments.length > 0
+          ? { attachments: attachments.map((item) => item.record) }
+          : {})
+      };
+
+      touchSessionStmt.run(new Date().toISOString(), sessionId);
+      return {
+        outcome: "ready",
+        userMessage,
+        attachments,
+        priorMessages,
+        removedMessageIds
+      };
+    }
+  );
+
+  const revertToMessageTx = db.transaction(
+    (sessionId: string, userMessageId: string): RevertMessageOutcome => {
+      const targetRow = getMessageWithRowIdStmt.get(sessionId, userMessageId) as
+        | (MessageRow & { rowid: number })
+        | undefined;
+      if (!targetRow || targetRow.role !== "user") {
+        return { outcome: "not_found" };
+      }
+
+      const rowsToRemove = listMessagesAtOrAfterRowIdStmt.all(
+        sessionId,
+        targetRow.rowid
+      ) as Array<MessageRow & { rowid: number }>;
+      const removedMessageIds = rowsToRemove.map((row) => row.id);
+
+      const restoredAttachments = (
+        listAttachmentsByMessageStmt.all(sessionId, targetRow.id) as MessageAttachmentRow[]
+      ).map((row) => ({
+        ...mapAttachmentRow(row).record,
+        messageId: null
+      }));
+
+      const candidateRows = listStoredNamesAfterRowIdStmt.all(
+        sessionId,
+        sessionId,
+        targetRow.rowid
+      ) as Array<{ stored_name: string }>;
+      const candidateDiskDeletes = candidateRows.map((row) => row.stored_name);
+
+      // CRITICAL ORDERING: Unbind reverted message's attachments BEFORE deleting messages so
+      // ON DELETE CASCADE on messages never removes the reverted message's draft attachments.
+      unbindMessageAttachmentsStmt.run(sessionId, targetRow.id);
+      deleteArtifactsAndUsageForMessages(sessionId, removedMessageIds, targetRow.created_at);
+      deleteMessagesFromRowIdStmt.run(sessionId, targetRow.rowid);
+      touchSessionStmt.run(new Date().toISOString(), sessionId);
+
+      return {
+        outcome: "reverted",
+        revertedMessageId: targetRow.id,
+        removedMessageIds,
+        restoredContent: targetRow.content,
+        restoredAttachments,
+        candidateDiskDeletes
+      };
+    }
+  );
+
   const deletePendingAttachmentTx = db.transaction(
     (sessionId: string, attachmentId: string): DeletePendingAttachmentOutcome => {
       const existing = getAttachmentStmt.get(attachmentId, sessionId) as
@@ -1611,6 +2258,9 @@ export function createDatabase(dbPath: string): RelayDatabase {
       }
       if (existing.status !== "pending") {
         return { outcome: "already_resolved", approval: mapApprovalRow(existing) };
+      }
+      if (decision === "approve_session" && existing.tier >= 2) {
+        return { outcome: "session_not_allowed", approval: mapApprovalRow(existing) };
       }
 
       const now = new Date().toISOString();
@@ -1789,9 +2439,11 @@ export function createDatabase(dbPath: string): RelayDatabase {
       }
 
       const eventRows = listEventsAfterStmt.all(sessionId, 0) as EventRow[];
-      const { turnActivities: allTurnActivities, activeTurnActivity } = reconstructTurnActivities(
-        eventRows.map(mapEventRow)
-      );
+      const {
+        turnActivities: allTurnActivities,
+        activeTurnActivity,
+        lastTurnError
+      } = reconstructTurnActivities(eventRows.map(mapEventRow));
 
       let turnActivities = allTurnActivities;
       if (isPaginated) {
@@ -1813,25 +2465,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
         mapQuestionRow
       );
       const usageSummary = buildSessionUsageSummary(sessionId);
-      const attachmentRows = listBoundAttachmentsBySessionStmt.all(
-        sessionId
-      ) as MessageAttachmentRow[];
-      const attachmentsByMessageId = new Map<string, MessageAttachmentRecord[]>();
-      for (const attRow of attachmentRows) {
-        if (!attRow.message_id) {
-          continue;
-        }
-        const list = attachmentsByMessageId.get(attRow.message_id) ?? [];
-        list.push(mapAttachmentRow(attRow).record);
-        attachmentsByMessageId.set(attRow.message_id, list);
-      }
-      const hydratedMessages = messageRows.map((msgRow) => {
-        const msg = mapMessageRow(msgRow);
-        const msgAttachments = attachmentsByMessageId.get(msg.id);
-        return msgAttachments && msgAttachments.length > 0
-          ? { ...msg, attachments: msgAttachments }
-          : msg;
-      });
+      const hydratedMessages = hydrateMessagesWithAttachments(sessionId, messageRows);
+      const pendingAttachments = (
+        listPendingAttachmentsStmt.all(sessionId) as MessageAttachmentRow[]
+      ).map((attRow) => mapAttachmentRow(attRow).record);
 
       return {
         session: mapSessionRow(row),
@@ -1845,6 +2482,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
         recentUsage: usageSummary.turns,
         turnActivities,
         activeTurnActivity: beforeMessageId ? null : activeTurnActivity,
+        lastTurnError,
+        pendingAttachments,
         ...(isPaginated ? { hasMoreMessages, totalMessageCount } : {})
       };
     },
@@ -1876,6 +2515,22 @@ export function createDatabase(dbPath: string): RelayDatabase {
         | undefined;
       return row ? mapAttachmentRow(row) : null;
     },
+    listPendingAttachments(sessionId: string): MessageAttachmentRecord[] {
+      const rows = listPendingAttachmentsStmt.all(sessionId) as MessageAttachmentRow[];
+      return rows.map((row) => mapAttachmentRow(row).record);
+    },
+    findAttachmentBySha256(sessionId: string, sha256: string): StoredMessageAttachment | null {
+      const row = findAttachmentBySha256Stmt.get(sessionId, sha256) as
+        | MessageAttachmentRow
+        | undefined;
+      return row ? mapAttachmentRow(row) : null;
+    },
+    countStoredNameReferences(sessionId: string, storedName: string): number {
+      const row = countStoredNameRefsStmt.get(sessionId, storedName) as
+        | { count: number }
+        | undefined;
+      return row?.count ?? 0;
+    },
     deletePendingAttachment(sessionId: string, attachmentId: string): DeletePendingAttachmentOutcome {
       return deletePendingAttachmentTx(sessionId, attachmentId);
     },
@@ -1885,6 +2540,157 @@ export function createDatabase(dbPath: string): RelayDatabase {
         messageId
       ) as MessageAttachmentRow[];
       return rows.map(mapAttachmentRow);
+    },
+    prepareMessageRetry(sessionId: string, userMessageId: string): PrepareRetryOutcome {
+      return prepareMessageRetryTx(sessionId, userMessageId);
+    },
+    revertToMessage(sessionId: string, userMessageId: string): RevertMessageOutcome {
+      return revertToMessageTx(sessionId, userMessageId);
+    },
+    upsertNotification(input: UpsertNotificationInput): NotificationRecord | null {
+      if (!sessionExistsStmt.get(input.sessionId)) {
+        return null;
+      }
+      const id = input.id ?? randomUUID();
+      const createdAt = input.createdAt ?? new Date().toISOString();
+      const status: NotificationStatus = input.status ?? "unread";
+      const metadataJson = JSON.stringify(
+        input.turnSummary ? { turnSummary: input.turnSummary } : {}
+      );
+      let row: NotificationJoinRow | undefined;
+      if (input.approvalId) {
+        upsertApprovalNotificationStmt.run(
+          id,
+          input.sessionId,
+          input.kind,
+          input.approvalId,
+          input.title,
+          input.body,
+          metadataJson,
+          status,
+          createdAt
+        );
+        row = getNotificationByApprovalIdStmt.get(input.approvalId) as
+          | NotificationJoinRow
+          | undefined;
+      } else if (input.questionId) {
+        upsertQuestionNotificationStmt.run(
+          id,
+          input.sessionId,
+          input.kind,
+          input.questionId,
+          input.title,
+          input.body,
+          metadataJson,
+          status,
+          createdAt
+        );
+        row = getNotificationByQuestionIdStmt.get(input.questionId) as
+          | NotificationJoinRow
+          | undefined;
+      } else {
+        insertNotificationStmt.run(
+          id,
+          input.sessionId,
+          input.kind,
+          null,
+          null,
+          input.title,
+          input.body,
+          metadataJson,
+          status,
+          createdAt
+        );
+        row = getNotificationByIdStmt.get(id) as NotificationJoinRow | undefined;
+      }
+      pruneResolvedNotificationsStmt.run();
+      return row ? mapNotificationRow(row) : null;
+    },
+    resolveApprovalNotification(approvalId: string, resolvedAt?: string): NotificationRecord | null {
+      const ts = resolvedAt ?? new Date().toISOString();
+      resolveApprovalNotificationStmt.run(ts, ts, approvalId);
+      const row = getNotificationByApprovalIdStmt.get(approvalId) as
+        | NotificationJoinRow
+        | undefined;
+      return row ? mapNotificationRow(row) : null;
+    },
+    resolveQuestionNotification(questionId: string, resolvedAt?: string): NotificationRecord | null {
+      const ts = resolvedAt ?? new Date().toISOString();
+      resolveQuestionNotificationStmt.run(ts, ts, questionId);
+      const row = getNotificationByQuestionIdStmt.get(questionId) as
+        | NotificationJoinRow
+        | undefined;
+      return row ? mapNotificationRow(row) : null;
+    },
+    resolveSessionPendingNotifications(
+      sessionId: string,
+      resolvedAt?: string
+    ): NotificationRecord[] {
+      const ids = (
+        listPendingSessionNotificationIdsStmt.all(sessionId) as Array<{ id: string }>
+      ).map((r) => r.id);
+      if (ids.length === 0) {
+        return [];
+      }
+      const ts = resolvedAt ?? new Date().toISOString();
+      resolveSessionPendingNotificationsStmt.run(ts, ts, sessionId);
+      const updated: NotificationRecord[] = [];
+      for (const id of ids) {
+        const row = getNotificationByIdStmt.get(id) as NotificationJoinRow | undefined;
+        if (row) {
+          updated.push(mapNotificationRow(row));
+        }
+      }
+      return updated;
+    },
+    markNotificationRead(notificationId: string): NotificationRecord | null {
+      const ts = new Date().toISOString();
+      const info = markNotificationReadStmt.run(ts, notificationId);
+      if (info.changes === 0) {
+        const existing = getNotificationByIdStmt.get(notificationId) as
+          | NotificationJoinRow
+          | undefined;
+        return existing ? mapNotificationRow(existing) : null;
+      }
+      const row = getNotificationByIdStmt.get(notificationId) as NotificationJoinRow | undefined;
+      return row ? mapNotificationRow(row) : null;
+    },
+    markAllNotificationsRead(): number {
+      const info = markAllNotificationsReadStmt.run(new Date().toISOString());
+      return info.changes;
+    },
+    dismissNotification(notificationId: string): "not_found" | "pending_conflict" | "dismissed" {
+      const existing = getNotificationByIdStmt.get(notificationId) as
+        | NotificationJoinRow
+        | undefined;
+      if (!existing) {
+        return "not_found";
+      }
+      if (
+        (existing.kind === "approval_required" && existing.appr_status === "pending") ||
+        (existing.kind === "question_required" && existing.q_status === "pending")
+      ) {
+        return "pending_conflict";
+      }
+      deleteNotificationByIdStmt.run(notificationId);
+      return "dismissed";
+    },
+    clearResolvedNotifications(): number {
+      const info = clearResolvedNotificationsStmt.run();
+      return info.changes;
+    },
+    listNotifications(options: { limit?: number } = {}): ListNotificationsResponse {
+      const limit = Math.max(1, Math.min(200, options.limit ?? 60));
+      const rows = listNotificationsStmt.all(limit) as NotificationJoinRow[];
+      const unreadRow = countUnreadNotificationsStmt.get() as { count: number } | undefined;
+      const pendingRow = countPendingApprovalNotificationsStmt.get() as
+        | { count: number }
+        | undefined;
+      return {
+        notifications: rows.map(mapNotificationRow),
+        unreadCount: unreadRow?.count ?? 0,
+        pendingApprovalCount: pendingRow?.count ?? 0
+      };
     },
     appendEvent<T extends SessionEventType>(input: AppendEventInput<T>): SessionEvent<T> {
       const now = new Date().toISOString();
@@ -2056,10 +2862,12 @@ export function createDatabase(dbPath: string): RelayDatabase {
       const sessionRow = getSessionStmt.get(input.sessionId) as SessionRow | undefined;
       const providerId = input.providerId?.trim() || sessionRow?.provider_id || DEFAULT_PROVIDER_ID;
       const modelId = input.modelId ?? sessionRow?.model ?? null;
+      const messageId = input.messageId ?? null;
 
       insertTurnUsageStmt.run(
         id,
         input.sessionId,
+        messageId,
         providerId,
         modelId,
         input.inputTokens,
@@ -2078,6 +2886,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
       return {
         id,
         sessionId: input.sessionId,
+        messageId,
         providerId,
         modelId,
         inputTokens: input.inputTokens,

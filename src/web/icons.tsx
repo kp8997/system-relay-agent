@@ -346,3 +346,51 @@ export function CollapseAllIcon(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function SubagentIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <circle cx="4" cy="4" r="1.5" />
+      <circle cx="12" cy="4.5" r="1.5" />
+      <circle cx="12" cy="11.5" r="1.5" />
+      <path d="M5.5 4.2h5" />
+      <path d="M4 5.5v3a3 3 0 0 0 3 3h3.5" />
+    </BaseIcon>
+  );
+}
+
+export function ClockIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <circle cx="8" cy="8" r="5.5" />
+      <path d="M8 5v3.2l2.2 1.4" />
+    </BaseIcon>
+  );
+}
+
+export function RotateCcwIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M2.5 8a5.5 5.5 0 1 0 1.4-3.7" />
+      <path d="M2.5 2.5v2.8h2.8" />
+    </BaseIcon>
+  );
+}
+
+export function Undo2Icon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M6 4.5 2.8 7.7 6 10.9" />
+      <path d="M3.2 7.7H10a3.3 3.3 0 0 1 0 6.6H8" />
+    </BaseIcon>
+  );
+}
+
+export function BellIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M4.2 6.8a3.8 3.8 0 0 1 7.6 0c0 2.7.9 4 1.7 4.7H2.5c.8-.7 1.7-2 1.7-4.7Z" />
+      <path d="M6.6 13.2a1.6 1.6 0 0 0 2.8 0" />
+    </BaseIcon>
+  );
+}

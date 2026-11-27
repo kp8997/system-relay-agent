@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
+  ProviderQuotaResponse,
   ProviderSettingsResponse,
   ProviderStatusResponse,
   RecyclePoolResponse
@@ -12,7 +13,13 @@ import { createRelayApp } from "../app.js";
 import { loadSandboxConfig, type ServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
 import { createProviderControl } from "../providerControl.js";
-import { createDefaultProviderRegistry } from "../providers/index.js";
+import {
+  createAgyProviderAdapter,
+  createDefaultProviderRegistry,
+  parseAgyUsageCommandJson,
+  parseAgyUsageTextFallback,
+  ProviderRegistry
+} from "../providers/index.js";
 
 const AUTH_HEADERS = {
   "Tailscale-User-Login": "owner@example.com"
@@ -419,6 +426,260 @@ describe("provider status, warm pool control, and allowlisted settings", () => {
         body: JSON.stringify({ settings: { agentMode: "auto" } })
       });
       expect(customPatch.status).toBe(400);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("parses agy /usage JSON & TSV fallback and executes hardened ephemeral quota probes", async () => {
+    const sampleJson = JSON.stringify({
+      session_id: "usage-probe-1",
+      response: "",
+      command: {
+        name: "usage",
+        data: {
+          description: "Quotas reset on rolling 5-hour and 7-day windows.",
+          groups: [
+            {
+              name: "Gemini Models",
+              description: "Models within this group: gemini-2.5-pro, gemini-2.5-flash",
+              buckets: [
+                {
+                  id: "g-5h",
+                  name: "5h",
+                  window: "5h",
+                  remaining_fraction: 0.86,
+                  reset_time: "2026-11-28T10:00:00Z"
+                },
+                {
+                  id: "g-wk",
+                  name: "weekly",
+                  window: "weekly",
+                  remaining_fraction: 0.94,
+                  reset_time: "2026-12-03T10:00:00Z"
+                }
+              ]
+            },
+            {
+              name: "Claude and GPT models",
+              description: "Models within this group: claude-sonnet-4.5, gpt-oss-120b",
+              buckets: [
+                {
+                  id: "c-5h",
+                  name: "5h",
+                  window: "5h",
+                  remaining_fraction: 1.4,
+                  reset_time: "2026-11-28T10:00:00Z"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    });
+
+    const parsed = parseAgyUsageCommandJson(sampleJson, { id: "g1-pro-tier", name: "Google AI Pro" });
+    expect(parsed).not.toBeNull();
+    expect(parsed?.status).toBe("available");
+    expect(parsed?.source).toBe("cli_usage");
+    expect(parsed?.tier?.name).toBe("Google AI Pro");
+    expect(parsed?.summaryNote).toContain("rolling 5-hour");
+    expect(parsed?.groups).toHaveLength(2);
+    expect(parsed?.groups[0]?.models).toEqual(["gemini-2.5-pro", "gemini-2.5-flash"]);
+    expect(parsed?.groups[0]?.buckets[0]?.remainingFraction).toBe(0.86);
+    expect(parsed?.groups[0]?.buckets[1]?.window).toBe("weekly");
+    // Fraction values above 1.0 are clamped cleanly
+    expect(parsed?.groups[1]?.buckets[0]?.remainingFraction).toBe(1);
+
+    const tsvFallback = parseAgyUsageTextFallback(
+      "Gemini Models\t5h\t82%\t2026-11-28T10:00:00Z\nGemini Models\tweekly\t91%\t2026-12-03T10:00:00Z"
+    );
+    expect(tsvFallback?.groups[0]?.buckets).toHaveLength(2);
+    expect(tsvFallback?.groups[0]?.buckets[0]?.remainingFraction).toBeCloseTo(0.82, 4);
+
+    // Hardened docker run invocation test via injected quotaExecImpl
+    let capturedBin = "";
+    let capturedArgs: string[] = [];
+    const adapter = createAgyProviderAdapter({
+      defaultImage: "custom-sandbox:v2",
+      quotaExecImpl: async (bin, args) => {
+        capturedBin = bin;
+        capturedArgs = args;
+        return { stdout: sampleJson };
+      }
+    });
+    expect(adapter.supportsQuota).toBe(true);
+
+    const dockerResult = await adapter.getQuotaSnapshot!({
+      runtimeMode: "docker-acp",
+      dockerBin: "docker",
+      image: "custom-sandbox:v2",
+      network: "system-relay-internal",
+      proxyUrl: "http://relay-proxy:3128",
+      oauthVolume: "oauth-vol-test",
+      uid: 1001,
+      gid: 1001
+    });
+    expect(dockerResult.status).toBe("available");
+    expect(capturedBin).toBe("docker");
+    expect(capturedArgs).toContain("--read-only");
+    expect(capturedArgs).toContain("--memory");
+    expect(capturedArgs).toContain("--pids-limit");
+    expect(capturedArgs).toContain("--cap-drop=ALL");
+    expect(capturedArgs).toContain("--security-opt=no-new-privileges:true");
+    expect(capturedArgs).toContain("oauth-vol-test:/home/relay-agent/.gemini:rw");
+    expect(capturedArgs).toContain("/usage");
+    expect(capturedArgs).toContain("--output-format");
+    expect(capturedArgs).toContain("json");
+    expect(capturedArgs).not.toContain("--disable-telemetry");
+    expect(capturedArgs.some((arg) => arg.includes("/workspace/repos"))).toBe(false);
+
+    // Auth failure classifies cleanly as unauthenticated
+    const unauthAdapter = createAgyProviderAdapter({
+      quotaExecImpl: async () => {
+        const err = new Error("Command failed") as Error & { stderr?: string };
+        err.stderr = "401 Unauthorized: OAuth login required";
+        throw err;
+      }
+    });
+    const unauthResult = await unauthAdapter.getQuotaSnapshot!({ runtimeMode: "docker-acp" });
+    expect(unauthResult.status).toBe("unauthenticated");
+
+    // fake-acp mode returns deterministic mock pools
+    const mockResult = await adapter.getQuotaSnapshot!({ runtimeMode: "fake-acp" });
+    expect(mockResult.status).toBe("available");
+    expect(mockResult.source).toBe("mock");
+    expect(mockResult.groups.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("caches available quotas for TTL, deduplicates concurrent probes, skips caching errors, and serves GET /api/providers/:id/quota", async () => {
+    const reposRoot = makeTempDir("relay-quota-repos-");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    const db = createDatabase(":memory:");
+    const config: ServerConfig = {
+      ...createTestConfig(reposRoot),
+      runtimeMode: "fake-acp"
+    };
+
+    const registry = new ProviderRegistry({ defaultProviderId: "agy" });
+    registry.register(createAgyProviderAdapter());
+    registry.register({
+      id: "plain-cli",
+      displayName: "Plain CLI",
+      transport: "acp",
+      supportsSettings: false,
+      supportsSlashCommands: false,
+      supportsQuota: false,
+      allowedEgressHosts: [],
+      buildLaunchSpec: () => ({ command: ["plain"], volumeMounts: [] }),
+      extractProviderMeta: () => null
+    });
+
+    let fetchCount = 0;
+    let shouldFail = false;
+    const control = createProviderControl({
+      config,
+      providerRegistry: registry,
+      db,
+      quotaCacheTtlMs: 60_000,
+      quotaFetcher: async (adapter) => {
+        fetchCount += 1;
+        await new Promise((r) => setTimeout(r, 20));
+        if (shouldFail) {
+          return {
+            status: "error",
+            summaryNote: null,
+            groups: [],
+            source: "cli_usage",
+            fetchedAt: new Date().toISOString(),
+            error: "Temporary proxy timeout"
+          };
+        }
+        return {
+          status: "available",
+          summaryNote: `Probe #${fetchCount} for ${adapter.id}`,
+          groups: [
+            {
+              id: "gemini",
+              name: "Gemini Models",
+              models: ["gemini-2.5-pro"],
+              buckets: [
+                {
+                  id: "g-5h",
+                  label: "5h",
+                  window: "5h",
+                  remainingFraction: 0.9,
+                  resetAt: "2026-11-28T10:00:00Z"
+                }
+              ]
+            }
+          ],
+          source: "cli_usage",
+          fetchedAt: new Date().toISOString(),
+          error: null
+        };
+      }
+    });
+
+    const app = createRelayApp({
+      config,
+      db,
+      providerRegistry: registry,
+      providerControl: control
+    });
+
+    try {
+      // Transient error is NOT cached
+      shouldFail = true;
+      const errRes1 = await app.request("http://localhost/api/providers/agy/quota", {
+        headers: AUTH_HEADERS
+      });
+      expect(errRes1.status).toBe(200);
+      const errBody1 = (await errRes1.json()) as ProviderQuotaResponse;
+      expect(errBody1.status).toBe("error");
+      expect(fetchCount).toBe(1);
+
+      // Next request immediately retries since error was not cached
+      shouldFail = false;
+      const [p1, p2] = await Promise.all([
+        app.request("http://localhost/api/providers/agy/quota", { headers: AUTH_HEADERS }),
+        app.request("http://localhost/api/providers/agy/quota", { headers: AUTH_HEADERS })
+      ]);
+      expect(p1.status).toBe(200);
+      expect(p2.status).toBe(200);
+      // Concurrent in-flight deduplication ensures only 1 probe runs
+      expect(fetchCount).toBe(2);
+
+      // Subsequent call hits 60s TTL cache
+      const cachedRes = await app.request("http://localhost/api/providers/agy/quota", {
+        headers: AUTH_HEADERS
+      });
+      const cachedBody = (await cachedRes.json()) as ProviderQuotaResponse;
+      expect(cachedBody.cached).toBe(true);
+      expect(cachedBody.status).toBe("available");
+      expect(fetchCount).toBe(2);
+
+      // Explicit ?refresh=1 bypasses cache
+      const refreshRes = await app.request("http://localhost/api/providers/agy/quota?refresh=1", {
+        headers: AUTH_HEADERS
+      });
+      const refreshBody = (await refreshRes.json()) as ProviderQuotaResponse;
+      expect(refreshBody.cached).toBe(false);
+      expect(fetchCount).toBe(3);
+
+      // Unsupported provider returns clean unsupported payload
+      const unsupRes = await app.request("http://localhost/api/providers/plain-cli/quota", {
+        headers: AUTH_HEADERS
+      });
+      expect(unsupRes.status).toBe(200);
+      const unsupBody = (await unsupRes.json()) as ProviderQuotaResponse;
+      expect(unsupBody.status).toBe("unsupported");
+
+      // Unknown provider returns 404
+      const unknownRes = await app.request("http://localhost/api/providers/does-not-exist/quota", {
+        headers: AUTH_HEADERS
+      });
+      expect(unknownRes.status).toBe(404);
     } finally {
       db.close();
     }

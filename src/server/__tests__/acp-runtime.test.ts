@@ -778,4 +778,136 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
     expect(fallbackResult.fullText).not.toContain("[IMAGES:");
     expect(fallbackResult.fullText).toContain("ui-bug.png: /workspace/session_attachments/img-1.png");
   });
+
+  it("extracts raw tool metadata, parses native subagent_update, and extends inactivity timeout while background tasks run", async () => {
+    const repoDir = path.join(makeTempDir("relay-acp-bg-"), "demo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const runtime = createFakeAcpRuntime({ timeoutMs: 2000 });
+
+    try {
+      const observedRaw: Array<{ toolName?: string; kind?: string; role?: string; commandLine?: string }> = [];
+      const observedUpdates: Array<{ kind?: string; toolSummary?: string }> = [];
+      const nativeTasks: Array<{ id: string; kind: string; status: string; title: string; subtitle?: string; detail?: string }> = [];
+
+      const result = await runtime.runTurn({
+        sessionId: "sess-bg-native",
+        repoName: "demo",
+        repoPath: repoDir,
+        prompt: "[BACKGROUND_TASK] [NATIVE_SUBAGENT_UPDATE]",
+        onToolCall(update, rawMeta) {
+          observedUpdates.push({ kind: update.kind, toolSummary: update.toolSummary });
+          if (rawMeta) {
+            observedRaw.push({
+              toolName: rawMeta.toolName,
+              kind: rawMeta.kind,
+              role: typeof rawMeta.rawInput?.Role === "string" ? rawMeta.rawInput.Role : undefined,
+              commandLine:
+                typeof rawMeta.rawInput?.CommandLine === "string"
+                  ? rawMeta.rawInput.CommandLine
+                  : undefined
+            });
+          }
+        },
+        onBackgroundTaskUpdate(task) {
+          nativeTasks.push({
+            id: task.id,
+            kind: task.kind,
+            status: task.status,
+            title: task.title,
+            subtitle: task.subtitle,
+            detail: task.detail
+          });
+        },
+        onDelta() {}
+      });
+
+      expect(result.fullText).toContain("Started background check.");
+      expect(observedRaw).toContainEqual({
+        toolName: "run_command",
+        kind: "execute",
+        role: undefined,
+        commandLine: "npm run verify"
+      });
+      expect(observedRaw).toContainEqual({
+        toolName: "invoke_subagent",
+        kind: "subagent",
+        role: "Code Reviewer",
+        commandLine: undefined
+      });
+      expect(observedUpdates).toContainEqual({
+        kind: "execute",
+        toolSummary: "Run background check"
+      });
+      expect(nativeTasks).toEqual([
+        {
+          id: "sub-native-1",
+          kind: "subagent",
+          status: "running",
+          title: "Security Audit",
+          subtitle: "research",
+          detail: undefined
+        },
+        {
+          id: "sub-native-1",
+          kind: "subagent",
+          status: "completed",
+          title: "Security Audit",
+          subtitle: "research",
+          detail: "No security issues found"
+        }
+      ]);
+
+      const slowAgentScript = [
+        "const readline = require('node:readline');",
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "rl.on('line', (line) => {",
+        "  const msg = JSON.parse(line);",
+        "  if (msg.method === 'initialize') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');",
+        "  } else if (msg.method === 'session/new') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-bg-guard' } }) + '\\n');",
+        "  } else if (msg.method === 'session/prompt') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-guard', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working... ' } } } }) + '\\n');",
+        "    setTimeout(() => {",
+        "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-bg-guard', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done.' } } } }) + '\\n');",
+        "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');",
+        "    }, 500);",
+        "  } else if (msg.id !== undefined) {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');",
+        "  }",
+        "});"
+      ].join("\n");
+
+      const guardedRuntime = new StdioAcpRuntime({
+        timeoutMs: 250,
+        buildProcessSpec: () => ({
+          command: process.execPath,
+          args: ["-e", slowAgentScript]
+        })
+      });
+
+      const extendedResult = await guardedRuntime.runTurn({
+        sessionId: "sess-bg-extended",
+        repoName: "demo",
+        repoPath: repoDir,
+        prompt: "wait quietly for background work",
+        hasRunningBackgroundTasks: () => true,
+        onDelta() {}
+      });
+      expect(extendedResult.fullText).toBe("Working... Done.");
+
+      await expect(
+        guardedRuntime.runTurn({
+          sessionId: "sess-bg-timeout",
+          repoName: "demo",
+          repoPath: repoDir,
+          prompt: "wait quietly without background tasks",
+          hasRunningBackgroundTasks: () => false,
+          onDelta() {}
+        })
+      ).rejects.toThrow(/timed out/i);
+    } finally {
+      await runtime.close?.();
+    }
+  });
 });

@@ -7,6 +7,7 @@ import { createRelayApp } from "../app.js";
 import { loadServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
 import {
+  detectActualImageMime,
   MAX_RAW_UPLOAD_BYTES,
   MAX_STORED_IMAGE_BYTES,
   optimizeImageBuffer
@@ -85,6 +86,46 @@ describe("SessionAttachmentStore and HTTP routes", () => {
     // Raw upload above 15 MB fails immediately with 413.
     const tooLargeBuffer = Buffer.alloc(MAX_RAW_UPLOAD_BYTES + 1, 0x00);
     await expect(optimizeImageBuffer(tooLargeBuffer)).rejects.toMatchObject({ status: 413 });
+
+    // Benign browser extension quirk (e.g. PNG binary named .webp) trusts verified PNG binary bytes.
+    const safariQuirkResult = await optimizeImageBuffer(smallPng, {
+      filename: "IMG_1622.webp",
+      declaredMime: "image/webp"
+    });
+    expect(safariQuirkResult.mimeType).toBe("image/png");
+    expect(safariQuirkResult.extension).toBe(".png");
+
+    // GIF and AVIF/HEIC magic bytes are recognized and transcoded to WebP cleanly.
+    const gifBuffer = await sharp({
+      create: {
+        width: 40,
+        height: 40,
+        channels: 4,
+        background: { r: 80, g: 180, b: 240, alpha: 1 }
+      }
+    })
+      .gif()
+      .toBuffer();
+    expect(detectActualImageMime(gifBuffer)).toBe("image/gif");
+    const transcodedGif = await optimizeImageBuffer(gifBuffer, {
+      filename: "anim.gif",
+      declaredMime: "image/gif"
+    });
+    expect(transcodedGif.mimeType).toBe("image/webp");
+    expect(transcodedGif.extension).toBe(".webp");
+    expect(transcodedGif.wasOptimized).toBe(true);
+
+    // Fake ISO BMFF AVIF and HEIC headers detect cleanly and throw clear 415 if streams are invalid.
+    const fakeAvifHeader = Buffer.from("000000186674797061766966000000006d69663161766966", "hex");
+    const fakeAvisHeader = Buffer.from("000000186674797061766973000000006d69663161766973", "hex");
+    expect(detectActualImageMime(fakeAvifHeader)).toBe("image/avif");
+    expect(detectActualImageMime(fakeAvisHeader)).toBe("image/avif");
+
+    const fakeHeicHeader = Buffer.from("000000186674797068656963000000006d69663168656963", "hex");
+    expect(detectActualImageMime(fakeHeicHeader)).toBe("image/heic");
+    await expect(
+      optimizeImageBuffer(fakeHeicHeader, { filename: "IMG_1623.HEIC", declaredMime: "image/heic" })
+    ).rejects.toMatchObject({ status: 415 });
   });
 
   it("uploads, serves, deletes pending drafts, and cleans up session directories on delete", async () => {
@@ -276,6 +317,150 @@ describe("SessionAttachmentStore and HTTP routes", () => {
       expect(capsRes.status).toBe(200);
       const caps = (await capsRes.json()) as { supportsImagePrompt?: boolean };
       expect(caps.supportsImagePrompt).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("deduplicates identical sha256 uploads within a session and reference-counts disk deletions", async () => {
+    const reposRoot = makeTempDir("relay-att-dedup-repos-");
+    const attachmentsRoot = makeTempDir("relay-att-dedup-store-");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    const baseConfig = loadServerConfig();
+    const config = {
+      ...baseConfig,
+      reposRoot,
+      sessionAttachmentsRoot: attachmentsRoot,
+      runtimeMode: "fake-acp" as const,
+      auth: {
+        allowedTailscaleUser: "alice",
+        isProduction: false,
+        devAuthBypass: true,
+        devAuthUser: "alice"
+      }
+    };
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config, db });
+
+    try {
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "alpha" })
+      });
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const sessionDir = path.join(attachmentsRoot, session.id);
+
+      const pngBytes = await sharp({
+        create: {
+          width: 40,
+          height: 40,
+          channels: 3,
+          background: { r: 20, g: 120, b: 220 }
+        }
+      })
+        .png()
+        .toBuffer();
+
+      // Upload 1: creates pending attachment + 1 file on disk
+      const form1 = new FormData();
+      form1.append("file", new File([new Uint8Array(pngBytes)], "dup.png", { type: "image/png" }));
+      const up1 = await app.request(`/api/sessions/${session.id}/attachments`, {
+        method: "POST",
+        body: form1
+      });
+      expect(up1.status).toBe(201);
+      const body1 = (await up1.json()) as { attachment: { id: string } };
+      expect(fs.readdirSync(sessionDir)).toHaveLength(1);
+
+      // Upload 2 while still pending: returns existing row (200) and still 1 file on disk
+      const form2 = new FormData();
+      form2.append("file", new File([new Uint8Array(pngBytes)], "dup-again.png", { type: "image/png" }));
+      const up2 = await app.request(`/api/sessions/${session.id}/attachments`, {
+        method: "POST",
+        body: form2
+      });
+      expect(up2.status).toBe(200);
+      const body2 = (await up2.json()) as { attachment: { id: string } };
+      expect(body2.attachment.id).toBe(body1.attachment.id);
+      expect(fs.readdirSync(sessionDir)).toHaveLength(1);
+
+      // Bind first attachment to a sent message
+      const msgRes = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Check image", attachmentIds: [body1.attachment.id] })
+      });
+      expect(msgRes.status).toBe(202);
+
+      // Wait deterministically for fake-acp turn to settle before next ops
+      const turnDeadline = Date.now() + 5000;
+      let turnSettled = false;
+      while (Date.now() < turnDeadline) {
+        const pollRes = await app.request(`/api/sessions/${session.id}`);
+        const detail = (await pollRes.json()) as {
+          activeTurn: boolean;
+          messages: Array<{ role: string }>;
+        };
+        if (!detail.activeTurn && detail.messages.some((m) => m.role === "assistant")) {
+          turnSettled = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      expect(turnSettled).toBe(true);
+
+      // Upload 3 after binding: creates new pending ID pointing at SAME stored file (still 1 file)
+      const form3 = new FormData();
+      form3.append("file", new File([new Uint8Array(pngBytes)], "dup-3.png", { type: "image/png" }));
+      const up3 = await app.request(`/api/sessions/${session.id}/attachments`, {
+        method: "POST",
+        body: form3
+      });
+      expect(up3.status).toBe(201);
+      const body3 = (await up3.json()) as { attachment: { id: string } };
+      expect(body3.attachment.id).not.toBe(body1.attachment.id);
+      expect(fs.readdirSync(sessionDir)).toHaveLength(1);
+
+      // Delete pending up3: bound attachment still references stored_name -> file stays on disk!
+      const del3 = await app.request(`/api/sessions/${session.id}/attachments/${body3.attachment.id}`, {
+        method: "DELETE"
+      });
+      expect(del3.status).toBe(200);
+      expect(fs.readdirSync(sessionDir)).toHaveLength(1);
+
+      const getCommitted = await app.request(
+        `/api/sessions/${session.id}/attachments/${body1.attachment.id}`
+      );
+      expect(getCommitted.status).toBe(200);
+
+      // Upload a unique second image as pending, then delete it (ref count hits 0 -> removed from disk)
+      const uniquePng = await sharp({
+        create: {
+          width: 32,
+          height: 32,
+          channels: 3,
+          background: { r: 220, g: 50, b: 60 }
+        }
+      })
+        .png()
+        .toBuffer();
+      const form4 = new FormData();
+      form4.append("file", new File([new Uint8Array(uniquePng)], "temp.png", { type: "image/png" }));
+      const up4 = await app.request(`/api/sessions/${session.id}/attachments`, {
+        method: "POST",
+        body: form4
+      });
+      expect(up4.status).toBe(201);
+      const body4 = (await up4.json()) as { attachment: { id: string } };
+      expect(fs.readdirSync(sessionDir)).toHaveLength(2);
+
+      const del4 = await app.request(`/api/sessions/${session.id}/attachments/${body4.attachment.id}`, {
+        method: "DELETE"
+      });
+      expect(del4.status).toBe(200);
+      expect(fs.readdirSync(sessionDir)).toHaveLength(1);
     } finally {
       db.close();
     }

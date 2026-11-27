@@ -4,8 +4,26 @@ export const CLIENT_PASSTHROUGH_MAX_BYTES = 512 * 1024;
 export const CLIENT_MAX_IMAGE_EDGE_PX = 2560;
 export const CLIENT_MAX_IMAGES_PER_MESSAGE = 4;
 
-const ACCEPTED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
-const ACCEPTED_IMAGE_EXTENSIONS = /\.(png|jpe?g|webp)$/i;
+const DIRECT_ACP_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
+const DIRECT_ACP_IMAGE_EXTENSIONS = /\.(png|jpe?g|webp)$/i;
+
+const ACCEPTED_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/heic",
+  "image/heif",
+  "image/heic-sequence",
+  "image/heif-sequence",
+  "image/avif",
+  "image/gif"
+]);
+const ACCEPTED_IMAGE_EXTENSIONS = /\.(png|jpe?g|webp|heic|heif|avif|gif)$/i;
+
+function normalizeClientMime(rawMime: string): string {
+  const mime = rawMime.trim().toLowerCase();
+  return mime === "image/jpg" ? "image/jpeg" : mime;
+}
 
 export function formatBytesCompact(bytes: number): string {
   if (bytes < 1024) {
@@ -18,9 +36,17 @@ export function formatBytesCompact(bytes: number): string {
 }
 
 export function isSupportedImageFile(file: Pick<File, "type" | "name">): boolean {
-  const mime = file.type.trim().toLowerCase();
-  if (mime) {
-    return ACCEPTED_IMAGE_MIMES.has(mime === "image/jpg" ? "image/jpeg" : mime);
+  const mime = normalizeClientMime(file.type);
+  if (mime && mime !== "application/octet-stream") {
+    return ACCEPTED_IMAGE_MIMES.has(mime);
   }
   return ACCEPTED_IMAGE_EXTENSIONS.test(file.name.trim());
+}
+
+export function isDirectAcpImageFile(file: Pick<File, "type" | "name">): boolean {
+  const mime = normalizeClientMime(file.type);
+  if (mime && mime !== "application/octet-stream") {
+    return DIRECT_ACP_IMAGE_MIMES.has(mime);
+  }
+  return DIRECT_ACP_IMAGE_EXTENSIONS.test(file.name.trim());
 }

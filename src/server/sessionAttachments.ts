@@ -23,6 +23,41 @@ const WEBP_QUALITY_LADDER: ReadonlyArray<{ maxEdge: number; quality: number }> =
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
 
+export type DetectedImageMime =
+  | MessageAttachmentMimeType
+  | "image/gif"
+  | "image/avif"
+  | "image/heic"
+  | "image/heif";
+
+const ALLOWED_UPLOAD_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".heic",
+  ".heif",
+  ".avif",
+  ".gif"
+]);
+
+const ALLOWED_DECLARED_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/heic",
+  "image/heif",
+  "image/heic-sequence",
+  "image/heif-sequence",
+  "image/avif",
+  "image/gif"
+]);
+
+const AVIF_BRANDS = new Set(["avif", "avis"]);
+const HEIC_BRANDS = new Set(["heic", "heix", "hevc", "hevx", "heim", "heis"]);
+const HEIF_BRANDS = new Set(["mif1", "msf1"]);
+
 export type SessionAttachmentErrorCode =
   | "bad_request"
   | "not_found"
@@ -67,6 +102,10 @@ export interface OptimizedServerImage {
   wasOptimized: boolean;
 }
 
+function isDirectAcpMime(mimeType: DetectedImageMime): mimeType is MessageAttachmentMimeType {
+  return mimeType === "image/png" || mimeType === "image/jpeg" || mimeType === "image/webp";
+}
+
 function extensionForMime(mimeType: MessageAttachmentMimeType): string {
   switch (mimeType) {
     case "image/png":
@@ -78,7 +117,7 @@ function extensionForMime(mimeType: MessageAttachmentMimeType): string {
   }
 }
 
-function detectActualImageMime(buffer: Buffer): MessageAttachmentMimeType | null {
+export function detectActualImageMime(buffer: Buffer): DetectedImageMime | null {
   if (buffer.length >= 8 && buffer.subarray(0, 8).equals(PNG_MAGIC)) {
     return "image/png";
   }
@@ -91,6 +130,28 @@ function detectActualImageMime(buffer: Buffer): MessageAttachmentMimeType | null
     buffer.subarray(8, 12).toString("ascii") === "WEBP"
   ) {
     return "image/webp";
+  }
+  if (buffer.length >= 6) {
+    const gifHeader = buffer.subarray(0, 6).toString("ascii");
+    if (gifHeader === "GIF87a" || gifHeader === "GIF89a") {
+      return "image/gif";
+    }
+  }
+  if (buffer.length >= 12 && buffer.subarray(4, 8).toString("ascii") === "ftyp") {
+    const brands: string[] = [buffer.subarray(8, 12).toString("ascii").toLowerCase()];
+    const scanLimit = Math.min(64, buffer.length);
+    for (let offset = 16; offset + 4 <= scanLimit; offset += 4) {
+      brands.push(buffer.subarray(offset, offset + 4).toString("ascii").toLowerCase());
+    }
+    if (brands.some((brand) => AVIF_BRANDS.has(brand))) {
+      return "image/avif";
+    }
+    if (brands.some((brand) => HEIC_BRANDS.has(brand))) {
+      return "image/heic";
+    }
+    if (brands.some((brand) => HEIF_BRANDS.has(brand))) {
+      return "image/heif";
+    }
   }
   return null;
 }
@@ -119,46 +180,56 @@ function assertSafeIdSegment(value: string, label: string): string {
 }
 
 function validateDeclaredType(
-  actualMime: MessageAttachmentMimeType,
   rawFilename?: string,
   declaredMime?: string
 ): void {
   const ext = path.extname((rawFilename ?? "").trim()).toLowerCase();
-  if (ext) {
-    const extAllowed =
-      (actualMime === "image/png" && ext === ".png") ||
-      (actualMime === "image/jpeg" && (ext === ".jpg" || ext === ".jpeg")) ||
-      (actualMime === "image/webp" && ext === ".webp");
-    if (!extAllowed) {
-      throw new SessionAttachmentError(
-        "unsupported_media_type",
-        `File extension "${ext}" does not match image binary signature (${actualMime})`,
-        415
-      );
-    }
+  if (ext && !ALLOWED_UPLOAD_EXTENSIONS.has(ext)) {
+    throw new SessionAttachmentError(
+      "unsupported_media_type",
+      `Unsupported image file extension "${ext}". Only PNG, JPEG, WebP, HEIC, AVIF, and GIF are allowed`,
+      415
+    );
   }
 
   const normalizedDeclared = declaredMime?.trim().toLowerCase();
   if (normalizedDeclared && normalizedDeclared !== "application/octet-stream") {
-    const normalizedJpg =
-      normalizedDeclared === "image/jpg" ? "image/jpeg" : normalizedDeclared;
-    if (normalizedJpg !== actualMime) {
+    if (!ALLOWED_DECLARED_IMAGE_MIMES.has(normalizedDeclared)) {
       throw new SessionAttachmentError(
         "unsupported_media_type",
-        `Declared MIME type "${declaredMime}" does not match image signature (${actualMime})`,
+        `Unsupported declared MIME type "${declaredMime}". Only PNG, JPEG, WebP, HEIC, AVIF, and GIF are allowed`,
         415
       );
     }
   }
 }
 
+function throwIfSharpImageDecodeError(actualMime: DetectedImageMime, error: unknown): never {
+  const message = error instanceof Error ? error.message : String(error);
+  if (
+    (actualMime === "image/heic" || actualMime === "image/heif") &&
+    /heif|hevc|codec|compression format|unsupported/i.test(message)
+  ) {
+    throw new SessionAttachmentError(
+      "unsupported_media_type",
+      "Server image decoder could not read this HEIC/HEIF stream; upload from the web app or convert to PNG/JPEG/WebP.",
+      415
+    );
+  }
+  throw new SessionAttachmentError(
+    "unsupported_media_type",
+    "Corrupted or unreadable image binary",
+    415
+  );
+}
+
 /**
- * Adaptive high-quality WebP image optimizer matching the Phase 9 policy:
- * - Rejects raw inputs > 15 MB (413) and unknown binary formats (415)
- * - Passes through lossless screenshots <= 512 KiB & <= 2560px untouched
- * - Encodes larger images via WebP quality ladder (2560px q=90 down to 2048px q=72)
- *   only stepping down while > 4 MB
- * - Keeps original bytes when <= 4 MB and savings < 10%
+ * Adaptive high-quality WebP image optimizer matching Phase 9 & Phase 10 policy:
+ * - Rejects raw inputs > 15 MB (413) and unknown/spoofed binary formats (415)
+ * - Accepts PNG, JPEG, WebP, HEIC/HEIF, AVIF, and GIF; trusts verified binary signatures
+ *   over benign raster extension quirks (e.g. Safari Canvas PNG fallback)
+ * - Passes through small direct-ACP screenshots (PNG/JPEG/WebP <= 512 KiB & <= 2560px) untouched
+ * - Always transcodes HEIC/HEIF/AVIF/GIF and oversized images via WebP quality ladder
  * - Strips EXIF/GPS metadata while honoring EXIF orientation on re-encoded outputs
  */
 export async function optimizeImageBuffer(
@@ -180,29 +251,32 @@ export async function optimizeImageBuffer(
   if (!actualMime) {
     throw new SessionAttachmentError(
       "unsupported_media_type",
-      "Only valid PNG, JPEG, and WebP images are supported",
+      "Only valid PNG, JPEG, WebP, HEIC, AVIF, and GIF images are supported",
       415
     );
   }
-  validateDeclaredType(actualMime, options.filename, options.declaredMime);
+  validateDeclaredType(options.filename, options.declaredMime);
 
-  const originalExt = extensionForMime(actualMime);
+  const directAcp = isDirectAcpMime(actualMime);
+  const originalExt = directAcp ? extensionForMime(actualMime) : ".webp";
+  const sharpInputOptions = actualMime === "image/gif" ? { pages: 1 } : undefined;
   let width = 0;
   let height = 0;
   try {
-    const meta = await sharp(buffer).metadata();
+    const meta = await sharp(buffer, sharpInputOptions).metadata();
     width = meta.width ?? 0;
     height = meta.height ?? 0;
-  } catch {
-    throw new SessionAttachmentError(
-      "unsupported_media_type",
-      "Corrupted or unreadable image binary",
-      415
-    );
+  } catch (error) {
+    throwIfSharpImageDecodeError(actualMime, error);
   }
 
   const longestEdge = Math.max(width, height);
-  if (buffer.length <= PASSTHROUGH_MAX_BYTES && longestEdge > 0 && longestEdge <= MAX_IMAGE_EDGE_PX) {
+  if (
+    directAcp &&
+    buffer.length <= PASSTHROUGH_MAX_BYTES &&
+    longestEdge > 0 &&
+    longestEdge <= MAX_IMAGE_EDGE_PX
+  ) {
     return {
       buffer,
       mimeType: actualMime,
@@ -212,23 +286,28 @@ export async function optimizeImageBuffer(
   }
 
   let bestCandidate: Buffer | null = null;
-  for (const step of WEBP_QUALITY_LADDER) {
-    const encoded = await sharp(buffer)
-      .rotate()
-      .resize(step.maxEdge, step.maxEdge, {
-        fit: "inside",
-        withoutEnlargement: true
-      })
-      .webp({ quality: step.quality, effort: 4 })
-      .toBuffer();
+  try {
+    for (const step of WEBP_QUALITY_LADDER) {
+      const encoded = await sharp(buffer, sharpInputOptions)
+        .rotate()
+        .resize(step.maxEdge, step.maxEdge, {
+          fit: "inside",
+          withoutEnlargement: true
+        })
+        .webp({ quality: step.quality, effort: 4 })
+        .toBuffer();
 
-    bestCandidate = encoded;
-    if (encoded.length <= MAX_STORED_IMAGE_BYTES) {
-      break;
+      bestCandidate = encoded;
+      if (encoded.length <= MAX_STORED_IMAGE_BYTES) {
+        break;
+      }
     }
+  } catch (error) {
+    throwIfSharpImageDecodeError(actualMime, error);
   }
 
   if (
+    directAcp &&
     bestCandidate &&
     buffer.length <= MAX_STORED_IMAGE_BYTES &&
     bestCandidate.length > buffer.length * 0.9
@@ -257,8 +336,24 @@ export async function optimizeImageBuffer(
   );
 }
 
+export interface OptimizedAttachmentUpload {
+  filename: string;
+  extension: string;
+  mimeType: MessageAttachmentMimeType;
+  buffer: Buffer;
+  sizeBytes: number;
+  sha256: string;
+}
+
 export interface SessionAttachmentStore {
   readonly rootDir: string;
+  optimizeAndHashUpload(input: {
+    buffer: Buffer;
+    filename?: string;
+    declaredMime?: string;
+  }): Promise<OptimizedAttachmentUpload>;
+  writeOptimizedUpload(input: { sessionId: string; storedName: string; buffer: Buffer }): void;
+  attachmentFileExists(sessionId: string, storedName: string): boolean;
   prepareUpload(input: {
     sessionId: string;
     buffer: Buffer;
@@ -304,30 +399,59 @@ export function createSessionAttachmentStore(rootDirInput: string): SessionAttac
 
   return {
     rootDir,
-    async prepareUpload(input) {
-      const safeSessionDir = sessionDirFor(input.sessionId);
+    async optimizeAndHashUpload(input) {
       const optimized = await optimizeImageBuffer(input.buffer, {
         filename: input.filename,
         declaredMime: input.declaredMime
       });
-      const id = randomUUID();
-      const storedName = `${id}${optimized.extension}`;
-      const displayName = sanitizeFilename(input.filename, optimized.extension);
+      const filename = sanitizeFilename(input.filename, optimized.extension);
       const sha256 = createHash("sha256").update(optimized.buffer).digest("hex");
-      const createdAt = new Date().toISOString();
-
+      return {
+        filename,
+        extension: optimized.extension,
+        mimeType: optimized.mimeType,
+        buffer: optimized.buffer,
+        sizeBytes: optimized.buffer.length,
+        sha256
+      };
+    },
+    writeOptimizedUpload(input) {
+      const safeSessionDir = sessionDirFor(input.sessionId);
       fs.mkdirSync(safeSessionDir, { recursive: true });
-      const targetPath = filePathFor(input.sessionId, storedName);
-      fs.writeFileSync(targetPath, optimized.buffer);
+      const targetPath = filePathFor(input.sessionId, input.storedName);
+      fs.writeFileSync(targetPath, input.buffer);
+    },
+    attachmentFileExists(sessionId, storedName) {
+      try {
+        const hostPath = filePathFor(sessionId, storedName);
+        return fs.existsSync(hostPath);
+      } catch {
+        return false;
+      }
+    },
+    async prepareUpload(input) {
+      const prepared = await this.optimizeAndHashUpload({
+        buffer: input.buffer,
+        filename: input.filename,
+        declaredMime: input.declaredMime
+      });
+      const id = randomUUID();
+      const storedName = `${id}${prepared.extension}`;
+      const createdAt = new Date().toISOString();
+      this.writeOptimizedUpload({
+        sessionId: input.sessionId,
+        storedName,
+        buffer: prepared.buffer
+      });
 
       return {
         id,
         sessionId: input.sessionId,
-        filename: displayName,
+        filename: prepared.filename,
         storedName,
-        mimeType: optimized.mimeType,
-        sizeBytes: optimized.buffer.length,
-        sha256,
+        mimeType: prepared.mimeType,
+        sizeBytes: prepared.sizeBytes,
+        sha256: prepared.sha256,
         createdAt
       };
     },

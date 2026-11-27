@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
-import { render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActivityTimeline } from "../ActivityTimeline.js";
 import { PlanStepsCard } from "../PlanStepsCard.js";
+
+afterEach(() => {
+  cleanup();
+});
 
 describe("PlanStepsCard", () => {
   it("renders completed, in_progress, and pending steps with live focus", () => {
@@ -110,5 +114,46 @@ describe("ActivityTimeline (Antigravity formatting)", () => {
     expect(screen.queryByText("pnpm typecheck && pnpm test")).not.toBeInTheDocument();
     await user.click(cmdBtn);
     expect(screen.getByText("pnpm typecheck && pnpm test")).toBeInTheDocument();
+  });
+
+  it("renders delegated subagent steps and uses toolSummary on terminal steps", async () => {
+    const user = userEvent.setup();
+    render(
+      <ActivityTimeline
+        isLive={false}
+        repoName="alpha"
+        durationMs={30_000}
+        toolCalls={[
+          {
+            callId: "sub-1",
+            kind: "subagent",
+            toolName: "invoke_subagent",
+            title: "Run invoke_subagent",
+            subagentType: "research",
+            subagentRole: "Security Auditor",
+            status: "completed",
+            detail: "Inspect attachment MIME validation"
+          },
+          {
+            callId: "cmd-1",
+            kind: "execute",
+            toolName: "run_command",
+            title: "pnpm --filter web test -- BackgroundTasksBar",
+            toolSummary: "Run BackgroundTasksBar unit tests",
+            status: "completed"
+          }
+        ]}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: /Worked for 30s · 2 steps/i }));
+
+    const subBtn = screen.getByRole("button", { name: /Delegated.*research.*Security Auditor/i });
+    expect(screen.queryByText("Inspect attachment MIME validation")).not.toBeInTheDocument();
+    await user.click(subBtn);
+    expect(screen.getByText("Inspect attachment MIME validation")).toBeInTheDocument();
+
+    const termBtn = screen.getByRole("button", { name: /Ran.*Run BackgroundTasksBar unit tests/i });
+    expect(termBtn).toBeInTheDocument();
   });
 });

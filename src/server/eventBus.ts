@@ -4,12 +4,14 @@ export type SessionEventListener = (event: SessionEvent) => void;
 
 export interface SessionEventBus {
   subscribe(sessionId: string, listener: SessionEventListener): () => void;
+  subscribeAll(listener: SessionEventListener): () => void;
   publish(sessionId: string, event: SessionEvent): void;
   listenerCount(sessionId: string): number;
 }
 
 export function createSessionEventBus(): SessionEventBus {
   const listenersBySession = new Map<string, Set<SessionEventListener>>();
+  const globalListeners = new Set<SessionEventListener>();
 
   return {
     subscribe(sessionId: string, listener: SessionEventListener): () => void {
@@ -31,13 +33,23 @@ export function createSessionEventBus(): SessionEventBus {
         }
       };
     },
+    subscribeAll(listener: SessionEventListener): () => void {
+      globalListeners.add(listener);
+      return () => {
+        globalListeners.delete(listener);
+      };
+    },
     publish(sessionId: string, event: SessionEvent): void {
       const listeners = listenersBySession.get(sessionId);
-      if (!listeners) {
-        return;
+      if (listeners) {
+        for (const listener of [...listeners]) {
+          listener(event);
+        }
       }
-      for (const listener of [...listeners]) {
-        listener(event);
+      if (globalListeners.size > 0) {
+        for (const listener of [...globalListeners]) {
+          listener(event);
+        }
       }
     },
     listenerCount(sessionId: string): number {

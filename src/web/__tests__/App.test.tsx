@@ -1619,6 +1619,15 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
         warmPool: { activeCount: 0, maxWarmSessions: 4, warmIdleMs: 600_000, entries: [] },
         capabilitiesCachedAt: "2026-11-26T00:00:00.000Z"
       }),
+      getQuota: async (id) => ({
+        providerId: id,
+        displayName: id,
+        status: "unsupported",
+        groups: [],
+        source: "none",
+        fetchedAt: "2026-11-26T00:00:00.000Z",
+        cached: false
+      }),
       recyclePool: async (id) => ({
         providerId: id,
         recycledCount: 0,

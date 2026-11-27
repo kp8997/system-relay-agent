@@ -6,7 +6,10 @@ import { DEFAULT_ALLOWED_PROXY_HOSTS } from "../../proxy/allowlist.js";
 import {
   DEFAULT_PROVIDER_ID,
   type ProviderMeta,
-  type ProviderSettingFieldSchema
+  type ProviderQuotaBucket,
+  type ProviderQuotaGroup,
+  type ProviderSettingFieldSchema,
+  type QuotaWindowKind
 } from "../../shared/chat.js";
 import {
   ProviderSettingsError,
@@ -14,6 +17,8 @@ import {
   type ProviderAuthFileStat,
   type ProviderLaunchContext,
   type ProviderLaunchSpec,
+  type ProviderQuotaContext,
+  type ProviderQuotaSnapshot,
   type ProviderSettingsContext,
   type ProviderStatusContext,
   type ProviderStatusSnapshot
@@ -86,9 +91,304 @@ const AGY_SETTINGS_SCHEMA_MAP = new Map(
 
 const FORBIDDEN_SETTING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
+export type QuotaExecImpl = (
+  file: string,
+  args: string[],
+  options: { timeout: number; maxBuffer: number; signal?: AbortSignal }
+) => Promise<{ stdout: string; stderr?: string }>;
+
 export interface CreateAgyProviderOptions {
   defaultImage?: string;
   defaultOAuthVolume?: string;
+  quotaExecImpl?: QuotaExecImpl;
+}
+
+const DEFAULT_QUOTA_IMAGE = "system-relay-sandbox:latest";
+const DEFAULT_QUOTA_NETWORK = "system-relay-internal";
+const DEFAULT_QUOTA_PROXY_URL = "http://relay-proxy:3128";
+const DEFAULT_QUOTA_UID = 1001;
+const DEFAULT_QUOTA_GID = 1001;
+const DEFAULT_QUOTA_TIMEOUT_MS = 20_000;
+
+function validateQuotaNonFlagOption(value: string, name: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith("-") || trimmed.includes("\0") || trimmed.includes("\n") || trimmed.includes("\r")) {
+    throw new Error(`Invalid ${name} quota sandbox option`);
+  }
+  return trimmed;
+}
+
+function validateQuotaProxyUrl(value: string): string {
+  const trimmed = validateQuotaNonFlagOption(value, "proxyUrl");
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Invalid proxyUrl protocol: "${parsed.protocol}"`);
+  }
+  return trimmed;
+}
+
+function validateQuotaNonNegativeInt(value: number, name: string): number {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`Invalid ${name} value: ${value}`);
+  }
+  return value;
+}
+
+function slugifyGroupName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "default";
+}
+
+function normalizeQuotaWindow(rawWindow: unknown, fallbackText = ""): QuotaWindowKind {
+  const token = `${typeof rawWindow === "string" ? rawWindow : ""} ${fallbackText}`.toLowerCase();
+  if (token.includes("5h") || token.includes("5-hour") || token.includes("5 hour")) {
+    return "5h";
+  }
+  if (token.includes("weekly") || token.includes("week") || token.includes("7d")) {
+    return "weekly";
+  }
+  if (token.includes("daily") || token.includes("day") || token.includes("24h")) {
+    return "daily";
+  }
+  if (token.includes("monthly") || token.includes("month") || token.includes("30d")) {
+    return "monthly";
+  }
+  if (token.includes("burst")) {
+    return "burst";
+  }
+  if (token.includes("credit")) {
+    return "credits";
+  }
+  return "custom";
+}
+
+function extractModelsFromGroupDescription(description?: string): string[] {
+  if (!description) {
+    return [];
+  }
+  const match = /models within this group:\s*([^\n]+)/i.exec(description);
+  const rawList = match ? match[1]! : "";
+  if (!rawList) {
+    return [];
+  }
+  return rawList
+    .split(/[,;]+/)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+/**
+ * Parses structured JSON output from `agy -p /usage --output-format json --print-timeout 15s`.
+ */
+export function parseAgyUsageCommandJson(
+  stdout: string,
+  cachedTier?: ProviderMeta["tier"] | null,
+  fetchedAt = new Date().toISOString()
+): ProviderQuotaSnapshot | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    const startIdx = trimmed.indexOf("{");
+    const endIdx = trimmed.lastIndexOf("}");
+    if (startIdx === -1 || endIdx <= startIdx) {
+      return null;
+    }
+    try {
+      parsed = JSON.parse(trimmed.slice(startIdx, endIdx + 1));
+    } catch {
+      return null;
+    }
+  }
+
+  if (!isPlainRecord(parsed)) {
+    return null;
+  }
+
+  const commandObj = isPlainRecord(parsed.command) ? parsed.command : null;
+  const dataObj =
+    (commandObj && isPlainRecord(commandObj.data) ? commandObj.data : null) ??
+    (isPlainRecord(parsed.data) ? parsed.data : null) ??
+    (Array.isArray(parsed.groups) ? parsed : null);
+
+  if (!dataObj || !Array.isArray(dataObj.groups)) {
+    return null;
+  }
+
+  const summaryNote =
+    typeof dataObj.description === "string" && dataObj.description.trim().length > 0
+      ? dataObj.description.trim()
+      : null;
+
+  const groups: ProviderQuotaGroup[] = [];
+  for (const rawGroup of dataObj.groups) {
+    if (!isPlainRecord(rawGroup)) {
+      continue;
+    }
+    const name =
+      typeof rawGroup.name === "string" && rawGroup.name.trim().length > 0
+        ? rawGroup.name.trim()
+        : "Model Group";
+    const description =
+      typeof rawGroup.description === "string" && rawGroup.description.trim().length > 0
+        ? rawGroup.description.trim()
+        : undefined;
+    const explicitModels = Array.isArray(rawGroup.models)
+      ? rawGroup.models.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      : [];
+    const models =
+      explicitModels.length > 0 ? explicitModels : extractModelsFromGroupDescription(description);
+
+    const rawBuckets = Array.isArray(rawGroup.buckets) ? rawGroup.buckets : [];
+    const buckets: ProviderQuotaBucket[] = [];
+    for (let idx = 0; idx < rawBuckets.length; idx += 1) {
+      const rawBucket = rawBuckets[idx];
+      if (!isPlainRecord(rawBucket)) {
+        continue;
+      }
+      const label =
+        typeof rawBucket.name === "string" && rawBucket.name.trim().length > 0
+          ? rawBucket.name.trim()
+          : typeof rawBucket.label === "string" && rawBucket.label.trim().length > 0
+            ? rawBucket.label.trim()
+            : `Quota ${idx + 1}`;
+      const bucketDesc =
+        typeof rawBucket.description === "string" && rawBucket.description.trim().length > 0
+          ? rawBucket.description.trim()
+          : undefined;
+      const windowKind = normalizeQuotaWindow(
+        rawBucket.window,
+        `${label} ${typeof rawBucket.id === "string" ? rawBucket.id : ""}`
+      );
+      const rawFrac = rawBucket.remaining_fraction ?? rawBucket.remainingFraction;
+      const remainingFraction =
+        typeof rawFrac === "number" && Number.isFinite(rawFrac)
+          ? Math.max(0, Math.min(1, rawFrac))
+          : null;
+      const resetAt =
+        typeof rawBucket.reset_time === "string" && rawBucket.reset_time.trim().length > 0
+          ? rawBucket.reset_time.trim()
+          : typeof rawBucket.resetAt === "string" && rawBucket.resetAt.trim().length > 0
+            ? rawBucket.resetAt.trim()
+            : null;
+      const id =
+        typeof rawBucket.id === "string" && rawBucket.id.trim().length > 0
+          ? rawBucket.id.trim()
+          : `${slugifyGroupName(name)}-${windowKind}-${idx}`;
+
+      buckets.push({
+        id,
+        label,
+        window: windowKind,
+        ...(typeof rawBucket.window === "string" && rawBucket.window.trim().length > 0
+          ? { windowLabel: rawBucket.window.trim() }
+          : {}),
+        remainingFraction,
+        resetAt,
+        ...(bucketDesc ? { description: bucketDesc } : {})
+      });
+    }
+
+    groups.push({
+      id:
+        typeof rawGroup.id === "string" && rawGroup.id.trim().length > 0
+          ? rawGroup.id.trim()
+          : slugifyGroupName(name),
+      name,
+      ...(description ? { description } : {}),
+      models,
+      buckets
+    });
+  }
+
+  return {
+    status: "available",
+    tier: cachedTier ?? null,
+    summaryNote,
+    groups,
+    source: "cli_usage",
+    fetchedAt,
+    error: null
+  };
+}
+
+/**
+ * Fallback TSV/text parser in case an `agy` version emits tab-separated quota lines.
+ */
+export function parseAgyUsageTextFallback(
+  stdout: string,
+  cachedTier?: ProviderMeta["tier"] | null,
+  fetchedAt = new Date().toISOString()
+): ProviderQuotaSnapshot | null {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const groupMap = new Map<string, ProviderQuotaGroup>();
+
+  for (const line of lines) {
+    const parts = line.split("\t").map((part) => part.trim());
+    if (parts.length < 3) {
+      continue;
+    }
+    const groupName = parts[0]!;
+    const windowToken = parts[1]!;
+    const percentToken = parts[2]!;
+    const resetAt = parts[3] && parts[3].length > 0 ? parts[3] : null;
+    const pctMatch = /(\d+(?:\.\d+)?)\s*%/.exec(percentToken);
+    if (!pctMatch) {
+      continue;
+    }
+    const frac = Math.max(0, Math.min(1, Number.parseFloat(pctMatch[1]!) / 100));
+    const windowKind = normalizeQuotaWindow(windowToken, windowToken);
+    const groupId = slugifyGroupName(groupName);
+    let group = groupMap.get(groupId);
+    if (!group) {
+      group = {
+        id: groupId,
+        name: groupName,
+        models: [],
+        buckets: []
+      };
+      groupMap.set(groupId, group);
+    }
+    group.buckets.push({
+      id: `${groupId}-${windowKind}-${group.buckets.length}`,
+      label: windowToken,
+      window: windowKind,
+      windowLabel: windowToken,
+      remainingFraction: frac,
+      resetAt
+    });
+  }
+
+  if (groupMap.size === 0) {
+    return null;
+  }
+
+  return {
+    status: "available",
+    tier: cachedTier ?? null,
+    summaryNote: null,
+    groups: [...groupMap.values()],
+    source: "cli_usage",
+    fetchedAt,
+    error: null
+  };
+}
+
+function isAuthErrorText(text: string): boolean {
+  return /(unauthenticated|unauthorized|not logged in|oauth|credentials|sign in|login required|401)/i.test(
+    text
+  );
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -242,6 +542,26 @@ export function createAgyProviderAdapter(
   options: CreateAgyProviderOptions = {}
 ): AgentProviderAdapter {
   const fallbackOAuthVolume = options.defaultOAuthVolume?.trim() || AGY_DEFAULT_OAUTH_VOLUME;
+  const runQuotaExec: QuotaExecImpl =
+    options.quotaExecImpl ??
+    (async (file, args, execOpts) => {
+      const result = execOpts.signal
+        ? await execFileAsync(file, args, {
+            encoding: "utf8",
+            timeout: execOpts.timeout,
+            maxBuffer: execOpts.maxBuffer,
+            signal: execOpts.signal
+          })
+        : await execFileAsync(file, args, {
+            encoding: "utf8",
+            timeout: execOpts.timeout,
+            maxBuffer: execOpts.maxBuffer
+          });
+      return {
+        stdout: String(result.stdout),
+        stderr: String(result.stderr)
+      };
+    });
 
   return {
     id: AGY_PROVIDER_ID,
@@ -249,6 +569,7 @@ export function createAgyProviderAdapter(
     transport: "acp",
     supportsSettings: true,
     supportsSlashCommands: true,
+    supportsQuota: true,
     allowedEgressHosts: AGY_ALLOWED_EGRESS_HOSTS,
     settingsSchema: AGY_ALLOWED_SETTINGS_SCHEMA,
     settingsPathLabel: `${AGY_CONTAINER_CONFIG_DIR}/settings.json`,
@@ -299,6 +620,231 @@ export function createAgyProviderAdapter(
           configDirExists
         }
       };
+    },
+
+    async getQuotaSnapshot(ctx: ProviderQuotaContext): Promise<ProviderQuotaSnapshot> {
+      const fetchedAt = new Date().toISOString();
+      if (ctx.runtimeMode === "fake-acp") {
+        const fiveHourReset = new Date(Date.now() + 4 * 3_600_000 + 13 * 60_000).toISOString();
+        const weeklyReset = new Date(Date.now() + (5 * 24 + 23) * 3_600_000).toISOString();
+        return {
+          status: "available",
+          tier: ctx.cachedTier ?? { id: "g1-pro-tier", name: "Google AI Pro" },
+          summaryNote:
+            "Quotas are shared across model pools with rolling 5-hour and weekly reset windows (fake-acp mock).",
+          groups: [
+            {
+              id: "gemini-models",
+              name: "Gemini Models",
+              models: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-3-pro"],
+              buckets: [
+                {
+                  id: "gemini-5h",
+                  label: "5h",
+                  window: "5h",
+                  windowLabel: "5h",
+                  remainingFraction: 0.86,
+                  resetAt: fiveHourReset
+                },
+                {
+                  id: "gemini-weekly",
+                  label: "weekly",
+                  window: "weekly",
+                  windowLabel: "weekly",
+                  remainingFraction: 0.94,
+                  resetAt: weeklyReset
+                }
+              ]
+            },
+            {
+              id: "claude-and-gpt-models",
+              name: "Claude and GPT models",
+              models: ["claude-sonnet-4.5", "claude-opus-4.5", "gpt-oss-120b"],
+              buckets: [
+                {
+                  id: "claude-gpt-5h",
+                  label: "5h",
+                  window: "5h",
+                  windowLabel: "5h",
+                  remainingFraction: 0.72,
+                  resetAt: fiveHourReset
+                },
+                {
+                  id: "claude-gpt-weekly",
+                  label: "weekly",
+                  window: "weekly",
+                  windowLabel: "weekly",
+                  remainingFraction: 0.68,
+                  resetAt: weeklyReset
+                }
+              ]
+            }
+          ],
+          source: "mock",
+          fetchedAt,
+          error: null
+        };
+      }
+
+      let dockerBin: string;
+      let image: string;
+      let network: string;
+      let proxyUrl: string;
+      let oauthVolume: string;
+      let uid: number;
+      let gid: number;
+      try {
+        dockerBin = validateQuotaNonFlagOption(ctx.dockerBin?.trim() || "docker", "dockerBin");
+        image = validateQuotaNonFlagOption(
+          ctx.image?.trim() || options.defaultImage?.trim() || DEFAULT_QUOTA_IMAGE,
+          "image"
+        );
+        network = validateQuotaNonFlagOption(
+          ctx.network?.trim() || DEFAULT_QUOTA_NETWORK,
+          "network"
+        );
+        proxyUrl = validateQuotaProxyUrl(ctx.proxyUrl?.trim() || DEFAULT_QUOTA_PROXY_URL);
+        oauthVolume = validateQuotaNonFlagOption(
+          ctx.oauthVolume?.trim() || fallbackOAuthVolume,
+          "oauthVolume"
+        );
+        uid = validateQuotaNonNegativeInt(ctx.uid ?? DEFAULT_QUOTA_UID, "uid");
+        gid = validateQuotaNonNegativeInt(ctx.gid ?? DEFAULT_QUOTA_GID, "gid");
+      } catch (err) {
+        return {
+          status: "error",
+          tier: ctx.cachedTier ?? null,
+          summaryNote: null,
+          groups: [],
+          source: "cli_usage",
+          fetchedAt,
+          error: err instanceof Error ? err.message : "Invalid quota sandbox configuration."
+        };
+      }
+
+      const args = [
+        "run",
+        "--rm",
+        "--init",
+        "--user",
+        `${uid}:${gid}`,
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=64m",
+        "--memory",
+        "512m",
+        "--memory-swap",
+        "512m",
+        "--cpus",
+        "1",
+        "--pids-limit",
+        "128",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        "--network",
+        network,
+        "-e",
+        `HOME=${AGY_CONTAINER_HOME_DIR}`,
+        "-e",
+        "XDG_CONFIG_HOME=/tmp/.config",
+        "-e",
+        "XDG_CACHE_HOME=/tmp/.cache",
+        "-e",
+        "XDG_STATE_HOME=/tmp/.local/state",
+        "-e",
+        `HTTP_PROXY=${proxyUrl}`,
+        "-e",
+        `HTTPS_PROXY=${proxyUrl}`,
+        "-e",
+        `http_proxy=${proxyUrl}`,
+        "-e",
+        `https_proxy=${proxyUrl}`,
+        "-e",
+        "NO_PROXY=",
+        "-e",
+        "no_proxy=",
+        "-e",
+        "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+        "-v",
+        `${oauthVolume}:${AGY_CONTAINER_CONFIG_DIR}:rw`,
+        image,
+        "agy",
+        "-p",
+        "/usage",
+        "--output-format",
+        "json",
+        "--print-timeout",
+        "15s"
+      ];
+
+      try {
+        const { stdout, stderr } = await runQuotaExec(dockerBin, args, {
+          timeout: DEFAULT_QUOTA_TIMEOUT_MS,
+          maxBuffer: 512 * 1024,
+          signal: ctx.signal
+        });
+        const combined = `${stdout}\n${stderr ?? ""}`;
+        const parsed =
+          parseAgyUsageCommandJson(stdout, ctx.cachedTier, fetchedAt) ??
+          parseAgyUsageTextFallback(stdout, ctx.cachedTier, fetchedAt);
+        if (parsed) {
+          return parsed;
+        }
+        if (isAuthErrorText(combined)) {
+          return {
+            status: "unauthenticated",
+            tier: ctx.cachedTier ?? null,
+            summaryNote: null,
+            groups: [],
+            source: "cli_usage",
+            fetchedAt,
+            error: "Antigravity OAuth credentials are missing or expired."
+          };
+        }
+        return {
+          status: "error",
+          tier: ctx.cachedTier ?? null,
+          summaryNote: null,
+          groups: [],
+          source: "cli_usage",
+          fetchedAt,
+          error: "Unable to parse quota output from `agy -p /usage`."
+        };
+      } catch (err) {
+        const errObj =
+          typeof err === "object" && err !== null
+            ? (err as { message?: unknown; stderr?: unknown; stdout?: unknown })
+            : null;
+        const errMessage =
+          typeof errObj?.message === "string"
+            ? errObj.message
+            : typeof err === "string"
+              ? err
+              : "";
+        const errStderr = typeof errObj?.stderr === "string" ? errObj.stderr : "";
+        const errStdout = typeof errObj?.stdout === "string" ? errObj.stdout : "";
+        const details = `${errMessage} ${errStderr} ${errStdout}`;
+        if (isAuthErrorText(details)) {
+          return {
+            status: "unauthenticated",
+            tier: ctx.cachedTier ?? null,
+            summaryNote: null,
+            groups: [],
+            source: "cli_usage",
+            fetchedAt,
+            error: "Antigravity OAuth credentials are missing or expired."
+          };
+        }
+        return {
+          status: "error",
+          tier: ctx.cachedTier ?? null,
+          summaryNote: null,
+          groups: [],
+          source: "cli_usage",
+          fetchedAt,
+          error: errMessage || "Quota query failed."
+        };
+      }
     },
 
     async getAllowlistedSettings(

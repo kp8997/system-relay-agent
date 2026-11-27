@@ -5,6 +5,7 @@ import {
   CLIENT_MAX_UPLOAD_IMAGE_BYTES,
   CLIENT_PASSTHROUGH_MAX_BYTES,
   formatBytesCompact,
+  isDirectAcpImageFile,
   isSupportedImageFile
 } from "./imageMeta.js";
 
@@ -15,6 +16,7 @@ export {
   CLIENT_MAX_UPLOAD_IMAGE_BYTES,
   CLIENT_PASSTHROUGH_MAX_BYTES,
   formatBytesCompact,
+  isDirectAcpImageFile,
   isSupportedImageFile
 };
 
@@ -26,6 +28,47 @@ const WEBP_QUALITY_LADDER: ReadonlyArray<{ maxEdge: number; quality: number }> =
   { maxEdge: 2048, quality: 0.8 },
   { maxEdge: 2048, quality: 0.72 }
 ];
+
+const JPEG_QUALITY_LADDER: ReadonlyArray<{ maxEdge: number; quality: number }> = [
+  { maxEdge: 2560, quality: 0.92 },
+  { maxEdge: 2560, quality: 0.86 },
+  { maxEdge: 2560, quality: 0.8 },
+  { maxEdge: 2560, quality: 0.72 },
+  { maxEdge: 2048, quality: 0.8 },
+  { maxEdge: 2048, quality: 0.72 }
+];
+
+let cachedCanvasWebpSupport: boolean | null = null;
+
+export function resetCanvasWebpSupportCache(): void {
+  cachedCanvasWebpSupport = null;
+}
+
+/**
+ * Probes once per page lifecycle whether `HTMLCanvasElement.toBlob("image/webp")`
+ * actually emits `image/webp` bytes (false on iPadOS/iOS Safari, which falls back to PNG).
+ */
+export async function supportsCanvasWebp(): Promise<boolean> {
+  if (cachedCanvasWebpSupport !== null) {
+    return cachedCanvasWebpSupport;
+  }
+  if (typeof document === "undefined") {
+    cachedCanvasWebpSupport = false;
+    return false;
+  }
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    const probe = await encodeCanvasToBlob(canvas, "image/webp", 0.8);
+    const actualMime = probe ? normalizeBlobMime(probe, "") : "";
+    cachedCanvasWebpSupport = actualMime === "image/webp";
+    return cachedCanvasWebpSupport;
+  } catch {
+    cachedCanvasWebpSupport = false;
+    return false;
+  }
+}
 
 export interface OptimizedImageResult {
   file: File;
@@ -60,6 +103,17 @@ function replaceExtension(filename: string, ext: string): string {
   return `${base}${ext}`;
 }
 
+export function mimeToExtension(mimeType: string): string {
+  const normalized = mimeType.trim().toLowerCase();
+  if (normalized === "image/webp") {
+    return ".webp";
+  }
+  if (normalized === "image/jpeg" || normalized === "image/jpg") {
+    return ".jpg";
+  }
+  return ".png";
+}
+
 function encodeCanvasToBlob(
   canvas: HTMLCanvasElement,
   mimeType: string,
@@ -70,16 +124,80 @@ function encodeCanvasToBlob(
   });
 }
 
+function normalizeBlobMime(blob: Blob, requestedMime: string): string {
+  const raw = blob.type.trim().toLowerCase();
+  if (!raw) {
+    return requestedMime;
+  }
+  return raw === "image/jpg" ? "image/jpeg" : raw;
+}
+
+interface DecodedImageSource {
+  width: number;
+  height: number;
+  source: CanvasImageSource;
+  close: () => void;
+}
+
+async function decodeImageSource(file: File): Promise<DecodedImageSource> {
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bitmap = await createImageBitmap(file);
+      return {
+        width: bitmap.width,
+        height: bitmap.height,
+        source: bitmap,
+        close: () => bitmap.close?.()
+      };
+    } catch (err) {
+      if (typeof Image === "undefined" || typeof URL.createObjectURL !== "function") {
+        throw err;
+      }
+    }
+  }
+
+  if (typeof Image === "undefined" || typeof URL.createObjectURL !== "function") {
+    throw new Error(`Browser cannot decode image "${file.name}".`);
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = objectUrl;
+    if (typeof img.decode === "function") {
+      await img.decode();
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error(`Failed to decode image "${file.name}".`));
+      });
+    }
+    return {
+      width: img.naturalWidth || img.width,
+      height: img.naturalHeight || img.height,
+      source: img,
+      close: () => URL.revokeObjectURL(objectUrl)
+    };
+  } catch (err) {
+    URL.revokeObjectURL(objectUrl);
+    throw err;
+  }
+}
+
 /**
- * Optimizes a user-selected/pasted/dropped image in the browser using adaptive
- * high-quality WebP compression before uploading:
- * - Accepts raw files up to 15 MB; targets <= 4 MB output
- * - Passes through <= 512 KiB & <= 2560px screenshots untouched
- * - Keeps original bytes if <= 4 MB and savings < 10%
+ * Optimizes a user-selected/pasted/dropped image in the browser before uploading:
+ * - Accepts PNG, JPEG, WebP, HEIC/HEIF, AVIF, and GIF up to 15 MB raw
+ * - Passes through <= 512 KiB & <= 2560px direct-ACP screenshots (PNG/JPEG/WebP) untouched
+ * - Inspects actual `blob.type` returned by `canvas.toBlob()` so browsers without Canvas
+ *   WebP encoding (iPadOS/iOS Safari, which silently fall back to `image/png`) never label
+ *   PNG bytes as `.webp`: native `<= 4 MB` images pass straight to server `sharp` (`libwebp`),
+ *   while `> 4 MB` or non-ACP formats (`HEIC/HEIF/AVIF/GIF`) transcode cleanly to JPEG/PNG.
  */
 export async function optimizeImageForUpload(file: File): Promise<OptimizedImageResult> {
   if (!isSupportedImageFile(file)) {
-    throw new Error(`Unsupported image "${file.name}". Only PNG, JPEG, and WebP are allowed.`);
+    throw new Error(
+      `Unsupported image "${file.name}". Only PNG, JPEG, WebP, HEIC, AVIF, and GIF are allowed.`
+    );
   }
   if (file.size === 0) {
     throw new Error(`Image "${file.name}" is empty.`);
@@ -90,7 +208,12 @@ export async function optimizeImageForUpload(file: File): Promise<OptimizedImage
     );
   }
 
-  if (typeof createImageBitmap !== "function" || typeof document === "undefined") {
+  const directAcp = isDirectAcpImageFile(file);
+
+  if (
+    (typeof createImageBitmap !== "function" && typeof Image === "undefined") ||
+    typeof document === "undefined"
+  ) {
     if (file.size > CLIENT_MAX_UPLOAD_IMAGE_BYTES) {
       throw new Error(`Image "${file.name}" exceeds the 4 MB limit.`);
     }
@@ -102,10 +225,29 @@ export async function optimizeImageForUpload(file: File): Promise<OptimizedImage
     };
   }
 
-  const bitmap = await createImageBitmap(file);
+  let decoded: DecodedImageSource;
   try {
-    const longestEdge = Math.max(bitmap.width, bitmap.height);
-    if (file.size <= CLIENT_PASSTHROUGH_MAX_BYTES && longestEdge <= CLIENT_MAX_IMAGE_EDGE_PX) {
+    decoded = await decodeImageSource(file);
+  } catch (err) {
+    // Some browsers cannot decode AVIF/GIF via createImageBitmap in tests; let server sharp handle <= 4 MB.
+    if (file.size <= CLIENT_MAX_UPLOAD_IMAGE_BYTES) {
+      return {
+        file,
+        originalBytes: file.size,
+        optimizedBytes: file.size,
+        wasOptimized: false
+      };
+    }
+    throw err instanceof Error ? err : new Error(`Failed to decode image "${file.name}".`);
+  }
+
+  try {
+    const longestEdge = Math.max(decoded.width, decoded.height);
+    if (
+      directAcp &&
+      file.size <= CLIENT_PASSTHROUGH_MAX_BYTES &&
+      longestEdge <= CLIENT_MAX_IMAGE_EDGE_PX
+    ) {
       return {
         file,
         originalBytes: file.size,
@@ -128,34 +270,78 @@ export async function optimizeImageForUpload(file: File): Promise<OptimizedImage
       };
     }
 
-    let bestBlob: Blob | null = null;
-    let outMime = "image/webp";
-
-    for (const step of WEBP_QUALITY_LADDER) {
-      const dims = computeScaledDimensions(bitmap.width, bitmap.height, step.maxEdge);
+    const renderStep = (maxEdge: number) => {
+      const dims = computeScaledDimensions(decoded.width, decoded.height, maxEdge);
       canvas.width = dims.width;
       canvas.height = dims.height;
       ctx.clearRect(0, 0, dims.width, dims.height);
-      ctx.drawImage(bitmap, 0, 0, dims.width, dims.height);
+      ctx.drawImage(decoded.source, 0, 0, dims.width, dims.height);
+    };
 
-      let blob = await encodeCanvasToBlob(canvas, "image/webp", step.quality);
-      let candidateMime = "image/webp";
-      if (!blob) {
-        blob = await encodeCanvasToBlob(canvas, "image/jpeg", step.quality);
-        candidateMime = "image/jpeg";
+    let bestBlob: Blob | null = null;
+    let outMime = "image/webp";
+
+    const webpCapable = await supportsCanvasWebp();
+    const firstStep = WEBP_QUALITY_LADDER[0]!;
+    let probeWebp: Blob | null = null;
+    let probeMime: string | null = null;
+    if (webpCapable) {
+      renderStep(firstStep.maxEdge);
+      probeWebp = await encodeCanvasToBlob(canvas, "image/webp", firstStep.quality);
+      probeMime = probeWebp ? normalizeBlobMime(probeWebp, "image/webp") : null;
+    }
+
+    if (webpCapable && probeWebp && probeMime === "image/webp") {
+      bestBlob = probeWebp;
+      outMime = "image/webp";
+      if (probeWebp.size > CLIENT_MAX_UPLOAD_IMAGE_BYTES) {
+        for (const step of WEBP_QUALITY_LADDER.slice(1)) {
+          renderStep(step.maxEdge);
+          const candidate = await encodeCanvasToBlob(canvas, "image/webp", step.quality);
+          if (!candidate) {
+            continue;
+          }
+          const candidateMime = normalizeBlobMime(candidate, "image/webp");
+          bestBlob = candidate;
+          outMime = candidateMime;
+          if (candidate.size <= CLIENT_MAX_UPLOAD_IMAGE_BYTES) {
+            break;
+          }
+        }
       }
-      if (!blob) {
-        continue;
+    } else {
+      // Canvas cannot encode WebP (e.g. Safari/WebKit on iPadOS, which silently returns image/png).
+      // For <= 4 MB direct-ACP images (PNG/JPEG/WebP), pass original bytes to server sharp (libwebp).
+      if (directAcp && file.size <= CLIENT_MAX_UPLOAD_IMAGE_BYTES) {
+        return {
+          file,
+          originalBytes: file.size,
+          optimizedBytes: file.size,
+          wasOptimized: false
+        };
       }
-      bestBlob = blob;
-      outMime = candidateMime;
-      if (blob.size <= CLIENT_MAX_UPLOAD_IMAGE_BYTES) {
-        break;
+
+      for (const step of JPEG_QUALITY_LADDER) {
+        renderStep(step.maxEdge);
+        let candidate = await encodeCanvasToBlob(canvas, "image/jpeg", step.quality);
+        let candidateMime = candidate ? normalizeBlobMime(candidate, "image/jpeg") : "image/jpeg";
+        if (!candidate && probeWebp) {
+          candidate = probeWebp;
+          candidateMime = probeMime ?? "image/png";
+        }
+        if (!candidate) {
+          continue;
+        }
+        bestBlob = candidate;
+        outMime = candidateMime;
+        if (candidate.size <= CLIENT_MAX_UPLOAD_IMAGE_BYTES) {
+          break;
+        }
       }
     }
 
     if (!bestBlob) {
-      if (file.size <= CLIENT_MAX_UPLOAD_IMAGE_BYTES) {
+      if (directAcp && file.size <= CLIENT_MAX_UPLOAD_IMAGE_BYTES) {
         return {
           file,
           originalBytes: file.size,
@@ -166,7 +352,7 @@ export async function optimizeImageForUpload(file: File): Promise<OptimizedImage
       throw new Error(`Failed to optimize "${file.name}" below 4 MB.`);
     }
 
-    if (file.size <= CLIENT_MAX_UPLOAD_IMAGE_BYTES && bestBlob.size > file.size * 0.9) {
+    if (directAcp && file.size <= CLIENT_MAX_UPLOAD_IMAGE_BYTES && bestBlob.size > file.size * 0.9) {
       return {
         file,
         originalBytes: file.size,
@@ -179,7 +365,7 @@ export async function optimizeImageForUpload(file: File): Promise<OptimizedImage
       throw new Error(`Image "${file.name}" exceeds the 4 MB limit even after optimization.`);
     }
 
-    const outExt = outMime === "image/webp" ? ".webp" : ".jpg";
+    const outExt = mimeToExtension(outMime);
     const optimizedFile = new File([bestBlob], replaceExtension(file.name, outExt), {
       type: outMime
     });
@@ -190,6 +376,6 @@ export async function optimizeImageForUpload(file: File): Promise<OptimizedImage
       wasOptimized: true
     };
   } finally {
-    bitmap.close?.();
+    decoded.close();
   }
 }

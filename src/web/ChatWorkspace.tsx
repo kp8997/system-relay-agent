@@ -8,10 +8,12 @@ import {
   type ApprovalRecord,
   type ArtifactRecord,
   type AttachedResource,
+  type BackgroundTaskRecord,
   type ChatMessage,
   type ContextUsageSnapshot,
   type GitRepoStatusResponse,
   type MessageAttachmentRecord,
+  type NotificationRecord,
   type ProviderCapabilitiesResponse,
   type ProviderSummary,
   type QuestionRecord,
@@ -30,9 +32,12 @@ import {
 import {
   answerSessionQuestion,
   cancelSessionTurn,
+  clearResolvedNotifications,
   createSession,
   deleteSessionAttachment,
+  dismissNotification,
   fetchGitStatus,
+  fetchNotifications,
   fetchProviderCapabilities,
   fetchProviders,
   fetchRepoRemote,
@@ -40,11 +45,16 @@ import {
   fetchSessionDetail,
   fetchSessions,
   fetchSkills,
+  markAllNotificationsRead,
+  markNotificationRead,
   pullRepoFastForward,
   resolveSessionApproval,
+  retrySessionMessage,
   revertAllGitFiles,
+  revertSessionMessage,
   sendSessionMessage,
   stageGitFiles,
+  subscribeToNotifications,
   subscribeToSessionEvents,
   updateSession,
   uploadSessionAttachment
@@ -52,14 +62,22 @@ import {
 import { ActivityRail, type ActivityRailTab } from "./ActivityRail.js";
 import { getCursorStore } from "./cursorStore.js";
 import { IconButton } from "./IconButton.js";
-import { ImageIcon, PanelLeftIcon, PlusIcon, XIcon } from "./icons.js";
+import {
+  BellIcon,
+  ImageIcon,
+  PanelLeftIcon,
+  PlusIcon,
+  RotateCcwIcon,
+  Undo2Icon,
+  XIcon
+} from "./icons.js";
 import {
   CLIENT_MAX_IMAGES_PER_MESSAGE,
   formatBytesCompact,
   isSupportedImageFile
 } from "./imageMeta.js";
 import { PermissionCard, QuestionCard } from "./InteractiveCards.js";
-import { LiveTurnView, MessageTurnItem } from "./MessageTurnItem.js";
+import { isAssistantErrorReply, LiveTurnView, MessageTurnItem } from "./MessageTurnItem.js";
 import type { WorkspaceEditorTarget } from "./WorkspaceEditorView.js";
 import type { ProviderInspectorTab } from "./ProviderInspector.js";
 import { isSameResource } from "./ResourceChips.js";
@@ -99,6 +117,12 @@ const ChangedFilesSummaryBar = lazy(() =>
 );
 const LazyMediaLightbox = lazy(() =>
   import("./MediaLightbox.js").then((mod) => ({ default: mod.MediaLightbox }))
+);
+const LazyNotificationCenter = lazy(() =>
+  import("./NotificationCenter.js").then((mod) => ({ default: mod.NotificationCenter }))
+);
+const LazyNotificationToastStack = lazy(() =>
+  import("./NotificationToastStack.js").then((mod) => ({ default: mod.NotificationToastStack }))
 );
 
 interface DraftImageUpload {
@@ -269,6 +293,20 @@ function upsertReceipt(
   return updated;
 }
 
+function upsertBackgroundTask(
+  existing: readonly BackgroundTaskRecord[] | undefined,
+  incoming: BackgroundTaskRecord
+): BackgroundTaskRecord[] {
+  const list = existing ?? [];
+  const idx = list.findIndex((item) => item.id === incoming.id);
+  if (idx === -1) {
+    return [...list, incoming];
+  }
+  const updated = [...list];
+  updated[idx] = incoming;
+  return updated;
+}
+
 function upsertPendingApproval(
   existing: ApprovalRecord[],
   incoming: ApprovalRecord
@@ -390,15 +428,43 @@ export function ChatWorkspace() {
   const [isCreatingSession, setIsCreatingSession] = useState<boolean>(false);
   const [isSending, setIsSending] = useState<boolean>(false);
   const [isCancelling, setIsCancelling] = useState<boolean>(false);
+  const [isRetryingOrReverting, setIsRetryingOrReverting] = useState<boolean>(false);
+  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [notificationUnreadCount, setNotificationUnreadCount] = useState<number>(0);
+  const [pendingApprovalCount, setPendingApprovalCount] = useState<number>(0);
+  const [notificationsOpen, setNotificationsOpen] = useState<boolean>(false);
+  const [notificationToasts, setNotificationToasts] = useState<NotificationRecord[]>([]);
+  const [resolvingNotificationIds, setResolvingNotificationIds] = useState<Record<string, boolean>>({});
+  const [browserAlertsEnabled, setBrowserAlertsEnabled] = useState<boolean>(() => {
+    try {
+      return (
+        typeof Notification !== "undefined" &&
+        Notification.permission === "granted" &&
+        window.localStorage?.getItem("relay:browserAlerts") === "1"
+      );
+    } catch {
+      return false;
+    }
+  });
 
   const lastEventIdRef = useRef<number>(0);
   const activeSessionIdRef = useRef<string | null>(null);
   const isSendingRef = useRef<boolean>(false);
+  const promptInputRef = useRef<string>(promptInput);
+  const mainViewRef = useRef<"chat" | "editor">(mainView);
+  const browserAlertsEnabledRef = useRef<boolean>(browserAlertsEnabled);
+  const notificationsRef = useRef<NotificationRecord[]>(notifications);
+  const notificationBellRef = useRef<HTMLButtonElement | null>(null);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
   const lastHiddenAtRef = useRef<number | null>(null);
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const liveActivityRef = useRef<TurnActivityRecord>(EMPTY_TURN_ACTIVITY);
   activeSessionIdRef.current = activeSessionId;
   isSendingRef.current = isSending;
+  promptInputRef.current = promptInput;
+  mainViewRef.current = mainView;
+  browserAlertsEnabledRef.current = browserAlertsEnabled;
+  notificationsRef.current = notifications;
 
   const {
     scrollContainerRef,
@@ -509,6 +575,275 @@ export function ChatWorkspace() {
     }
     void getCursorStore().setActiveSessionId(nextId);
   }, []);
+  const selectSessionRef = useRef(selectSession);
+  selectSessionRef.current = selectSession;
+
+  const refreshNotificationSummary = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const summary = await fetchNotifications(50, signal);
+      if (!summary || !Array.isArray(summary.notifications)) {
+        return;
+      }
+      setNotifications(summary.notifications);
+      setNotificationUnreadCount(
+        typeof summary.unreadCount === "number" ? summary.unreadCount : 0
+      );
+      setPendingApprovalCount(
+        typeof summary.pendingApprovalCount === "number" ? summary.pendingApprovalCount : 0
+      );
+    } catch {
+      // Notifications API is optional during partial mocks or reconnect backoff.
+    }
+  }, []);
+
+  const handleDismissNotificationToast = useCallback((notificationId: string) => {
+    const existingTimer = toastTimersRef.current.get(notificationId);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      toastTimersRef.current.delete(notificationId);
+    }
+    setNotificationToasts((prev) => prev.filter((item) => item.id !== notificationId));
+  }, []);
+
+  const handleMarkNotificationRead = useCallback(async (notificationId: string) => {
+    const wasUnread = notificationsRef.current.some(
+      (item) => item.id === notificationId && item.status === "unread"
+    );
+    try {
+      const updated = await markNotificationRead(notificationId);
+      setNotifications((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item))
+      );
+      if (wasUnread) {
+        setNotificationUnreadCount((prev) => Math.max(0, prev - 1));
+      }
+    } catch {
+      // Ignore transient mark-read failures.
+    }
+  }, []);
+
+  const handleMarkAllNotificationsRead = useCallback(async () => {
+    try {
+      await markAllNotificationsRead();
+      const nowIso = new Date().toISOString();
+      setNotifications((prev) =>
+        prev.map((item) =>
+          item.status === "unread" ? { ...item, status: "read", readAt: item.readAt ?? nowIso } : item
+        )
+      );
+      setNotificationUnreadCount(0);
+    } catch {
+      // Ignore transient mark-all failures.
+    }
+  }, []);
+
+  const handleDismissNotification = useCallback(
+    async (notificationId: string) => {
+      try {
+        await dismissNotification(notificationId);
+        setNotifications((prev) => prev.filter((item) => item.id !== notificationId));
+        handleDismissNotificationToast(notificationId);
+        await refreshNotificationSummary();
+      } catch {
+        // Pending approval conflict or missing item keeps list intact.
+      }
+    },
+    [handleDismissNotificationToast, refreshNotificationSummary]
+  );
+
+  const handleClearResolvedNotifications = useCallback(async () => {
+    try {
+      await clearResolvedNotifications();
+      await refreshNotificationSummary();
+    } catch {
+      // Ignore transient clear failures.
+    }
+  }, [refreshNotificationSummary]);
+
+  const handleResolveNotificationApproval = useCallback(
+    async (targetSessionId: string, approvalId: string, decision: ApprovalDecision) => {
+      setResolvingNotificationIds((prev) => ({ ...prev, [approvalId]: true }));
+      try {
+        const updatedApproval = await resolveSessionApproval(targetSessionId, approvalId, decision);
+        const nowIso = updatedApproval.resolvedAt ?? new Date().toISOString();
+        setNotifications((prev) =>
+          prev.map((item) =>
+            item.approval?.id === updatedApproval.id
+              ? {
+                  ...item,
+                  status: "read",
+                  readAt: item.readAt ?? nowIso,
+                  resolvedAt: nowIso,
+                  approval: updatedApproval
+                }
+              : item
+          )
+        );
+        setNotificationToasts((prev) =>
+          prev.filter((item) => item.approval?.id !== updatedApproval.id)
+        );
+        if (targetSessionId === activeSessionIdRef.current) {
+          setPendingApprovals((prev) => prev.filter((item) => item.id !== updatedApproval.id));
+          const label = formatApprovalReceiptLabel(updatedApproval);
+          updateLiveActivity((prev) => ({
+            ...prev,
+            receipts: upsertReceipt(prev.receipts, {
+              id: updatedApproval.id,
+              kind: "approval",
+              label,
+              ...(updatedApproval.decision ? { decision: updatedApproval.decision } : {})
+            })
+          }));
+        }
+        await refreshNotificationSummary();
+      } catch (error) {
+        if (targetSessionId === activeSessionIdRef.current) {
+          setTurnError(error instanceof Error ? error.message : "Failed to resolve approval");
+        }
+      } finally {
+        setResolvingNotificationIds((prev) => ({ ...prev, [approvalId]: false }));
+      }
+    },
+    [refreshNotificationSummary, updateLiveActivity]
+  );
+
+  const handleToggleBrowserAlerts = useCallback(async () => {
+    if (typeof Notification === "undefined") {
+      return;
+    }
+    if (browserAlertsEnabledRef.current) {
+      setBrowserAlertsEnabled(false);
+      try {
+        window.localStorage?.setItem("relay:browserAlerts", "0");
+      } catch {
+        // Ignore storage restrictions.
+      }
+      return;
+    }
+    let permission = Notification.permission;
+    if (permission === "default" && typeof Notification.requestPermission === "function") {
+      permission = await Notification.requestPermission();
+    }
+    const enabled = permission === "granted";
+    setBrowserAlertsEnabled(enabled);
+    try {
+      window.localStorage?.setItem("relay:browserAlerts", enabled ? "1" : "0");
+    } catch {
+      // Ignore storage restrictions.
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let reconnectAttempt = 0;
+
+    void refreshNotificationSummary(controller.signal);
+
+    void (async () => {
+      let unsupported = false;
+      while (!controller.signal.aborted && !unsupported) {
+        await subscribeToNotifications({
+          signal: controller.signal,
+          onUnsupported: () => {
+            unsupported = true;
+          },
+          onEvent: (event) => {
+            reconnectAttempt = 0;
+            if (event.type === "notifications_bulk_updated") {
+              setNotificationUnreadCount(event.unreadCount);
+              setPendingApprovalCount(event.pendingApprovalCount);
+              void refreshNotificationSummary(controller.signal);
+              return;
+            }
+            const record = event.notification;
+            setNotifications((prev) => [record, ...prev.filter((n) => n.id !== record.id)]);
+            setNotificationUnreadCount(event.unreadCount);
+            setPendingApprovalCount(event.pendingApprovalCount);
+
+            if (event.type === "notification_updated") {
+              setNotificationToasts((prev) => {
+                if (record.kind === "approval_required" && record.approval?.status !== "pending") {
+                  return prev.filter((item) => item.id !== record.id);
+                }
+                return prev.map((item) => (item.id === record.id ? record : item));
+              });
+              if (
+                record.sessionId === activeSessionIdRef.current &&
+                record.approval &&
+                record.approval.status !== "pending"
+              ) {
+                const resolvedApprovalId = record.approval.id;
+                setPendingApprovals((prev) =>
+                  prev.filter((item) => item.id !== resolvedApprovalId)
+                );
+              }
+              return;
+            }
+
+            if (
+              record.sessionId !== activeSessionIdRef.current ||
+              mainViewRef.current !== "chat"
+            ) {
+              setNotificationToasts((prev) =>
+                [record, ...prev.filter((item) => item.id !== record.id)].slice(0, 2)
+              );
+              if (record.kind === "turn_done" || record.kind === "turn_error") {
+                const existingTimer = toastTimersRef.current.get(record.id);
+                if (existingTimer !== undefined) {
+                  window.clearTimeout(existingTimer);
+                }
+                const timerId = window.setTimeout(() => {
+                  toastTimersRef.current.delete(record.id);
+                  setNotificationToasts((prev) => prev.filter((item) => item.id !== record.id));
+                }, 6_000);
+                toastTimersRef.current.set(record.id, timerId);
+              }
+            }
+
+            if (
+              browserAlertsEnabledRef.current &&
+              typeof Notification !== "undefined" &&
+              Notification.permission === "granted" &&
+              typeof document !== "undefined" &&
+              document.hidden
+            ) {
+              try {
+                const nativeNotice = new Notification(record.title, {
+                  body: `${record.sessionTitle}: ${record.body}`
+                });
+                nativeNotice.onclick = () => {
+                  window.focus();
+                  selectSessionRef.current(record.sessionId);
+                  void handleMarkNotificationRead(record.id);
+                };
+              } catch {
+                // Ignore Notification constructor errors in restricted browsers.
+              }
+            }
+          }
+        });
+
+        if (controller.signal.aborted || unsupported) {
+          break;
+        }
+        const delayMs = Math.min(
+          INITIAL_SSE_RECONNECT_DELAY_MS * 2 ** reconnectAttempt,
+          MAX_SSE_RECONNECT_DELAY_MS
+        );
+        reconnectAttempt = Math.min(reconnectAttempt + 1, 10);
+        await waitWithAbortAndWake(delayMs, controller.signal, () => {});
+      }
+    })();
+
+    const timersMap = toastTimersRef.current;
+    return () => {
+      controller.abort();
+      for (const timerId of timersMap.values()) {
+        window.clearTimeout(timerId);
+      }
+      timersMap.clear();
+    };
+  }, [handleMarkNotificationRead, refreshNotificationSummary]);
 
   useEffect(() => {
     const timerId = window.setInterval(() => {
@@ -609,6 +944,7 @@ export function ChatWorkspace() {
       setPromptInput("");
       setIsSending(false);
       setIsCancelling(false);
+      setIsRetryingOrReverting(false);
       lastEventIdRef.current = 0;
       return;
     }
@@ -730,6 +1066,14 @@ export function ChatWorkspace() {
           updateLiveActivity((prev) => ({
             ...prev,
             toolCalls: upsertToolCall(prev.toolCalls, event.payload)
+          }));
+        }
+      } else if (event.type === "background_task_update") {
+        if (!isHistoricalAlreadyLoaded) {
+          flushPendingDeltas();
+          updateLiveActivity((prev) => ({
+            ...prev,
+            backgroundTasks: upsertBackgroundTask(prev.backgroundTasks, event.payload.task)
           }));
         }
       } else if (event.type === "plan_update") {
@@ -860,6 +1204,7 @@ export function ChatWorkspace() {
             snapshot.toolCalls.length > 0 ||
             snapshot.thoughtText.length > 0 ||
             snapshot.receipts.length > 0 ||
+            Boolean(snapshot.backgroundTasks && snapshot.backgroundTasks.length > 0) ||
             Boolean(snapshot.planSteps && snapshot.planSteps.length > 0) ||
             Boolean(snapshot.focusText)
           ) {
@@ -922,6 +1267,35 @@ export function ChatWorkspace() {
         setPendingQuestions([]);
         setIsSending(false);
         setIsCancelling(false);
+      } else if (event.type === "session_reverted") {
+        const removedSet = new Set(event.payload.removedMessageIds);
+        if (removedSet.size > 0) {
+          setMessages((prev) => prev.filter((msg) => !removedSet.has(msg.id)));
+          setTurnActivitiesByMessageId((prev) => {
+            const next = { ...prev };
+            for (const id of removedSet) {
+              delete next[id];
+            }
+            return next;
+          });
+          setTurnUsages((prev) =>
+            prev.filter((usage) => !usage.messageId || !removedSet.has(usage.messageId))
+          );
+        }
+        setTurnError(null);
+        setPendingApprovals([]);
+        setPendingQuestions([]);
+        setIsCancelling(false);
+        if (event.payload.reason === "retry" && !isHistoricalAlreadyLoaded) {
+          pendingAssistantDelta = "";
+          pendingThoughtDelta = "";
+          cancelDeltaFrame();
+          setStreamingText("");
+          resetLiveActivity();
+          setIsSending(true);
+        } else if (!isHistoricalAlreadyLoaded) {
+          setIsSending(false);
+        }
       }
     };
 
@@ -992,7 +1366,39 @@ export function ChatWorkspace() {
           setIsSending(detail.activeTurn);
           if (!detail.activeTurn) {
             setStreamingText("");
+            setTurnError(detail.lastTurnError ?? null);
           }
+        }
+        if (
+          detail.pendingAttachments &&
+          detail.pendingAttachments.length > 0 &&
+          activeSessionIdRef.current === sessionId
+        ) {
+          const pendingList = detail.pendingAttachments;
+          setDraftImages((prev) => {
+            const seenIds = new Set(
+              prev.map((item) => item.attachment?.id).filter((id): id is string => Boolean(id))
+            );
+            const restored: DraftImageUpload[] = [];
+            for (const att of pendingList) {
+              if (!seenIds.has(att.id)) {
+                seenIds.add(att.id);
+                restored.push({
+                  localId: `pending-${att.id}`,
+                  filename: att.filename,
+                  previewUrl: att.url,
+                  originalBytes: att.sizeBytes,
+                  optimizedBytes: att.sizeBytes,
+                  wasOptimized: false,
+                  status: "ready",
+                  attachment: att
+                });
+              }
+            }
+            return restored.length > 0
+              ? [...prev, ...restored].slice(0, CLIENT_MAX_IMAGES_PER_MESSAGE)
+              : prev;
+          });
         }
       } catch (error) {
         if (
@@ -1168,19 +1574,37 @@ export function ChatWorkspace() {
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const draftImagesRef = useRef<DraftImageUpload[]>(draftImages);
   draftImagesRef.current = draftImages;
+  const activeBlobUrlsRef = useRef<Set<string>>(new Set());
+
+  const revokeDraftBlobUrl = useCallback((url: string) => {
+    if (url.startsWith("blob:")) {
+      activeBlobUrlsRef.current.delete(url);
+      if (typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(url);
+      }
+    }
+  }, []);
 
   useEffect(() => {
+    for (const item of draftImagesRef.current) {
+      revokeDraftBlobUrl(item.previewUrl);
+    }
     setImageUploadError(null);
     setPreviewDraftImage(null);
-    setDraftImages((prev) => {
-      for (const item of prev) {
-        if (item.previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
-          URL.revokeObjectURL(item.previewUrl);
+    setDraftImages([]);
+  }, [activeSessionId, revokeDraftBlobUrl]);
+
+  useEffect(() => {
+    const blobUrls = activeBlobUrlsRef.current;
+    return () => {
+      for (const url of blobUrls) {
+        if (typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(url);
         }
       }
-      return [];
-    });
-  }, [activeSessionId]);
+      blobUrls.clear();
+    };
+  }, []);
 
   const handleUploadImageFiles = useCallback(
     async (files: readonly File[]) => {
@@ -1192,7 +1616,7 @@ export function ChatWorkspace() {
 
       const imageFiles = files.filter((file) => isSupportedImageFile(file));
       if (imageFiles.length === 0) {
-        setImageUploadError("Only PNG, JPEG, and WebP images can be attached.");
+        setImageUploadError("Only PNG, JPEG, WebP, HEIC, AVIF, and GIF images can be attached.");
         return;
       }
 
@@ -1212,6 +1636,9 @@ export function ChatWorkspace() {
         const localId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
         const previewUrl =
           typeof URL.createObjectURL === "function" ? URL.createObjectURL(rawFile) : "";
+        if (previewUrl.startsWith("blob:")) {
+          activeBlobUrlsRef.current.add(previewUrl);
+        }
 
         setDraftImages((prev) => [
           ...prev,
@@ -1227,25 +1654,40 @@ export function ChatWorkspace() {
         ]);
 
         try {
-          const { optimizeImageForUpload } = await import("./imageOptimizer.js");
+          const { optimizeImageForUpload, isDirectAcpImageFile } = await import("./imageOptimizer.js");
           const optimized = await optimizeImageForUpload(rawFile);
           if (activeSessionIdRef.current !== targetSessionId) {
-            if (previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
-              URL.revokeObjectURL(previewUrl);
-            }
+            revokeDraftBlobUrl(previewUrl);
             return;
           }
           const uploaded = await uploadSessionAttachment(targetSessionId, optimized.file);
           if (activeSessionIdRef.current !== targetSessionId) {
+            revokeDraftBlobUrl(previewUrl);
             void deleteSessionAttachment(targetSessionId, uploaded.id).catch(() => {});
             return;
           }
-          setDraftImages((prev) =>
-            prev.map((item) =>
+          const isDuplicatePending = draftImagesRef.current.some(
+            (item) => item.localId !== localId && item.attachment?.id === uploaded.id
+          );
+          if (isDuplicatePending) {
+            revokeDraftBlobUrl(previewUrl);
+            setDraftImages((prev) => prev.filter((item) => item.localId !== localId));
+            continue;
+          }
+          const needsServerPreviewUrl = !isDirectAcpImageFile(rawFile);
+          if (needsServerPreviewUrl) {
+            revokeDraftBlobUrl(previewUrl);
+          }
+          setDraftImages((prev) => {
+            if (prev.some((item) => item.localId !== localId && item.attachment?.id === uploaded.id)) {
+              return prev.filter((item) => item.localId !== localId);
+            }
+            return prev.map((item) =>
               item.localId === localId
                 ? {
                     ...item,
                     filename: uploaded.filename,
+                    ...(needsServerPreviewUrl ? { previewUrl: uploaded.url } : {}),
                     originalBytes: optimized.originalBytes,
                     optimizedBytes: uploaded.sizeBytes,
                     wasOptimized: optimized.wasOptimized,
@@ -1253,9 +1695,13 @@ export function ChatWorkspace() {
                     attachment: uploaded
                   }
                 : item
-            )
-          );
+            );
+          });
         } catch (error) {
+          if (activeSessionIdRef.current !== targetSessionId) {
+            revokeDraftBlobUrl(previewUrl);
+            return;
+          }
           const message = error instanceof Error ? error.message : "Failed to upload image";
           setImageUploadError(message);
           setDraftImages((prev) =>
@@ -1266,29 +1712,34 @@ export function ChatWorkspace() {
         }
       }
     },
-    []
+    [revokeDraftBlobUrl]
   );
 
-  const handleRemoveDraftImage = useCallback((localId: string) => {
-    const targetSessionId = activeSessionIdRef.current;
-    const item = draftImagesRef.current.find((entry) => entry.localId === localId);
-    if (!item) {
-      return;
-    }
-    if (item.previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
-      URL.revokeObjectURL(item.previewUrl);
-    }
-    if (targetSessionId && item.attachment) {
-      void deleteSessionAttachment(targetSessionId, item.attachment.id).catch(() => {});
-    }
-    setDraftImages((prev) => prev.filter((entry) => entry.localId !== localId));
-  }, []);
+  const handleRemoveDraftImage = useCallback(
+    (localId: string) => {
+      const targetSessionId = activeSessionIdRef.current;
+      const item = draftImagesRef.current.find((entry) => entry.localId === localId);
+      if (!item) {
+        return;
+      }
+      revokeDraftBlobUrl(item.previewUrl);
+      if (targetSessionId && item.attachment) {
+        void deleteSessionAttachment(targetSessionId, item.attachment.id).catch(() => {});
+      }
+      setDraftImages((prev) => prev.filter((entry) => entry.localId !== localId));
+    },
+    [revokeDraftBlobUrl]
+  );
 
-  const readyAttachmentIds = draftImages
-    .filter((entry): entry is DraftImageUpload & { attachment: MessageAttachmentRecord } =>
-      entry.status === "ready" && Boolean(entry.attachment)
+  const readyAttachmentIds = Array.from(
+    new Set(
+      draftImages
+        .filter((entry): entry is DraftImageUpload & { attachment: MessageAttachmentRecord } =>
+          entry.status === "ready" && Boolean(entry.attachment)
+        )
+        .map((entry) => entry.attachment.id)
     )
-    .map((entry) => entry.attachment.id);
+  );
   const hasUploadingImages = draftImages.some((entry) => entry.status === "uploading");
 
   const sendPromptText = async (rawContent: string, clearComposer = false) => {
@@ -1324,9 +1775,7 @@ export function ChatWorkspace() {
       );
       if (clearComposer) {
         for (const item of previousDraftImages) {
-          if (item.previewUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
-            URL.revokeObjectURL(item.previewUrl);
-          }
+          revokeDraftBlobUrl(item.previewUrl);
         }
       }
       writeSessionDraft(targetSessionId, "");
@@ -1791,6 +2240,134 @@ export function ChatWorkspace() {
     });
   }, []);
 
+  const handleRetryMessage = useCallback(
+    async (userMessageId: string) => {
+      const targetSessionId = activeSessionIdRef.current;
+      if (!targetSessionId || isSendingRef.current) {
+        return;
+      }
+      setTurnError(null);
+      setStreamingText("");
+      resetLiveActivity();
+      setIsRetryingOrReverting(true);
+      setIsSending(true);
+      pinToBottom();
+
+      try {
+        const result = await retrySessionMessage(targetSessionId, userMessageId);
+        if (activeSessionIdRef.current !== targetSessionId) {
+          return;
+        }
+        if (result.removedMessageIds.length > 0) {
+          const removedSet = new Set(result.removedMessageIds);
+          setMessages((prev) => prev.filter((msg) => !removedSet.has(msg.id)));
+          setTurnActivitiesByMessageId((prev) => {
+            const next = { ...prev };
+            for (const id of removedSet) {
+              delete next[id];
+            }
+            return next;
+          });
+          setTurnUsages((prev) =>
+            prev.filter((usage) => !usage.messageId || !removedSet.has(usage.messageId))
+          );
+        }
+      } catch (error) {
+        if (activeSessionIdRef.current === targetSessionId) {
+          setTurnError(error instanceof Error ? error.message : "Failed to retry message");
+          setIsSending(false);
+        }
+      } finally {
+        setIsRetryingOrReverting(false);
+      }
+    },
+    [pinToBottom, resetLiveActivity]
+  );
+
+  const handleRevertMessage = useCallback(async (userMessageId: string) => {
+    const targetSessionId = activeSessionIdRef.current;
+    if (!targetSessionId || isSendingRef.current) {
+      return;
+    }
+    setTurnError(null);
+    setIsRetryingOrReverting(true);
+
+    try {
+      const result = await revertSessionMessage(targetSessionId, userMessageId);
+      if (activeSessionIdRef.current !== targetSessionId) {
+        return;
+      }
+      if (result.removedMessageIds.length > 0) {
+        const removedSet = new Set(result.removedMessageIds);
+        setMessages((prev) => prev.filter((msg) => !removedSet.has(msg.id)));
+        setTurnActivitiesByMessageId((prev) => {
+          const next = { ...prev };
+          for (const id of removedSet) {
+            delete next[id];
+          }
+          return next;
+        });
+        setTurnUsages((prev) =>
+          prev.filter((usage) => !usage.messageId || !removedSet.has(usage.messageId))
+        );
+      }
+
+      const currentInput = promptInputRef.current;
+      const nextText =
+        currentInput.trim().length > 0 && result.restoredContent.trim().length > 0
+          ? `${result.restoredContent}\n\n${currentInput}`
+          : result.restoredContent || currentInput;
+      setPromptInput(nextText);
+      writeSessionDraft(targetSessionId, nextText);
+
+      const previousDrafts = draftImagesRef.current;
+      const nextDrafts: DraftImageUpload[] = [];
+      const seenIds = new Set<string>();
+      for (const att of result.restoredAttachments) {
+        if (!seenIds.has(att.id)) {
+          seenIds.add(att.id);
+          nextDrafts.push({
+            localId: `reverted-${att.id}`,
+            filename: att.filename,
+            previewUrl: att.url,
+            originalBytes: att.sizeBytes,
+            optimizedBytes: att.sizeBytes,
+            wasOptimized: false,
+            status: "ready",
+            attachment: att
+          });
+        }
+      }
+      const keptLocalIds = new Set<string>();
+      for (const item of previousDrafts) {
+        if (
+          nextDrafts.length < CLIENT_MAX_IMAGES_PER_MESSAGE &&
+          item.status === "ready" &&
+          item.attachment &&
+          !seenIds.has(item.attachment.id)
+        ) {
+          seenIds.add(item.attachment.id);
+          keptLocalIds.add(item.localId);
+          nextDrafts.push(item);
+        }
+      }
+      for (const item of previousDrafts) {
+        if (!keptLocalIds.has(item.localId)) {
+          revokeDraftBlobUrl(item.previewUrl);
+        }
+      }
+      setDraftImages(nextDrafts.slice(0, CLIENT_MAX_IMAGES_PER_MESSAGE));
+      setImageUploadError(null);
+      promptTextareaRef.current?.focus();
+    } catch (error) {
+      if (activeSessionIdRef.current === targetSessionId) {
+        setTurnError(error instanceof Error ? error.message : "Failed to revert message");
+      }
+    } finally {
+      setIsRetryingOrReverting(false);
+    }
+  }, [revokeDraftBlobUrl]);
+
   const handleLoadEarlierMessages = useCallback(async () => {
     if (!activeSessionId || isLoadingEarlier || messages.length === 0) {
       return;
@@ -1964,6 +2541,22 @@ export function ChatWorkspace() {
                         const isSelected = session.id === activeSessionId;
                         const timestamp = session.updatedAt || session.createdAt;
                         const relativeLabel = formatRelativeTimeShort(timestamp, nowMs);
+                        const hasPendingSessionAlert = notifications.some(
+                          (item) =>
+                            item.sessionId === session.id &&
+                            ((item.kind === "approval_required" &&
+                              item.approval?.status === "pending") ||
+                              (item.kind === "question_required" &&
+                                item.question?.status === "pending"))
+                        );
+                        const hasUnreadResult =
+                          !isSelected &&
+                          notifications.some(
+                            (item) =>
+                              item.sessionId === session.id &&
+                              item.kind === "turn_done" &&
+                              item.status === "unread"
+                          );
                         return (
                           <button
                             key={session.id}
@@ -1977,8 +2570,21 @@ export function ChatWorkspace() {
                             }`}
                           >
                             <div className="flex w-full items-center justify-between gap-2">
-                              <span className="min-w-0 flex-1 truncate font-medium">
-                                {session.title}
+                              <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                                {hasPendingSessionAlert ? (
+                                  <span
+                                    aria-label="Session awaiting approval"
+                                    className="h-2 w-2 shrink-0 rounded-full bg-amber-400 motion-safe:animate-pulse"
+                                  />
+                                ) : hasUnreadResult ? (
+                                  <span
+                                    aria-label="Session has unread result"
+                                    className="h-2 w-2 shrink-0 rounded-full bg-emerald-400"
+                                  />
+                                ) : null}
+                                <span className="min-w-0 flex-1 truncate font-medium">
+                                  {session.title}
+                                </span>
                               </span>
                               {relativeLabel && (
                                 <time
@@ -2208,10 +2814,18 @@ export function ChatWorkspace() {
                       : "border-zinc-800 bg-zinc-900 text-zinc-300"
                 }`}
               >
-                <span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProviderInspectorTab("usage");
+                    setProviderInspectorOpen(true);
+                  }}
+                  title="Inspect provider quotas and context usage"
+                  className="cursor-pointer transition hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                >
                   {formatCompactTokens(contextUsage.used)} / {formatCompactTokens(contextUsage.size)}{" "}
                   · {contextUsage.percent}%
-                </span>
+                </button>
                 {contextThreshold !== "normal" && supportsCompactCommand && (
                   <button
                     type="button"
@@ -2225,6 +2839,37 @@ export function ChatWorkspace() {
                 )}
               </div>
             )}
+
+            <button
+              ref={notificationBellRef}
+              type="button"
+              aria-label="Notifications"
+              aria-expanded={notificationsOpen}
+              title="Notifications"
+              onClick={() => setNotificationsOpen((prev) => !prev)}
+              className={`relative inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8 sm:min-w-8 ${
+                notificationsOpen
+                  ? "border-zinc-600 bg-zinc-800 text-zinc-100"
+                  : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+              }`}
+            >
+              <BellIcon />
+              {pendingApprovalCount > 0 ? (
+                <span
+                  aria-label={`${pendingApprovalCount} pending approvals`}
+                  className="absolute -top-1 -right-1 flex min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-zinc-950 tabular-nums motion-safe:animate-pulse"
+                >
+                  {pendingApprovalCount > 9 ? "9+" : pendingApprovalCount}
+                </span>
+              ) : notificationUnreadCount > 0 ? (
+                <span
+                  aria-label={`${notificationUnreadCount} unread notifications`}
+                  className="absolute -top-1 -right-1 flex min-w-4 items-center justify-center rounded-full bg-sky-500 px-1 text-[10px] font-bold text-zinc-950 tabular-nums"
+                >
+                  {notificationUnreadCount > 9 ? "9+" : notificationUnreadCount}
+                </span>
+              ) : null}
+            </button>
 
             <IconButton
               label="New conversation"
@@ -2353,9 +2998,46 @@ export function ChatWorkspace() {
                 ) : (
                   (() => {
                     let assistantIndex = 0;
-                    return messages.map((msg) => {
+                    let latestUserMessageId: string | null = null;
+                    for (let i = messages.length - 1; i >= 0; i -= 1) {
+                      const candidate = messages[i]!;
+                      if (candidate.role === "user") {
+                        latestUserMessageId = candidate.id;
+                        break;
+                      }
+                    }
+
+                    return messages.map((msg, idx) => {
                       const turnUsage =
                         msg.role === "assistant" ? (turnUsages[assistantIndex++] ?? null) : null;
+                      const isLatestUserTurn = msg.role === "user" && msg.id === latestUserMessageId;
+                      const isLatestAssistantTurn =
+                        msg.role === "assistant" && idx === messages.length - 1;
+                      const nextMessage = messages[idx + 1];
+                      const hasFollowingAssistantReply =
+                        msg.role === "user" && nextMessage?.role === "assistant";
+                      const pairedAssistantUsage = hasFollowingAssistantReply
+                        ? (turnUsages[assistantIndex] ?? null)
+                        : null;
+                      const hasErrorAssistantReply = Boolean(
+                        hasFollowingAssistantReply &&
+                          nextMessage &&
+                          isAssistantErrorReply(nextMessage, pairedAssistantUsage)
+                      );
+                      const laterMessageCount =
+                        msg.role === "user" && !isLatestUserTurn
+                          ? Math.max(0, messages.length - 1 - idx)
+                          : 0;
+                      let pairedUserMessageId: string | null = null;
+                      if (msg.role === "assistant") {
+                        for (let j = idx - 1; j >= 0; j -= 1) {
+                          if (messages[j]!.role === "user") {
+                            pairedUserMessageId = messages[j]!.id;
+                            break;
+                          }
+                        }
+                      }
+
                       return (
                         <MessageTurnItem
                           key={msg.id}
@@ -2366,6 +3048,22 @@ export function ChatWorkspace() {
                           copied={copiedMessageId === msg.id}
                           onCopy={handleCopyMessage}
                           onOpenExplorerFile={handleOpenExplorerFile}
+                          isLatestUserTurn={isLatestUserTurn}
+                          isLatestAssistantTurn={isLatestAssistantTurn}
+                          hasTurnError={Boolean(turnError)}
+                          hasErrorAssistantReply={hasErrorAssistantReply}
+                          hasFollowingAssistantReply={hasFollowingAssistantReply}
+                          laterMessageCount={laterMessageCount}
+                          isSending={isSending}
+                          isRetrying={isRetryingOrReverting}
+                          isReverting={isRetryingOrReverting}
+                          pairedUserMessageId={pairedUserMessageId}
+                          onRetry={(targetUserMessageId) =>
+                            void handleRetryMessage(targetUserMessageId)
+                          }
+                          onRevert={(targetUserMessageId) =>
+                            void handleRevertMessage(targetUserMessageId)
+                          }
                         />
                       );
                     });
@@ -2477,19 +3175,53 @@ export function ChatWorkspace() {
               {turnError && (
                 <div
                   role="alert"
-                  className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200"
                 >
-                  <span>
+                  <span className="min-w-0 flex-1">
                     <strong className="font-semibold">Turn Error:</strong> {turnError}
                   </span>
-                  <button
-                    type="button"
-                    aria-label="Dismiss turn error"
-                    onClick={() => setTurnError(null)}
-                    className="min-h-8 shrink-0 rounded-md border border-rose-400/40 px-2 py-0.5 text-[11px] font-medium text-rose-100 hover:bg-rose-500/20"
-                  >
-                    Dismiss
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(() => {
+                      const latestUser = [...messages]
+                        .reverse()
+                        .find((candidate) => candidate.role === "user");
+                      if (!latestUser || isSending) {
+                        return null;
+                      }
+                      return (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isRetryingOrReverting}
+                            onClick={() => void handleRetryMessage(latestUser.id)}
+                            aria-label="Retry failed turn"
+                            className="inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-md border border-amber-400/50 bg-amber-950/40 px-2.5 py-0.5 text-[11px] font-medium text-amber-100 transition hover:bg-amber-900/50 disabled:opacity-50"
+                          >
+                            <RotateCcwIcon className="h-3.5 w-3.5" />
+                            <span>Retry</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isRetryingOrReverting}
+                            onClick={() => void handleRevertMessage(latestUser.id)}
+                            aria-label="Revert failed turn to input"
+                            className="inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-md border border-rose-400/40 px-2.5 py-0.5 text-[11px] font-medium text-rose-100 transition hover:bg-rose-500/20 disabled:opacity-50"
+                          >
+                            <Undo2Icon className="h-3.5 w-3.5" />
+                            <span>Revert to input</span>
+                          </button>
+                        </>
+                      );
+                    })()}
+                    <button
+                      type="button"
+                      aria-label="Dismiss turn error"
+                      onClick={() => setTurnError(null)}
+                      className="min-h-8 shrink-0 rounded-md border border-rose-400/40 px-2 py-0.5 text-[11px] font-medium text-rose-100 hover:bg-rose-500/20"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -2763,7 +3495,7 @@ export function ChatWorkspace() {
                         ref={imageInputRef}
                         type="file"
                         aria-label="Upload image files"
-                        accept="image/png,image/jpeg,image/webp"
+                        accept="image/png,image/jpeg,image/webp,image/heic,image/heif,image/avif,image/gif"
                         multiple
                         className="hidden"
                         onChange={(e) => {
@@ -2776,7 +3508,7 @@ export function ChatWorkspace() {
                       />
                       <IconButton
                         label="Attach image"
-                        tooltip="Attach image (PNG, JPEG, WebP · up to 4 MB)"
+                        tooltip="Attach image (PNG, JPEG, WebP, HEIC, AVIF, GIF · up to 4 MB stored)"
                         disabled={
                           isSending ||
                           draftImages.filter((entry) => entry.status !== "error").length >=
@@ -3072,6 +3804,7 @@ export function ChatWorkspace() {
             hideSkillsTab={providerInspectorTab !== "skills"}
             activeSessionId={activeSession?.id ?? null}
             activeSessionTitle={activeSession?.title ?? null}
+            activeModelId={activeSession?.model ?? null}
             contextUsage={contextUsage}
             turnUsages={turnUsages}
             onClose={() => setProviderInspectorOpen(false)}
@@ -3099,6 +3832,46 @@ export function ChatWorkspace() {
               src: previewDraftImage.attachment?.url || previewDraftImage.previewUrl,
               alt: previewDraftImage.filename
             }}
+          />
+        </Suspense>
+      )}
+      {notificationsOpen && (
+        <Suspense fallback={null}>
+          <LazyNotificationCenter
+            open={notificationsOpen}
+            notifications={notifications}
+            unreadCount={notificationUnreadCount}
+            pendingApprovalCount={pendingApprovalCount}
+            resolvingIds={resolvingNotificationIds}
+            browserAlertsEnabled={browserAlertsEnabled}
+            triggerRef={notificationBellRef}
+            onClose={() => setNotificationsOpen(false)}
+            onSelectSession={(targetSessionId) => selectSession(targetSessionId)}
+            onMarkRead={(notificationId) => void handleMarkNotificationRead(notificationId)}
+            onMarkAllRead={() => void handleMarkAllNotificationsRead()}
+            onDismiss={(notificationId) => void handleDismissNotification(notificationId)}
+            onClearResolved={() => void handleClearResolvedNotifications()}
+            onResolveApproval={(targetSessionId, approvalId, decision) =>
+              void handleResolveNotificationApproval(targetSessionId, approvalId, decision)
+            }
+            onToggleBrowserAlerts={() => void handleToggleBrowserAlerts()}
+          />
+        </Suspense>
+      )}
+      {notificationToasts.length > 0 && (
+        <Suspense fallback={null}>
+          <LazyNotificationToastStack
+            toasts={notificationToasts}
+            resolvingIds={resolvingNotificationIds}
+            onDismissToast={handleDismissNotificationToast}
+            onSelectSession={(targetSessionId, notificationId) => {
+              handleDismissNotificationToast(notificationId);
+              void handleMarkNotificationRead(notificationId);
+              selectSession(targetSessionId);
+            }}
+            onResolveApproval={(targetSessionId, approvalId, decision) =>
+              void handleResolveNotificationApproval(targetSessionId, approvalId, decision)
+            }
           />
         </Suspense>
       )}

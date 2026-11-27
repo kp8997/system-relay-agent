@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { TurnApprovalReceipt, TurnToolCallRecord } from "../shared/chat.js";
-import { ChevronDownIcon, ChevronRightIcon } from "./icons.js";
+import { ChevronDownIcon, ChevronRightIcon, SubagentIcon } from "./icons.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
 const LIVE_VISIBLE_STEP_WINDOW = 4;
 
-type StepCategory = "file" | "edit" | "terminal" | "search" | "tool";
+type StepCategory = "file" | "edit" | "terminal" | "search" | "subagent" | "tool";
 
 interface LanguageBadgeSpec {
   label: string;
@@ -168,6 +168,14 @@ function normalizeStatusFlags(status: string): { isFailed: boolean; isPending: b
 }
 
 function detectStepCategory(tool: TurnToolCallRecord): StepCategory {
+  if (
+    tool.kind === "subagent" ||
+    tool.toolName === "invoke_subagent" ||
+    tool.toolName === "run_workflow" ||
+    tool.toolName === "schedule"
+  ) {
+    return "subagent";
+  }
   if (tool.kind === "edit") return "edit";
   if (tool.kind === "read") return "file";
   if (tool.kind === "execute") return "terminal";
@@ -282,20 +290,38 @@ function parseToolStep(
     };
   }
 
+  if (category === "subagent") {
+    const label = tool.subagentRole || stripWorkspacePrefix(rawTitle, repoName) || "Subagent";
+    const fullDetail = rawDetail && rawDetail !== label ? rawDetail : undefined;
+    return {
+      category,
+      verb: "Delegated",
+      displayText: label,
+      languageBadge: tool.subagentType
+        ? { label: tool.subagentType, className: "bg-violet-500/15 text-violet-300" }
+        : null,
+      ...(fullDetail ? { rawDetail: fullDetail } : {}),
+      fileTarget: null,
+      isFailed,
+      isPending
+    };
+  }
+
   if (category === "terminal") {
     const cleanedCmd = shortenCommandLine(stripWorkspacePrefix(stripLeadingVerb(rawTitle) || rawTitle, repoName));
-    const fullDetail =
-      rawDetail && rawDetail !== cleanedCmd
+    const preferredLabel = tool.toolSummary?.trim() || cleanedCmd || rawTitle;
+    const rawCmdDetail =
+      rawDetail && rawDetail !== preferredLabel
         ? rawDetail
-        : rawTitle !== cleanedCmd
+        : rawTitle !== preferredLabel
           ? rawTitle
           : undefined;
     return {
       category,
       verb: "Ran",
-      displayText: cleanedCmd || rawTitle,
+      displayText: preferredLabel,
       languageBadge: null,
-      ...(fullDetail ? { rawDetail: fullDetail } : {}),
+      ...(rawCmdDetail ? { rawDetail: rawCmdDetail } : {}),
       fileTarget: null,
       isFailed,
       isPending
@@ -384,6 +410,9 @@ function formatLineAnchor(lineStart?: number, lineEnd?: number): string | null {
 }
 
 function CategoryIcon({ category }: { category: StepCategory }) {
+  if (category === "subagent") {
+    return <SubagentIcon className="h-[13px] w-[13px] shrink-0 text-violet-300" />;
+  }
   if (category === "terminal") {
     return (
       <svg

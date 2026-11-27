@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -35,16 +36,20 @@ import type {
   InstallGitHubSkillsRequest,
   ListArtifactsResponse,
   ListDocumentsResponse,
+  ListNotificationsResponse,
   ListProvidersResponse,
   ListReposResponse,
   ListSessionsResponse,
   ListSkillsResponse,
+  NotificationStreamEvent,
   PreviewGitHubSkillsRequest,
   QuestionAnswer,
   QuestionOption,
   ReasoningEffort,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
+  RetryMessageResponse,
+  RevertMessageResponse,
   RevertNoteRequest,
   SaveNoteRequest,
   SaveRepoFileRequest,
@@ -54,6 +59,7 @@ import type {
   SessionEventPayloadMap,
   SessionEventType,
   SessionMode,
+  SessionRecord,
   SyncSkillsRequest,
   UpdateSessionRequest,
   UpdateSessionResponse,
@@ -90,6 +96,8 @@ import {
   uploadOriginalDocument
 } from "./documents.js";
 import { createSessionEventBus, type SessionEventBus } from "./eventBus.js";
+import { createNotificationHub } from "./notificationHub.js";
+import { createBackgroundTaskTracker } from "./backgroundTaskTracker.js";
 import { extractMarkdownPathsFromToolText, extractTurnArtifacts } from "./artifacts.js";
 import { classifyPermissionRequest, type SessionPathScope } from "./pathGuard.js";
 import {
@@ -436,6 +444,53 @@ function resolveActiveRuntime(
   return undefined;
 }
 
+const MAX_ATTACHMENT_BODY_BYTES = MAX_RAW_UPLOAD_BYTES + 256 * 1024;
+
+async function readBoundedRequestBuffer(req: Request, maxBytes: number): Promise<Buffer> {
+  const rawLength = req.headers.get("content-length");
+  if (rawLength !== null) {
+    const parsedLength = Number.parseInt(rawLength, 10);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      throw new SessionAttachmentError(
+        "payload_too_large",
+        `Raw image (${parsedLength} bytes) exceeds 15 MB maximum upload ceiling`,
+        413
+      );
+    }
+  }
+  const body = req.body;
+  if (!body) {
+    return Buffer.alloc(0);
+  }
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        void reader.cancel().catch(() => {});
+        throw new SessionAttachmentError(
+          "payload_too_large",
+          `Raw image (${totalBytes} bytes) exceeds 15 MB maximum upload ceiling`,
+          413
+        );
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes);
+}
+
 export function createRelayApp(dependencies: RelayAppDependencies): Hono<{
   Variables: AuthVariables;
 }> {
@@ -448,7 +503,7 @@ export function createRelayApp(dependencies: RelayAppDependencies): Hono<{
   return createRelayAppWithResolvedRuntime(
     { ...dependencies, providerRegistry },
     activeRuntime
-  );
+  ).app;
 }
 
 function createRelayAppWithResolvedRuntime(
@@ -462,9 +517,10 @@ function createRelayAppWithResolvedRuntime(
     skillsGitCloneImpl
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
-): Hono<{
-  Variables: AuthVariables;
-}> {
+): {
+  app: Hono<{ Variables: AuthVariables }>;
+  dispose: () => void;
+} {
   const app = new Hono<{ Variables: AuthVariables }>();
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
   const providerControl =
@@ -476,6 +532,7 @@ function createRelayAppWithResolvedRuntime(
       db
     });
   const eventBus = providedEventBus ?? createSessionEventBus();
+  const notificationHub = createNotificationHub({ db, eventBus });
   const activeTurns = new Map<string, ActiveTurnState>();
   const pendingApprovalWaiters = new Map<string, PendingApprovalWaiter>();
   const pendingQuestionWaiters = new Map<string, PendingQuestionWaiter>();
@@ -505,6 +562,152 @@ function createRelayAppWithResolvedRuntime(
       repos: discoverRepos(config.reposRoot)
     };
     return c.json(payload);
+  });
+
+  app.get("/api/notifications", (c) => {
+    const rawLimit = c.req.query("limit");
+    let limit = 50;
+    if (rawLimit !== undefined) {
+      if (!/^\d+$/.test(rawLimit.trim())) {
+        return c.json(
+          errorBody("bad_request", "Query parameter 'limit' must be a positive integer"),
+          400
+        );
+      }
+      const parsed = Number(rawLimit.trim());
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        return c.json(
+          errorBody("bad_request", "Query parameter 'limit' must be at least 1"),
+          400
+        );
+      }
+      limit = Math.min(100, parsed);
+    }
+    const payload: ListNotificationsResponse = db.listNotifications({ limit });
+    return c.json(payload);
+  });
+
+  app.get("/api/notifications/stream", (c) => {
+    return streamSSE(c, async (stream) => {
+      let closed = false;
+      let writeQueue: Promise<void> = Promise.resolve();
+      const enqueueEvent = (event: NotificationStreamEvent) => {
+        if (closed) {
+          return;
+        }
+        writeQueue = writeQueue
+          .then(async () => {
+            if (closed) {
+              return;
+            }
+            await stream.writeSSE({
+              event: event.type,
+              data: JSON.stringify(event)
+            });
+          })
+          .catch(() => {
+            // Ignore write failures when client disconnects mid-flush.
+          });
+      };
+
+      const unsubscribe = notificationHub.subscribe(enqueueEvent);
+      let cleanedUp = false;
+      let heartbeatTimer: NodeJS.Timeout | undefined;
+      const cleanup = () => {
+        if (cleanedUp) {
+          return;
+        }
+        cleanedUp = true;
+        closed = true;
+        if (heartbeatTimer) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = undefined;
+        }
+        unsubscribe();
+      };
+
+      try {
+        await stream.write(": connected\n\n");
+        await writeQueue;
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            cleanup();
+            c.req.raw.signal?.removeEventListener("abort", onReqAbort);
+            resolve();
+          };
+          const onReqAbort = () => {
+            stream.abort();
+            finish();
+          };
+          if (stream.aborted || stream.closed || c.req.raw.signal?.aborted) {
+            finish();
+            return;
+          }
+          c.req.raw.signal?.addEventListener("abort", onReqAbort, { once: true });
+          stream.onAbort(finish);
+          heartbeatTimer = setInterval(() => {
+            if (closed) {
+              return;
+            }
+            writeQueue = writeQueue
+              .then(async () => {
+                if (!closed) {
+                  await stream.write(": heartbeat\n\n");
+                }
+              })
+              .catch(() => {
+                // Ignore heartbeat write failures on closed socket.
+              });
+          }, SSE_HEARTBEAT_INTERVAL_MS);
+          heartbeatTimer.unref?.();
+        });
+      } finally {
+        cleanup();
+      }
+    });
+  });
+
+  app.post("/api/notifications/read-all", (c) => {
+    const updatedCount = db.markAllNotificationsRead();
+    notificationHub.emitBulkUpdate();
+    return c.json({ updatedCount }, 200);
+  });
+
+  app.post("/api/notifications/clear", (c) => {
+    const deletedCount = db.clearResolvedNotifications();
+    notificationHub.emitBulkUpdate();
+    return c.json({ deletedCount }, 200);
+  });
+
+  app.post("/api/notifications/:id/read", (c) => {
+    const notificationId = c.req.param("id");
+    const updated = db.markNotificationRead(notificationId);
+    if (!updated) {
+      return c.json(errorBody("not_found", "Notification not found"), 404);
+    }
+    notificationHub.emitUpdated(updated);
+    return c.json({ notification: updated }, 200);
+  });
+
+  app.delete("/api/notifications/:id", (c) => {
+    const notificationId = c.req.param("id");
+    const outcome = db.dismissNotification(notificationId);
+    if (outcome === "not_found") {
+      return c.json(errorBody("not_found", "Notification not found"), 404);
+    }
+    if (outcome === "pending_conflict") {
+      return c.json(
+        errorBody("conflict", "Pending approvals or questions must be resolved before dismissing"),
+        409
+      );
+    }
+    notificationHub.emitBulkUpdate();
+    return c.json({ deleted: true, id: notificationId }, 200);
   });
 
   app.get("/api/providers", (c) => {
@@ -541,6 +744,22 @@ function createRelayAppWithResolvedRuntime(
         return c.json(errorBody(error.code, error.message), error.status);
       }
       const message = error instanceof Error ? error.message : "Provider status check failed";
+      return c.json(errorBody("probe_failed", message), 502);
+    }
+  });
+
+  app.get("/api/providers/:id/quota", async (c) => {
+    const providerId = c.req.param("id");
+    const refreshRaw = c.req.query("refresh");
+    const refresh = refreshRaw === "1" || refreshRaw === "true";
+    try {
+      const quota = await providerControl.getQuota(providerId, { refresh });
+      return c.json(quota, 200);
+    } catch (error) {
+      if (error instanceof ProviderControlError) {
+        return c.json(errorBody(error.code, error.message), error.status);
+      }
+      const message = error instanceof Error ? error.message : "Provider quota check failed";
       return c.json(errorBody("probe_failed", message), 502);
     }
   });
@@ -1888,7 +2107,22 @@ function createRelayAppWithResolvedRuntime(
     }
 
     const contentType = c.req.header("content-type") ?? "";
-    const rawClone = c.req.raw.clone();
+    const contentLengthHeader = c.req.header("content-length");
+    if (contentLengthHeader !== undefined) {
+      const parsedLength = Number.parseInt(contentLengthHeader, 10);
+      const ceiling = contentType.toLowerCase().startsWith("image/")
+        ? MAX_RAW_UPLOAD_BYTES
+        : MAX_ATTACHMENT_BODY_BYTES;
+      if (Number.isFinite(parsedLength) && parsedLength > ceiling) {
+        return c.json(
+          errorBody(
+            "payload_too_large",
+            `Raw image (${parsedLength} bytes) exceeds 15 MB maximum upload ceiling`
+          ),
+          413
+        );
+      }
+    }
 
     let filename = "";
     let declaredMime = "";
@@ -1897,12 +2131,22 @@ function createRelayAppWithResolvedRuntime(
     if (contentType.toLowerCase().startsWith("image/")) {
       declaredMime = contentType.split(";")[0]?.trim() ?? "";
       filename = c.req.header("x-filename")?.trim() ?? "";
-      buffer = Buffer.from(await c.req.arrayBuffer());
-      void rawClone.body?.cancel().catch(() => {});
-    } else {
       try {
-        const formData = await c.req.formData();
-        void rawClone.body?.cancel().catch(() => {});
+        buffer = await readBoundedRequestBuffer(c.req.raw, MAX_RAW_UPLOAD_BYTES);
+      } catch (err) {
+        return respondAttachmentError(c, err);
+      }
+    } else if (contentType.toLowerCase().includes("multipart/form-data")) {
+      let rawBuf: Buffer;
+      try {
+        rawBuf = await readBoundedRequestBuffer(c.req.raw, MAX_ATTACHMENT_BODY_BYTES);
+      } catch (err) {
+        return respondAttachmentError(c, err);
+      }
+      try {
+        const formData = await new Response(new Uint8Array(rawBuf), {
+          headers: { "content-type": contentType }
+        }).formData();
         const fileEntry = formData.get("file");
         if (!fileEntry || typeof fileEntry === "string") {
           return c.json(errorBody("bad_request", "Multipart field 'file' is required"), 400);
@@ -1920,15 +2164,7 @@ function createRelayAppWithResolvedRuntime(
         declaredMime = fileEntry.type;
         buffer = Buffer.from(await fileEntry.arrayBuffer());
       } catch {
-        if (!contentType.toLowerCase().includes("multipart/form-data")) {
-          void rawClone.body?.cancel().catch(() => {});
-          return c.json(
-            errorBody("bad_request", "Expected multipart/form-data or image/* upload body"),
-            400
-          );
-        }
         try {
-          const rawBuf = Buffer.from(await rawClone.arrayBuffer());
           const parsed = parseMultipartBuffer(rawBuf, contentType);
           if (!parsed.file) {
             return c.json(errorBody("bad_request", "Multipart field 'file' is required"), 400);
@@ -1940,6 +2176,11 @@ function createRelayAppWithResolvedRuntime(
           return respondAttachmentError(c, err);
         }
       }
+    } else {
+      return c.json(
+        errorBody("bad_request", "Expected multipart/form-data or image/* upload body"),
+        400
+      );
     }
 
     if (!buffer) {
@@ -1947,21 +2188,48 @@ function createRelayAppWithResolvedRuntime(
     }
 
     try {
-      const prepared = await attachmentStore.prepareUpload({
-        sessionId,
+      const optimized = await attachmentStore.optimizeAndHashUpload({
         buffer,
         filename,
         declaredMime
       });
-      const attachment = db.createPendingAttachment({
-        id: prepared.id,
+      const existing = db.findAttachmentBySha256(sessionId, optimized.sha256);
+      if (existing && attachmentStore.attachmentFileExists(sessionId, existing.storedName)) {
+        if (existing.record.messageId === null) {
+          const payload: UploadSessionAttachmentResponse = { attachment: existing.record };
+          return c.json(payload, 200);
+        }
+        const reusedAttachment = db.createPendingAttachment({
+          id: randomUUID(),
+          sessionId,
+          filename: optimized.filename,
+          storedName: existing.storedName,
+          mimeType: existing.record.mimeType,
+          sizeBytes: existing.record.sizeBytes,
+          sha256: existing.sha256,
+          createdAt: new Date().toISOString()
+        });
+        const payload: UploadSessionAttachmentResponse = { attachment: reusedAttachment };
+        return c.json(payload, 201);
+      }
+
+      const id = randomUUID();
+      const storedName = `${id}${optimized.extension}`;
+      const createdAt = new Date().toISOString();
+      attachmentStore.writeOptimizedUpload({
         sessionId,
-        filename: prepared.filename,
-        storedName: prepared.storedName,
-        mimeType: prepared.mimeType,
-        sizeBytes: prepared.sizeBytes,
-        sha256: prepared.sha256,
-        createdAt: prepared.createdAt
+        storedName,
+        buffer: optimized.buffer
+      });
+      const attachment = db.createPendingAttachment({
+        id,
+        sessionId,
+        filename: optimized.filename,
+        storedName,
+        mimeType: optimized.mimeType,
+        sizeBytes: optimized.sizeBytes,
+        sha256: optimized.sha256,
+        createdAt
       });
       const payload: UploadSessionAttachmentResponse = { attachment };
       return c.json(payload, 201);
@@ -2008,7 +2276,9 @@ function createRelayAppWithResolvedRuntime(
       );
     }
 
-    attachmentStore.deleteAttachmentFile(sessionId, outcome.attachment.storedName);
+    if (db.countStoredNameReferences(sessionId, outcome.attachment.storedName) === 0) {
+      attachmentStore.deleteAttachmentFile(sessionId, outcome.attachment.storedName);
+    }
     const payload: DeleteSessionAttachmentResponse = { deleted: true, id: attachmentId };
     return c.json(payload, 200);
   });
@@ -2216,102 +2486,58 @@ function createRelayAppWithResolvedRuntime(
     );
   };
 
-  app.post("/api/sessions/:id/messages", async (c) => {
-    const sessionId = c.req.param("id");
-    const detail = db.getSession(sessionId);
-    if (!detail) {
-      return c.json(errorBody("not_found", "Session not found"), 404);
-    }
-
-    const body = await c.req.json<Partial<SendMessageRequest>>().catch(() => null);
-    if (!body || typeof body.content !== "string") {
-      return c.json(errorBody("bad_request", "Message content is required"), 400);
-    }
-    let attachmentIds: string[] = [];
-    if (body.attachmentIds !== undefined) {
-      if (
-        !Array.isArray(body.attachmentIds) ||
-        body.attachmentIds.some((id) => typeof id !== "string" || id.trim().length === 0)
-      ) {
-        return c.json(errorBody("bad_request", "attachmentIds must be an array of non-empty strings"), 400);
-      }
-      attachmentIds = Array.from(new Set(body.attachmentIds.map((id) => id.trim())));
-      if (attachmentIds.length > MAX_ATTACHMENTS_PER_MESSAGE) {
-        return c.json(
-          errorBody(
-            "bad_request",
-            `At most ${MAX_ATTACHMENTS_PER_MESSAGE} image attachments may be sent per message`
-          ),
-          400
-        );
-      }
-    }
-    if (body.content.trim().length === 0 && attachmentIds.length === 0) {
-      return c.json(errorBody("bad_request", "Message content is required"), 400);
-    }
-    const promptContent = body.content;
-    const runtimePromptText =
-      promptContent.trim().length > 0 ? promptContent : "Please inspect the attached image(s).";
-
-    if (activeTurns.has(sessionId)) {
-      return c.json(errorBody("conflict", "A turn is already active for this session"), 409);
-    }
-
+  const resolveSessionTurnTargets = (session: SessionRecord) => {
     let resolvedRepoPath: string | null = null;
-    if (detail.session.repoName !== null) {
+    if (session.repoName !== null) {
       try {
-        resolvedRepoPath = resolveRepoPath(config.reposRoot, detail.session.repoName);
+        resolvedRepoPath = resolveRepoPath(config.reposRoot, session.repoName);
       } catch (error) {
         const message =
           error instanceof RepoPathError ? error.message : "Session repository is unavailable";
-        return c.json(errorBody("invalid_repo", message), 400);
+        return { ok: false as const, body: errorBody("invalid_repo", message) };
       }
     }
 
     let resolvedAttachments: ResolvedAttachedResource[] = [];
     try {
-      resolvedAttachments = validateAttachedResources(
-        workspaceRoots,
-        detail.session.attachedResources
-      );
+      resolvedAttachments = validateAttachedResources(workspaceRoots, session.attachedResources);
     } catch (error) {
       const message =
         error instanceof ResourcePathError ? error.message : "Session attached resource is unavailable";
-      return c.json(errorBody("invalid_resource", message), 400);
+      return { ok: false as const, body: errorBody("invalid_resource", message) };
     }
 
     if (resolvedRepoPath === null && resolvedAttachments.length === 0) {
-      return c.json(errorBody("invalid_resource", "Session has no valid repo or attached resource"), 400);
+      return {
+        ok: false as const,
+        body: errorBody("invalid_resource", "Session has no valid repo or attached resource")
+      };
     }
 
-    let userMessage: ChatMessage;
-    let turnImages: TurnImagePayload[] = [];
-    try {
-      userMessage = db.addMessage({
-        sessionId,
-        role: "user",
-        content: promptContent,
-        ...(attachmentIds.length > 0 ? { attachmentIds } : {})
-      });
-      if (attachmentIds.length > 0) {
-        const storedRows = db.listMessageAttachments(sessionId, userMessage.id);
-        turnImages = attachmentStore.loadTurnImages(storedRows);
-      }
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Failed to bind image attachments to message";
-      return c.json(errorBody("bad_request", message), 400);
-    }
-    safeAppendAndPublish(sessionId, "user_message", { message: userMessage });
+    return { ok: true as const, resolvedRepoPath, resolvedAttachments };
+  };
 
+  interface StartTurnExecutionInput {
+    sessionId: string;
+    detail: NonNullable<ReturnType<RelayDatabase["getSession"]>>;
+    resolvedRepoPath: string | null;
+    resolvedAttachments: ResolvedAttachedResource[];
+    runtimePromptText: string;
+    turnImages: TurnImagePayload[];
+    priorMessages: ChatMessage[];
+  }
+
+  const startTurnExecution = ({
+    sessionId,
+    detail,
+    resolvedRepoPath,
+    resolvedAttachments,
+    runtimePromptText,
+    turnImages,
+    priorMessages
+  }: StartTurnExecutionInput): void => {
     if (!activeRuntime) {
-      return failImmediate(
-        c,
-        sessionId,
-        userMessage,
-        "runtime_unavailable",
-        `Runtime mode "${config.runtimeMode}" is not configured`
-      );
+      throw new Error("Active runtime is required to start turn execution");
     }
 
     const abortController = new AbortController();
@@ -2339,6 +2565,14 @@ function createRelayAppWithResolvedRuntime(
           }
         }
       };
+      const tracker = createBackgroundTaskTracker({
+        onTaskUpdate(task) {
+          if (abortController.signal.aborted) {
+            return;
+          }
+          safeAppendAndPublish(sessionId, "background_task_update", { task });
+        }
+      });
 
       try {
         const { fullText, usage } = await activeRuntime.runTurn({
@@ -2354,12 +2588,14 @@ function createRelayAppWithResolvedRuntime(
           acpConfig: detail.session.acpConfig,
           prompt: runtimePromptText,
           ...(turnImages.length > 0 ? { images: turnImages } : {}),
-          priorMessages: detail.messages,
+          priorMessages,
           signal: abortController.signal,
+          hasRunningBackgroundTasks: () => tracker.hasRunningTasks(),
           onDelta(delta) {
             if (!delta || abortController.signal.aborted) {
               return;
             }
+            tracker.onAssistantDelta();
             safeAppendAndPublish(sessionId, "assistant_delta", { delta });
           },
           onThoughtDelta(delta) {
@@ -2368,15 +2604,22 @@ function createRelayAppWithResolvedRuntime(
             }
             safeAppendAndPublish(sessionId, "thought_delta", { delta });
           },
-          onToolCall(update) {
+          onToolCall(update, rawMeta) {
             if (abortController.signal.aborted) {
               return;
             }
+            tracker.onToolCall(rawMeta ?? update);
             const combined = `${update.title} ${update.detail ?? ""}`;
             if (/write|edit|create|save|patch/i.test(combined)) {
               recordWrittenPaths(extractMarkdownPathsFromToolText(combined));
             }
             safeAppendAndPublish(sessionId, "tool_call", update);
+          },
+          onBackgroundTaskUpdate(task) {
+            if (abortController.signal.aborted) {
+              return;
+            }
+            tracker.onNativeBackgroundUpdate(task);
           },
           onPlanUpdate(planUpdate) {
             if (abortController.signal.aborted) {
@@ -2618,10 +2861,12 @@ function createRelayAppWithResolvedRuntime(
         if (abortController.signal.aborted) {
           rejectSessionWaiters(sessionId, new TurnCancelledError());
           expirePendingPrompts(sessionId);
+          tracker.onTurnSettled("cancelled");
           safeAppendAndPublish(sessionId, "turn_cancelled", { reason: "Cancelled by user" });
           return;
         }
 
+        tracker.onTurnSettled("completed");
         const assistantMessage = db.addMessage({
           sessionId,
           role: "assistant",
@@ -2630,6 +2875,7 @@ function createRelayAppWithResolvedRuntime(
         const recordedUsage = usage
           ? db.recordTurnUsage({
               sessionId,
+              messageId: assistantMessage.id,
               providerId: detail.session.providerId,
               modelId: detail.session.model,
               ...usage
@@ -2660,22 +2906,227 @@ function createRelayAppWithResolvedRuntime(
         rejectSessionWaiters(sessionId, err);
         expirePendingPrompts(sessionId);
         if (error instanceof TurnCancelledError || abortController.signal.aborted) {
+          tracker.onTurnSettled("cancelled");
           safeAppendAndPublish(sessionId, "turn_cancelled", { reason: "Cancelled by user" });
           return;
         }
+        tracker.onTurnSettled("failed");
         safeAppendAndPublish(sessionId, "turn_error", { error: err.message });
       } finally {
+        tracker.dispose();
         activeTurns.delete(sessionId);
+        providerControl.invalidateQuota?.(detail.session.providerId);
       }
     })();
 
     activeTurns.set(sessionId, { abortController, done });
+  };
+
+  app.post("/api/sessions/:id/messages", async (c) => {
+    const sessionId = c.req.param("id");
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+
+    const body = await c.req.json<Partial<SendMessageRequest>>().catch(() => null);
+    if (!body || typeof body.content !== "string") {
+      return c.json(errorBody("bad_request", "Message content is required"), 400);
+    }
+    let attachmentIds: string[] = [];
+    if (body.attachmentIds !== undefined) {
+      if (
+        !Array.isArray(body.attachmentIds) ||
+        body.attachmentIds.some((id) => typeof id !== "string" || id.trim().length === 0)
+      ) {
+        return c.json(errorBody("bad_request", "attachmentIds must be an array of non-empty strings"), 400);
+      }
+      attachmentIds = Array.from(new Set(body.attachmentIds.map((id) => id.trim())));
+      if (attachmentIds.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+        return c.json(
+          errorBody(
+            "bad_request",
+            `At most ${MAX_ATTACHMENTS_PER_MESSAGE} image attachments may be sent per message`
+          ),
+          400
+        );
+      }
+    }
+    if (body.content.trim().length === 0 && attachmentIds.length === 0) {
+      return c.json(errorBody("bad_request", "Message content is required"), 400);
+    }
+    const promptContent = body.content;
+    const runtimePromptText =
+      promptContent.trim().length > 0 ? promptContent : "Please inspect the attached image(s).";
+
+    if (activeTurns.has(sessionId)) {
+      return c.json(errorBody("conflict", "A turn is already active for this session"), 409);
+    }
+
+    const resolvedTargets = resolveSessionTurnTargets(detail.session);
+    if (!resolvedTargets.ok) {
+      return c.json(resolvedTargets.body, 400);
+    }
+    const { resolvedRepoPath, resolvedAttachments } = resolvedTargets;
+
+    let userMessage: ChatMessage;
+    let turnImages: TurnImagePayload[] = [];
+    try {
+      userMessage = db.addMessage({
+        sessionId,
+        role: "user",
+        content: promptContent,
+        ...(attachmentIds.length > 0 ? { attachmentIds } : {})
+      });
+      if (attachmentIds.length > 0) {
+        const storedRows = db.listMessageAttachments(sessionId, userMessage.id);
+        turnImages = attachmentStore.loadTurnImages(storedRows);
+      }
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Failed to bind image attachments to message";
+      return c.json(errorBody("bad_request", message), 400);
+    }
+    safeAppendAndPublish(sessionId, "user_message", { message: userMessage });
+
+    if (!activeRuntime) {
+      return failImmediate(
+        c,
+        sessionId,
+        userMessage,
+        "runtime_unavailable",
+        `Runtime mode "${config.runtimeMode}" is not configured`
+      );
+    }
+
+    startTurnExecution({
+      sessionId,
+      detail,
+      resolvedRepoPath,
+      resolvedAttachments,
+      runtimePromptText,
+      turnImages,
+      priorMessages: detail.messages
+    });
 
     const payload: SendMessageResponse = {
       status: "accepted",
       userMessage
     };
     return c.json(payload, 202);
+  });
+
+  app.post("/api/sessions/:id/messages/:messageId/retry", async (c) => {
+    const sessionId = c.req.param("id");
+    const messageId = c.req.param("messageId");
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    if (activeTurns.has(sessionId)) {
+      return c.json(errorBody("conflict", "A turn is already active for this session"), 409);
+    }
+
+    const resolvedTargets = resolveSessionTurnTargets(detail.session);
+    if (!resolvedTargets.ok) {
+      return c.json(resolvedTargets.body, 400);
+    }
+    const { resolvedRepoPath, resolvedAttachments } = resolvedTargets;
+
+    const outcome = db.prepareMessageRetry(sessionId, messageId);
+    if (outcome.outcome === "not_found") {
+      return c.json(errorBody("not_found", "User message not found"), 404);
+    }
+    if (outcome.outcome === "not_latest_turn") {
+      return c.json(
+        errorBody("conflict", "Only the latest user turn can be retried in-place"),
+        409
+      );
+    }
+
+    let turnImages: TurnImagePayload[] = [];
+    if (outcome.attachments.length > 0) {
+      try {
+        turnImages = attachmentStore.loadTurnImages(outcome.attachments);
+      } catch (error) {
+        return respondAttachmentError(c, error);
+      }
+    }
+
+    await activeRuntime?.invalidateSession?.(sessionId);
+    safeAppendAndPublish(sessionId, "session_reverted", {
+      removedMessageIds: outcome.removedMessageIds,
+      reason: "retry",
+      retryingMessageId: outcome.userMessage.id
+    });
+
+    if (!activeRuntime) {
+      return failImmediate(
+        c,
+        sessionId,
+        outcome.userMessage,
+        "runtime_unavailable",
+        `Runtime mode "${config.runtimeMode}" is not configured`
+      );
+    }
+
+    const runtimePromptText =
+      outcome.userMessage.content.trim().length > 0
+        ? outcome.userMessage.content
+        : "Please inspect the attached image(s).";
+
+    startTurnExecution({
+      sessionId,
+      detail,
+      resolvedRepoPath,
+      resolvedAttachments,
+      runtimePromptText,
+      turnImages,
+      priorMessages: outcome.priorMessages
+    });
+
+    const payload: RetryMessageResponse = {
+      status: "accepted",
+      userMessage: outcome.userMessage,
+      removedMessageIds: outcome.removedMessageIds
+    };
+    return c.json(payload, 202);
+  });
+
+  app.post("/api/sessions/:id/messages/:messageId/revert", async (c) => {
+    const sessionId = c.req.param("id");
+    const messageId = c.req.param("messageId");
+    if (!db.sessionExists(sessionId)) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    if (activeTurns.has(sessionId)) {
+      return c.json(errorBody("conflict", "Cannot revert a message while a turn is active"), 409);
+    }
+
+    const outcome = db.revertToMessage(sessionId, messageId);
+    if (outcome.outcome === "not_found") {
+      return c.json(errorBody("not_found", "User message not found"), 404);
+    }
+
+    for (const storedName of outcome.candidateDiskDeletes) {
+      if (db.countStoredNameReferences(sessionId, storedName) === 0) {
+        attachmentStore.deleteAttachmentFile(sessionId, storedName);
+      }
+    }
+
+    await activeRuntime?.invalidateSession?.(sessionId);
+    safeAppendAndPublish(sessionId, "session_reverted", {
+      removedMessageIds: outcome.removedMessageIds,
+      reason: "revert"
+    });
+
+    const payload: RevertMessageResponse = {
+      revertedMessageId: outcome.revertedMessageId,
+      removedMessageIds: outcome.removedMessageIds,
+      restoredContent: outcome.restoredContent,
+      restoredAttachments: outcome.restoredAttachments
+    };
+    return c.json(payload, 200);
   });
 
   app.post("/api/sessions/:id/approvals/:approvalId", async (c) => {
@@ -2705,6 +3156,15 @@ function createRelayAppWithResolvedRuntime(
     }
     if (outcome.outcome === "already_resolved") {
       return c.json(errorBody("conflict", "Approval has already been resolved"), 409);
+    }
+    if (outcome.outcome === "session_not_allowed") {
+      return c.json(
+        errorBody(
+          "bad_request",
+          "Tier 2 approvals require explicit per-call approval and cannot be approved for the session"
+        ),
+        400
+      );
     }
 
     safeAppendAndPublish(sessionId, "approval_resolved", { approval: outcome.approval });
@@ -2831,7 +3291,12 @@ function createRelayAppWithResolvedRuntime(
     });
   }
 
-  return app;
+  return {
+    app,
+    dispose: () => {
+      notificationHub.dispose();
+    }
+  };
 }
 
 export async function startRelayServer({
@@ -2846,7 +3311,7 @@ export async function startRelayServer({
 }: RelayAppDependencies): Promise<RunningRelayServer> {
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
   const activeRuntime = resolveActiveRuntime(config, runtime, providerRegistry);
-  const app = createRelayAppWithResolvedRuntime(
+  const { app, dispose } = createRelayAppWithResolvedRuntime(
     { config, db, runtime: activeRuntime, providerRegistry, eventBus, githubTransport },
     activeRuntime
   );
@@ -2871,6 +3336,11 @@ export async function startRelayServer({
           close: () =>
             new Promise<void>((resolveClose) => {
               const finishClose = () => {
+                try {
+                  dispose();
+                } catch {
+                  // Ignore notification hub teardown errors on shutdown.
+                }
                 void terminalManager
                   .closeAll()
                   .catch(() => {})

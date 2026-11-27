@@ -242,7 +242,7 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       const versionRow = inspectDb
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(versionRow.value).toBe("9");
+      expect(versionRow.value).toBe("10");
       expect(inspectDb.pragma("foreign_key_check")).toEqual([]);
     } finally {
       inspectDb.close();
@@ -584,7 +584,7 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       const versionRow = checkDb
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(versionRow.value).toBe("9");
+      expect(versionRow.value).toBe("10");
       expect(checkDb.pragma("foreign_key_check")).toEqual([]);
     } finally {
       checkDb.close();
@@ -885,10 +885,259 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       const versionRow = verifyDb
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(versionRow.value).toBe("9");
+      expect(versionRow.value).toBe("10");
       expect(verifyDb.pragma("foreign_key_check")).toEqual([]);
     } finally {
       verifyDb.close();
+    }
+  });
+
+  it("migrates v9 -> v10 losslessly, reconstructs backgroundTasks/lastTurnError, and preserves attachments on revert/retry", () => {
+    const dbPath = makeTempDbPath();
+    const seedDb = createDatabase(dbPath);
+    let sessionId = "";
+    let attachmentId = "";
+    let userMsgId = "";
+    try {
+      const session = seedDb.createSession({ repoName: "alpha", title: "v9 Upgrade" });
+      sessionId = session.id;
+      const pending = seedDb.createPendingAttachment({
+        sessionId,
+        filename: "shot.png",
+        storedName: "shot-1.png",
+        mimeType: "image/png",
+        sizeBytes: 1234,
+        sha256: "abc999"
+      });
+      attachmentId = pending.id;
+      const u1 = seedDb.addMessage({
+        sessionId,
+        role: "user",
+        content: "Analyze this",
+        attachmentIds: [attachmentId]
+      });
+      userMsgId = u1.id;
+      seedDb.appendEvent({ sessionId, type: "user_message", payload: { message: u1 } });
+    } finally {
+      seedDb.close();
+    }
+
+    // Downgrade schema_version to '9' and drop v10 table/column to simulate a real v9 database.
+    const raw = new Database(dbPath);
+    try {
+      raw.pragma("foreign_keys = OFF");
+      raw.exec(`
+        DROP TABLE IF EXISTS notifications;
+        CREATE TABLE turn_usage_v9 (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          provider_id TEXT NOT NULL DEFAULT 'agy',
+          model_id TEXT,
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          cached_read_tokens INTEGER NOT NULL DEFAULT 0,
+          cached_write_tokens INTEGER NOT NULL DEFAULT 0,
+          thought_tokens INTEGER NOT NULL DEFAULT 0,
+          total_tokens INTEGER NOT NULL DEFAULT 0,
+          context_used INTEGER,
+          context_size INTEGER,
+          stop_reason TEXT,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        DROP TABLE turn_usage;
+        ALTER TABLE turn_usage_v9 RENAME TO turn_usage;
+        INSERT INTO schema_meta (key, value) VALUES ('schema_version', '9')
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+      `);
+      raw.pragma("foreign_keys = ON");
+    } finally {
+      raw.close();
+    }
+
+    const db = createDatabase(dbPath);
+    try {
+      db.appendEvent({
+        sessionId,
+        type: "background_task_update",
+        payload: {
+          task: {
+            id: "bg-1",
+            kind: "subagent",
+            title: "Code Reviewer",
+            subtitle: "research",
+            status: "running",
+            startedAt: "2026-11-27T00:00:00.000Z"
+          }
+        }
+      });
+      const a1 = db.addMessage({ sessionId, role: "assistant", content: "⚠ Individual quota reached." });
+      db.recordTurnUsage({
+        sessionId,
+        messageId: a1.id,
+        inputTokens: 100,
+        outputTokens: 20,
+        cachedReadTokens: 0,
+        cachedWriteTokens: 0,
+        thoughtTokens: 0,
+        totalTokens: 120,
+        contextUsed: 120,
+        contextSize: 1048576,
+        stopReason: "end_turn",
+        durationMs: 250
+      });
+      db.appendEvent({ sessionId, type: "turn_done", payload: { message: a1 } });
+
+      const afterDone = db.getSession(sessionId);
+      expect(afterDone?.turnActivities?.[a1.id]?.backgroundTasks?.[0]?.status).toBe("completed");
+      expect(afterDone?.lastTurnError).toBeNull();
+
+      // Retry prunes trailing assistant message and leaves user message + attachment intact.
+      const retry = db.prepareMessageRetry(sessionId, userMsgId);
+      expect(retry.outcome).toBe("ready");
+      if (retry.outcome === "ready") {
+        expect(retry.removedMessageIds).toEqual([a1.id]);
+        expect(retry.attachments.map((att) => att.record.id)).toEqual([attachmentId]);
+      }
+      expect(db.listTurnUsage(sessionId)).toHaveLength(0);
+
+      // Simulate turn_error hydration + notification upsert + revert preserving attachment as pending.
+      db.appendEvent({ sessionId, type: "turn_error", payload: { error: "ACP crashed" } });
+      expect(db.getSession(sessionId)?.lastTurnError).toBe("ACP crashed");
+
+      const notif = db.upsertNotification({
+        sessionId,
+        kind: "turn_error",
+        title: "Session turn failed",
+        body: "ACP crashed"
+      });
+      expect(notif?.sessionId).toBe(sessionId);
+      expect(db.listNotifications().unreadCount).toBe(1);
+
+      const reverted = db.revertToMessage(sessionId, userMsgId);
+      expect(reverted.outcome).toBe("reverted");
+      if (reverted.outcome === "reverted") {
+        expect(reverted.restoredContent).toBe("Analyze this");
+        expect(reverted.restoredAttachments.map((att) => att.id)).toEqual([attachmentId]);
+        expect(reverted.restoredAttachments[0]?.messageId).toBeNull();
+      }
+      expect(db.listPendingAttachments(sessionId).map((att) => att.id)).toEqual([attachmentId]);
+      expect(db.findAttachmentBySha256(sessionId, "abc999")?.record.id).toBe(attachmentId);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("migrates a v8 database (without message_attachments, notifications, or turn_usage.message_id) to v10", () => {
+    const dbPath = makeTempDbPath();
+    const seedDb = createDatabase(dbPath);
+    let sessionId = "";
+    let userMsgId = "";
+    try {
+      const session = seedDb.createSession({ repoName: "alpha", title: "v8 Legacy" });
+      sessionId = session.id;
+      const u1 = seedDb.addMessage({ sessionId, role: "user", content: "Legacy v8 question" });
+      userMsgId = u1.id;
+      seedDb.appendEvent({ sessionId, type: "user_message", payload: { message: u1 } });
+      seedDb.recordTurnUsage({
+        sessionId,
+        inputTokens: 50,
+        outputTokens: 10,
+        cachedReadTokens: 0,
+        cachedWriteTokens: 0,
+        thoughtTokens: 0,
+        totalTokens: 60,
+        contextUsed: 60,
+        contextSize: 1000,
+        stopReason: "end_turn",
+        durationMs: 100
+      });
+    } finally {
+      seedDb.close();
+    }
+
+    const raw = new Database(dbPath);
+    try {
+      raw.pragma("foreign_keys = OFF");
+      raw.exec(`
+        DROP TABLE IF EXISTS message_attachments;
+        DROP TABLE IF EXISTS notifications;
+        CREATE TABLE turn_usage_v8 (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          provider_id TEXT NOT NULL DEFAULT 'agy',
+          model_id TEXT,
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          cached_read_tokens INTEGER NOT NULL DEFAULT 0,
+          cached_write_tokens INTEGER NOT NULL DEFAULT 0,
+          thought_tokens INTEGER NOT NULL DEFAULT 0,
+          total_tokens INTEGER NOT NULL DEFAULT 0,
+          context_used INTEGER,
+          context_size INTEGER,
+          stop_reason TEXT,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO turn_usage_v8 (
+          id, session_id, provider_id, model_id,
+          input_tokens, output_tokens, cached_read_tokens, cached_write_tokens,
+          thought_tokens, total_tokens, context_used, context_size,
+          stop_reason, duration_ms, created_at
+        )
+        SELECT
+          id, session_id, provider_id, model_id,
+          input_tokens, output_tokens, cached_read_tokens, cached_write_tokens,
+          thought_tokens, total_tokens, context_used, context_size,
+          stop_reason, duration_ms, created_at
+        FROM turn_usage;
+        DROP TABLE turn_usage;
+        ALTER TABLE turn_usage_v8 RENAME TO turn_usage;
+        INSERT INTO schema_meta (key, value) VALUES ('schema_version', '8')
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+      `);
+      raw.pragma("foreign_keys = ON");
+    } finally {
+      raw.close();
+    }
+
+    const upgraded = createDatabase(dbPath);
+    try {
+      const detail = upgraded.getSession(sessionId);
+      expect(detail?.messages.map((m) => m.id)).toEqual([userMsgId]);
+      expect(upgraded.listTurnUsage(sessionId)).toHaveLength(1);
+      expect(upgraded.listTurnUsage(sessionId)[0]?.messageId).toBeNull();
+
+      const pending = upgraded.createPendingAttachment({
+        sessionId,
+        filename: "v8-shot.png",
+        storedName: "v8-shot.png",
+        mimeType: "image/png",
+        sizeBytes: 512,
+        sha256: "v8hash"
+      });
+      expect(pending.sessionId).toBe(sessionId);
+
+      const notif = upgraded.upsertNotification({
+        sessionId,
+        kind: "turn_done",
+        title: "Session result ready",
+        body: "Migrated from v8 cleanly"
+      });
+      expect(notif?.kind).toBe("turn_done");
+    } finally {
+      upgraded.close();
+    }
+
+    const inspectDb = new Database(dbPath, { readonly: true });
+    try {
+      const versionRow = inspectDb
+        .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+        .get() as { value: string };
+      expect(versionRow.value).toBe("10");
+      expect(inspectDb.pragma("foreign_key_check")).toEqual([]);
+    } finally {
+      inspectDb.close();
     }
   });
 });

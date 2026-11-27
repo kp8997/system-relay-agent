@@ -110,7 +110,19 @@ function emitThoughtChunk(sessionId, text) {
 
 function emitToolCall(
   sessionId,
-  { sessionUpdate = "tool_call", callId, title, status, detail, kind, locations, content }
+  {
+    sessionUpdate = "tool_call",
+    callId,
+    name,
+    title,
+    status,
+    detail,
+    kind,
+    locations,
+    content,
+    rawInput,
+    rawOutput
+  }
 ) {
   send({
     jsonrpc: "2.0",
@@ -120,12 +132,15 @@ function emitToolCall(
       update: {
         sessionUpdate,
         toolCallId: callId,
+        ...(name ? { name } : {}),
         title,
         status,
         detail,
         ...(kind ? { kind } : {}),
         ...(locations ? { locations } : {}),
-        ...(content ? { content } : {})
+        ...(content ? { content } : {}),
+        ...(rawInput ? { rawInput } : {}),
+        ...(rawOutput ? { rawOutput } : {})
       }
     }
   });
@@ -553,6 +568,89 @@ async function handleMessage(msg) {
         title: "Read package.json",
         status: "completed",
         detail: "package.json"
+      });
+    }
+
+    if (currentPromptText.includes("[BACKGROUND_TASK]")) {
+      emitToolCall(targetSessionId, {
+        sessionUpdate: "tool_call",
+        callId: "bg-cmd-1",
+        name: "run_command",
+        kind: "execute",
+        title: "npm run verify",
+        status: "in_progress",
+        rawInput: {
+          CommandLine: "npm run verify",
+          WaitMsBeforeAsync: 500,
+          toolSummary: "Run background check"
+        }
+      });
+      await delay(15);
+      emitTextChunk(targetSessionId, "Started background check. ");
+      emitToolCall(targetSessionId, {
+        sessionUpdate: "tool_call",
+        callId: "bg-sub-1",
+        name: "invoke_subagent",
+        kind: "other",
+        title: "Run invoke_subagent",
+        status: "in_progress",
+        rawInput: {
+          Role: "Code Reviewer",
+          TypeName: "research",
+          Prompt: "Inspect background task streaming"
+        }
+      });
+      await delay(10);
+      // Match agy acp v1.5.17 immediate launcher completion while child subagent continues running
+      emitToolCall(targetSessionId, {
+        sessionUpdate: "tool_call_update",
+        callId: "bg-sub-1",
+        name: "invoke_subagent",
+        kind: "other",
+        title: "Run invoke_subagent",
+        status: "completed",
+        rawInput: {
+          Role: "Code Reviewer",
+          TypeName: "research",
+          Prompt: "Inspect background task streaming"
+        }
+      });
+      await delay(20);
+      emitToolCall(targetSessionId, {
+        sessionUpdate: "tool_call_update",
+        callId: "bg-cmd-1",
+        name: "run_command",
+        kind: "execute",
+        title: "npm run verify",
+        status: "completed",
+        rawInput: {
+          CommandLine: "npm run verify",
+          WaitMsBeforeAsync: 500,
+          toolSummary: "Run background check"
+        },
+        rawOutput: {
+          output: "All checks green",
+          exit_code: 0
+        }
+      });
+    }
+
+    if (currentPromptText.includes("[NATIVE_SUBAGENT_UPDATE]")) {
+      emitSessionUpdate(targetSessionId, {
+        sessionUpdate: "subagent_update",
+        id: "sub-native-1",
+        title: "Security Audit",
+        typeName: "research",
+        status: "running"
+      });
+      await delay(15);
+      emitSessionUpdate(targetSessionId, {
+        sessionUpdate: "subagent_update",
+        id: "sub-native-1",
+        title: "Security Audit",
+        typeName: "research",
+        status: "completed",
+        output: "No security issues found"
       });
     }
 
