@@ -30,6 +30,7 @@ export interface ProviderSummary {
   isDefault: boolean;
   supportsSettings: boolean;
   supportsSlashCommands: boolean;
+  supportsQuota?: boolean;
 }
 
 export interface ListProvidersResponse {
@@ -360,13 +361,32 @@ export interface PlanStepEntry {
   priority?: "high" | "medium" | "low";
 }
 
-export type ToolCallKind = "read" | "edit" | "execute" | "search" | "think" | "other";
+export type ToolCallKind = "read" | "edit" | "execute" | "search" | "think" | "subagent" | "other";
+
+export type BackgroundTaskKind = "command" | "subagent" | "workflow" | "schedule" | "other";
+
+export type BackgroundTaskStatus = "running" | "completed" | "failed" | "cancelled";
+
+export interface BackgroundTaskRecord {
+  id: string;
+  kind: BackgroundTaskKind;
+  title: string;
+  subtitle?: string;
+  status: BackgroundTaskStatus;
+  startedAt: string;
+  completedAt?: string;
+  exitCode?: number;
+  detail?: string;
+  isDaemon?: boolean;
+  parentCallId?: string;
+}
 
 export type SessionEventType =
   | "user_message"
   | "assistant_delta"
   | "thought_delta"
   | "tool_call"
+  | "background_task_update"
   | "plan_update"
   | "approval_required"
   | "approval_resolved"
@@ -377,6 +397,7 @@ export type SessionEventType =
   | "available_commands_update"
   | "session_info_update"
   | "artifact_saved"
+  | "session_reverted"
   | "turn_done"
   | "turn_error"
   | "turn_cancelled";
@@ -411,6 +432,7 @@ export interface SessionEventPayloadMap {
   assistant_delta: { delta: string };
   thought_delta: { delta: string };
   tool_call: TurnToolCallRecord;
+  background_task_update: { task: BackgroundTaskRecord };
   plan_update: { entries: PlanStepEntry[]; focus?: string };
   approval_required: { approval: ApprovalRecord };
   approval_resolved: { approval: ApprovalRecord };
@@ -424,6 +446,11 @@ export interface SessionEventPayloadMap {
   available_commands_update: { availableCommands: AcpAvailableCommand[] };
   session_info_update: { title: string };
   artifact_saved: { artifact: ArtifactRecord };
+  session_reverted: {
+    removedMessageIds: string[];
+    reason: "revert" | "retry";
+    retryingMessageId?: string;
+  };
   turn_done: { message: ChatMessage; usage?: TurnUsageRecord };
   turn_error: { error: string };
   turn_cancelled: { reason: string };
@@ -480,6 +507,12 @@ export interface TurnToolCallRecord {
   status: string;
   detail?: string;
   kind?: ToolCallKind;
+  toolName?: string;
+  toolSummary?: string;
+  subagentRole?: string;
+  subagentType?: string;
+  isBackground?: boolean;
+  exitCode?: number;
   path?: string;
   lineStart?: number;
   lineEnd?: number;
@@ -500,6 +533,7 @@ export interface TurnActivityRecord {
   receipts: TurnApprovalReceipt[];
   planSteps?: PlanStepEntry[];
   focusText?: string;
+  backgroundTasks?: BackgroundTaskRecord[];
 }
 
 export interface GetSessionResponse {
@@ -514,9 +548,24 @@ export interface GetSessionResponse {
   recentUsage?: TurnUsageRecord[];
   turnActivities?: Record<string, TurnActivityRecord>;
   activeTurnActivity?: TurnActivityRecord | null;
+  lastTurnError?: string | null;
+  pendingAttachments?: MessageAttachmentRecord[];
   hasMoreMessages?: boolean;
   totalMessageCount?: number;
   artifactCount?: number;
+}
+
+export interface RetryMessageResponse {
+  status: "accepted";
+  userMessage: ChatMessage;
+  removedMessageIds: string[];
+}
+
+export interface RevertMessageResponse {
+  revertedMessageId: string;
+  removedMessageIds: string[];
+  restoredContent: string;
+  restoredAttachments: MessageAttachmentRecord[];
 }
 
 export interface SendMessageRequest {
@@ -1011,3 +1060,115 @@ export type TerminalServerMessage =
   | { type: "pong" }
   | { type: "exit"; exitCode: number | null; signal?: number | null }
   | { type: "error"; message: string };
+
+export type NotificationKind =
+  | "approval_required"
+  | "question_required"
+  | "turn_done"
+  | "turn_error";
+
+export type NotificationStatus = "unread" | "read" | "dismissed";
+
+export interface NotificationTurnSummary {
+  stopReason?: string | null;
+  isSoftError?: boolean;
+  durationMs?: number;
+  preview?: string;
+}
+
+export interface NotificationRecord {
+  id: string;
+  sessionId: string;
+  sessionTitle: string;
+  repoName: string | null;
+  providerId: string;
+  kind: NotificationKind;
+  title: string;
+  body: string;
+  status: NotificationStatus;
+  createdAt: string;
+  readAt: string | null;
+  resolvedAt: string | null;
+  approval?: ApprovalRecord;
+  question?: QuestionRecord;
+  turnSummary?: NotificationTurnSummary;
+}
+
+export interface ListNotificationsResponse {
+  notifications: NotificationRecord[];
+  unreadCount: number;
+  pendingApprovalCount: number;
+}
+
+export type NotificationStreamEventType =
+  | "notification_created"
+  | "notification_updated"
+  | "notifications_bulk_updated";
+
+export type NotificationStreamEvent =
+  | {
+      type: "notification_created";
+      notification: NotificationRecord;
+      unreadCount: number;
+      pendingApprovalCount: number;
+    }
+  | {
+      type: "notification_updated";
+      notification: NotificationRecord;
+      unreadCount: number;
+      pendingApprovalCount: number;
+    }
+  | {
+      type: "notifications_bulk_updated";
+      unreadCount: number;
+      pendingApprovalCount: number;
+    };
+
+export type ProviderQuotaSupportStatus =
+  | "available"
+  | "unsupported"
+  | "unauthenticated"
+  | "error";
+
+export type QuotaWindowKind =
+  | "5h"
+  | "weekly"
+  | "daily"
+  | "monthly"
+  | "burst"
+  | "credits"
+  | "custom";
+
+export interface ProviderQuotaBucket {
+  id: string;
+  label: string;
+  window: QuotaWindowKind;
+  windowLabel?: string;
+  remainingFraction: number | null;
+  usedValue?: number | null;
+  limitValue?: number | null;
+  unit?: string | null;
+  resetAt?: string | null;
+  description?: string;
+}
+
+export interface ProviderQuotaGroup {
+  id: string;
+  name: string;
+  description?: string;
+  models: string[];
+  buckets: ProviderQuotaBucket[];
+}
+
+export interface ProviderQuotaResponse {
+  providerId: string;
+  displayName: string;
+  status: ProviderQuotaSupportStatus;
+  tier?: ProviderMeta["tier"] | null;
+  summaryNote?: string | null;
+  groups: ProviderQuotaGroup[];
+  source: "cli_usage" | "api" | "mock" | "none";
+  fetchedAt: string;
+  cached: boolean;
+  error?: string | null;
+}

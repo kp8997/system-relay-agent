@@ -2216,102 +2216,27 @@ function createRelayAppWithResolvedRuntime(
     );
   };
 
-  app.post("/api/sessions/:id/messages", async (c) => {
-    const sessionId = c.req.param("id");
-    const detail = db.getSession(sessionId);
-    if (!detail) {
-      return c.json(errorBody("not_found", "Session not found"), 404);
-    }
+  interface StartTurnExecutionInput {
+    sessionId: string;
+    detail: NonNullable<ReturnType<RelayDatabase["getSession"]>>;
+    resolvedRepoPath: string | null;
+    resolvedAttachments: ResolvedAttachedResource[];
+    runtimePromptText: string;
+    turnImages: TurnImagePayload[];
+    priorMessages: ChatMessage[];
+  }
 
-    const body = await c.req.json<Partial<SendMessageRequest>>().catch(() => null);
-    if (!body || typeof body.content !== "string") {
-      return c.json(errorBody("bad_request", "Message content is required"), 400);
-    }
-    let attachmentIds: string[] = [];
-    if (body.attachmentIds !== undefined) {
-      if (
-        !Array.isArray(body.attachmentIds) ||
-        body.attachmentIds.some((id) => typeof id !== "string" || id.trim().length === 0)
-      ) {
-        return c.json(errorBody("bad_request", "attachmentIds must be an array of non-empty strings"), 400);
-      }
-      attachmentIds = Array.from(new Set(body.attachmentIds.map((id) => id.trim())));
-      if (attachmentIds.length > MAX_ATTACHMENTS_PER_MESSAGE) {
-        return c.json(
-          errorBody(
-            "bad_request",
-            `At most ${MAX_ATTACHMENTS_PER_MESSAGE} image attachments may be sent per message`
-          ),
-          400
-        );
-      }
-    }
-    if (body.content.trim().length === 0 && attachmentIds.length === 0) {
-      return c.json(errorBody("bad_request", "Message content is required"), 400);
-    }
-    const promptContent = body.content;
-    const runtimePromptText =
-      promptContent.trim().length > 0 ? promptContent : "Please inspect the attached image(s).";
-
-    if (activeTurns.has(sessionId)) {
-      return c.json(errorBody("conflict", "A turn is already active for this session"), 409);
-    }
-
-    let resolvedRepoPath: string | null = null;
-    if (detail.session.repoName !== null) {
-      try {
-        resolvedRepoPath = resolveRepoPath(config.reposRoot, detail.session.repoName);
-      } catch (error) {
-        const message =
-          error instanceof RepoPathError ? error.message : "Session repository is unavailable";
-        return c.json(errorBody("invalid_repo", message), 400);
-      }
-    }
-
-    let resolvedAttachments: ResolvedAttachedResource[] = [];
-    try {
-      resolvedAttachments = validateAttachedResources(
-        workspaceRoots,
-        detail.session.attachedResources
-      );
-    } catch (error) {
-      const message =
-        error instanceof ResourcePathError ? error.message : "Session attached resource is unavailable";
-      return c.json(errorBody("invalid_resource", message), 400);
-    }
-
-    if (resolvedRepoPath === null && resolvedAttachments.length === 0) {
-      return c.json(errorBody("invalid_resource", "Session has no valid repo or attached resource"), 400);
-    }
-
-    let userMessage: ChatMessage;
-    let turnImages: TurnImagePayload[] = [];
-    try {
-      userMessage = db.addMessage({
-        sessionId,
-        role: "user",
-        content: promptContent,
-        ...(attachmentIds.length > 0 ? { attachmentIds } : {})
-      });
-      if (attachmentIds.length > 0) {
-        const storedRows = db.listMessageAttachments(sessionId, userMessage.id);
-        turnImages = attachmentStore.loadTurnImages(storedRows);
-      }
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Failed to bind image attachments to message";
-      return c.json(errorBody("bad_request", message), 400);
-    }
-    safeAppendAndPublish(sessionId, "user_message", { message: userMessage });
-
+  const startTurnExecution = ({
+    sessionId,
+    detail,
+    resolvedRepoPath,
+    resolvedAttachments,
+    runtimePromptText,
+    turnImages,
+    priorMessages
+  }: StartTurnExecutionInput): void => {
     if (!activeRuntime) {
-      return failImmediate(
-        c,
-        sessionId,
-        userMessage,
-        "runtime_unavailable",
-        `Runtime mode "${config.runtimeMode}" is not configured`
-      );
+      throw new Error("Active runtime is required to start turn execution");
     }
 
     const abortController = new AbortController();
@@ -2354,7 +2279,7 @@ function createRelayAppWithResolvedRuntime(
           acpConfig: detail.session.acpConfig,
           prompt: runtimePromptText,
           ...(turnImages.length > 0 ? { images: turnImages } : {}),
-          priorMessages: detail.messages,
+          priorMessages,
           signal: abortController.signal,
           onDelta(delta) {
             if (!delta || abortController.signal.aborted) {
@@ -2630,6 +2555,7 @@ function createRelayAppWithResolvedRuntime(
         const recordedUsage = usage
           ? db.recordTurnUsage({
               sessionId,
+              messageId: assistantMessage.id,
               providerId: detail.session.providerId,
               modelId: detail.session.model,
               ...usage
@@ -2670,6 +2596,115 @@ function createRelayAppWithResolvedRuntime(
     })();
 
     activeTurns.set(sessionId, { abortController, done });
+  };
+
+  app.post("/api/sessions/:id/messages", async (c) => {
+    const sessionId = c.req.param("id");
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+
+    const body = await c.req.json<Partial<SendMessageRequest>>().catch(() => null);
+    if (!body || typeof body.content !== "string") {
+      return c.json(errorBody("bad_request", "Message content is required"), 400);
+    }
+    let attachmentIds: string[] = [];
+    if (body.attachmentIds !== undefined) {
+      if (
+        !Array.isArray(body.attachmentIds) ||
+        body.attachmentIds.some((id) => typeof id !== "string" || id.trim().length === 0)
+      ) {
+        return c.json(errorBody("bad_request", "attachmentIds must be an array of non-empty strings"), 400);
+      }
+      attachmentIds = Array.from(new Set(body.attachmentIds.map((id) => id.trim())));
+      if (attachmentIds.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+        return c.json(
+          errorBody(
+            "bad_request",
+            `At most ${MAX_ATTACHMENTS_PER_MESSAGE} image attachments may be sent per message`
+          ),
+          400
+        );
+      }
+    }
+    if (body.content.trim().length === 0 && attachmentIds.length === 0) {
+      return c.json(errorBody("bad_request", "Message content is required"), 400);
+    }
+    const promptContent = body.content;
+    const runtimePromptText =
+      promptContent.trim().length > 0 ? promptContent : "Please inspect the attached image(s).";
+
+    if (activeTurns.has(sessionId)) {
+      return c.json(errorBody("conflict", "A turn is already active for this session"), 409);
+    }
+
+    let resolvedRepoPath: string | null = null;
+    if (detail.session.repoName !== null) {
+      try {
+        resolvedRepoPath = resolveRepoPath(config.reposRoot, detail.session.repoName);
+      } catch (error) {
+        const message =
+          error instanceof RepoPathError ? error.message : "Session repository is unavailable";
+        return c.json(errorBody("invalid_repo", message), 400);
+      }
+    }
+
+    let resolvedAttachments: ResolvedAttachedResource[] = [];
+    try {
+      resolvedAttachments = validateAttachedResources(
+        workspaceRoots,
+        detail.session.attachedResources
+      );
+    } catch (error) {
+      const message =
+        error instanceof ResourcePathError ? error.message : "Session attached resource is unavailable";
+      return c.json(errorBody("invalid_resource", message), 400);
+    }
+
+    if (resolvedRepoPath === null && resolvedAttachments.length === 0) {
+      return c.json(errorBody("invalid_resource", "Session has no valid repo or attached resource"), 400);
+    }
+
+    let userMessage: ChatMessage;
+    let turnImages: TurnImagePayload[] = [];
+    try {
+      userMessage = db.addMessage({
+        sessionId,
+        role: "user",
+        content: promptContent,
+        ...(attachmentIds.length > 0 ? { attachmentIds } : {})
+      });
+      if (attachmentIds.length > 0) {
+        const storedRows = db.listMessageAttachments(sessionId, userMessage.id);
+        turnImages = attachmentStore.loadTurnImages(storedRows);
+      }
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Failed to bind image attachments to message";
+      return c.json(errorBody("bad_request", message), 400);
+    }
+    safeAppendAndPublish(sessionId, "user_message", { message: userMessage });
+
+    if (!activeRuntime) {
+      return failImmediate(
+        c,
+        sessionId,
+        userMessage,
+        "runtime_unavailable",
+        `Runtime mode "${config.runtimeMode}" is not configured`
+      );
+    }
+
+    startTurnExecution({
+      sessionId,
+      detail,
+      resolvedRepoPath,
+      resolvedAttachments,
+      runtimePromptText,
+      turnImages,
+      priorMessages: detail.messages
+    });
 
     const payload: SendMessageResponse = {
       status: "accepted",
