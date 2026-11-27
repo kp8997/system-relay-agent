@@ -19,6 +19,8 @@ import type {
   CreateSessionResponse,
   DeleteArtifactResponse,
   DeleteDocumentResponse,
+  DeleteSessionAttachmentResponse,
+  DeleteSessionResponse,
   DeleteSkillResponse,
   DocumentZone,
   GetDocumentContentResponse,
@@ -57,6 +59,7 @@ import type {
   UpdateSessionResponse,
   UpdateSkillRequest,
   UpdateSkillResponse,
+  UploadSessionAttachmentResponse,
   UpsertPullRequestRequest
 } from "../shared/chat.js";
 import type { HealthResponse } from "../shared/health.js";
@@ -142,6 +145,11 @@ import {
   type ProviderControl
 } from "./providerControl.js";
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
+import {
+  createSessionAttachmentStore,
+  MAX_RAW_UPLOAD_BYTES,
+  SessionAttachmentError
+} from "./sessionAttachments.js";
 import {
   discoverExternalSkills,
   importExternalSkill,
@@ -395,6 +403,14 @@ function resolveProviderRegistry(
   });
 }
 
+function resolveSessionAttachmentsRoot(config: ServerConfig): string {
+  const configured = config.sessionAttachmentsRoot?.trim();
+  if (configured) {
+    return configured;
+  }
+  return path.join(path.dirname(path.resolve(config.reposRoot)), "session_attachments");
+}
+
 function resolveActiveRuntime(
   config: ServerConfig,
   providedRuntime?: AgentRuntime,
@@ -411,6 +427,7 @@ function resolveActiveRuntime(
     return createDockerAcpRuntime({
       ...sandbox,
       reposRoot: config.reposRoot,
+      sessionAttachmentsRoot: resolveSessionAttachmentsRoot(config),
       providerRegistry
     });
   }
@@ -465,6 +482,7 @@ function createRelayAppWithResolvedRuntime(
     contextRoot: config.sandbox?.contextRoot ?? DEFAULT_CONTEXT_ROOT,
     uploadedDocsRoot: config.sandbox?.uploadedDocsRoot ?? DEFAULT_UPLOADED_DOCS_ROOT
   };
+  const attachmentStore = createSessionAttachmentStore(resolveSessionAttachmentsRoot(config));
 
   app.use("/api/*", createTailscaleAuthMiddleware(config.auth));
 
@@ -1830,6 +1848,167 @@ function createRelayAppWithResolvedRuntime(
       activeTurn: activeTurns.has(sessionId),
       artifactCount: db.countSessionArtifacts(sessionId)
     });
+  });
+
+  app.delete("/api/sessions/:id", async (c) => {
+    const sessionId = c.req.param("id");
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    if (activeTurns.has(sessionId)) {
+      return c.json(errorBody("conflict", "Cannot delete a session while a turn is active"), 409);
+    }
+
+    await activeRuntime?.invalidateSession?.(sessionId);
+    const deleted = db.deleteSession(sessionId);
+    if (!deleted) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    attachmentStore.deleteSessionDirectory(sessionId);
+    const payload: DeleteSessionResponse = { deleted: true, id: sessionId };
+    return c.json(payload, 200);
+  });
+
+  const respondAttachmentError = (c: Context, error: unknown) => {
+    if (error instanceof SessionAttachmentError) {
+      return c.json(errorBody(error.code, error.message), error.status);
+    }
+    const message = error instanceof Error ? error.message : "Image attachment operation failed";
+    return c.json(errorBody("bad_request", message), 400);
+  };
+
+  app.post("/api/sessions/:id/attachments", async (c) => {
+    const sessionId = c.req.param("id");
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+
+    const contentType = c.req.header("content-type") ?? "";
+    const rawClone = c.req.raw.clone();
+
+    let filename = "";
+    let declaredMime = "";
+    let buffer: Buffer | null = null;
+
+    if (contentType.toLowerCase().startsWith("image/")) {
+      declaredMime = contentType.split(";")[0]?.trim() ?? "";
+      filename = c.req.header("x-filename")?.trim() ?? "";
+      buffer = Buffer.from(await c.req.arrayBuffer());
+      void rawClone.body?.cancel().catch(() => {});
+    } else {
+      try {
+        const formData = await c.req.formData();
+        void rawClone.body?.cancel().catch(() => {});
+        const fileEntry = formData.get("file");
+        if (!fileEntry || typeof fileEntry === "string") {
+          return c.json(errorBody("bad_request", "Multipart field 'file' is required"), 400);
+        }
+        if (fileEntry.size > MAX_RAW_UPLOAD_BYTES) {
+          return c.json(
+            errorBody(
+              "payload_too_large",
+              `Raw image (${fileEntry.size} bytes) exceeds 15 MB maximum upload ceiling`
+            ),
+            413
+          );
+        }
+        filename = typeof (fileEntry as File).name === "string" ? (fileEntry as File).name : "";
+        declaredMime = fileEntry.type;
+        buffer = Buffer.from(await fileEntry.arrayBuffer());
+      } catch {
+        if (!contentType.toLowerCase().includes("multipart/form-data")) {
+          void rawClone.body?.cancel().catch(() => {});
+          return c.json(
+            errorBody("bad_request", "Expected multipart/form-data or image/* upload body"),
+            400
+          );
+        }
+        try {
+          const rawBuf = Buffer.from(await rawClone.arrayBuffer());
+          const parsed = parseMultipartBuffer(rawBuf, contentType);
+          if (!parsed.file) {
+            return c.json(errorBody("bad_request", "Multipart field 'file' is required"), 400);
+          }
+          filename = parsed.file.name;
+          declaredMime = parsed.file.type;
+          buffer = parsed.file.buffer;
+        } catch (err) {
+          return respondAttachmentError(c, err);
+        }
+      }
+    }
+
+    if (!buffer) {
+      return c.json(errorBody("bad_request", "Uploaded image payload is missing"), 400);
+    }
+
+    try {
+      const prepared = await attachmentStore.prepareUpload({
+        sessionId,
+        buffer,
+        filename,
+        declaredMime
+      });
+      const attachment = db.createPendingAttachment({
+        id: prepared.id,
+        sessionId,
+        filename: prepared.filename,
+        storedName: prepared.storedName,
+        mimeType: prepared.mimeType,
+        sizeBytes: prepared.sizeBytes,
+        sha256: prepared.sha256,
+        createdAt: prepared.createdAt
+      });
+      const payload: UploadSessionAttachmentResponse = { attachment };
+      return c.json(payload, 201);
+    } catch (error) {
+      return respondAttachmentError(c, error);
+    }
+  });
+
+  app.get("/api/sessions/:id/attachments/:attachmentId", (c) => {
+    const sessionId = c.req.param("id");
+    const attachmentId = c.req.param("attachmentId");
+    const stored = db.getAttachment(sessionId, attachmentId);
+    if (!stored) {
+      return c.json(errorBody("not_found", "Attachment not found"), 404);
+    }
+
+    try {
+      const bytes = attachmentStore.readAttachmentBytes(sessionId, stored.storedName);
+      return new Response(new Uint8Array(bytes), {
+        status: 200,
+        headers: {
+          "Content-Type": stored.record.mimeType,
+          "Content-Length": String(bytes.length),
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "private, max-age=3600"
+        }
+      });
+    } catch (error) {
+      return respondAttachmentError(c, error);
+    }
+  });
+
+  app.delete("/api/sessions/:id/attachments/:attachmentId", (c) => {
+    const sessionId = c.req.param("id");
+    const attachmentId = c.req.param("attachmentId");
+    const outcome = db.deletePendingAttachment(sessionId, attachmentId);
+    if (outcome.outcome === "not_found") {
+      return c.json(errorBody("not_found", "Attachment not found"), 404);
+    }
+    if (outcome.outcome === "already_bound") {
+      return c.json(
+        errorBody("conflict", "Committed message attachments cannot be deleted individually"),
+        409
+      );
+    }
+
+    attachmentStore.deleteAttachmentFile(sessionId, outcome.attachment.storedName);
+    const payload: DeleteSessionAttachmentResponse = { deleted: true, id: attachmentId };
+    return c.json(payload, 200);
   });
 
   app.get("/api/sessions/:id/usage", (c) => {

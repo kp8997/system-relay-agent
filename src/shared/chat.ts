@@ -87,6 +87,7 @@ export interface ProviderCapabilitiesResponse {
   providerId: string;
   agentInfo: AcpAgentInfo | null;
   agentCapabilities: Record<string, unknown>;
+  supportsImagePrompt?: boolean;
   authMethods: AcpAuthMethod[];
   configOptions: AcpConfigOption[];
   modes: AcpModeInfo[];
@@ -287,11 +288,25 @@ export interface SessionRecord {
 
 export type ChatRole = "user" | "assistant";
 
+export type MessageAttachmentMimeType = "image/png" | "image/jpeg" | "image/webp";
+
+export interface MessageAttachmentRecord {
+  id: string;
+  sessionId: string;
+  messageId: string | null;
+  filename: string;
+  mimeType: MessageAttachmentMimeType;
+  sizeBytes: number;
+  url: string;
+  createdAt: string;
+}
+
 export interface ChatMessage {
   id: string;
   sessionId: string;
   role: ChatRole;
   content: string;
+  attachments?: MessageAttachmentRecord[];
   createdAt: string;
 }
 
@@ -506,6 +521,21 @@ export interface GetSessionResponse {
 
 export interface SendMessageRequest {
   content: string;
+  attachmentIds?: string[];
+}
+
+export interface UploadSessionAttachmentResponse {
+  attachment: MessageAttachmentRecord;
+}
+
+export interface DeleteSessionAttachmentResponse {
+  deleted: true;
+  id: string;
+}
+
+export interface DeleteSessionResponse {
+  deleted: true;
+  id: string;
 }
 
 export interface SendMessageResponse {

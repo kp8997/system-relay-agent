@@ -1,0 +1,194 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import sharp from "sharp";
+import { afterEach, describe, expect, it } from "vitest";
+import { createRelayApp } from "../app.js";
+import { loadServerConfig } from "../config.js";
+import { createDatabase } from "../db.js";
+import {
+  MAX_RAW_UPLOAD_BYTES,
+  MAX_STORED_IMAGE_BYTES,
+  optimizeImageBuffer
+} from "../sessionAttachments.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("SessionAttachmentStore and HTTP routes", () => {
+  it("passes small sharp PNGs untouched, optimizes large/high-res PNGs to WebP, and enforces magic bytes & 4 MB / 15 MB limits", async () => {
+    const smallPng = await sharp({
+      create: {
+        width: 120,
+        height: 80,
+        channels: 4,
+        background: { r: 24, g: 112, b: 220, alpha: 1 }
+      }
+    })
+      .png()
+      .toBuffer();
+
+    const smallResult = await optimizeImageBuffer(smallPng, {
+      filename: "snippet.png",
+      declaredMime: "image/png"
+    });
+    expect(smallResult.wasOptimized).toBe(false);
+    expect(smallResult.mimeType).toBe("image/png");
+    expect(smallResult.buffer.equals(smallPng)).toBe(true);
+
+    // Oversized dimensions (> 2560px) trigger resize + metadata-free WebP optimization.
+    const largeHiRes = await sharp({
+      create: {
+        width: 3200,
+        height: 1800,
+        channels: 3,
+        background: { r: 15, g: 23, b: 42 }
+      }
+    })
+      .withMetadata({ exif: { IFD0: { ImageDescription: "Sensitive GPS metadata" } } })
+      .jpeg({ quality: 95 })
+      .toBuffer();
+
+    const optimized = await optimizeImageBuffer(largeHiRes, {
+      filename: "photo.jpg",
+      declaredMime: "image/jpeg"
+    });
+    expect(optimized.buffer.length).toBeLessThanOrEqual(MAX_STORED_IMAGE_BYTES);
+    expect(optimized.wasOptimized).toBe(true);
+    expect(optimized.mimeType).toBe("image/webp");
+    const outMeta = await sharp(optimized.buffer).metadata();
+    expect(Math.max(outMeta.width ?? 0, outMeta.height ?? 0)).toBeLessThanOrEqual(2560);
+    expect(outMeta.exif).toBeUndefined();
+
+    // Spoofed text bytes claiming .png fail magic-byte validation with 415.
+    await expect(
+      optimizeImageBuffer(Buffer.from("not-really-a-png"), {
+        filename: "spoof.png",
+        declaredMime: "image/png"
+      })
+    ).rejects.toMatchObject({ status: 415 });
+
+    // Raw upload above 15 MB fails immediately with 413.
+    const tooLargeBuffer = Buffer.alloc(MAX_RAW_UPLOAD_BYTES + 1, 0x00);
+    await expect(optimizeImageBuffer(tooLargeBuffer)).rejects.toMatchObject({ status: 413 });
+  });
+
+  it("uploads, serves, deletes pending drafts, and cleans up session directories on delete", async () => {
+    const baseDir = makeTempDir("relay-attach-api-");
+    const reposRoot = path.join(baseDir, "repos");
+    const attachmentsRoot = path.join(baseDir, "session_attachments");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+
+    const config = {
+      ...loadServerConfig({}),
+      dbPath: ":memory:",
+      reposRoot,
+      sessionAttachmentsRoot: attachmentsRoot,
+      auth: {
+        allowedTailscaleUser: "alice",
+        isProduction: false,
+        devAuthBypass: true,
+        devAuthUser: "alice"
+      }
+    };
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config, db });
+
+    try {
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "alpha" })
+      });
+      expect(createRes.status).toBe(201);
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const pngBytes = await sharp({
+        create: {
+          width: 48,
+          height: 48,
+          channels: 3,
+          background: { r: 220, g: 50, b: 60 }
+        }
+      })
+        .png()
+        .toBuffer();
+
+      const form = new FormData();
+      form.append("file", new File([new Uint8Array(pngBytes)], "diag.png", { type: "image/png" }));
+
+      const uploadRes = await app.request(`/api/sessions/${session.id}/attachments`, {
+        method: "POST",
+        body: form
+      });
+      expect(uploadRes.status).toBe(201);
+      const { attachment } = (await uploadRes.json()) as {
+        attachment: { id: string; url: string; mimeType: string; sizeBytes: number };
+      };
+      expect(attachment.mimeType).toBe("image/png");
+      expect(attachment.url).toBe(`/api/sessions/${session.id}/attachments/${attachment.id}`);
+
+      const fetchRes = await app.request(attachment.url);
+      expect(fetchRes.status).toBe(200);
+      expect(fetchRes.headers.get("content-type")).toBe("image/png");
+      expect(fetchRes.headers.get("x-content-type-options")).toBe("nosniff");
+      const fetchedBytes = Buffer.from(await fetchRes.arrayBuffer());
+      expect(fetchedBytes.equals(pngBytes)).toBe(true);
+
+      // Delete pending draft succeeds and removes file.
+      const deleteAttRes = await app.request(attachment.url, { method: "DELETE" });
+      expect(deleteAttRes.status).toBe(200);
+      const afterDeleteGet = await app.request(attachment.url);
+      expect(afterDeleteGet.status).toBe(404);
+
+      // Upload another image, bind via SQLite message_attachments, then delete session to verify disk cleanup.
+      const form2 = new FormData();
+      form2.append("file", new File([new Uint8Array(pngBytes)], "saved.png", { type: "image/png" }));
+      const upload2Res = await app.request(`/api/sessions/${session.id}/attachments`, {
+        method: "POST",
+        body: form2
+      });
+      const upload2Body = (await upload2Res.json()) as { attachment: { id: string } };
+      const msg = db.addMessage({
+        sessionId: session.id,
+        role: "user",
+        content: "Look at this",
+        attachmentIds: [upload2Body.attachment.id]
+      });
+      expect(msg.attachments).toHaveLength(1);
+
+      const hydrated = db.getSession(session.id);
+      expect(hydrated?.messages[0]?.attachments?.[0]?.id).toBe(upload2Body.attachment.id);
+
+      // Cannot delete already-bound attachment individually -> 409.
+      const boundDelRes = await app.request(
+        `/api/sessions/${session.id}/attachments/${upload2Body.attachment.id}`,
+        { method: "DELETE" }
+      );
+      expect(boundDelRes.status).toBe(409);
+
+      // Session directory exists prior to session delete, removed after DELETE /api/sessions/:id.
+      const sessionAttDir = path.join(attachmentsRoot, session.id);
+      expect(fs.existsSync(sessionAttDir)).toBe(true);
+      const delSessionRes = await app.request(`/api/sessions/${session.id}`, { method: "DELETE" });
+      expect(delSessionRes.status).toBe(200);
+      expect(fs.existsSync(sessionAttDir)).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+});

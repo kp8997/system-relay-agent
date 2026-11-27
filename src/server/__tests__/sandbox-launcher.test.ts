@@ -728,4 +728,43 @@ describe("Docker Sandbox Launcher", () => {
     };
     expect(recordedEnv.GH_TOKEN).toBe("sandbox_pat_secret_123");
   });
+
+  it("mounts only the active session attachments directory read-only when configured", () => {
+    const baseDir = makeTempDir("relay-sandbox-attachments-");
+    const reposRoot = path.join(baseDir, "repos");
+    fs.mkdirSync(path.join(reposRoot, "alpha"), { recursive: true });
+    const attachmentsRoot = path.join(baseDir, "session_attachments");
+
+    const args = buildDockerSandboxArgs(
+      {
+        reposRoot,
+        sessionAttachmentsRoot: attachmentsRoot
+      },
+      {
+        sessionId: "sess-img-99",
+        repoName: "alpha",
+        mode: "plan"
+      }
+    );
+
+    const expectedHostDir = path.join(path.resolve(attachmentsRoot), "sess-img-99");
+    expect(fs.existsSync(expectedHostDir)).toBe(true);
+    expect(args).toEqual(
+      expect.arrayContaining([`${expectedHostDir}:/workspace/session_attachments:ro`])
+    );
+
+    expect(() =>
+      buildDockerSandboxArgs(
+        {
+          reposRoot,
+          sessionAttachmentsRoot: attachmentsRoot
+        },
+        {
+          sessionId: "../escape",
+          repoName: "alpha",
+          mode: "plan"
+        }
+      )
+    ).toThrow(/Invalid sessionId/);
+  });
 });

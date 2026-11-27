@@ -32,6 +32,7 @@ export { DEFAULT_CONTEXT_ROOT, DEFAULT_UPLOADED_DOCS_ROOT, type SandboxConfig };
 
 export const DEFAULT_DOC_MAX_FILE_BYTES = 25 * 1024 * 1024;
 export const DEFAULT_DOC_MAX_TOTAL_BYTES = 500 * 1024 * 1024;
+export const DEFAULT_SESSION_ATTACHMENTS_ROOT = "./workspace/session_attachments";
 
 export interface DocumentStorageConfig {
   maxFileBytes: number;
@@ -50,6 +51,7 @@ export interface ServerConfig {
   port: number;
   dbPath: string;
   reposRoot: string;
+  sessionAttachmentsRoot?: string;
   auth: TailscaleAuthOptions;
   runtimeMode: RuntimeMode;
   staticDir?: string;
@@ -59,6 +61,7 @@ export interface ServerConfig {
 }
 
 export interface LoadedServerConfig extends ServerConfig {
+  sessionAttachmentsRoot: string;
   sandbox: SandboxConfig;
   documents: DocumentStorageConfig;
   github: GitHubBrokerConfig;
@@ -209,6 +212,8 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): LoadedSe
     port: parsePort(env.PORT),
     dbPath: env.DB_PATH?.trim() || "./data/relay.db",
     reposRoot: env.REPOS_ROOT?.trim() || "./workspace/repos",
+    sessionAttachmentsRoot:
+      env.SESSION_ATTACHMENTS_ROOT?.trim() || DEFAULT_SESSION_ATTACHMENTS_ROOT,
     auth: {
       allowedTailscaleUser,
       isProduction,
