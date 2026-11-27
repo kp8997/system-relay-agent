@@ -13,10 +13,14 @@ import {
   type AttachedResource,
   type ChatMessage,
   type ContextUsageSnapshot,
+  type PlanStepEntry,
+  type PlanStepStatus,
   type ProviderMeta,
   type QuestionAnswer,
   type ReasoningEffort,
   type SessionMode,
+  type ToolCallKind,
+  type TurnToolCallRecord,
   type TurnUsageSummary
 } from "../shared/chat.js";
 import { WarmAcpSessionPool, type WarmPoolEntrySnapshot } from "./sessionPool.js";
@@ -51,11 +55,11 @@ export interface AcpCapabilitiesSnapshot {
   fetchedAt: string;
 }
 
-export interface ToolCallUpdate {
-  callId: string;
-  title: string;
-  status: string;
-  detail?: string;
+export type ToolCallUpdate = TurnToolCallRecord;
+
+export interface PlanUpdateEvent {
+  entries: PlanStepEntry[];
+  focus?: string;
 }
 
 export interface PermissionRequestOutcome {
@@ -86,6 +90,7 @@ export interface RunTurnInput {
   onDelta: (delta: string) => void | Promise<void>;
   onThoughtDelta?: (delta: string) => void | Promise<void>;
   onToolCall?: (update: ToolCallUpdate) => void | Promise<void>;
+  onPlanUpdate?: (update: PlanUpdateEvent) => void | Promise<void>;
   onUsageUpdate?: (usage: ContextUsageSnapshot) => void | Promise<void>;
   onConfigOptionUpdate?: (update: {
     configOptions: AcpConfigOption[];
@@ -272,6 +277,7 @@ type ParsedSessionUpdate =
   | { kind: "message"; delta: string }
   | { kind: "thought"; delta: string }
   | { kind: "tool_call"; update: ToolCallUpdate }
+  | { kind: "plan_update"; entries: PlanStepEntry[]; focus?: string }
   | { kind: "usage_update"; usage: ContextUsageSnapshot }
   | { kind: "config_option_update"; configOptions: AcpConfigOption[] }
   | { kind: "current_mode_update"; modeId: string }
@@ -567,7 +573,311 @@ function extractToolCallDetail(updateObj: Record<string, unknown>): string | und
   return undefined;
 }
 
-function extractSessionUpdate(
+const MAX_TOOL_DIFF_BYTES = 512 * 1024;
+const MAX_LCS_LINES = 1500;
+
+function toPositiveLineInt(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return undefined;
+  }
+  const truncated = Math.trunc(value);
+  return truncated >= 1 ? truncated : undefined;
+}
+
+function normalizePlanStatus(raw: unknown): PlanStepStatus {
+  if (typeof raw !== "string") {
+    return "pending";
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "completed" || normalized === "done") {
+    return "completed";
+  }
+  if (normalized === "in_progress" || normalized === "running" || normalized === "active") {
+    return "in_progress";
+  }
+  return "pending";
+}
+
+function parsePlanEntries(rawEntries: unknown): PlanStepEntry[] {
+  if (!Array.isArray(rawEntries)) {
+    return [];
+  }
+  const entries: PlanStepEntry[] = [];
+  for (const item of rawEntries) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const obj = item as Record<string, unknown>;
+    const rawContent =
+      typeof obj.content === "string"
+        ? obj.content
+        : typeof obj.title === "string"
+          ? obj.title
+          : typeof obj.step === "string"
+            ? obj.step
+            : "";
+    const content = rawContent.trim();
+    if (!content) {
+      continue;
+    }
+    const rawPriority = typeof obj.priority === "string" ? obj.priority.trim().toLowerCase() : "";
+    const priority =
+      rawPriority === "high" || rawPriority === "medium" || rawPriority === "low"
+        ? rawPriority
+        : undefined;
+    entries.push({
+      content,
+      status: normalizePlanStatus(obj.status),
+      ...(priority ? { priority } : {})
+    });
+  }
+  return entries;
+}
+
+function normalizeToolCallKind(
+  rawKind: unknown,
+  title: string,
+  rawInput?: Record<string, unknown>
+): ToolCallKind | undefined {
+  const kindToken = typeof rawKind === "string" ? rawKind.trim().toLowerCase() : "";
+  if (
+    kindToken === "read" ||
+    kindToken === "edit" ||
+    kindToken === "execute" ||
+    kindToken === "search" ||
+    kindToken === "think" ||
+    kindToken === "other"
+  ) {
+    return kindToken;
+  }
+  if (/write|patch|create|delete|replace|update/.test(kindToken)) {
+    return "edit";
+  }
+  if (/view|inspect|file/.test(kindToken)) {
+    return "read";
+  }
+  if (/bash|shell|terminal|command|run/.test(kindToken)) {
+    return "execute";
+  }
+  if (/grep|glob|find|list/.test(kindToken)) {
+    return "search";
+  }
+  if (rawInput && typeof rawInput.command === "string" && rawInput.command.trim().length > 0) {
+    return "execute";
+  }
+  const titleLower = title.toLowerCase();
+  if (/\b(edit|write|patch|replace|create file|update file|save)\b/.test(titleLower)) {
+    return "edit";
+  }
+  if (/\b(grep|search|glob|find files|list dir)\b/.test(titleLower)) {
+    return "search";
+  }
+  if (/\b(read|view|analyze|analyz|inspect|file )\b/.test(titleLower)) {
+    return "read";
+  }
+  if (/\b(run|command|exec|terminal|bash|test|lint|build)\b/.test(titleLower)) {
+    return "execute";
+  }
+  return undefined;
+}
+
+function extractToolCallLocation(updateObj: Record<string, unknown>): {
+  path?: string;
+  lineStart?: number;
+  lineEnd?: number;
+} {
+  if (Array.isArray(updateObj.locations)) {
+    for (const loc of updateObj.locations) {
+      if (!loc || typeof loc !== "object") {
+        continue;
+      }
+      const locObj = loc as Record<string, unknown>;
+      const locPath =
+        typeof locObj.path === "string" && locObj.path.length > 0
+          ? locObj.path
+          : typeof locObj.uri === "string" && locObj.uri.length > 0
+            ? locObj.uri
+            : undefined;
+      const lineStart =
+        toPositiveLineInt(locObj.startLine) ??
+        toPositiveLineInt(locObj.lineStart) ??
+        toPositiveLineInt(locObj.line);
+      const rawLineEnd = toPositiveLineInt(locObj.endLine) ?? toPositiveLineInt(locObj.lineEnd);
+      const lineEnd =
+        rawLineEnd !== undefined && (lineStart === undefined || rawLineEnd >= lineStart)
+          ? rawLineEnd
+          : undefined;
+      if (locPath || lineStart !== undefined) {
+        return {
+          ...(locPath ? { path: locPath } : {}),
+          ...(lineStart !== undefined ? { lineStart } : {}),
+          ...(lineEnd !== undefined ? { lineEnd } : {})
+        };
+      }
+    }
+  }
+  if (updateObj.rawInput && typeof updateObj.rawInput === "object") {
+    const raw = updateObj.rawInput as Record<string, unknown>;
+    const rawPath =
+      typeof raw.path === "string" && raw.path.length > 0
+        ? raw.path
+        : typeof raw.file_path === "string" && raw.file_path.length > 0
+          ? raw.file_path
+          : typeof raw.filePath === "string" && raw.filePath.length > 0
+            ? raw.filePath
+            : undefined;
+    const lineStart =
+      toPositiveLineInt(raw.StartLine) ??
+      toPositiveLineInt(raw.startLine) ??
+      toPositiveLineInt(raw.lineStart) ??
+      toPositiveLineInt(raw.line) ??
+      toPositiveLineInt(raw.offset);
+    const rawLineEnd =
+      toPositiveLineInt(raw.EndLine) ??
+      toPositiveLineInt(raw.endLine) ??
+      toPositiveLineInt(raw.lineEnd);
+    const lineEnd =
+      rawLineEnd !== undefined && (lineStart === undefined || rawLineEnd >= lineStart)
+        ? rawLineEnd
+        : undefined;
+    if (rawPath || lineStart !== undefined) {
+      return {
+        ...(rawPath ? { path: rawPath } : {}),
+        ...(lineStart !== undefined ? { lineStart } : {}),
+        ...(lineEnd !== undefined ? { lineEnd } : {})
+      };
+    }
+  }
+  return {};
+}
+
+function splitDiffLines(text: string): string[] {
+  if (!text) {
+    return [];
+  }
+  const normalized = text.endsWith("\n") ? text.slice(0, -1) : text;
+  if (!normalized && text.length === 1) {
+    return [""];
+  }
+  return normalized.length === 0 ? [] : normalized.split("\n");
+}
+
+function countDiffLines(
+  oldText: string,
+  newText: string
+): { linesAdded: number; linesRemoved: number } | undefined {
+  const totalBytes = Buffer.byteLength(oldText, "utf8") + Buffer.byteLength(newText, "utf8");
+  if (totalBytes > MAX_TOOL_DIFF_BYTES) {
+    return undefined;
+  }
+  const oldLines = splitDiffLines(oldText);
+  const newLines = splitDiffLines(newText);
+
+  let prefix = 0;
+  while (
+    prefix < oldLines.length &&
+    prefix < newLines.length &&
+    oldLines[prefix] === newLines[prefix]
+  ) {
+    prefix += 1;
+  }
+
+  let oldSuffix = oldLines.length - 1;
+  let newSuffix = newLines.length - 1;
+  while (oldSuffix >= prefix && newSuffix >= prefix && oldLines[oldSuffix] === newLines[newSuffix]) {
+    oldSuffix -= 1;
+    newSuffix -= 1;
+  }
+
+  const oldMid = oldLines.slice(prefix, oldSuffix + 1);
+  const newMid = newLines.slice(prefix, newSuffix + 1);
+  if (oldMid.length === 0 && newMid.length === 0) {
+    return { linesAdded: 0, linesRemoved: 0 };
+  }
+  if (oldMid.length === 0) {
+    return { linesAdded: newMid.length, linesRemoved: 0 };
+  }
+  if (newMid.length === 0) {
+    return { linesAdded: 0, linesRemoved: oldMid.length };
+  }
+
+  if (oldMid.length > MAX_LCS_LINES || newMid.length > MAX_LCS_LINES) {
+    return { linesAdded: newMid.length, linesRemoved: oldMid.length };
+  }
+
+  // Rolling 1D DP row for LCS length to avoid matching middle unchanged lines as add+remove.
+  let prevRow = new Uint32Array(newMid.length + 1);
+  let currRow = new Uint32Array(newMid.length + 1);
+  for (let i = 1; i <= oldMid.length; i += 1) {
+    currRow.fill(0);
+    for (let j = 1; j <= newMid.length; j += 1) {
+      if (oldMid[i - 1] === newMid[j - 1]) {
+        currRow[j] = (prevRow[j - 1] ?? 0) + 1;
+      } else {
+        const up = prevRow[j] ?? 0;
+        const left = currRow[j - 1] ?? 0;
+        currRow[j] = up >= left ? up : left;
+      }
+    }
+    const tmp = prevRow;
+    prevRow = currRow;
+    currRow = tmp;
+  }
+
+  const lcs = prevRow[newMid.length] ?? 0;
+  return {
+    linesRemoved: oldMid.length - lcs,
+    linesAdded: newMid.length - lcs
+  };
+}
+
+function extractToolCallDiffStats(
+  updateObj: Record<string, unknown>
+): { linesAdded: number; linesRemoved: number } | undefined {
+  let totalAdded = 0;
+  let totalRemoved = 0;
+  let sawDiff = false;
+
+  const accumulateDiffObj = (obj: Record<string, unknown>) => {
+    const oldText = typeof obj.oldText === "string" ? obj.oldText : typeof obj.old_text === "string" ? obj.old_text : null;
+    const newText = typeof obj.newText === "string" ? obj.newText : typeof obj.new_text === "string" ? obj.new_text : null;
+    if (oldText === null && newText === null) {
+      return;
+    }
+    const counts = countDiffLines(oldText ?? "", newText ?? "");
+    if (!counts) {
+      return;
+    }
+    sawDiff = true;
+    totalAdded += counts.linesAdded;
+    totalRemoved += counts.linesRemoved;
+  };
+
+  if (Array.isArray(updateObj.content)) {
+    for (const entry of updateObj.content) {
+      if (!entry || typeof entry !== "object") {
+        continue;
+      }
+      const entryObj = entry as Record<string, unknown>;
+      if (entryObj.type === "diff" || "oldText" in entryObj || "newText" in entryObj) {
+        accumulateDiffObj(entryObj);
+      }
+    }
+  } else if (updateObj.content && typeof updateObj.content === "object") {
+    const contentObj = updateObj.content as Record<string, unknown>;
+    if (contentObj.type === "diff" || "oldText" in contentObj || "newText" in contentObj) {
+      accumulateDiffObj(contentObj);
+    }
+  }
+
+  if (!sawDiff && updateObj.diff && typeof updateObj.diff === "object") {
+    accumulateDiffObj(updateObj.diff as Record<string, unknown>);
+  }
+
+  return sawDiff ? { linesAdded: totalAdded, linesRemoved: totalRemoved } : undefined;
+}
+
+export function extractSessionUpdate(
   params: Record<string, unknown> | undefined
 ): ParsedSessionUpdate | null {
   if (!params) {
@@ -581,34 +891,83 @@ function extractSessionUpdate(
       const text = extractTextFromUpdateObj(updateObj);
       return text !== null ? { kind: "thought", delta: text } : null;
     }
+    if (sessionUpdate === "plan") {
+      const entries = parsePlanEntries(updateObj.entries);
+      const focus =
+        typeof updateObj.focus === "string" && updateObj.focus.trim().length > 0
+          ? updateObj.focus.trim()
+          : undefined;
+      if (entries.length === 0 && !focus) {
+        return null;
+      }
+      return {
+        kind: "plan_update",
+        entries,
+        ...(focus ? { focus } : {})
+      };
+    }
     if (sessionUpdate === "tool_call" || sessionUpdate === "tool_call_update") {
+      const rawInput =
+        updateObj.rawInput && typeof updateObj.rawInput === "object"
+          ? (updateObj.rawInput as Record<string, unknown>)
+          : undefined;
+      const toolName =
+        typeof updateObj.toolName === "string"
+          ? updateObj.toolName
+          : typeof updateObj.name === "string"
+            ? updateObj.name
+            : "";
+      const title =
+        typeof updateObj.title === "string" && updateObj.title.length > 0
+          ? updateObj.title
+          : toolName.length > 0
+            ? toolName
+            : typeof updateObj.kind === "string" && updateObj.kind.length > 0
+              ? updateObj.kind
+              : "Tool call";
+
+      const isPlanTool = /^(update_steps|todowrite|todo_write)$/i.test(toolName) ||
+        /\b(update_steps|todowrite|todo_write)\b/i.test(title);
+      if (isPlanTool && rawInput) {
+        const entries = parsePlanEntries(rawInput.steps ?? rawInput.todos ?? rawInput.entries);
+        if (entries.length > 0) {
+          return { kind: "plan_update", entries };
+        }
+      }
+
+      const isFocusTool = /^update_focus$/i.test(toolName) || /\bupdate_focus\b/i.test(title);
+      if (isFocusTool && rawInput && typeof rawInput.focus === "string" && rawInput.focus.trim()) {
+        return { kind: "plan_update", entries: [], focus: rawInput.focus.trim() };
+      }
+
       const callId =
         typeof updateObj.toolCallId === "string" && updateObj.toolCallId.length > 0
           ? updateObj.toolCallId
           : typeof updateObj.callId === "string" && updateObj.callId.length > 0
             ? updateObj.callId
             : "tool-call";
-      const title =
-        typeof updateObj.title === "string" && updateObj.title.length > 0
-          ? updateObj.title
-          : typeof updateObj.toolName === "string" && updateObj.toolName.length > 0
-            ? updateObj.toolName
-            : typeof updateObj.kind === "string" && updateObj.kind.length > 0
-              ? updateObj.kind
-              : "Tool call";
       const status =
         typeof updateObj.status === "string" && updateObj.status.length > 0
           ? updateObj.status
           : sessionUpdate === "tool_call"
             ? "in_progress"
             : "updated";
+      const kind = normalizeToolCallKind(updateObj.kind ?? toolName, title, rawInput);
+      const location = extractToolCallLocation(updateObj);
+      const diffStats = extractToolCallDiffStats(updateObj);
+
       return {
         kind: "tool_call",
         update: {
           callId,
           title,
           status,
-          detail: extractToolCallDetail(updateObj)
+          detail: extractToolCallDetail(updateObj),
+          ...(kind ? { kind } : {}),
+          ...(location.path ? { path: location.path } : {}),
+          ...(location.lineStart !== undefined ? { lineStart: location.lineStart } : {}),
+          ...(location.lineEnd !== undefined ? { lineEnd: location.lineEnd } : {}),
+          ...(diffStats ? diffStats : {})
         }
       };
     }
@@ -1035,6 +1394,17 @@ export class LiveAcpConnection {
       } else if (parsedUpdate.kind === "tool_call") {
         if (turn.input.onToolCall) {
           turn.deltaChain = turn.deltaChain.then(() => turn.input.onToolCall!(parsedUpdate.update));
+          turn.deltaChain.catch((err) => {
+            turn.fail(err instanceof Error ? err : new Error(String(err)));
+          });
+        }
+      } else if (parsedUpdate.kind === "plan_update") {
+        if (turn.input.onPlanUpdate) {
+          const planPayload: PlanUpdateEvent = {
+            entries: parsedUpdate.entries,
+            ...(parsedUpdate.focus ? { focus: parsedUpdate.focus } : {})
+          };
+          turn.deltaChain = turn.deltaChain.then(() => turn.input.onPlanUpdate!(planPayload));
           turn.deltaChain.catch((err) => {
             turn.fail(err instanceof Error ? err : new Error(String(err)));
           });

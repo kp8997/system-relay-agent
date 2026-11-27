@@ -1,0 +1,114 @@
+// @vitest-environment jsdom
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { ActivityTimeline } from "../ActivityTimeline.js";
+import { PlanStepsCard } from "../PlanStepsCard.js";
+
+describe("PlanStepsCard", () => {
+  it("renders completed, in_progress, and pending steps with live focus", () => {
+    const { rerender } = render(
+      <PlanStepsCard
+        steps={[
+          { content: "Commit push and close #37", status: "completed" },
+          { content: "Implement #49 live checklist", status: "in_progress" },
+          { content: "Verify full test suite", status: "pending" }
+        ]}
+        focusText="Wiring ACP plan_update events"
+        isLive
+      />
+    );
+
+    const card = screen.getByRole("region", { name: "Working flow steps" });
+    expect(within(card).getByLabelText("Completed")).toBeInTheDocument();
+    expect(within(card).getByLabelText("In progress")).toBeInTheDocument();
+    expect(within(card).getByLabelText("Pending")).toBeInTheDocument();
+    expect(within(card).getByText("Commit push and close #37")).toBeInTheDocument();
+    expect(within(card).getByText("Implement #49 live checklist")).toBeInTheDocument();
+    expect(within(card).getByText("Verify full test suite")).toBeInTheDocument();
+    expect(within(card).getByText("Wiring ACP plan_update events")).toBeInTheDocument();
+
+    rerender(
+      <PlanStepsCard
+        steps={[{ content: "Commit push and close #37", status: "completed" }]}
+        focusText="Should hide when no longer live"
+        isLive={false}
+      />
+    );
+    expect(screen.queryByText("Should hide when no longer live")).not.toBeInTheDocument();
+  });
+});
+
+describe("ActivityTimeline (Antigravity formatting)", () => {
+  it("formats Worked for duration, language badges, #L ranges, +N -M counts, and opens Diff/Code targets", async () => {
+    const user = userEvent.setup();
+    const onOpenExplorerFile = vi.fn();
+
+    render(
+      <ActivityTimeline
+        isLive={false}
+        repoName="alpha"
+        durationMs={62_000}
+        onOpenExplorerFile={onOpenExplorerFile}
+        toolCalls={[
+          {
+            callId: "tc-read",
+            kind: "read",
+            title: "Read chat.ts",
+            status: "completed",
+            path: "/workspace/repos/alpha/src/shared/chat.ts",
+            lineStart: 150,
+            lineEnd: 220
+          },
+          {
+            callId: "tc-edit",
+            kind: "edit",
+            title: "Edit db.ts",
+            status: "completed",
+            path: "src/server/db.ts",
+            linesAdded: 4,
+            linesRemoved: 2
+          },
+          {
+            callId: "tc-cmd",
+            kind: "execute",
+            title: "Run verification suite",
+            status: "completed",
+            detail: "pnpm typecheck && pnpm test"
+          }
+        ]}
+      />
+    );
+
+    const toggle = screen.getByRole("button", { name: /Worked for 1m · 3 steps/i });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(toggle);
+
+    expect(screen.getByText("Explored files, edited files, ran commands")).toBeInTheDocument();
+
+    const readBtn = screen.getByRole("button", { name: /Analyzed.*TS.*chat\.ts.*#L150-220/i });
+    await user.click(readBtn);
+    expect(onOpenExplorerFile).toHaveBeenCalledWith({
+      zone: "repos",
+      repoName: "alpha",
+      path: "src/shared/chat.ts",
+      lineStart: 150,
+      lineEnd: 220,
+      mode: "code"
+    });
+
+    const editBtn = screen.getByRole("button", { name: /Edited.*TS.*db\.ts.*\+4.*-2/i });
+    await user.click(editBtn);
+    expect(onOpenExplorerFile).toHaveBeenCalledWith({
+      zone: "repos",
+      repoName: "alpha",
+      path: "src/server/db.ts",
+      mode: "diff"
+    });
+
+    const cmdBtn = screen.getByRole("button", { name: /Ran.*verification suite/i });
+    expect(screen.queryByText("pnpm typecheck && pnpm test")).not.toBeInTheDocument();
+    await user.click(cmdBtn);
+    expect(screen.getByText("pnpm typecheck && pnpm test")).toBeInTheDocument();
+  });
+});

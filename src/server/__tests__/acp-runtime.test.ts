@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   AcpConfigError,
   createFakeAcpRuntime,
+  extractSessionUpdate,
   LiveAcpConnection,
   resolveFakeAcpScriptPath,
   StdioAcpRuntime,
@@ -591,6 +592,126 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
       expect(turn.usage!.durationMs).toBeGreaterThanOrEqual(0);
     } finally {
       await conn.close();
+    }
+  });
+
+  it("streams plan_update events and enriched tool_call locations + diff stats over ACP stdio", async () => {
+    const repoDir = path.join(makeTempDir("relay-acp-plan-"), "demo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const runtime = createFakeAcpRuntime();
+    const observedPlans: Array<{
+      entries: Array<{ content: string; status: string; priority?: string }>;
+      focus?: string;
+    }> = [];
+    const observedTools: Array<{
+      callId: string;
+      title: string;
+      status: string;
+      kind?: string;
+      path?: string;
+      lineStart?: number;
+      lineEnd?: number;
+      linesAdded?: number;
+      linesRemoved?: number;
+    }> = [];
+
+    await runtime.runTurn({
+      sessionId: "sess-plan",
+      repoName: "demo",
+      repoPath: repoDir,
+      prompt: "[PLAN_UPDATE] Execute Phase 8.5",
+      onDelta() {},
+      onPlanUpdate(update) {
+        observedPlans.push(update);
+      },
+      onToolCall(update) {
+        observedTools.push(update);
+      }
+    });
+
+    expect(observedPlans).toHaveLength(1);
+    expect(observedPlans[0]).toEqual({
+      focus: "Updating SQLite schema v8 and live checklist",
+      entries: [
+        { content: "Inspect ACP notification parser", status: "completed", priority: "high" },
+        { content: "Implement PlanStepsCard and timeline pills", status: "in_progress" },
+        { content: "Run full verification suite", status: "pending" }
+      ]
+    });
+
+    expect(observedTools).toHaveLength(1);
+    expect(observedTools[0]).toMatchObject({
+      callId: "tc-edit-1",
+      kind: "edit",
+      path: "src/server/db.ts",
+      lineStart: 323,
+      lineEnd: 348,
+      linesAdded: 1,
+      linesRemoved: 0
+    });
+  });
+
+  it("extractSessionUpdate handles update_steps/update_focus tool fallbacks and oversize diff caps", () => {
+    const stepsFallback = extractSessionUpdate({
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-steps",
+        toolName: "update_steps",
+        title: "update_steps",
+        rawInput: {
+          steps: [
+            { title: "Step one", status: "done" },
+            { title: "Step two", status: "running" }
+          ]
+        }
+      }
+    });
+    expect(stepsFallback).toEqual({
+      kind: "plan_update",
+      entries: [
+        { content: "Step one", status: "completed" },
+        { content: "Step two", status: "in_progress" }
+      ]
+    });
+
+    const focusFallback = extractSessionUpdate({
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-focus",
+        toolName: "update_focus",
+        title: "update_focus",
+        rawInput: { focus: "Verifying timeline tests" }
+      }
+    });
+    expect(focusFallback).toEqual({
+      kind: "plan_update",
+      entries: [],
+      focus: "Verifying timeline tests"
+    });
+
+    const oversizedText = "x".repeat(600 * 1024);
+    const largeTool = extractSessionUpdate({
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-big",
+        kind: "edit",
+        title: "Edit big.txt",
+        locations: [{ path: "big.txt", line: 10 }],
+        content: [{ type: "diff", oldText: "a\n", newText: `${oversizedText}\n` }]
+      }
+    });
+    expect(largeTool).toMatchObject({
+      kind: "tool_call",
+      update: {
+        callId: "tc-big",
+        kind: "edit",
+        path: "big.txt",
+        lineStart: 10
+      }
+    });
+    if (largeTool?.kind === "tool_call") {
+      expect(largeTool.update.linesAdded).toBeUndefined();
+      expect(largeTool.update.linesRemoved).toBeUndefined();
     }
   });
 });

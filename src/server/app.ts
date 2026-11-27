@@ -2118,6 +2118,12 @@ function createRelayAppWithResolvedRuntime(
             }
             safeAppendAndPublish(sessionId, "tool_call", update);
           },
+          onPlanUpdate(planUpdate) {
+            if (abortController.signal.aborted) {
+              return;
+            }
+            safeAppendAndPublish(sessionId, "plan_update", planUpdate);
+          },
           onUsageUpdate(usageUpdate) {
             if (abortController.signal.aborted) {
               return;

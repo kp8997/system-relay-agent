@@ -242,7 +242,7 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       const versionRow = inspectDb
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(versionRow.value).toBe("7");
+      expect(versionRow.value).toBe("8");
       expect(inspectDb.pragma("foreign_key_check")).toEqual([]);
     } finally {
       inspectDb.close();
@@ -584,7 +584,7 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       const versionRow = checkDb
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(versionRow.value).toBe("7");
+      expect(versionRow.value).toBe("8");
       expect(checkDb.pragma("foreign_key_check")).toEqual([]);
     } finally {
       checkDb.close();
@@ -773,6 +773,122 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       });
     } finally {
       db.close();
+    }
+  });
+
+  it("migrates legacy v7 schema_version to v8, permits plan_update events, and reconstructs planSteps + diff stats", () => {
+    const dbPath = makeTempDbPath();
+    const initialDb = createDatabase(dbPath);
+    let sessionId = "";
+    try {
+      const session = initialDb.createSession({ repoName: "alpha", title: "v7 Legacy" });
+      sessionId = session.id;
+      const u1 = initialDb.addMessage({ sessionId, role: "user", content: "Plan and edit" });
+      initialDb.appendEvent({ sessionId, type: "user_message", payload: { message: u1 } });
+    } finally {
+      initialDb.close();
+    }
+
+    const legacyDb = new Database(dbPath);
+    try {
+      legacyDb.exec(`
+        INSERT INTO schema_meta (key, value) VALUES ('schema_version', '7')
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+      `);
+    } finally {
+      legacyDb.close();
+    }
+
+    const migratedDb = createDatabase(dbPath);
+    try {
+      const planEvent = migratedDb.appendEvent({
+        sessionId,
+        type: "plan_update",
+        payload: {
+          focus: "Applying v8 migration",
+          entries: [
+            { content: "Update DB schema", status: "completed" },
+            { content: "Render PlanStepsCard", status: "in_progress" }
+          ]
+        }
+      });
+      expect(planEvent.type).toBe("plan_update");
+
+      migratedDb.appendEvent({
+        sessionId,
+        type: "tool_call",
+        payload: {
+          callId: "tc-1",
+          title: "Edit src/server/db.ts",
+          status: "in_progress",
+          kind: "edit",
+          path: "src/server/db.ts",
+          lineStart: 323,
+          lineEnd: 348,
+          linesAdded: 4,
+          linesRemoved: 2
+        }
+      });
+      migratedDb.appendEvent({
+        sessionId,
+        type: "tool_call",
+        payload: {
+          callId: "tc-1",
+          title: "Edit src/server/db.ts",
+          status: "completed"
+        }
+      });
+
+      const activeDetail = migratedDb.getSession(sessionId);
+      expect(activeDetail?.activeTurnActivity).toMatchObject({
+        focusText: "Applying v8 migration",
+        planSteps: [
+          { content: "Update DB schema", status: "completed" },
+          { content: "Render PlanStepsCard", status: "in_progress" }
+        ],
+        toolCalls: [
+          {
+            callId: "tc-1",
+            kind: "edit",
+            path: "src/server/db.ts",
+            lineStart: 323,
+            lineEnd: 348,
+            linesAdded: 4,
+            linesRemoved: 2,
+            status: "completed"
+          }
+        ]
+      });
+
+      const a1 = migratedDb.addMessage({ sessionId, role: "assistant", content: "All done." });
+      migratedDb.appendEvent({
+        sessionId,
+        type: "turn_done",
+        payload: { message: a1 }
+      });
+
+      const completedDetail = migratedDb.getSession(sessionId);
+      expect(completedDetail?.activeTurnActivity).toBeNull();
+      expect(completedDetail?.turnActivities?.[a1.id]).toMatchObject({
+        planSteps: [
+          { content: "Update DB schema", status: "completed" },
+          { content: "Render PlanStepsCard", status: "in_progress" }
+        ],
+        focusText: "Applying v8 migration"
+      });
+    } finally {
+      migratedDb.close();
+    }
+
+    const verifyDb = new Database(dbPath, { readonly: true });
+    try {
+      const versionRow = verifyDb
+        .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+        .get() as { value: string };
+      expect(versionRow.value).toBe("8");
+      expect(verifyDb.pragma("foreign_key_check")).toEqual([]);
+    } finally {
+      verifyDb.close();
     }
   });
 });

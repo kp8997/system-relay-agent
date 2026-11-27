@@ -6,6 +6,7 @@ export interface ExplorerFileTarget {
   path: string;
   lineStart?: number;
   lineEnd?: number;
+  mode?: "code" | "diff";
 }
 
 const KNOWN_EXTENSIONS = new Set([

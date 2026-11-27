@@ -337,11 +337,22 @@ export interface QuestionRecord {
   resolvedAt: string | null;
 }
 
+export type PlanStepStatus = "pending" | "in_progress" | "completed";
+
+export interface PlanStepEntry {
+  content: string;
+  status: PlanStepStatus;
+  priority?: "high" | "medium" | "low";
+}
+
+export type ToolCallKind = "read" | "edit" | "execute" | "search" | "think" | "other";
+
 export type SessionEventType =
   | "user_message"
   | "assistant_delta"
   | "thought_delta"
   | "tool_call"
+  | "plan_update"
   | "approval_required"
   | "approval_resolved"
   | "question_required"
@@ -384,7 +395,8 @@ export interface SessionEventPayloadMap {
   user_message: { message: ChatMessage };
   assistant_delta: { delta: string };
   thought_delta: { delta: string };
-  tool_call: { callId: string; title: string; status: string; detail?: string };
+  tool_call: TurnToolCallRecord;
+  plan_update: { entries: PlanStepEntry[]; focus?: string };
   approval_required: { approval: ApprovalRecord };
   approval_resolved: { approval: ApprovalRecord };
   question_required: { question: QuestionRecord };
@@ -452,6 +464,12 @@ export interface TurnToolCallRecord {
   title: string;
   status: string;
   detail?: string;
+  kind?: ToolCallKind;
+  path?: string;
+  lineStart?: number;
+  lineEnd?: number;
+  linesAdded?: number;
+  linesRemoved?: number;
 }
 
 export interface TurnApprovalReceipt {
@@ -465,6 +483,8 @@ export interface TurnActivityRecord {
   toolCalls: TurnToolCallRecord[];
   thoughtText: string;
   receipts: TurnApprovalReceipt[];
+  planSteps?: PlanStepEntry[];
+  focusText?: string;
 }
 
 export interface GetSessionResponse {

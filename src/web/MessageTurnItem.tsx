@@ -3,6 +3,7 @@ import type { ChatMessage, TurnActivityRecord, TurnUsageRecord } from "../shared
 import { ActivityTimeline } from "./ActivityTimeline.js";
 import { ThoughtBlock } from "./InteractiveCards.js";
 import { MarkdownContent } from "./MarkdownContent.js";
+import { PlanStepsCard } from "./PlanStepsCard.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
 export interface MessageTurnItemProps {
@@ -45,8 +46,17 @@ export const MessageTurnItem = memo(function MessageTurnItem({
             receipts={turnActivity.receipts}
             isLive={false}
             repoName={repoName}
+            durationMs={turnUsage?.durationMs ?? null}
+            onOpenExplorerFile={onOpenExplorerFile}
           />
         )}
+      {turnActivity?.planSteps && turnActivity.planSteps.length > 0 && (
+        <PlanStepsCard
+          steps={turnActivity.planSteps}
+          focusText={turnActivity.focusText}
+          isLive={false}
+        />
+      )}
       {turnActivity?.thoughtText && (
         <ThoughtBlock thoughtText={turnActivity.thoughtText} isStreaming={false} />
       )}
@@ -101,9 +111,12 @@ export function LiveTurnView({
   repoName,
   onOpenExplorerFile
 }: LiveTurnViewProps) {
+  const hasPlanSteps = Boolean(liveActivity.planSteps && liveActivity.planSteps.length > 0);
   if (
     liveActivity.toolCalls.length === 0 &&
     liveActivity.receipts.length === 0 &&
+    !hasPlanSteps &&
+    !liveActivity.focusText &&
     !liveActivity.thoughtText &&
     !streamingText
   ) {
@@ -117,7 +130,15 @@ export function LiveTurnView({
         receipts={liveActivity.receipts}
         isLive={isSending}
         repoName={repoName}
+        onOpenExplorerFile={onOpenExplorerFile}
       />
+      {(hasPlanSteps || liveActivity.focusText) && (
+        <PlanStepsCard
+          steps={liveActivity.planSteps ?? []}
+          focusText={liveActivity.focusText}
+          isLive={isSending}
+        />
+      )}
       <ThoughtBlock thoughtText={liveActivity.thoughtText} isStreaming={isSending} />
       {streamingText && (
         <article

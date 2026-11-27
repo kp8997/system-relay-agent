@@ -329,6 +329,7 @@ const EVENTS_TABLE_SQL = `
       'assistant_delta',
       'thought_delta',
       'tool_call',
+      'plan_update',
       'approval_required',
       'approval_resolved',
       'question_required',
@@ -650,7 +651,9 @@ function isTurnActivityNonEmpty(activity: TurnActivityRecord): boolean {
   return (
     activity.toolCalls.length > 0 ||
     activity.thoughtText.length > 0 ||
-    activity.receipts.length > 0
+    activity.receipts.length > 0 ||
+    Boolean(activity.planSteps && activity.planSteps.length > 0) ||
+    Boolean(activity.focusText)
   );
 }
 
@@ -667,7 +670,25 @@ function upsertTurnToolCall(
   next[index] = {
     ...prev,
     ...incoming,
-    detail: incoming.detail ?? prev.detail
+    detail: incoming.detail ?? prev.detail,
+    ...(incoming.kind !== undefined || prev.kind !== undefined
+      ? { kind: incoming.kind ?? prev.kind }
+      : {}),
+    ...(incoming.path !== undefined || prev.path !== undefined
+      ? { path: incoming.path ?? prev.path }
+      : {}),
+    ...(incoming.lineStart !== undefined || prev.lineStart !== undefined
+      ? { lineStart: incoming.lineStart ?? prev.lineStart }
+      : {}),
+    ...(incoming.lineEnd !== undefined || prev.lineEnd !== undefined
+      ? { lineEnd: incoming.lineEnd ?? prev.lineEnd }
+      : {}),
+    ...(incoming.linesAdded !== undefined || prev.linesAdded !== undefined
+      ? { linesAdded: incoming.linesAdded ?? prev.linesAdded }
+      : {}),
+    ...(incoming.linesRemoved !== undefined || prev.linesRemoved !== undefined
+      ? { linesRemoved: incoming.linesRemoved ?? prev.linesRemoved }
+      : {})
   };
   return next;
 }
@@ -709,12 +730,16 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
         break;
       }
       case "tool_call": {
-        current.toolCalls = upsertTurnToolCall(current.toolCalls, {
-          callId: event.payload.callId,
-          title: event.payload.title,
-          status: event.payload.status,
-          ...(event.payload.detail !== undefined ? { detail: event.payload.detail } : {})
-        });
+        current.toolCalls = upsertTurnToolCall(current.toolCalls, event.payload);
+        break;
+      }
+      case "plan_update": {
+        if (Array.isArray(event.payload.entries) && event.payload.entries.length > 0) {
+          current.planSteps = event.payload.entries;
+        }
+        if (typeof event.payload.focus === "string" && event.payload.focus.trim().length > 0) {
+          current.focusText = event.payload.focus.trim();
+        }
         break;
       }
       case "approval_resolved": {
@@ -745,7 +770,9 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
           turnActivities[messageId] = {
             toolCalls: [...current.toolCalls],
             thoughtText: current.thoughtText,
-            receipts: [...current.receipts]
+            receipts: [...current.receipts],
+            ...(current.planSteps ? { planSteps: [...current.planSteps] } : {}),
+            ...(current.focusText ? { focusText: current.focusText } : {})
           };
         }
         current = createEmptyTurnActivity();
@@ -828,7 +855,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
       CREATE TABLE sessions (${SESSIONS_TABLE_SQL});
       CREATE TABLE events (${EVENTS_TABLE_SQL});
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '7')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '8')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
     db.pragma("foreign_keys = ON");
@@ -845,7 +872,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     sessionColumns.has("effort");
 
   if (
-    version === "7" &&
+    version === "8" &&
     hasLatestColumns &&
     tableExists(db, "turn_usage") &&
     tableExists(db, "documents") &&
@@ -912,7 +939,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
 
     db.exec(`
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '7')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '8')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
   });

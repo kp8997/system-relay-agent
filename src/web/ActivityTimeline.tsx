@@ -1,14 +1,29 @@
 import { useEffect, useRef, useState } from "react";
 import type { TurnApprovalReceipt, TurnToolCallRecord } from "../shared/chat.js";
+import { ChevronDownIcon, ChevronRightIcon } from "./icons.js";
+import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
 const LIVE_VISIBLE_STEP_WINDOW = 4;
 
 type StepCategory = "file" | "edit" | "terminal" | "search" | "tool";
 
+interface LanguageBadgeSpec {
+  label: string;
+  className: string;
+}
+
 interface ParsedToolStep {
   category: StepCategory;
-  label: string;
+  verb: string;
+  displayText: string;
+  rawPath?: string;
+  languageBadge: LanguageBadgeSpec | null;
+  lineStart?: number;
+  lineEnd?: number;
+  linesAdded?: number;
+  linesRemoved?: number;
   rawDetail?: string;
+  fileTarget: ExplorerFileTarget | null;
   isFailed: boolean;
   isPending: boolean;
 }
@@ -18,6 +33,8 @@ export interface ActivityTimelineProps {
   receipts?: readonly TurnApprovalReceipt[];
   isLive?: boolean;
   repoName?: string | null;
+  durationMs?: number | null;
+  onOpenExplorerFile?: (target: ExplorerFileTarget) => void;
 }
 
 function stripWorkspacePrefix(text: string, repoName?: string | null): string {
@@ -31,6 +48,107 @@ function stripWorkspacePrefix(text: string, repoName?: string | null): string {
   cleaned = cleaned.replace(/^\/workspace\/repos\/[^/\s]+\//, "");
   cleaned = cleaned.replace(/^\/workspace\/(context|uploaded_documents)\//, "$1/");
   return cleaned;
+}
+
+function resolveToolFileTarget(
+  rawPath: string | undefined,
+  repoName: string | null | undefined,
+  options: { lineStart?: number; lineEnd?: number; mode: "code" | "diff" }
+): ExplorerFileTarget | null {
+  if (!rawPath) {
+    return null;
+  }
+  const trimmed = rawPath.trim().replace(/^file:\/\//, "");
+  if (!trimmed || /\s/.test(trimmed)) {
+    return null;
+  }
+
+  let zone: ExplorerFileTarget["zone"] | null = null;
+  let targetRepo: string | undefined = repoName ?? undefined;
+  let relativePath = trimmed;
+
+  const reposMatch = /^\/workspace\/repos\/([^/]+)\/(.+)$/.exec(trimmed);
+  if (reposMatch) {
+    zone = "repos";
+    targetRepo = reposMatch[1];
+    relativePath = reposMatch[2]!;
+  } else if (trimmed.startsWith("/workspace/context/")) {
+    zone = "context";
+    targetRepo = undefined;
+    relativePath = trimmed.slice("/workspace/context/".length);
+  } else if (trimmed.startsWith("/workspace/uploaded_documents/")) {
+    zone = "uploaded_documents";
+    targetRepo = undefined;
+    relativePath = trimmed.slice("/workspace/uploaded_documents/".length);
+  } else if (trimmed.startsWith("context/")) {
+    zone = "context";
+    targetRepo = undefined;
+    relativePath = trimmed.slice("context/".length);
+  } else if (trimmed.startsWith("uploaded_documents/")) {
+    zone = "uploaded_documents";
+    targetRepo = undefined;
+    relativePath = trimmed.slice("uploaded_documents/".length);
+  } else if (!trimmed.startsWith("/") && repoName) {
+    zone = "repos";
+    targetRepo = repoName;
+    relativePath = trimmed;
+  }
+
+  if (!zone || !relativePath || relativePath.startsWith("..")) {
+    return null;
+  }
+
+  return {
+    zone,
+    ...(zone === "repos" && targetRepo ? { repoName: targetRepo } : {}),
+    path: relativePath,
+    ...(options.lineStart !== undefined ? { lineStart: options.lineStart } : {}),
+    ...(options.lineEnd !== undefined ? { lineEnd: options.lineEnd } : {}),
+    mode: options.mode
+  };
+}
+
+function getLanguageBadge(filePath: string | undefined): LanguageBadgeSpec | null {
+  if (!filePath) {
+    return null;
+  }
+  const base = filePath.split("/").pop() ?? filePath;
+  const dot = base.lastIndexOf(".");
+  if (dot === -1 || dot === base.length - 1) {
+    return null;
+  }
+  const ext = base.slice(dot + 1).toLowerCase();
+  if (ext === "ts" || ext === "mts" || ext === "cts") {
+    return { label: "TS", className: "bg-sky-500/15 text-sky-300" };
+  }
+  if (ext === "tsx") {
+    return { label: "TSX", className: "bg-sky-500/15 text-sky-300" };
+  }
+  if (ext === "js" || ext === "jsx" || ext === "mjs" || ext === "cjs") {
+    return { label: ext.toUpperCase(), className: "bg-amber-500/15 text-amber-300" };
+  }
+  if (ext === "md" || ext === "mdx") {
+    return { label: "MD", className: "bg-indigo-500/15 text-indigo-300" };
+  }
+  if (ext === "json" || ext === "jsonc" || ext === "yml" || ext === "yaml") {
+    return { label: ext.toUpperCase(), className: "bg-emerald-500/15 text-emerald-300" };
+  }
+  if (ext === "py" || ext === "sh" || ext === "css" || ext === "sql" || ext === "html") {
+    return { label: ext.toUpperCase(), className: "bg-zinc-800 text-zinc-300" };
+  }
+  return { label: ext.toUpperCase().slice(0, 4), className: "bg-zinc-800 text-zinc-300" };
+}
+
+function formatDisplayFilename(cleanedPath: string): string {
+  const parts = cleanedPath.split("/").filter(Boolean);
+  if (parts.length <= 1) {
+    return cleanedPath;
+  }
+  const last = parts[parts.length - 1]!;
+  if (last === "SKILL.md" || last === "index.ts" || last === "index.tsx" || last === "README.md") {
+    return `${parts[parts.length - 2]}/${last}`;
+  }
+  return last;
 }
 
 function normalizeStatusFlags(status: string): { isFailed: boolean; isPending: boolean } {
@@ -49,8 +167,14 @@ function normalizeStatusFlags(status: string): { isFailed: boolean; isPending: b
   return { isFailed, isPending };
 }
 
-function detectStepCategory(title: string, detail?: string): StepCategory {
-  const combined = `${title} ${detail ?? ""}`.toLowerCase();
+function detectStepCategory(tool: TurnToolCallRecord): StepCategory {
+  if (tool.kind === "edit") return "edit";
+  if (tool.kind === "read") return "file";
+  if (tool.kind === "execute") return "terminal";
+  if (tool.kind === "search") return "search";
+
+  const title = tool.title;
+  const combined = `${title} ${tool.detail ?? ""}`.toLowerCase();
   if (
     /\b(edit|write|patch|replace|create file|update file|delete|save)\b/.test(combined) ||
     title.startsWith("Edit ") ||
@@ -88,47 +212,106 @@ function shortenCommandLine(command: string): string {
   return `${collapsed.slice(0, 69)}…`;
 }
 
+function stripLeadingVerb(title: string): string {
+  return title
+    .replace(/^(File|Read|View|Analyze|Analyzed|Edit|Edited|Write|Patch|Run|Ran|Execute)\s+/i, "")
+    .trim();
+}
+
 function parseToolStep(
   tool: TurnToolCallRecord,
   repoName?: string | null
 ): ParsedToolStep {
   const { isFailed, isPending } = normalizeStatusFlags(tool.status);
-  const category = detectStepCategory(tool.title, tool.detail);
+  const category = detectStepCategory(tool);
   const rawTitle = tool.title.trim();
   const rawDetail = tool.detail?.trim();
+  const candidatePath =
+    tool.path?.trim() ||
+    (category === "file" || category === "edit"
+      ? rawDetail && !rawDetail.includes("\n") && !rawDetail.includes(" ")
+        ? rawDetail
+        : stripWorkspacePrefix(stripLeadingVerb(rawTitle), repoName)
+      : undefined);
 
-  if (rawTitle.startsWith("File ")) {
-    const titlePath = stripWorkspacePrefix(rawTitle.slice("File ".length), repoName);
-    const detailPath = rawDetail ? stripWorkspacePrefix(rawDetail, repoName) : "";
-    const bestPath =
-      detailPath && !detailPath.includes(" ") && detailPath.length >= titlePath.length
-        ? detailPath
-        : titlePath;
+  if (category === "edit") {
+    const cleaned = candidatePath ? stripWorkspacePrefix(candidatePath, repoName) : stripWorkspacePrefix(rawTitle, repoName);
+    const displayText = formatDisplayFilename(cleaned);
+    const fileTarget = resolveToolFileTarget(tool.path ?? rawDetail ?? cleaned, repoName, {
+      lineStart: tool.lineStart,
+      lineEnd: tool.lineEnd,
+      mode: "diff"
+    });
     return {
-      category: "file",
-      label: `Read ${bestPath}`,
-      ...(rawDetail ? { rawDetail } : {}),
+      category,
+      verb: "Edited",
+      displayText: displayText || rawTitle,
+      rawPath: cleaned,
+      languageBadge: getLanguageBadge(cleaned),
+      lineStart: tool.lineStart,
+      lineEnd: tool.lineEnd,
+      linesAdded: tool.linesAdded,
+      linesRemoved: tool.linesRemoved,
+      rawDetail: rawDetail && rawDetail !== cleaned ? rawDetail : undefined,
+      fileTarget,
       isFailed,
       isPending
     };
   }
 
-  const label =
-    category === "terminal"
-      ? shortenCommandLine(stripWorkspacePrefix(rawTitle, repoName))
-      : stripWorkspacePrefix(rawTitle, repoName);
+  if (category === "file") {
+    const cleaned = candidatePath ? stripWorkspacePrefix(candidatePath, repoName) : stripWorkspacePrefix(rawTitle, repoName);
+    const displayText = formatDisplayFilename(cleaned);
+    const fileTarget = resolveToolFileTarget(tool.path ?? rawDetail ?? cleaned, repoName, {
+      lineStart: tool.lineStart,
+      lineEnd: tool.lineEnd,
+      mode: "code"
+    });
+    return {
+      category,
+      verb: "Analyzed",
+      displayText: displayText || rawTitle,
+      rawPath: cleaned,
+      languageBadge: getLanguageBadge(cleaned),
+      lineStart: tool.lineStart,
+      lineEnd: tool.lineEnd,
+      rawDetail: rawDetail && rawDetail !== cleaned ? rawDetail : undefined,
+      fileTarget,
+      isFailed,
+      isPending
+    };
+  }
 
+  if (category === "terminal") {
+    const cleanedCmd = shortenCommandLine(stripWorkspacePrefix(stripLeadingVerb(rawTitle) || rawTitle, repoName));
+    const fullDetail =
+      rawDetail && rawDetail !== cleanedCmd
+        ? rawDetail
+        : rawTitle !== cleanedCmd
+          ? rawTitle
+          : undefined;
+    return {
+      category,
+      verb: "Ran",
+      displayText: cleanedCmd || rawTitle,
+      languageBadge: null,
+      ...(fullDetail ? { rawDetail: fullDetail } : {}),
+      fileTarget: null,
+      isFailed,
+      isPending
+    };
+  }
+
+  const label = stripWorkspacePrefix(rawTitle, repoName);
   const fullDetail =
-    rawDetail && rawDetail !== label
-      ? rawDetail
-      : rawTitle !== label
-        ? rawTitle
-        : undefined;
-
+    rawDetail && rawDetail !== label ? rawDetail : rawTitle !== label ? rawTitle : undefined;
   return {
     category,
-    label: label || rawTitle || "Tool call",
+    verb: category === "search" ? "Searched" : "",
+    displayText: label || rawTitle || "Tool call",
+    languageBadge: null,
     ...(fullDetail ? { rawDetail: fullDetail } : {}),
+    fileTarget: null,
     isFailed,
     isPending
   };
@@ -160,18 +343,58 @@ function formatSummaryCounts(steps: readonly ParsedToolStep[]): string {
   return parts.join(", ");
 }
 
+function formatAntigravityActionHeader(steps: readonly ParsedToolStep[]): string | null {
+  const hasFiles = steps.some((s) => s.category === "file" || s.category === "search");
+  const hasEdits = steps.some((s) => s.category === "edit");
+  const hasCommands = steps.some((s) => s.category === "terminal");
+
+  const clauses: string[] = [];
+  if (hasFiles) clauses.push("Explored files");
+  if (hasEdits) clauses.push("edited files");
+  if (hasCommands) clauses.push("ran commands");
+
+  if (clauses.length === 0) {
+    return null;
+  }
+  const combined = clauses.join(", ");
+  return combined.charAt(0).toUpperCase() + combined.slice(1);
+}
+
+function formatWorkedDuration(durationMs?: number | null): string | null {
+  if (durationMs === null || durationMs === undefined || !Number.isFinite(durationMs) || durationMs < 0) {
+    return null;
+  }
+  if (durationMs < 1000) {
+    return "<1s";
+  }
+  if (durationMs < 60_000) {
+    return `${Math.round(durationMs / 1000)}s`;
+  }
+  return `${Math.round(durationMs / 60_000)}m`;
+}
+
+function formatLineAnchor(lineStart?: number, lineEnd?: number): string | null {
+  if (lineStart === undefined) {
+    return null;
+  }
+  if (lineEnd !== undefined && lineEnd > lineStart) {
+    return `#L${lineStart}-${lineEnd}`;
+  }
+  return `#L${lineStart}`;
+}
+
 function CategoryIcon({ category }: { category: StepCategory }) {
   if (category === "terminal") {
     return (
       <svg
-        width="14"
-        height="14"
+        width="13"
+        height="13"
         viewBox="0 0 16 16"
         fill="none"
         stroke="currentColor"
         strokeWidth="1.5"
         aria-hidden="true"
-        className="shrink-0 text-zinc-400"
+        className="shrink-0 text-zinc-500"
       >
         <path d="M3 4.5 6.5 8 3 11.5" strokeLinecap="round" strokeLinejoin="round" />
         <path d="M8 11.5h5" strokeLinecap="round" />
@@ -181,14 +404,14 @@ function CategoryIcon({ category }: { category: StepCategory }) {
   if (category === "edit") {
     return (
       <svg
-        width="14"
-        height="14"
+        width="13"
+        height="13"
         viewBox="0 0 16 16"
         fill="none"
         stroke="currentColor"
         strokeWidth="1.5"
         aria-hidden="true"
-        className="shrink-0 text-zinc-400"
+        className="shrink-0 text-zinc-500"
       >
         <path
           d="M11.5 2.5 13.5 4.5 5.5 12.5H3.5V10.5L11.5 2.5Z"
@@ -201,14 +424,14 @@ function CategoryIcon({ category }: { category: StepCategory }) {
   if (category === "search") {
     return (
       <svg
-        width="14"
-        height="14"
+        width="13"
+        height="13"
         viewBox="0 0 16 16"
         fill="none"
         stroke="currentColor"
         strokeWidth="1.5"
         aria-hidden="true"
-        className="shrink-0 text-zinc-400"
+        className="shrink-0 text-zinc-500"
       >
         <circle cx="7" cy="7" r="4" />
         <path d="m10.5 10.5 3 3" strokeLinecap="round" />
@@ -218,14 +441,14 @@ function CategoryIcon({ category }: { category: StepCategory }) {
   if (category === "file") {
     return (
       <svg
-        width="14"
-        height="14"
+        width="13"
+        height="13"
         viewBox="0 0 16 16"
         fill="none"
         stroke="currentColor"
         strokeWidth="1.5"
         aria-hidden="true"
-        className="shrink-0 text-zinc-400"
+        className="shrink-0 text-zinc-500"
       >
         <path
           d="M4 2.5h5l3 3v8a.5.5 0 0 1-.5.5h-7.5a.5.5 0 0 1-.5-.5v-10.5a.5.5 0 0 1 .5-.5Z"
@@ -237,14 +460,14 @@ function CategoryIcon({ category }: { category: StepCategory }) {
   }
   return (
     <svg
-      width="14"
-      height="14"
+      width="13"
+      height="13"
       viewBox="0 0 16 16"
       fill="none"
       stroke="currentColor"
       strokeWidth="1.5"
       aria-hidden="true"
-      className="shrink-0 text-zinc-400"
+      className="shrink-0 text-zinc-500"
     >
       <circle cx="8" cy="8" r="4.5" />
       <circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none" />
@@ -252,11 +475,17 @@ function CategoryIcon({ category }: { category: StepCategory }) {
   );
 }
 
+/**
+ * Antigravity-style activity timeline displaying worked duration, scannable
+ * file/diff/command steps, and clickable workspace links into `WorkspaceEditorView`.
+ */
 export function ActivityTimeline({
   toolCalls,
   receipts = [],
   isLive = false,
-  repoName
+  repoName,
+  durationMs,
+  onOpenExplorerFile
 }: ActivityTimelineProps) {
   const [expanded, setExpanded] = useState<boolean>(isLive);
   const [showAllSteps, setShowAllSteps] = useState<boolean>(false);
@@ -283,6 +512,8 @@ export function ActivityTimeline({
   }));
   const failedCount = parsedSteps.filter((item) => item.parsed.isFailed).length;
   const countsText = formatSummaryCounts(parsedSteps.map((item) => item.parsed));
+  const actionHeader = formatAntigravityActionHeader(parsedSteps.map((item) => item.parsed));
+  const durationLabel = formatWorkedDuration(durationMs);
 
   const hasHiddenWindow =
     isLive && !showAllSteps && parsedSteps.length > LIVE_VISIBLE_STEP_WINDOW;
@@ -295,9 +526,11 @@ export function ActivityTimeline({
       ? `Working · ${countsText}`
       : `Working · ${parsedSteps.length} step${parsedSteps.length === 1 ? "" : "s"}`
     : parsedSteps.length > 0
-      ? `${parsedSteps.length} step${parsedSteps.length === 1 ? "" : "s"}${
-          countsText ? ` · ${countsText}` : ""
-        }`
+      ? durationLabel
+        ? `Worked for ${durationLabel} · ${parsedSteps.length} step${parsedSteps.length === 1 ? "" : "s"}`
+        : `${parsedSteps.length} step${parsedSteps.length === 1 ? "" : "s"}${
+            countsText ? ` · ${countsText}` : ""
+          }`
       : `${receipts.length} decision${receipts.length === 1 ? "" : "s"}`;
 
   return (
@@ -306,26 +539,15 @@ export function ActivityTimeline({
         type="button"
         aria-expanded={expanded}
         onClick={() => setExpanded((prev) => !prev)}
-        className="flex min-h-9 w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-xs text-zinc-400 transition hover:bg-zinc-900/70 hover:text-zinc-200 focus-visible:ring-2 focus-visible:ring-zinc-400"
+        className="flex min-h-8 w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-xs text-zinc-400 transition hover:bg-zinc-900/70 hover:text-zinc-200 focus-visible:ring-2 focus-visible:ring-zinc-400"
       >
         <span className="flex min-w-0 items-center gap-2">
           {isLive ? (
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-300 motion-safe:animate-pulse" />
+          ) : expanded ? (
+            <ChevronDownIcon className="h-3 w-3 shrink-0 text-zinc-500" />
           ) : (
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              aria-hidden="true"
-              className={`shrink-0 text-zinc-500 transition-transform ${
-                expanded ? "rotate-90" : ""
-              }`}
-            >
-              <path d="M6 3.5 10.5 8 6 12.5" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
+            <ChevronRightIcon className="h-3 w-3 shrink-0 text-zinc-500" />
           )}
           <span className="truncate font-medium text-zinc-300">{summaryLabel}</span>
           {failedCount > 0 && (
@@ -342,7 +564,13 @@ export function ActivityTimeline({
       </button>
 
       {expanded && (
-        <div className="ml-2.5 flex flex-col gap-1 border-l border-zinc-800/80 pl-3">
+        <div className="ml-2.5 flex flex-col gap-0.5 border-l border-zinc-800/80 pl-3">
+          {actionHeader && (
+            <div className="px-2 py-0.5 text-[11px] font-medium text-zinc-400">
+              {actionHeader}
+            </div>
+          )}
+
           {hasHiddenWindow && (
             <button
               type="button"
@@ -354,16 +582,25 @@ export function ActivityTimeline({
           )}
 
           {visibleSteps.map(({ callId, parsed }) => {
-            const hasDetail = Boolean(parsed.rawDetail);
+            const canOpenFile = Boolean(parsed.fileTarget && onOpenExplorerFile);
+            const hasDetail = !canOpenFile && Boolean(parsed.rawDetail);
             const isDetailOpen = Boolean(expandedStepIds[callId]);
+            const lineAnchor = formatLineAnchor(parsed.lineStart, parsed.lineEnd);
+            const hasDiffStats =
+              parsed.linesAdded !== undefined || parsed.linesRemoved !== undefined;
 
             return (
               <div key={callId} className="flex flex-col">
                 <button
                   type="button"
-                  disabled={!hasDetail}
+                  title={parsed.rawPath ?? parsed.displayText}
+                  disabled={!canOpenFile && !hasDetail}
                   aria-expanded={hasDetail ? isDetailOpen : undefined}
                   onClick={() => {
+                    if (canOpenFile && parsed.fileTarget && onOpenExplorerFile) {
+                      onOpenExplorerFile(parsed.fileTarget);
+                      return;
+                    }
                     if (!hasDetail) {
                       return;
                     }
@@ -373,21 +610,54 @@ export function ActivityTimeline({
                     }));
                   }}
                   className={`flex min-h-7 w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs transition ${
-                    hasDetail
+                    canOpenFile || hasDetail
                       ? "cursor-pointer hover:bg-zinc-900/70 focus-visible:ring-2 focus-visible:ring-zinc-400"
                       : "cursor-default"
                   }`}
                 >
-                  <span className="flex min-w-0 items-center gap-2">
+                  <span className="flex min-w-0 items-center gap-1.5">
                     <CategoryIcon category={parsed.category} />
+                    {parsed.verb && (
+                      <span className="shrink-0 text-zinc-400">{parsed.verb}</span>
+                    )}
+                    {parsed.languageBadge && (
+                      <span
+                        className={`shrink-0 rounded px-1 py-0.5 font-mono text-[10px] font-semibold leading-none ${parsed.languageBadge.className}`}
+                      >
+                        {parsed.languageBadge.label}
+                      </span>
+                    )}
                     <span
                       className={`truncate ${
-                        parsed.isFailed ? "text-rose-300" : "text-zinc-300"
+                        parsed.isFailed
+                          ? "text-rose-300"
+                          : canOpenFile
+                            ? "text-zinc-200 underline-offset-2 hover:underline"
+                            : "text-zinc-200"
                       }`}
                     >
-                      {parsed.label}
+                      {parsed.displayText}
                     </span>
+                    {lineAnchor && (
+                      <span className="shrink-0 font-mono text-[11px] text-zinc-500 tabular-nums">
+                        {lineAnchor}
+                      </span>
+                    )}
+                    {hasDiffStats && (
+                      <span className="flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums">
+                        <span className="text-emerald-400">+{parsed.linesAdded ?? 0}</span>
+                        <span className="text-rose-400">-{parsed.linesRemoved ?? 0}</span>
+                      </span>
+                    )}
+                    {hasDetail && (
+                      <ChevronRightIcon
+                        className={`h-3 w-3 shrink-0 text-zinc-500 transition-transform ${
+                          isDetailOpen ? "rotate-90" : ""
+                        }`}
+                      />
+                    )}
                   </span>
+
                   <span className="shrink-0">
                     {parsed.isPending ? (
                       <span

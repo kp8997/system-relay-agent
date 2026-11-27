@@ -1004,7 +1004,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
 
       // Thought collapsible + Tool call pill + Tier 1 permission card
       expect(await screen.findByText(/Reasoning/)).toBeInTheDocument();
-      expect(await screen.findByText("Read package.json")).toBeInTheDocument();
+      expect(await screen.findByText("package.json")).toBeInTheDocument();
       expect(await screen.findByText("Tier 1 Approval")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Approve for Session" })).toBeInTheDocument();
 

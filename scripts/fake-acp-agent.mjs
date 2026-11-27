@@ -108,7 +108,10 @@ function emitThoughtChunk(sessionId, text) {
   });
 }
 
-function emitToolCall(sessionId, { sessionUpdate = "tool_call", callId, title, status, detail }) {
+function emitToolCall(
+  sessionId,
+  { sessionUpdate = "tool_call", callId, title, status, detail, kind, locations, content }
+) {
   send({
     jsonrpc: "2.0",
     method: "session/update",
@@ -119,7 +122,10 @@ function emitToolCall(sessionId, { sessionUpdate = "tool_call", callId, title, s
         toolCallId: callId,
         title,
         status,
-        detail
+        detail,
+        ...(kind ? { kind } : {}),
+        ...(locations ? { locations } : {}),
+        ...(content ? { content } : {})
       }
     }
   });
@@ -500,6 +506,36 @@ async function handleMessage(msg) {
 
     if (currentPromptText.includes("[THOUGHT]")) {
       emitThoughtChunk(targetSessionId, "Reviewing files and planning edits... ");
+    }
+
+    if (currentPromptText.includes("[PLAN_UPDATE]")) {
+      emitSessionUpdate(targetSessionId, {
+        sessionUpdate: "plan",
+        focus: "Updating SQLite schema v8 and live checklist",
+        entries: [
+          { content: "Inspect ACP notification parser", status: "completed", priority: "high" },
+          { content: "Implement PlanStepsCard and timeline pills", status: "in_progress" },
+          { content: "Run full verification suite", status: "pending" }
+        ]
+      });
+      await delay(10);
+      emitToolCall(targetSessionId, {
+        sessionUpdate: "tool_call",
+        callId: "tc-edit-1",
+        kind: "edit",
+        title: "Edit src/server/db.ts",
+        status: "completed",
+        detail: "src/server/db.ts",
+        locations: [{ path: "src/server/db.ts", startLine: 323, endLine: 348 }],
+        content: [
+          {
+            type: "diff",
+            path: "src/server/db.ts",
+            oldText: "'tool_call',\n'approval_required',\n",
+            newText: "'tool_call',\n'plan_update',\n'approval_required',\n"
+          }
+        ]
+      });
     }
 
     if (currentPromptText.includes("[TOOL_CALL]")) {

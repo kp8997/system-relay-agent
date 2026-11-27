@@ -659,8 +659,8 @@ describe("Polish regression checks", () => {
 
     // Rolling window shows latest 4 steps and "+ Show all 6 steps"
     expect(await screen.findByRole("button", { name: /\+ Show all 6 steps/i })).toBeInTheDocument();
-    expect(screen.queryByText("Read src/file1.ts")).not.toBeInTheDocument();
-    expect(screen.getByText("Read src/file6.ts")).toBeInTheDocument();
+    expect(screen.queryByText("file1.ts")).not.toBeInTheDocument();
+    expect(screen.getByText("file6.ts")).toBeInTheDocument();
 
     // Pending approval is docked outside the scroll container above composer
     const decisionDock = screen.getByLabelText("Pending decisions");

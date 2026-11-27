@@ -195,11 +195,30 @@ function upsertToolCall(
   if (idx === -1) {
     return [...existing, incoming];
   }
+  const prev = existing[idx]!;
   const updated = [...existing];
   updated[idx] = {
-    ...updated[idx]!,
+    ...prev,
     ...incoming,
-    detail: incoming.detail ?? updated[idx]!.detail
+    detail: incoming.detail ?? prev.detail,
+    ...(incoming.kind !== undefined || prev.kind !== undefined
+      ? { kind: incoming.kind ?? prev.kind }
+      : {}),
+    ...(incoming.path !== undefined || prev.path !== undefined
+      ? { path: incoming.path ?? prev.path }
+      : {}),
+    ...(incoming.lineStart !== undefined || prev.lineStart !== undefined
+      ? { lineStart: incoming.lineStart ?? prev.lineStart }
+      : {}),
+    ...(incoming.lineEnd !== undefined || prev.lineEnd !== undefined
+      ? { lineEnd: incoming.lineEnd ?? prev.lineEnd }
+      : {}),
+    ...(incoming.linesAdded !== undefined || prev.linesAdded !== undefined
+      ? { linesAdded: incoming.linesAdded ?? prev.linesAdded }
+      : {}),
+    ...(incoming.linesRemoved !== undefined || prev.linesRemoved !== undefined
+      ? { linesRemoved: incoming.linesRemoved ?? prev.linesRemoved }
+      : {})
   };
   return updated;
 }
@@ -672,6 +691,15 @@ export function ChatWorkspace() {
             toolCalls: upsertToolCall(prev.toolCalls, event.payload)
           }));
         }
+      } else if (event.type === "plan_update") {
+        if (!isHistoricalAlreadyLoaded) {
+          flushPendingDeltas();
+          updateLiveActivity((prev) => ({
+            ...prev,
+            ...(event.payload.entries.length > 0 ? { planSteps: event.payload.entries } : {}),
+            ...(event.payload.focus ? { focusText: event.payload.focus } : {})
+          }));
+        }
       } else if (event.type === "assistant_delta") {
         if (!isHistoricalAlreadyLoaded) {
           pendingAssistantDelta += event.payload.delta;
@@ -790,7 +818,9 @@ export function ChatWorkspace() {
           if (
             snapshot.toolCalls.length > 0 ||
             snapshot.thoughtText.length > 0 ||
-            snapshot.receipts.length > 0
+            snapshot.receipts.length > 0 ||
+            Boolean(snapshot.planSteps && snapshot.planSteps.length > 0) ||
+            Boolean(snapshot.focusText)
           ) {
             setTurnActivitiesByMessageId((prev) => ({
               ...prev,
@@ -1558,7 +1588,7 @@ export function ChatWorkspace() {
     }
     setEditorTarget({
       ...resolvedTarget,
-      mode: "code",
+      mode: resolvedTarget.mode ?? "code",
       requestId: Date.now()
     });
     setActiveRailTab("files");
