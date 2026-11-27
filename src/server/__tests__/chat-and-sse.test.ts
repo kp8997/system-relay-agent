@@ -104,7 +104,11 @@ async function readSseEventsUntil(
     }
     return events;
   } finally {
-    await reader.cancel();
+    try {
+      await reader.cancel();
+    } finally {
+      reader.releaseLock();
+    }
   }
 }
 
@@ -1482,13 +1486,16 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       });
       expect(send1.status).toBe(202);
       const { userMessage: u1 } = (await send1.json()) as { userMessage: { id: string } };
-      await done1;
-      await sse1.body?.cancel();
+      const turn1Events = await done1;
+      const afterTurn1Id = turn1Events.at(-1)!.id;
 
       // Retry turn 1 in-place
-      const sseRetry = await app.request(`/api/sessions/${session.id}/events`, {
-        headers: AUTH_HEADERS
-      });
+      const sseRetry = await app.request(
+        `/api/sessions/${session.id}/events?after=${afterTurn1Id}`,
+        {
+          headers: AUTH_HEADERS
+        }
+      );
       const retryDone = readSseEventsUntil(sseRetry, (_all, latest) => latest.type === "turn_done");
       const retryRes = await app.request(`/api/sessions/${session.id}/messages/${u1.id}/retry`, {
         method: "POST",
@@ -1501,7 +1508,7 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       expect(invalidatedSessionIds).toContain(session.id);
 
       const retryEvents = await retryDone;
-      await sseRetry.body?.cancel();
+      const afterRetryId = retryEvents.at(-1)!.id;
       expect(
         retryEvents.some(
           (ev) =>
@@ -1520,16 +1527,18 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       expect(afterRetryDetail.messages[1]?.content).toContain("[IMAGES:1:image/png]");
 
       // Send a second turn, then verify retrying turn #1 returns 409 conflict
-      const sse2 = await app.request(`/api/sessions/${session.id}/events`, { headers: AUTH_HEADERS });
+      const sse2 = await app.request(`/api/sessions/${session.id}/events?after=${afterRetryId}`, {
+        headers: AUTH_HEADERS
+      });
       const done2 = readSseEventsUntil(sse2, (_all, latest) => latest.type === "turn_done");
       const send2 = await app.request(`/api/sessions/${session.id}/messages`, {
         method: "POST",
         headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
         body: JSON.stringify({ content: "Second turn text" })
       });
+      expect(send2.status).toBe(202);
       const { userMessage: u2 } = (await send2.json()) as { userMessage: { id: string } };
       await done2;
-      await sse2.body?.cancel();
 
       const earlierRetry = await app.request(`/api/sessions/${session.id}/messages/${u1.id}/retry`, {
         method: "POST",
@@ -1566,9 +1575,12 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       expect(afterRevertDetail.pendingAttachments?.map((a) => a.id)).toEqual([attachment.id]);
 
       // Re-sending with restored attachment ID works with zero new uploads
-      const sseResend = await app.request(`/api/sessions/${session.id}/events`, {
-        headers: AUTH_HEADERS
-      });
+      const sseResend = await app.request(
+        `/api/sessions/${session.id}/events?after=${afterRevertDetail.latestEventId}`,
+        {
+          headers: AUTH_HEADERS
+        }
+      );
       const doneResend = readSseEventsUntil(sseResend, (_all, latest) => latest.type === "turn_done");
       const resendRes = await app.request(`/api/sessions/${session.id}/messages`, {
         method: "POST",
@@ -1577,7 +1589,6 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       });
       expect(resendRes.status).toBe(202);
       await doneResend;
-      await sseResend.body?.cancel();
       expect(fs.readdirSync(sessionDir)).toHaveLength(1);
     } finally {
       db.close();

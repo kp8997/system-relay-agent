@@ -393,8 +393,22 @@ describe("SessionAttachmentStore and HTTP routes", () => {
       });
       expect(msgRes.status).toBe(202);
 
-      // Wait briefly for fake-acp turn to settle before next ops
-      await new Promise((r) => setTimeout(r, 150));
+      // Wait deterministically for fake-acp turn to settle before next ops
+      const turnDeadline = Date.now() + 5000;
+      let turnSettled = false;
+      while (Date.now() < turnDeadline) {
+        const pollRes = await app.request(`/api/sessions/${session.id}`);
+        const detail = (await pollRes.json()) as {
+          activeTurn: boolean;
+          messages: Array<{ role: string }>;
+        };
+        if (!detail.activeTurn && detail.messages.some((m) => m.role === "assistant")) {
+          turnSettled = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      expect(turnSettled).toBe(true);
 
       // Upload 3 after binding: creates new pending ID pointing at SAME stored file (still 1 file)
       const form3 = new FormData();

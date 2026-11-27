@@ -264,6 +264,21 @@ describe("NotificationCenter & hover/tap permission dropdown", () => {
           { status: 200 }
         );
       }
+      if (url.includes("/git/status") || url.includes("/git/fetch")) {
+        const status = {
+          repoName: "alpha",
+          branch: "main",
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+          clean: true,
+          files: []
+        };
+        return new Response(
+          JSON.stringify(url.includes("/git/fetch") ? { fetched: true, status } : status),
+          { status: 200 }
+        );
+      }
       return new Response("{}", { status: 200 });
     });
 
