@@ -27,6 +27,8 @@ import {
   updateSkillSettings
 } from "./chatClient.js";
 import { DrawerSheet } from "./DrawerSheet.js";
+import { IconButton } from "./IconButton.js";
+import { RefreshCwIcon, XIcon } from "./icons.js";
 import {
   filterSkillPacks,
   groupSkillsByPack,
@@ -586,22 +588,19 @@ export function ProviderInspector({
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            type="button"
+          <IconButton
+            label="Refresh Status"
+            tooltip={isRefreshingProbe ? "Refreshing…" : "Refresh Status"}
             disabled={isRefreshingProbe || isLoading}
             onClick={() => void handleRefreshProbe()}
-            className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9"
           >
-            {isRefreshingProbe ? "Refreshing…" : "Refresh Status"}
-          </button>
-          <button
-            type="button"
-            aria-label="Close Provider Inspector"
-            onClick={onClose}
-            className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-9"
-          >
-            Close
-          </button>
+            <RefreshCwIcon
+              className={`h-4 w-4 shrink-0 ${isRefreshingProbe ? "motion-safe:animate-spin" : ""}`}
+            />
+          </IconButton>
+          <IconButton label="Close Provider Inspector" tooltip="Close" onClick={onClose}>
+            <XIcon />
+          </IconButton>
         </div>
       </header>
 

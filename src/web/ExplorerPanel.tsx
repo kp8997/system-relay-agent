@@ -14,6 +14,8 @@ import {
   saveRepoFile
 } from "./chatClient.js";
 import { MarkdownContent } from "./MarkdownContent.js";
+import { IconButton } from "./IconButton.js";
+import { PanelLeftIcon, XIcon } from "./icons.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
 const CodeMirrorViewer = lazy(() =>
@@ -616,13 +618,16 @@ export function ExplorerPanel({
       >
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-4 py-2.5">
           <div className="flex items-center gap-2">
-            <button
-              type="button"
+            <IconButton
+              label={sidebarVisible ? "Hide Tree" : "Show Tree"}
+              tooltip={sidebarVisible ? "Hide file tree" : "Show file tree"}
+              aria-expanded={sidebarVisible}
+              active={sidebarVisible}
+              size="sm"
               onClick={() => setSidebarVisible((prev) => !prev)}
-              className="min-h-8 cursor-pointer rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-300 hover:border-zinc-700"
             >
-              {sidebarVisible ? "Hide Tree" : "Show Tree"}
-            </button>
+              <PanelLeftIcon />
+            </IconButton>
             <h2 className="text-sm font-semibold text-zinc-100">Explorer</h2>
             <span className="rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-300">
               {repoName ?? "read-only context"}
@@ -642,13 +647,9 @@ export function ExplorerPanel({
                 Terminal
               </button>
             )}
-            <button
-              type="button"
-              onClick={onClose}
-              className="min-h-8 cursor-pointer rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
-            >
-              Close
-            </button>
+            <IconButton label="Close" tooltip="Close explorer" size="sm" onClick={onClose}>
+              <XIcon />
+            </IconButton>
           </div>
         </div>
 

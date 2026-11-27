@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChatWorkspace } from "./ChatWorkspace";
 import { fetchHealth, type HealthState } from "./healthClient";
+import { IconButton } from "./IconButton";
+import { RefreshCwIcon } from "./icons";
 
 const STATUS_BADGE: Record<HealthState["kind"], { label: string; className: string }> = {
   loading: {
@@ -129,13 +131,14 @@ export function App() {
               <span className="max-w-36 truncate font-mono text-[11px] text-zinc-400 sm:max-w-44">
                 {state.data.user}
               </span>
-              <button
-                type="button"
+              <IconButton
+                label="Refresh"
+                tooltip="Refresh relay health"
                 onClick={() => void loadHealth()}
-                className="min-h-10 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
+                className="min-h-10 min-w-10 sm:min-h-8 sm:min-w-8"
               >
-                Refresh
-              </button>
+                <RefreshCwIcon />
+              </IconButton>
             </div>
           )}
         </div>

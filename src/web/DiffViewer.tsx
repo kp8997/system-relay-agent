@@ -16,6 +16,8 @@ import {
 } from "./chatClient.js";
 import { DrawerSheet } from "./DrawerSheet.js";
 import { GitHubActionSheet } from "./GitHubActionSheet.js";
+import { IconButton } from "./IconButton.js";
+import { RefreshCwIcon, XIcon } from "./icons.js";
 
 export interface DiffViewerProps {
   repoName: string;
@@ -322,21 +324,17 @@ export function DiffViewer({
               Commit / Push / PR
             </button>
           </div>
-          <button
-            type="button"
+          <IconButton
+            label={loadingStatus ? "Refreshing" : "Refresh"}
+            tooltip="Refresh Git status"
             onClick={() => void loadStatus()}
             disabled={loadingStatus}
-            className="min-h-11 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-50 sm:min-h-9"
           >
-            {loadingStatus ? "Refreshing…" : "Refresh"}
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-h-11 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9"
-          >
-            Close
-          </button>
+            <RefreshCwIcon className={`h-4 w-4 shrink-0 ${loadingStatus ? "motion-safe:animate-spin" : ""}`} />
+          </IconButton>
+          <IconButton label="Close" tooltip="Close Git Inspector" onClick={onClose}>
+            <XIcon />
+          </IconButton>
         </div>
       </header>
 

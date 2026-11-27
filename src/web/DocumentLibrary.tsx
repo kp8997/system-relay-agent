@@ -20,6 +20,8 @@ import {
   uploadOriginalDocumentFile
 } from "./chatClient.js";
 import { DrawerSheet } from "./DrawerSheet.js";
+import { IconButton } from "./IconButton.js";
+import { XIcon } from "./icons.js";
 import { MarkdownContent } from "./MarkdownContent.js";
 
 export interface DocumentLibraryProps {
@@ -357,13 +359,13 @@ export function DocumentLibrary({
           >
             + New Note
           </button>
-          <button
-            type="button"
+          <IconButton
+            label="Close"
+            tooltip="Close Document Library"
             onClick={() => runWithUnsavedGuard(onClose)}
-            className="min-h-11 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9"
           >
-            Close
-          </button>
+            <XIcon />
+          </IconButton>
         </div>
       </header>
 

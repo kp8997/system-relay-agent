@@ -44,6 +44,8 @@ import {
   updateSession
 } from "./chatClient.js";
 import { getCursorStore } from "./cursorStore.js";
+import { IconButton } from "./IconButton.js";
+import { PanelLeftIcon, RefreshCwIcon } from "./icons.js";
 import { PermissionCard, QuestionCard } from "./InteractiveCards.js";
 import { LiveTurnView, MessageTurnItem } from "./MessageTurnItem.js";
 import type { ExplorerTargetRequest } from "./ExplorerPanel.js";
@@ -1796,15 +1798,15 @@ export function ChatWorkspace() {
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/80 px-3 py-2 sm:px-3.5 sm:py-2.5">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <button
-              type="button"
-              aria-label="Toggle sidebar"
+            <IconButton
+              label="Toggle sidebar"
+              tooltip={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
               aria-expanded={sidebarOpen}
+              active={sidebarOpen}
               onClick={() => setSidebarOpen((prev) => !prev)}
-              className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
             >
-              {sidebarOpen ? "Hide Sidebar" : "Show Sidebar"}
-            </button>
+              <PanelLeftIcon />
+            </IconButton>
 
             {activeSession ? (
               <>
@@ -1854,9 +1856,10 @@ export function ChatWorkspace() {
                         )}
                       </>
                     )}
-                    <button
-                      type="button"
-                      aria-label="Sync repository"
+                    <IconButton
+                      label="Sync repository"
+                      tooltip={isSyncingRepo ? "Syncing repository…" : "Sync repository"}
+                      size="sm"
                       disabled={isSyncingRepo || isSending}
                       onClick={() =>
                         void syncRepository(activeSession.repoName!, {
@@ -1865,10 +1868,14 @@ export function ChatWorkspace() {
                           showErrors: true
                         })
                       }
-                      className="min-h-7 rounded px-1.5 py-0.5 font-sans text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-800 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50"
+                      className="border-transparent bg-transparent"
                     >
-                      {isSyncingRepo ? "Syncing…" : "Sync"}
-                    </button>
+                      <RefreshCwIcon
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          isSyncingRepo ? "motion-safe:animate-spin" : ""
+                        }`}
+                      />
+                    </IconButton>
                   </div>
                 )}
                 {syncNotice && (

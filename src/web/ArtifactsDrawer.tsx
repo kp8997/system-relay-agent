@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ArtifactKind, ArtifactRecord } from "../shared/chat.js";
 import { deleteArtifact, fetchArtifacts } from "./chatClient.js";
+import { IconButton } from "./IconButton.js";
+import { XIcon } from "./icons.js";
 import { MarkdownContent } from "./MarkdownContent.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
@@ -224,13 +226,9 @@ export function ArtifactsDrawer({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-h-9 cursor-pointer rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
-          >
-            Close
-          </button>
+          <IconButton label="Close" tooltip="Close artifacts" size="sm" onClick={onClose}>
+            <XIcon />
+          </IconButton>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800/80 bg-zinc-950/60 px-4 py-2.5">
