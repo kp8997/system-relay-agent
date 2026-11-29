@@ -2315,6 +2315,21 @@ export function ChatWorkspace() {
     setActiveSlashIndex(0);
   }, [slashQuery, isSlashMenuVisible]);
 
+  // Keep the keyboard-highlighted command visible inside the scrolling menu.
+  const activeSlashOptionId =
+    isSlashMenuVisible && filteredCommands[safeSlashIndex]
+      ? `slash-option-${filteredCommands[safeSlashIndex]!.name}`
+      : null;
+  useEffect(() => {
+    if (!activeSlashOptionId) {
+      return;
+    }
+    const option = document.getElementById(activeSlashOptionId);
+    if (option && typeof option.scrollIntoView === "function") {
+      option.scrollIntoView({ block: "nearest" });
+    }
+  }, [activeSlashOptionId]);
+
   // A dismissed (Esc) slash token stays dismissed only while the caret remains in it.
   useEffect(() => {
     if (dismissedSlashStart !== null && caretSlashToken?.start !== dismissedSlashStart) {
