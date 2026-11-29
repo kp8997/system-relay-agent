@@ -4046,6 +4046,7 @@ export function ChatWorkspace() {
                         <select
                           key={opt.id}
                           aria-label={opt.name}
+                          title={opt.name}
                           value={activeSession.acpConfig[opt.id] ?? opt.currentValue}
                           disabled={isSending || isUpdatingSession}
                           onChange={(e) => {
@@ -4061,7 +4062,8 @@ export function ChatWorkspace() {
                         >
                           {opt.options.map((choice) => (
                             <option key={choice.value} value={choice.value}>
-                              {choice.name}
+                              {/* Bare "On"/"Off" doesn't say which toggle this is. */}
+                              {`${opt.name}: ${choice.name}`}
                             </option>
                           ))}
                         </select>
