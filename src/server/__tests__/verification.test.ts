@@ -269,3 +269,36 @@ describe("Google Drive upload", () => {
     }
   });
 });
+
+describe("task verification end to end", () => {
+  it("a task with verify set is done only after verification, and its media is on the task", async () => {
+    const container = fakeVerifyContainer(true);
+    const { app, db } = setup(container);
+    try {
+      const created = await app.request("/api/tasks", {
+        method: "POST",
+        headers: JSON_AUTH,
+        body: JSON.stringify({
+          fields: { title: "Landing page", agent: null, model: null, repo: "intro-hub", branch: null, context: [], labels: [], verify: "screenshots", autonomy: "ask" },
+          body: "## Goal\nBuild it.\n"
+        })
+      });
+      const { task } = (await created.json()) as { task: { id: string } };
+      await app.request(`/api/tasks/${task.id}`, { method: "PATCH", headers: JSON_AUTH, body: JSON.stringify({ autoRun: true }) });
+      for (let i = 0; i < 300 && !["done", "failed"].includes(db.getTask(task.id)!.state); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(db.getTask(task.id)!.state).toBe("done");
+      expect(container.calls).toHaveLength(1);
+      const detail = (await (await app.request(`/api/tasks/${task.id}`, { headers: AUTH })).json()) as {
+        verifications: VerificationJobRecord[];
+        runs: Array<{ summary: string | null }>;
+      };
+      expect(detail.verifications[0]).toMatchObject({ state: "passed", taskId: task.id });
+      expect(detail.verifications[0]!.media[0]!.kind).toBe("screenshot");
+      expect(detail.runs[0]!.summary).toContain("verified");
+    } finally {
+      db.close();
+    }
+  });
+});

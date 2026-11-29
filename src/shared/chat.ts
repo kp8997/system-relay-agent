@@ -555,6 +555,8 @@ export interface GetTaskResponse {
   /** Markdown body without front matter. */
   body: string;
   runs?: TaskRunRecord[];
+  /** Verification jobs for this task (newest first), with their media. */
+  verifications?: VerificationJobRecord[];
 }
 
 export interface SaveTaskRequest {

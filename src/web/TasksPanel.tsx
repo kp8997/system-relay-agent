@@ -7,6 +7,7 @@ import type {
   TaskRecord,
   TaskRunRecord,
   TaskState,
+  VerificationJobRecord,
   TaskVerify
 } from "../shared/chat.js";
 import { suggestTaskAutonomy } from "../shared/taskAutonomy.js";
@@ -100,6 +101,7 @@ interface Draft {
   state: TaskState;
   runs: TaskRunRecord[];
   lastError: string | null;
+  verifications: VerificationJobRecord[];
 }
 
 /** Tasks view of the Library: PRDs listed by date, with an editor for fields and Markdown. */
@@ -142,7 +144,7 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
           .then((loaded) =>
             setDraft((prev) =>
               prev && prev.id === openId
-                ? { ...prev, state: loaded.task.state, autoRun: loaded.task.autoRun, runs: loaded.runs ?? [], lastError: loaded.task.lastError }
+                ? { ...prev, state: loaded.task.state, autoRun: loaded.task.autoRun, runs: loaded.runs ?? [], lastError: loaded.task.lastError, verifications: loaded.verifications ?? [] }
                 : prev
             )
           )
@@ -187,7 +189,7 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
   const openTask = (task: TaskRecord) =>
     guard(() => {
       void fetchTask(task.id)
-        .then((loaded) => loadDraft({ id: loaded.task.id, fields: loaded.task, body: loaded.body, autoRun: loaded.task.autoRun, state: loaded.task.state, runs: loaded.runs ?? [], lastError: loaded.task.lastError }))
+        .then((loaded) => loadDraft({ id: loaded.task.id, fields: loaded.task, body: loaded.body, autoRun: loaded.task.autoRun, state: loaded.task.state, runs: loaded.runs ?? [], lastError: loaded.task.lastError, verifications: loaded.verifications ?? [] }))
         .catch((error: unknown) => setMessage({ tone: "error", text: error instanceof Error ? error.message : "Couldn't open task" }));
     });
 
@@ -196,10 +198,10 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
       void fetchTaskTemplate()
         .then((template) => {
           const body = template.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").replace(/^\n+/, "");
-          loadDraft({ id: null, fields: { ...EMPTY_FIELDS }, body, autoRun: false, state: "draft", runs: [], lastError: null });
+          loadDraft({ id: null, fields: { ...EMPTY_FIELDS }, body, autoRun: false, state: "draft", runs: [], lastError: null, verifications: [] });
           setDirty(true);
         })
-        .catch(() => loadDraft({ id: null, fields: { ...EMPTY_FIELDS }, body: "## Goal\n\n", autoRun: false, state: "draft", runs: [], lastError: null }));
+        .catch(() => loadDraft({ id: null, fields: { ...EMPTY_FIELDS }, body: "## Goal\n\n", autoRun: false, state: "draft", runs: [], lastError: null, verifications: [] }));
     });
 
   const downloadTemplate = async () => {
@@ -258,7 +260,7 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
         await setTaskAutoRun(saved.task.id, true);
       }
       await reload();
-      loadDraft({ id: saved.task.id, fields: saved.task, body: saved.body, autoRun: draft.autoRun || saved.task.autoRun, state: saved.task.state, runs: saved.runs ?? [], lastError: saved.task.lastError });
+      loadDraft({ id: saved.task.id, fields: saved.task, body: saved.body, autoRun: draft.autoRun || saved.task.autoRun, state: saved.task.state, runs: saved.runs ?? [], lastError: saved.task.lastError, verifications: saved.verifications ?? [] });
       setMessage({ tone: "ok", text: `Saved to ${saved.task.path}` });
     } catch (error) {
       setMessage({ tone: "error", text: error instanceof Error ? error.message : "Couldn't save" });
@@ -276,7 +278,7 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
     try {
       const updated = action === "stop" ? await stopTask(draft.id) : await runTaskAgain(draft.id);
       const loaded = await fetchTask(updated.id);
-      setDraft((prev) => (prev ? { ...prev, state: loaded.task.state, autoRun: loaded.task.autoRun, runs: loaded.runs ?? [], lastError: loaded.task.lastError } : prev));
+      setDraft((prev) => (prev ? { ...prev, state: loaded.task.state, autoRun: loaded.task.autoRun, runs: loaded.runs ?? [], lastError: loaded.task.lastError, verifications: loaded.verifications ?? [] } : prev));
       await reload();
     } catch (error) {
       setMessage({ tone: "error", text: error instanceof Error ? error.message : "Couldn't update the task" });
@@ -545,6 +547,37 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                 <p role={message.tone === "error" ? "alert" : "status"} className={`text-[11px] ${message.tone === "error" ? "text-rose-300" : "text-emerald-300"}`}>
                   {message.text}
                 </p>
+              )}
+              {draft.verifications.length > 0 && (
+                <section aria-label="Verification" className="flex flex-col gap-2 border-t border-zinc-800 pt-2.5">
+                  <h3 className="text-[11px] uppercase tracking-wider text-zinc-400">Verification</h3>
+                  {draft.verifications.slice(0, 3).map((job) => (
+                    <div key={job.id} className="flex flex-col gap-1.5 rounded-lg border border-zinc-800 bg-[#111113] p-2.5 text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className={job.state === "passed" ? "text-emerald-300" : job.state === "queued" || job.state === "running" ? "text-sky-300" : "text-rose-300"}>
+                          {job.state === "passed" ? "Passed" : job.state === "failed" ? "Failed" : job.state === "error" ? "Couldn't run" : job.state === "running" ? "Running…" : "Queued"}
+                          {job.commitSha ? ` · ${job.commitSha.slice(0, 7)}` : ""}
+                        </span>
+                        <span className="font-mono text-zinc-500">{new Date(job.createdAt).toLocaleString()}</span>
+                      </div>
+                      {job.media.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {job.media.map((media) =>
+                            media.kind === "screenshot" ? (
+                              <a key={media.id} href={media.driveUrl ?? media.url} target="_blank" rel="noreferrer" title={media.filename}>
+                                <img src={media.url} alt={media.filename} loading="lazy" className="h-16 w-24 cursor-zoom-in rounded border border-zinc-800 object-cover object-top" />
+                              </a>
+                            ) : (
+                              <a key={media.id} href={media.driveUrl ?? media.url} target="_blank" rel="noreferrer" className="inline-flex h-16 items-center rounded border border-zinc-800 px-2 text-sky-300 hover:underline">
+                                ▶ Recording
+                              </a>
+                            )
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </section>
               )}
               {draft.runs.length > 0 && (
                 <section aria-label="Run history" className="flex flex-col gap-1.5 border-t border-zinc-800 pt-2.5">

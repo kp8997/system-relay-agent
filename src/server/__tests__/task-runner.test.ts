@@ -439,3 +439,51 @@ describe("retries, usage-limit waits and restart recovery", () => {
     }
   });
 });
+
+describe("tasks verify before they're done", () => {
+  it("marks a task done only when verification passes, and failed with the reason otherwise", async () => {
+    const db = createDatabase(":memory:");
+    try {
+      const turns = fakeTurns();
+      const verdicts: Array<{ state: string; reason: string | null }> = [
+        { state: "passed", reason: null },
+        { state: "failed", reason: "Tests failed" }
+      ];
+      const verified: string[] = [];
+      const runner = createTaskRunner({
+        db,
+        readBody: () => "x",
+        startTaskTurn: turns.start,
+        stopSession: async () => {},
+        schedulerIntervalMs: 3_600_000,
+        async verifyTask(task, sessionId) {
+          verified.push(`${task.title}@${sessionId}`);
+          return verdicts.shift()!;
+        }
+      });
+      const good = db.upsertTaskFromFile("tasks/good.md", { ...FIELDS, title: "good", repo: "alpha", verify: "screenshots" });
+      const bad = db.upsertTaskFromFile("tasks/bad.md", { ...FIELDS, title: "bad", repo: "beta", verify: "video" });
+      const plain = db.upsertTaskFromFile("tasks/plain.md", { ...FIELDS, title: "plain", repo: "gamma" });
+      for (const task of [good, bad, plain]) {
+        runner.handleTaskChanged(db.setTaskAutoRun(task.id, true)!);
+      }
+      await flush();
+      // Two run at once (different repos); the third starts when one finishes.
+      turns.pending.get("good")!({ kind: "done", text: "RESULT: done — built" });
+      turns.pending.get("bad")!({ kind: "done", text: "RESULT: done — built" });
+      for (let i = 0; i < 20 && !turns.pending.has("plain"); i += 1) {
+        await flush();
+      }
+      turns.pending.get("plain")!({ kind: "done", text: "RESULT: done — ok" });
+      await runner.idle();
+
+      expect(verified).toEqual(["good@s-good", "bad@s-bad"]);
+      expect(db.listTaskRuns(good.id)[0]).toMatchObject({ state: "done", summary: "built · verified" });
+      expect(db.getTask(bad.id)).toMatchObject({ state: "failed", lastError: "Verification failed: Tests failed" });
+      expect(db.getTask(plain.id)!.state).toBe("done");
+      runner.dispose();
+    } finally {
+      db.close();
+    }
+  });
+});

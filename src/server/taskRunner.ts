@@ -41,6 +41,8 @@ export interface TaskRunnerDeps {
   startTaskTurn(task: TaskRecord, prompt: string): Promise<StartedTaskTurn>;
   /** Cancel the running turn of a session. */
   stopSession(sessionId: string): Promise<void>;
+  /** Run verification for a finished task (tasks with `verify` set) and wait for the result. */
+  verifyTask?(task: TaskRecord, sessionId: string): Promise<{ state: "passed" | "failed" | "error" | string; reason: string | null }>;
   maxConcurrent?: number;
   onTaskChanged?(task: TaskRecord): void;
 }
@@ -248,8 +250,20 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
           handleFailure(task, run.id, outcome.error);
         } else {
           const result = parseTaskResult(outcome.text);
+          const latest = deps.db.getTask(task.id) ?? task;
           if (result?.status === "failed") {
             finish(task, run.id, "failed", { error: result.summary || "The agent reported it couldn't finish.", summary: result.summary });
+          } else if (latest.verify !== "none" && deps.verifyTask && !stopping.has(task.id)) {
+            // Done only once verification passes; the media lands in the run history.
+            const verdict = await deps.verifyTask(latest, started.sessionId);
+            if (verdict.state === "passed") {
+              finish(task, run.id, "done", { summary: [result?.summary, "verified"].filter(Boolean).join(" · ") });
+            } else {
+              finish(task, run.id, "failed", {
+                error: `Verification ${verdict.state === "failed" ? "failed" : "couldn't run"}: ${verdict.reason ?? "see the report in the session"}`,
+                summary: result?.summary ?? null
+              });
+            }
           } else {
             finish(task, run.id, "done", { summary: result?.summary ?? null });
           }

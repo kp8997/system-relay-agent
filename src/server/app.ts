@@ -1897,7 +1897,8 @@ function createRelayAppWithResolvedRuntime(
   const taskResponse = (task: TaskRecord): GetTaskResponse => ({
     task,
     body: readTask(workspaceRoots.uploadedDocsRoot, task).body,
-    runs: db.listTaskRuns(task.id)
+    runs: db.listTaskRuns(task.id),
+    verifications: db.listVerificationJobs({ taskId: task.id })
   });
 
   app.get("/api/tasks", (c) => {
@@ -3743,6 +3744,27 @@ function createRelayAppWithResolvedRuntime(
       }
       return runPromptInSession(sessionId, prompt);
     },
+    verifyTask: (task, sessionId) =>
+      new Promise((resolve) => {
+        const job = verificationRunner.enqueue({
+          sessionId,
+          repoName: task.repo ?? "",
+          kind: task.verify === "video" ? "video" : "screenshots",
+          taskId: task.id
+        });
+        const listener = (finished: VerificationJobRecord) => {
+          if (finished.id !== job.id) {
+            return;
+          }
+          verificationListeners.delete(listener);
+          const failedStep = finished.steps.find((step) => step.status === "failed");
+          resolve({
+            state: finished.state,
+            reason: failedStep ? `${failedStep.name} failed` : finished.error
+          });
+        };
+        verificationListeners.add(listener);
+      }),
     quotaResetAt: (task) =>
       providerControl.latestRateLimitReset?.(
         task.agent && providerRegistry.has(task.agent) ? task.agent : resolveDefaultProviderId()
