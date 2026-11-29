@@ -1,7 +1,7 @@
 # Phase 11 Spec: Mobile Polish, Turn Liveness, Question Forms & Session Controls
 
 - **Target modules:** `src/server/acpRuntime.ts`, `src/server/app.ts`, `src/server/db.ts`, `src/shared/chat.ts`, `src/web/ChatWorkspace.tsx`, `src/web/ActivityRail.tsx`, `src/web/ActivityTimeline.tsx`, `src/web/InteractiveCards.tsx`, `src/web/WorkspaceScopePopover.tsx`, `src/web/MediaLightbox.tsx`, `src/web/index.css`
-- **Status:** Draft. Waiting for user review.
+- **Status:** Implemented on branch `feat/phase-11-mobile-liveness-questions-sessions` (2026-11-29). See "Implementation notes" at the end.
 - **Source:** user feedback on 2026-11-29, with seven screenshots (iPhone 11 PWA, desktop, iPad).
 
 ---
@@ -215,3 +215,16 @@ Also add an **"↑ Previous message"** jump (next to the existing "↓ Latest" p
 
 - Real Antigravity source inspection (not available); item 2 copies its observable behaviour.
 - Syncing pins across devices beyond what the shared SQLite already gives.
+
+---
+
+## Implementation notes (2026-11-29)
+
+Where the build differs from the plan above:
+
+- **Item 2, partial output:** stopping a turn at a limit does **not** keep the partial assistant text as a message. Turn errors clear the streamed text as before, but files the agent already wrote stay in the repo. Keeping partial text would change how Retry treats the failed turn, so it is left for a follow-up.
+- **Item 2, limits:** the quiet notice is capped at half the idle limit, so a small `RELAY_ACP_IDLE_TIMEOUT_MS` still gets a notice before the stop. The near-limit warning fires 10 min before the total limit (or at 5/6 of it for short limits).
+- **Item 3, how the agent learns the format:** instead of a rules file mounted into the sandbox, the `relay-question` instructions are appended once, after the first prompt of each ACP connection (`RELAY_QUESTION_PROTOCOL_NOTE`). This needs no provider-specific rules path and costs one short paragraph per warm session.
+- **Item 5, blank-session cleanup:** blank chats are discarded straight away when you switch away, press **+**, or close the tab (`POST /api/sessions/:id/discard-if-empty`, with `keepalive` on `pagehide`). Server startup also removes blank sessions older than 10 minutes, as a safety net for crashes.
+- **Item 6:** the "↑ Previous message" pill appears together with "↓ Latest", i.e. when you've scrolled up, so it never takes up space while you're following the live output.
+- **Tests:** run under Node 20 (`~/.nvm/versions/node/v20.19.6`). The installed `better-sqlite3` binary was built for Node 20, and the default Node 26 can't load it.
