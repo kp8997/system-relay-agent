@@ -207,3 +207,16 @@ describe("per-provider egress allowlist", () => {
     expect(() => loadProxyConfig({ PROXY_PROVIDERS: "agy,nope" })).toThrow(/Unknown provider "nope"/);
   });
 });
+
+describe("verification proxy port", () => {
+  it("is off by default and adds the npm registry only on its own port", () => {
+    expect(loadProxyConfig({}).verify).toBeNull();
+    const config = loadProxyConfig({ PROXY_PORT: "3128", VERIFY_PROXY_PORT: "3129" });
+    expect(config.allowedHosts).not.toContain("registry.npmjs.org");
+    expect(config.verify).toEqual({
+      port: 3129,
+      allowedHosts: [...DEFAULT_ALLOWED_PROXY_HOSTS, "registry.npmjs.org"]
+    });
+    expect(() => loadProxyConfig({ PROXY_PORT: "3128", VERIFY_PROXY_PORT: "3128" })).toThrow(/must differ/);
+  });
+});

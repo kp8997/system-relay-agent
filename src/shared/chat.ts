@@ -566,6 +566,55 @@ export interface UpdateTaskRequest {
   autoRun?: boolean;
 }
 
+// ---- Verification jobs (Phase 13) -------------------------------------------------------
+
+export type VerificationKind = "screenshots" | "video";
+export type VerificationState = "queued" | "running" | "passed" | "failed" | "error";
+
+export interface VerificationStep {
+  name: string;
+  status: "passed" | "failed" | "skipped";
+  durationMs: number;
+  detail: string;
+}
+
+export interface VerificationMediaRecord {
+  id: string;
+  jobId: string;
+  kind: "screenshot" | "video";
+  filename: string;
+  sizeBytes: number;
+  /** Relay URL that serves the file. */
+  url: string;
+  /** Google Drive link, once uploaded. */
+  driveUrl: string | null;
+  createdAt: string;
+}
+
+export interface VerificationJobRecord {
+  id: string;
+  sessionId: string;
+  taskId: string | null;
+  repoName: string;
+  kind: VerificationKind;
+  state: VerificationState;
+  commitSha: string | null;
+  steps: VerificationStep[];
+  error: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  endedAt: string | null;
+  media: VerificationMediaRecord[];
+}
+
+export interface StartVerificationRequest {
+  kind?: VerificationKind;
+}
+
+export interface ListVerificationsResponse {
+  jobs: VerificationJobRecord[];
+}
+
 export interface ExtendTurnResponse {
   /** When the extended turn limit now ends. */
   limitAt: string;

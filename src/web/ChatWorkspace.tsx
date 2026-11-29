@@ -37,6 +37,7 @@ import {
   deleteSession,
   discardSessionIfEmpty,
   extendSessionTurn,
+  startVerification,
   fetchSessionFootprint,
   deleteSessionAttachment,
   dismissNotification,
@@ -90,6 +91,7 @@ import { getSkillPackInfo } from "./skillGroups.js";
 import { applySlashCompletion, findSlashTokenAtCaret } from "./slashToken.js";
 import { SessionListItem } from "./SessionListItem.js";
 import { QuestionDock } from "./QuestionDock.js";
+import { VerifyButton } from "./VerifyButton.js";
 import { getStoredSubscriptionId, parseDeepLink, reportPresence } from "./pushClient.js";
 import { TurnLivenessBar, type TurnLivenessState } from "./TurnLivenessBar.js";
 import { detectAssistantQuestion } from "./questionDetection.js";
@@ -3242,6 +3244,14 @@ export function ChatWorkspace() {
             >
               <PlusIcon />
             </IconButton>
+
+            {activeSession?.repoName && (
+              <VerifyButton
+                onVerify={async (kind) => {
+                  await startVerification(activeSession.id, kind);
+                }}
+              />
+            )}
 
             {activeSession && (
               <button

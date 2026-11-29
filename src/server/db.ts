@@ -53,6 +53,10 @@ import {
   type TaskRunRecord,
   type TaskState,
   type TaskVerify,
+  type VerificationJobRecord,
+  type VerificationKind,
+  type VerificationMediaRecord,
+  type VerificationState,
   TASK_STATES,
   type PushSubscriptionRecord,
   PUSH_NOTIFICATION_KINDS
@@ -291,6 +295,13 @@ export interface RelayDatabase {
   setTaskAutoRun(id: string, autoRun: boolean): TaskRecord | null;
   updateTaskState(id: string, patch: TaskStatePatch): TaskRecord | null;
   deleteTask(id: string): boolean;
+  createVerificationJob(input: { sessionId: string; taskId: string | null; repoName: string; kind: VerificationKind }): VerificationJobRecord;
+  updateVerificationJob(id: string, patch: Partial<Pick<VerificationJobRecord, "state" | "commitSha" | "steps" | "error" | "startedAt" | "endedAt">>): VerificationJobRecord | null;
+  getVerificationJob(id: string): VerificationJobRecord | null;
+  listVerificationJobs(filter: { sessionId?: string; taskId?: string; states?: VerificationState[] }): VerificationJobRecord[];
+  addVerificationMedia(input: { jobId: string; sessionId: string; taskId: string | null; commitSha: string | null; kind: "screenshot" | "video"; filename: string; localPath: string; sizeBytes: number }): VerificationMediaRecord;
+  getVerificationMedia(id: string): (VerificationMediaRecord & { localPath: string }) | null;
+  setVerificationMediaDrive(id: string, driveFileId: string, driveUrl: string): void;
   startTaskRun(input: { taskId: string; sessionId: string | null; attempt: number }): TaskRunRecord;
   finishTaskRun(id: string, patch: { state: TaskState; error?: string | null; summary?: string | null; sessionId?: string | null }): void;
   listTaskRuns(taskId: string): TaskRunRecord[];
@@ -742,6 +753,40 @@ const AUXILIARY_TABLES_SQL = `
 
   CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, started_at);
 
+  CREATE TABLE IF NOT EXISTS verification_jobs (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    task_id TEXT,
+    repo_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL,
+    commit_sha TEXT,
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    error TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    ended_at TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_verification_jobs_state ON verification_jobs(state, created_at);
+
+  CREATE TABLE IF NOT EXISTS verification_media (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES verification_jobs(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    task_id TEXT,
+    commit_sha TEXT,
+    kind TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    local_path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    drive_file_id TEXT,
+    drive_url TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_verification_media_job ON verification_media(job_id);
+
   CREATE TABLE IF NOT EXISTS relay_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -858,6 +903,30 @@ function mapTaskRow(row: TaskRow): TaskRecord {
     lastError: row.last_error,
     createdAt: row.created_at,
     updatedAt: row.updated_at
+  };
+}
+
+interface VerificationMediaRow {
+  id: string;
+  job_id: string;
+  kind: string;
+  filename: string;
+  local_path: string;
+  size_bytes: number;
+  drive_url: string | null;
+  created_at: string;
+}
+
+function mapVerificationMediaRow(row: VerificationMediaRow): VerificationMediaRecord {
+  return {
+    id: row.id,
+    jobId: row.job_id,
+    kind: row.kind === "video" ? "video" : "screenshot",
+    filename: row.filename,
+    sizeBytes: row.size_bytes,
+    url: `/api/verification/media/${row.id}`,
+    driveUrl: row.drive_url,
+    createdAt: row.created_at
   };
 }
 
@@ -1744,6 +1813,52 @@ export function createDatabase(dbPath: string): RelayDatabase {
     INSERT INTO relay_settings (key, value) VALUES (?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `);
+  const fetchVerificationJob = (id: string): VerificationJobRecord | null => {
+    const row = db.prepare("SELECT * FROM verification_jobs WHERE id = ?").get(id) as
+      | {
+          id: string;
+          session_id: string;
+          task_id: string | null;
+          repo_name: string;
+          kind: string;
+          state: string;
+          commit_sha: string | null;
+          steps_json: string;
+          error: string | null;
+          created_at: string;
+          started_at: string | null;
+          ended_at: string | null;
+        }
+      | undefined;
+    if (!row) {
+      return null;
+    }
+    let steps: VerificationJobRecord["steps"] = [];
+    try {
+      const parsed = JSON.parse(row.steps_json) as unknown;
+      steps = Array.isArray(parsed) ? (parsed as VerificationJobRecord["steps"]) : [];
+    } catch {
+      steps = [];
+    }
+    const media = (
+      db.prepare("SELECT * FROM verification_media WHERE job_id = ? ORDER BY created_at, filename").all(id) as VerificationMediaRow[]
+    ).map(mapVerificationMediaRow);
+    return {
+      id: row.id,
+      sessionId: row.session_id,
+      taskId: row.task_id,
+      repoName: row.repo_name,
+      kind: row.kind === "video" ? "video" : "screenshots",
+      state: (["queued", "running", "passed", "failed", "error"].includes(row.state) ? row.state : "error") as VerificationState,
+      commitSha: row.commit_sha,
+      steps,
+      error: row.error,
+      createdAt: row.created_at,
+      startedAt: row.started_at,
+      endedAt: row.ended_at,
+      media
+    };
+  };
   const fetchTask = (id: string): TaskRecord | null => {
     const row = db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRow | undefined;
     return row ? mapTaskRow(row) : null;
@@ -3137,6 +3252,79 @@ export function createDatabase(dbPath: string): RelayDatabase {
         error: row.error,
         summary: row.summary
       }));
+    },
+    createVerificationJob(input) {
+      const id = randomUUID();
+      db.prepare(
+        "INSERT INTO verification_jobs (id, session_id, task_id, repo_name, kind, state, created_at) VALUES (?, ?, ?, ?, ?, 'queued', ?)"
+      ).run(id, input.sessionId, input.taskId, input.repoName, input.kind, new Date().toISOString());
+      return fetchVerificationJob(id)!;
+    },
+    updateVerificationJob(id, patch) {
+      const current = fetchVerificationJob(id);
+      if (!current) {
+        return null;
+      }
+      db.prepare(
+        "UPDATE verification_jobs SET state = ?, commit_sha = ?, steps_json = ?, error = ?, started_at = ?, ended_at = ? WHERE id = ?"
+      ).run(
+        patch.state ?? current.state,
+        patch.commitSha !== undefined ? patch.commitSha : current.commitSha,
+        JSON.stringify(patch.steps ?? current.steps),
+        patch.error !== undefined ? patch.error : current.error,
+        patch.startedAt !== undefined ? patch.startedAt : current.startedAt,
+        patch.endedAt !== undefined ? patch.endedAt : current.endedAt,
+        id
+      );
+      return fetchVerificationJob(id);
+    },
+    getVerificationJob(id) {
+      return fetchVerificationJob(id);
+    },
+    listVerificationJobs(filter) {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      if (filter.sessionId) {
+        clauses.push("session_id = ?");
+        params.push(filter.sessionId);
+      }
+      if (filter.taskId) {
+        clauses.push("task_id = ?");
+        params.push(filter.taskId);
+      }
+      if (filter.states && filter.states.length > 0) {
+        clauses.push(`state IN (${filter.states.map(() => "?").join(", ")})`);
+        params.push(...filter.states);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const rows = db
+        .prepare(`SELECT id FROM verification_jobs ${where} ORDER BY created_at DESC`)
+        .all(...params) as Array<{ id: string }>;
+      return rows.map((row) => fetchVerificationJob(row.id)!).filter(Boolean);
+    },
+    addVerificationMedia(input) {
+      const id = randomUUID();
+      const createdAt = new Date().toISOString();
+      db.prepare(
+        "INSERT INTO verification_media (id, job_id, session_id, task_id, commit_sha, kind, filename, local_path, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      ).run(id, input.jobId, input.sessionId, input.taskId, input.commitSha, input.kind, input.filename, input.localPath, input.sizeBytes, createdAt);
+      return {
+        id,
+        jobId: input.jobId,
+        kind: input.kind,
+        filename: input.filename,
+        sizeBytes: input.sizeBytes,
+        url: `/api/verification/media/${id}`,
+        driveUrl: null,
+        createdAt
+      };
+    },
+    getVerificationMedia(id) {
+      const row = db.prepare("SELECT * FROM verification_media WHERE id = ?").get(id) as VerificationMediaRow | undefined;
+      return row ? { ...mapVerificationMediaRow(row), localPath: row.local_path } : null;
+    },
+    setVerificationMediaDrive(id, driveFileId, driveUrl) {
+      db.prepare("UPDATE verification_media SET drive_file_id = ?, drive_url = ? WHERE id = ?").run(driveFileId, driveUrl, id);
     },
     deleteTask(id: string): boolean {
       return db.prepare("DELETE FROM tasks WHERE id = ?").run(id).changes > 0;

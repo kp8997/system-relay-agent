@@ -40,6 +40,8 @@ export interface SandboxConfig {
   image: string;
   network: string;
   proxyUrl: string;
+  /** Proxy for verification jobs (adds package registries). */
+  verifyProxyUrl?: string;
   oauthVolume: string;
   contextRoot: string;
   uploadedDocsRoot: string;

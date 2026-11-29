@@ -70,6 +70,9 @@ import type {
   GetTaskResponse,
   ListTasksResponse,
   SaveTaskRequest,
+  ListVerificationsResponse,
+  StartVerificationRequest,
+  VerificationJobRecord,
   TaskAutonomy,
   TaskFields,
   TaskRecord,
@@ -179,6 +182,14 @@ import { createDockerAcpRuntime } from "./sandboxLauncher.js";
 import { createPushNotifier, type PushSendFn } from "./pushNotifier.js";
 import { createCredentialSeeder } from "./credentialSeeder.js";
 import { buildPrdTemplate, PRD_TEMPLATE_BODY } from "./prdTasks.js";
+import { installBuiltinSkills } from "./builtinSkills.js";
+import {
+  createVerificationRunner,
+  formatVerificationMessage,
+  resolveVerifyEnv,
+  type VerificationRunner,
+  type VerificationRunnerDeps
+} from "./verification.js";
 import {
   createTaskRunner,
   DEFAULT_TASK_MAX_CONCURRENT,
@@ -227,6 +238,8 @@ export interface RelayAppDependencies {
   terminalIdleMs?: number;
   /** Web Push sender override (tests). */
   pushSend?: PushSendFn;
+  /** Verification container runner override (tests). */
+  verificationContainerRunner?: VerificationRunnerDeps["runContainer"];
 }
 
 export interface RunningRelayServer {
@@ -577,7 +590,8 @@ function createRelayAppWithResolvedRuntime(
     eventBus: providedEventBus,
     githubTransport,
     skillsGitCloneImpl,
-    pushSend
+    pushSend,
+    verificationContainerRunner
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -660,6 +674,9 @@ function createRelayAppWithResolvedRuntime(
     console.warn("[tasks] tasks/ sync failed:", error);
   }
   const taskSandboxCpus = process.env.TASK_SANDBOX_CPUS?.trim() || "1";
+  const verificationRunnerRef: { current: VerificationRunner | null } = { current: null };
+  const verificationMediaRootRef = { current: "" };
+  const verificationListeners = new Set<(job: VerificationJobRecord) => void>();
   // Routes are registered before the runner exists; they reach it through this ref.
   const taskRunnerRef: { current: TaskRunner | null } = { current: null };
   const taskRunnerProxy = {
@@ -3595,6 +3612,77 @@ function createRelayAppWithResolvedRuntime(
     return { sessionId: session.id, outcome };
   };
 
+  // ---- Verification jobs (background, one at a time, low priority) ------------------------
+  const verificationMediaRoot = path.join(
+    path.dirname(resolveSessionAttachmentsRoot(config)),
+    "verification_media"
+  );
+  /** Post a finished verification to its session (after any running turn there). */
+  const postVerificationReport = async (job: VerificationJobRecord) => {
+    for (let waited = 0; activeTurns.has(job.sessionId) && waited < 10 * 60_000; waited += 2_000) {
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    }
+    if (!db.getSession(job.sessionId)) {
+      return;
+    }
+    const message = db.addMessage({ sessionId: job.sessionId, role: "assistant", content: formatVerificationMessage(job) });
+    safeAppendAndPublish(job.sessionId, "turn_done", { message });
+  };
+  const verificationRunner = createVerificationRunner({
+    db,
+    reposRoot: config.reposRoot,
+    mediaRoot: verificationMediaRoot,
+    runContainer: verificationContainerRunner,
+    buildContainer(job, repoHostPath, outRel) {
+      const sandbox = config.sandbox ?? loadSandboxConfig({});
+      const verifyEnv = resolveVerifyEnv(repoHostPath);
+      const proxy = sandbox.verifyProxyUrl ?? sandbox.proxyUrl;
+      const workdir = `/workspace/repos/${job.repoName}`;
+      return {
+        command: sandbox.dockerBin,
+        args: [
+          "run", "--rm", "--init",
+          "--user", `${sandbox.uid}:${sandbox.gid}`,
+          "--read-only", "--tmpfs", "/tmp:rw,nosuid,size=1g", "--shm-size=256m",
+          "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
+          // Low priority: one CPU at most, and the lowest CPU share when the host is busy.
+          "--memory", "3g", "--memory-swap", "3g", "--cpus", "1", "--cpu-shares", "128", "--pids-limit", "512",
+          "--network", sandbox.network,
+          "-e", "HOME=/tmp",
+          "-e", `HTTP_PROXY=${proxy}`, "-e", `HTTPS_PROXY=${proxy}`,
+          "-e", `http_proxy=${proxy}`, "-e", `https_proxy=${proxy}`,
+          "-e", "NO_PROXY=localhost,127.0.0.1", "-e", "no_proxy=localhost,127.0.0.1",
+          "-e", "npm_config_cache=/tmp/.npm",
+          ...Object.keys(verifyEnv).flatMap((name) => ["-e", name]),
+          "-v", `${repoHostPath}:${workdir}:rw`,
+          "-w", workdir,
+          sandbox.image,
+          "relay-verify", "--mode", job.kind, "--out", outRel
+        ],
+        env: { ...process.env, ...verifyEnv }
+      };
+    },
+    onFinished(job) {
+      void postVerificationReport(job).catch(() => {});
+      verificationListeners.forEach((listener) => listener(job));
+    }
+  });
+  verificationRunnerRef.current = verificationRunner;
+  verificationMediaRootRef.current = verificationMediaRoot;
+  queueMicrotask(() => verificationRunner.recover());
+  try {
+    // Only for real sandboxes: the skills folder belongs to the user's agents.
+    const installed =
+      config.runtimeMode === "docker-acp"
+        ? installBuiltinSkills((config.sandbox ?? loadSandboxConfig({})).skillsRoot)
+        : [];
+    if (installed.length > 0) {
+      console.log(`[skills] installed relay skills: ${installed.join(", ")}`);
+    }
+  } catch (error) {
+    console.warn("[skills] couldn't install relay skills:", error);
+  }
+
   const taskRunner = createTaskRunner({
     db,
     maxConcurrent: Number.parseInt(process.env.TASK_MAX_CONCURRENT ?? "", 10) || DEFAULT_TASK_MAX_CONCURRENT,
@@ -4011,6 +4099,52 @@ function createRelayAppWithResolvedRuntime(
     }
     pushNotifier.notePresence(body.subscriptionId, body.visible !== false);
     return c.body(null, 204);
+  });
+
+  app.post("/api/sessions/:id/verify", async (c) => {
+    const detail = db.getSession(c.req.param("id"));
+    if (!detail) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    if (!detail.session.repoName) {
+      return c.json(errorBody("bad_request", "Verification needs a session with a repository"), 400);
+    }
+    const body = await c.req.json<StartVerificationRequest>().catch(() => ({}) as StartVerificationRequest);
+    const job = verificationRunnerRef.current!.enqueue({
+      sessionId: detail.session.id,
+      repoName: detail.session.repoName,
+      kind: body.kind === "video" ? "video" : "screenshots",
+      taskId: detail.session.taskId ?? null
+    });
+    return c.json(job, 202);
+  });
+
+  app.get("/api/sessions/:id/verifications", (c) => {
+    const payload: ListVerificationsResponse = { jobs: db.listVerificationJobs({ sessionId: c.req.param("id") }) };
+    return c.json(payload);
+  });
+
+  app.get("/api/verification/media/:id", (c) => {
+    const media = db.getVerificationMedia(c.req.param("id"));
+    if (!media) {
+      return c.json(errorBody("not_found", "Media not found"), 404);
+    }
+    const root = path.resolve(verificationMediaRootRef.current);
+    const file = path.resolve(media.localPath);
+    if (!file.startsWith(`${root}${path.sep}`) || !fs.existsSync(file)) {
+      return c.json(
+        errorBody("gone", media.driveUrl ? `Local copy expired; it's on Google Drive: ${media.driveUrl}` : "Local copy expired"),
+        410
+      );
+    }
+    return new Response(fs.readFileSync(file), {
+      status: 200,
+      headers: {
+        "Content-Type": media.kind === "video" ? "video/webm" : media.filename.endsWith(".png") ? "image/png" : "image/jpeg",
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff"
+      }
+    });
   });
 
   /** "Keep going": push the running turn's total time limit out by 30 minutes. */

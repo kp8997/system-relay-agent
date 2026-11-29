@@ -20,6 +20,8 @@ import type {
   ListTasksResponse,
   SaveTaskRequest,
   TaskRecord,
+  VerificationJobRecord,
+  VerificationKind,
   ExtendTurnResponse,
   DeleteSkillResponse,
   DocumentZone,
@@ -197,6 +199,17 @@ export async function runTaskAgain(id: string): Promise<TaskRecord> {
     "Failed to start task"
   );
   return data.task;
+}
+
+export async function startVerification(
+  sessionId: string,
+  kind: VerificationKind
+): Promise<VerificationJobRecord> {
+  return await requestJson<VerificationJobRecord>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/verify`,
+    { method: "POST", body: JSON.stringify({ kind }) },
+    "Couldn't start verification"
+  );
 }
 
 export async function deleteTask(id: string): Promise<void> {

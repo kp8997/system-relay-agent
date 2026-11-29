@@ -1,0 +1,189 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { VerificationJobRecord } from "../../shared/chat.js";
+import { createRelayApp } from "../app.js";
+import { installBuiltinSkills, VERIFY_FEATURE_SKILL } from "../builtinSkills.js";
+import type { ServerConfig } from "../config.js";
+import { createDatabase } from "../db.js";
+import { createSessionEventBus } from "../eventBus.js";
+import { formatVerificationMessage, resolveVerifyEnv, type ContainerSpec } from "../verification.js";
+
+const AUTH = { "Tailscale-User-Login": "owner@example.com" };
+const JSON_AUTH = { ...AUTH, "Content-Type": "application/json" };
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+
+/** Stands in for `docker run … relay-verify`: writes a report and media into --out. */
+function fakeVerifyContainer(passed = true) {
+  const calls: ContainerSpec[] = [];
+  const run = async (spec: ContainerSpec) => {
+    calls.push(spec);
+    const workdirIndex = spec.args.indexOf("-v");
+    const hostRepo = spec.args[workdirIndex + 1]!.split(":")[0]!;
+    const outRel = spec.args[spec.args.indexOf("--out") + 1]!;
+    const out = path.join(hostRepo, outRel);
+    fs.mkdirSync(out, { recursive: true });
+    fs.writeFileSync(path.join(out, "1-home-desktop.png"), PNG);
+    const video = spec.args.includes("video");
+    if (video) {
+      fs.writeFileSync(path.join(out, "2-video.webm"), Buffer.from("webm"));
+    }
+    fs.writeFileSync(
+      path.join(out, "report.json"),
+      JSON.stringify({
+        passed,
+        steps: [
+          { name: "Typecheck", status: "passed", durationMs: 1200, detail: "" },
+          { name: "Tests", status: passed ? "passed" : "failed", durationMs: 3400, detail: passed ? "" : "1 failing test" }
+        ],
+        media: [
+          { file: "1-home-desktop.png", kind: "screenshot" },
+          ...(video ? [{ file: "2-video.webm", kind: "video" }] : [])
+        ]
+      })
+    );
+    return { code: passed ? 0 : 1, output: "" };
+  };
+  return { calls, run };
+}
+
+function setup(runner: ReturnType<typeof fakeVerifyContainer>) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "relay-verify-"));
+  tempDirs.push(base);
+  const reposRoot = path.join(base, "repos");
+  fs.mkdirSync(path.join(reposRoot, "intro-hub", ".git", "info"), { recursive: true });
+  fs.mkdirSync(path.join(base, "context"), { recursive: true });
+  const config: ServerConfig = {
+    host: "127.0.0.1",
+    port: 8787,
+    dbPath: ":memory:",
+    reposRoot,
+    auth: { allowedTailscaleUser: "owner@example.com", isProduction: false, devAuthBypass: false, devAuthUser: "dev@local.tailnet" },
+    runtimeMode: "fake-acp",
+    sandbox: {
+      dockerBin: "docker",
+      image: "system-relay-sandbox:latest",
+      network: "system-relay-internal",
+      proxyUrl: "http://relay-proxy:3128",
+      verifyProxyUrl: "http://relay-proxy:3129",
+      oauthVolume: "v",
+      contextRoot: path.join(base, "context"),
+      uploadedDocsRoot: path.join(base, "uploaded_documents"),
+      uid: 1001,
+      gid: 1001,
+      memoryLimit: "2g",
+      cpus: "1.5",
+      pidsLimit: 256,
+      warmIdleMs: 0,
+      maxWarmSessions: 1
+    }
+  };
+  const db = createDatabase(":memory:");
+  const app = createRelayApp({ config, db, eventBus: createSessionEventBus(), verificationContainerRunner: runner.run });
+  return { app, db, reposRoot };
+}
+
+async function waitForJob(db: ReturnType<typeof createDatabase>, sessionId: string): Promise<VerificationJobRecord> {
+  for (let i = 0; i < 200; i += 1) {
+    const job = db.listVerificationJobs({ sessionId })[0];
+    if (job && ["passed", "failed", "error"].includes(job.state)) {
+      return job;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("verification didn't finish");
+}
+
+describe("verification jobs", () => {
+  it("runs in a hardened low-priority container on the verification proxy, collects media and reports to the session", async () => {
+    const container = fakeVerifyContainer(true);
+    const { app, db, reposRoot } = setup(container);
+    try {
+      const session = db.createSession({ repoName: "intro-hub", title: "Landing" });
+      db.addMessage({ sessionId: session.id, role: "user", content: "build it" });
+      const started = await app.request(`/api/sessions/${session.id}/verify`, {
+        method: "POST",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ kind: "video" })
+      });
+      expect(started.status).toBe(202);
+
+      const job = await waitForJob(db, session.id);
+      expect(job).toMatchObject({ state: "passed", kind: "video" });
+      expect(job.media.map((m) => m.kind)).toEqual(["screenshot", "video"]);
+
+      const args = container.calls[0]!.args;
+      expect(args).toEqual(expect.arrayContaining(["--read-only", "--cap-drop=ALL", "--cpus", "1", "--cpu-shares", "128"]));
+      expect(args).toContain("HTTPS_PROXY=http://relay-proxy:3129");
+      expect(args.slice(-5)).toEqual(["relay-verify", "--mode", "video", "--out", `.relay/verify/out-${job.id}`]);
+
+      // Output in the repo is cleaned up and ignored by git.
+      expect(fs.existsSync(path.join(reposRoot, "intro-hub", ".relay", "verify", `out-${job.id}`))).toBe(false);
+      expect(fs.readFileSync(path.join(reposRoot, "intro-hub", ".git", "info", "exclude"), "utf8")).toContain(".relay/verify/out-*/");
+
+      const media = await app.request(job.media[0]!.url, { headers: AUTH });
+      expect(media.headers.get("content-type")).toBe("image/png");
+      expect(Buffer.from(await media.arrayBuffer())).toEqual(PNG);
+
+      for (let i = 0; i < 50 && db.getSession(session.id)!.messages.length < 2; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const report = db.getSession(session.id)!.messages.at(-1)!;
+      expect(report.role).toBe("assistant");
+      expect(report.content).toContain("### Verification passed");
+      expect(report.content).toContain(`![1-home-desktop.png](${job.media[0]!.url})`);
+      expect(report.content).toContain("▶ [Screen recording");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("reports failures with the failing step's output", () => {
+    const message = formatVerificationMessage({
+      id: "j",
+      sessionId: "s",
+      taskId: null,
+      repoName: "r",
+      kind: "screenshots",
+      state: "failed",
+      commitSha: "abcdef1234",
+      steps: [{ name: "Tests", status: "failed", durationMs: 2000, detail: "Expected 2, got 3" }],
+      error: null,
+      createdAt: "",
+      startedAt: "",
+      endedAt: "",
+      media: []
+    });
+    expect(message).toContain("### Verification failed · `abcdef1`");
+    expect(message).toContain("| Tests | **Failed** | 2.0s |");
+    expect(message).toContain("Expected 2, got 3");
+  });
+
+  it("only passes VERIFY_* test logins named by the repo", () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "relay-verify-env-"));
+    tempDirs.push(repo);
+    fs.mkdirSync(path.join(repo, ".relay"));
+    fs.writeFileSync(path.join(repo, ".relay", "verify.json"), JSON.stringify({ env: ["VERIFY_USER", "GITHUB_PAT", "VERIFY_MISSING"] }));
+    expect(resolveVerifyEnv(repo, { VERIFY_USER: "demo", GITHUB_PAT: "ghp_secret" })).toEqual({ VERIFY_USER: "demo" });
+  });
+
+  it("installs the verify-feature skill but never overwrites a user's edit", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-skills-"));
+    tempDirs.push(root);
+    expect(installBuiltinSkills(root)).toEqual(["verify-feature"]);
+    const file = path.join(root, "verify-feature", "SKILL.md");
+    expect(fs.readFileSync(file, "utf8")).toBe(VERIFY_FEATURE_SKILL);
+    expect(installBuiltinSkills(root)).toEqual([]);
+    fs.writeFileSync(file, "---\nname: verify-feature\n---\nMy own version\n");
+    expect(installBuiltinSkills(root)).toEqual([]);
+    expect(fs.readFileSync(file, "utf8")).toContain("My own version");
+  });
+});

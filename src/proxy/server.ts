@@ -571,7 +571,14 @@ export interface ProxyConfig {
   host: string;
   port: number;
   allowedHosts: readonly string[];
+  /**
+   * Second listener for verification jobs only: the normal allowlist plus package registries
+   * (VERIFY_PROXY_PORT, VERIFY_ALLOWED_HOSTS). Agent sessions never get this port.
+   */
+  verify: { port: number; allowedHosts: readonly string[] } | null;
 }
+
+export const DEFAULT_VERIFY_ALLOWED_HOSTS: readonly string[] = ["registry.npmjs.org"];
 
 function parseProxyPort(rawPort: string | undefined): number {
   const trimmed = rawPort?.trim();
@@ -612,10 +619,24 @@ export function loadProxyConfig(env: NodeJS.ProcessEnv = process.env): ProxyConf
     allowedHosts = Array.from(new Set([...allowedHosts, ...parsedExtraHosts]));
   }
 
+  let verify: ProxyConfig["verify"] = null;
+  const rawVerifyPort = env.VERIFY_PROXY_PORT?.trim();
+  if (rawVerifyPort) {
+    const verifyPort = parseProxyPort(rawVerifyPort);
+    if (verifyPort === port) {
+      throw new Error("VERIFY_PROXY_PORT must differ from PROXY_PORT");
+    }
+    const extra = env.VERIFY_ALLOWED_HOSTS?.trim()
+      ? parseAllowedProxyHosts(env.VERIFY_ALLOWED_HOSTS)
+      : [...DEFAULT_VERIFY_ALLOWED_HOSTS];
+    verify = { port: verifyPort, allowedHosts: Array.from(new Set([...allowedHosts, ...extra])) };
+  }
+
   return {
     host,
     port,
-    allowedHosts
+    allowedHosts,
+    verify
   };
 }
 

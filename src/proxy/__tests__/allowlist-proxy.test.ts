@@ -828,7 +828,7 @@ describe("OutboundAllowlistProxy HTTP forward proxy", () => {
 
 describe("OutboundAllowlistProxy configuration and lifecycle", () => {
   it("loads default PROXY_HOST, PROXY_PORT, and ALLOWED_PROXY_HOSTS and honors overrides", () => {
-    expect(loadProxyConfig({})).toEqual({
+    expect(loadProxyConfig({})).toMatchObject({
       host: "127.0.0.1",
       port: 3128,
       allowedHosts: [...DEFAULT_ALLOWED_PROXY_HOSTS]
@@ -840,7 +840,7 @@ describe("OutboundAllowlistProxy configuration and lifecycle", () => {
         PROXY_PORT: "8118",
         ALLOWED_PROXY_HOSTS: " generativelanguage.googleapis.com , accounts.google.com "
       })
-    ).toEqual({
+    ).toMatchObject({
       host: "0.0.0.0",
       port: 8118,
       allowedHosts: ["generativelanguage.googleapis.com", "accounts.google.com"]
@@ -857,7 +857,7 @@ describe("OutboundAllowlistProxy configuration and lifecycle", () => {
       loadProxyConfig({
         EXTRA_ALLOWED_PROXY_HOSTS: " api.github.com , github.com, generativelanguage.googleapis.com "
       })
-    ).toEqual({
+    ).toMatchObject({
       host: "127.0.0.1",
       port: 3128,
       allowedHosts: [...DEFAULT_ALLOWED_PROXY_HOSTS, "api.github.com", "github.com"]

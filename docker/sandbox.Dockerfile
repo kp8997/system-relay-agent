@@ -19,6 +19,20 @@ RUN npm install -g --no-audit --no-fund "@agentclientprotocol/claude-agent-acp@$
   && npm cache clean --force \
   && command -v claude-agent-acp
 
+# Verification jobs (Phase 13): Playwright with the slim headless-only Chromium, plus the
+# relay-verify runner. Browsers live in a shared, read-only path the agent user can use.
+ARG PLAYWRIGHT_VERSION=1.65.1
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN npm install -g --no-audit --no-fund "playwright@${PLAYWRIGHT_VERSION}" "@playwright/test@${PLAYWRIGHT_VERSION}" \
+  && playwright install --with-deps --only-shell chromium \
+  && npm cache clean --force \
+  && rm -rf /var/lib/apt/lists/* \
+  && chmod -R a+rX /ms-playwright
+COPY docker/relay-verify.mjs /usr/local/bin/relay-verify
+RUN chmod 0755 /usr/local/bin/relay-verify
+# Agent-written specs import @playwright/test from the global install.
+ENV NODE_PATH=/usr/local/lib/node_modules
+
 RUN groupadd --gid "${AGENT_GID}" relay-agent \
   && useradd --uid "${AGENT_UID}" --gid "${AGENT_GID}" --create-home --home-dir /home/relay-agent --shell /bin/bash relay-agent \
   && mkdir -p /home/relay-agent/.gemini /home/relay-agent/.gemini/config/skills /home/relay-agent/.claude/skills /workspace/repos /workspace/context /workspace/uploaded_documents \
