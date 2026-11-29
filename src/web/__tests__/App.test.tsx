@@ -270,7 +270,8 @@ afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
-      fs.rmSync(dir, { recursive: true, force: true });
+      // Retries cover git processes still finishing writes inside temp repos.
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   }
 });
@@ -1006,7 +1007,8 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       await user.click(screen.getByRole("button", { name: /send/i }));
 
       // Thought collapsible + Tool call pill + Tier 1 permission card
-      expect(await screen.findByText(/Reasoning/)).toBeInTheDocument();
+      // The reasoning header reads "Reasoning", "Thinking · Ns" or "Thought for Ns" depending on timing.
+      expect(await screen.findByText(/^(Reasoning|Thinking · |Thought for )/)).toBeInTheDocument();
       expect(await screen.findByText("package.json")).toBeInTheDocument();
       expect(await screen.findByText("Tier 1 Approval")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Approve for Session" })).toBeInTheDocument();

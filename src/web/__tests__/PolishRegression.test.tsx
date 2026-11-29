@@ -675,7 +675,8 @@ describe("Polish regression checks", () => {
     const answerEl = await screen.findByText("Final architecture answer at bottom.");
     const summaryBtn = screen.getByRole("button", { name: /6 steps/i });
     expect(summaryBtn).toHaveAttribute("aria-expanded", "false");
-    const reasoningEl = screen.getByText("Reasoning");
+    // "Reasoning", or "Thought for Ns" once any thinking time was measured.
+    const reasoningEl = screen.getByText(/^(Reasoning|Thought for )/);
 
     expect(
       summaryBtn.compareDocumentPosition(reasoningEl) & Node.DOCUMENT_POSITION_FOLLOWING

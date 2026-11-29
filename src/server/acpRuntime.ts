@@ -2072,17 +2072,18 @@ export class LiveAcpConnection {
           return;
         }
         const activeMs = activeElapsedMs(now);
-        if (activeMs >= turnMaxMs) {
-          stopForLimit("max", `ACP turn stopped: reached the ${formatMinutes(turnMaxMs)} turn limit`);
-          return;
-        }
+        // Warn before stopping, even if one tick crosses both points.
         const warnAtMs = turnMaxMs - Math.min(TURN_NEAR_LIMIT_WARNING_MS, Math.floor(turnMaxMs / 6));
         if (!nearLimitNotified && activeMs >= warnAtMs) {
           nearLimitNotified = true;
           emitLiveness({
             state: "near_limit",
-            limitAt: new Date(now + (turnMaxMs - activeMs)).toISOString()
+            limitAt: new Date(now + Math.max(0, turnMaxMs - activeMs)).toISOString()
           });
+        }
+        if (activeMs >= turnMaxMs) {
+          stopForLimit("max", `ACP turn stopped: reached the ${formatMinutes(turnMaxMs)} turn limit`);
+          return;
         }
       };
 

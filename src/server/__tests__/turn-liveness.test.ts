@@ -78,8 +78,8 @@ describe("turn liveness watchdog", () => {
     const repoDir = makeTempDir("relay-live-quiet-");
     const liveness: TurnLivenessPayload[] = [];
     const runtime = runtimeFor(
-      agentScript("chunk('Writing… '); setTimeout(() => { chunk('done'); done(); }, 400);"),
-      { timeoutMs: 1_000, quietNoticeMs: 120 }
+      agentScript("chunk('Writing… '); setTimeout(() => { chunk('done'); done(); }, 800);"),
+      { timeoutMs: 5_000, quietNoticeMs: 200 }
     );
 
     const result = await runtime.runTurn(baseInput(repoDir, liveness));
@@ -97,10 +97,11 @@ describe("turn liveness watchdog", () => {
           "setTimeout(() => {",
           "  update({ sessionUpdate: 'tool_call_update', toolCallId: 'write-1', status: 'completed' });",
           "  chunk('Wrote it.'); done();",
-          "}, 600);"
+          "}, 2500);"
         ].join(" ")
       ),
-      { timeoutMs: 200, quietNoticeMs: 50 }
+      // Silence limit well above process startup, far below the tool call's 2.5 s.
+      { timeoutMs: 1_000, quietNoticeMs: 200 }
     );
 
     const result = await runtime.runTurn(baseInput(repoDir, []));
@@ -111,9 +112,9 @@ describe("turn liveness watchdog", () => {
     const repoDir = makeTempDir("relay-live-stderr-");
     const runtime = runtimeFor(
       agentScript(
-        "const t = setInterval(() => process.stderr.write('retrying…\\n'), 40); setTimeout(() => { clearInterval(t); chunk('ok'); done(); }, 500);"
+        "const t = setInterval(() => process.stderr.write('retrying…\\n'), 100); setTimeout(() => { clearInterval(t); chunk('ok'); done(); }, 2500);"
       ),
-      { timeoutMs: 200, quietNoticeMs: 50 }
+      { timeoutMs: 1_000, quietNoticeMs: 200 }
     );
     const result = await runtime.runTurn(baseInput(repoDir, []));
     expect(result.fullText).toBe("ok");
@@ -122,7 +123,7 @@ describe("turn liveness watchdog", () => {
   it("stops a silent turn at the idle limit, asking the agent to cancel first", async () => {
     const repoDir = makeTempDir("relay-live-idle-");
     const cancelFile = path.join(repoDir, "cancelled.txt");
-    const runtime = runtimeFor(agentScript("chunk('thinking');"), { timeoutMs: 200, quietNoticeMs: 50 }, {
+    const runtime = runtimeFor(agentScript("chunk('thinking');"), { timeoutMs: 1_000, quietNoticeMs: 200 }, {
       CANCEL_FILE: cancelFile
     });
 
@@ -138,7 +139,7 @@ describe("turn liveness watchdog", () => {
     const liveness: TurnLivenessPayload[] = [];
     const runtime = runtimeFor(agentScript("setInterval(() => chunk('.'), 30);"), {
       timeoutMs: 5_000,
-      turnMaxMs: 600,
+      turnMaxMs: 1_500,
       quietNoticeMs: 1_000
     });
 
@@ -154,9 +155,10 @@ describe("turn liveness watchdog", () => {
     let controls: TurnControls | null = null;
     const runtime = runtimeFor(
       agentScript(
-        "const t = setInterval(() => chunk('.'), 30); setTimeout(() => { clearInterval(t); chunk('finished'); done(); }, 900);"
+        "const t = setInterval(() => chunk('.'), 30); setTimeout(() => { clearInterval(t); chunk('finished'); done(); }, 2500);"
       ),
-      { timeoutMs: 5_000, turnMaxMs: 600, quietNoticeMs: 1_000 }
+      // Finishes after the base 1.5 s limit; only the extension lets it complete.
+      { timeoutMs: 5_000, turnMaxMs: 1_500, quietNoticeMs: 1_000 }
     );
 
     const turn = runtime.runTurn({
@@ -165,7 +167,7 @@ describe("turn liveness watchdog", () => {
         controls = next;
         if (next) {
           setTimeout(() => {
-            expect(controls?.extend(1_000)).toEqual(expect.any(String));
+            expect(controls?.extend(5_000)).toEqual(expect.any(String));
           }, 200);
         }
       }
