@@ -60,6 +60,8 @@ services:
       PROXY_PORT: "3128"
       ALLOWED_PROXY_HOSTS: ${ALLOWED_PROXY_HOSTS:-}
       EXTRA_ALLOWED_PROXY_HOSTS: ${EXTRA_ALLOWED_PROXY_HOSTS:-}
+      # Agents whose API hosts the sandbox may reach (comma-separated): agy, claude.
+      PROXY_PROVIDERS: ${PROXY_PROVIDERS:-agy}
     networks:
       system-relay-internal:
         aliases:
@@ -113,6 +115,8 @@ services:
       DOC_MAX_FILE_BYTES: "${DOC_MAX_FILE_BYTES:-26214400}"
       DOC_MAX_TOTAL_BYTES: "${DOC_MAX_TOTAL_BYTES:-524288000}"
       GITHUB_PAT: ${GITHUB_PAT:-}
+      # Agent sign-in from .env (Phase 13): seeded into credential volumes on startup.
+      AGY_OAUTH_TOKEN_B64: ${AGY_OAUTH_TOKEN_B64:-}
       # Turn limits (Phase 11): silence limit and total active-time limit per turn.
       RELAY_ACP_IDLE_TIMEOUT_MS: "${RELAY_ACP_IDLE_TIMEOUT_MS:-1200000}"
       RELAY_ACP_TURN_MAX_MS: "${RELAY_ACP_TURN_MAX_MS:-3600000}"

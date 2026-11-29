@@ -1037,6 +1037,15 @@ export interface ProviderAuthStatus {
   } | null;
   credentialFiles: ProviderAuthFileStatus[];
   configDirConfigured: boolean;
+  /** "env": signed in from `.env`; "volume": existing login in the credential volume; "none". */
+  source?: "env" | "volume" | "none";
+  /** `.env` keys this agent understands (shown when it isn't signed in). */
+  envKeys?: string[];
+  /** `.env` keys currently set and used. */
+  usedEnvKeys?: string[];
+  /** Problem writing credentials from `.env`, if any (never contains secret values). */
+  credentialError?: string | null;
+  credentialWarnings?: string[];
 }
 
 export interface ProviderProxyStatus {

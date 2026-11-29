@@ -166,6 +166,7 @@ import {
 } from "./providerControl.js";
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
 import { createPushNotifier, type PushSendFn } from "./pushNotifier.js";
+import { createCredentialSeeder } from "./credentialSeeder.js";
 import {
   createSessionAttachmentStore,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -541,13 +542,35 @@ function createRelayAppWithResolvedRuntime(
 } {
   const app = new Hono<{ Variables: AuthVariables }>();
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
+  // Agent sign-in from `.env` (seeded into credential volumes in docker mode).
+  const sandboxForCredentials = config.sandbox ?? loadSandboxConfig({});
+  const credentialSeeder = createCredentialSeeder({
+    providers: providerRegistry.list().map((summary) => providerRegistry.require(summary.id)),
+    db,
+    sandbox: sandboxForCredentials
+  });
+  if (config.runtimeMode === "docker-acp") {
+    void credentialSeeder.seedAll().then((states) => {
+      for (const state of states) {
+        if (state.error) {
+          console.warn(`[credentials] ${state.providerId}: ${state.error}`);
+        } else if (state.seeded) {
+          console.log(`[credentials] ${state.providerId}: signed in from .env (${state.usedEnvKeys.join(", ")})`);
+        }
+        for (const warning of state.warnings) {
+          console.warn(`[credentials] ${state.providerId}: ${warning}`);
+        }
+      }
+    });
+  }
   const providerControl =
     providedControl ??
     createProviderControl({
       config,
       providerRegistry,
       runtime: activeRuntime,
-      db
+      db,
+      getCredentialState: (providerId) => credentialSeeder.getState(providerId)
     });
   const eventBus = providedEventBus ?? createSessionEventBus();
   const notificationHub = createNotificationHub({ db, eventBus });

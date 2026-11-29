@@ -3,6 +3,7 @@ import net, { type AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import {
   DEFAULT_ALLOWED_PROXY_HOSTS,
+  resolveProviderEgressHosts,
   parseAllowedProxyHosts,
   ProxyDeniedError,
   validateProxyDestination,
@@ -590,7 +591,10 @@ export function loadProxyConfig(env: NodeJS.ProcessEnv = process.env): ProxyConf
   const port = parseProxyPort(env.PROXY_PORT);
 
   const rawAllowedHosts = env.ALLOWED_PROXY_HOSTS;
-  let allowedHosts: readonly string[] = [...DEFAULT_ALLOWED_PROXY_HOSTS];
+  // Per-provider egress: union of the enabled providers' hosts (default: agy only).
+  const providerIds = (env.PROXY_PROVIDERS ?? "agy").split(",").filter((id) => id.trim());
+  let allowedHosts: readonly string[] =
+    providerIds.length > 0 ? resolveProviderEgressHosts(providerIds) : [...DEFAULT_ALLOWED_PROXY_HOSTS];
   if (rawAllowedHosts !== undefined && rawAllowedHosts.trim() !== "") {
     const parsedHosts = parseAllowedProxyHosts(rawAllowedHosts);
     if (parsedHosts.length === 0) {

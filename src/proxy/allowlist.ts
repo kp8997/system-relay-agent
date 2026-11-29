@@ -15,6 +15,44 @@ export const DEFAULT_ALLOWED_PROXY_HOSTS: readonly string[] = [
   "people.googleapis.com"
 ];
 
+/** Anthropic hosts Claude Code needs (API, OAuth token exchange, feature flags). */
+export const CLAUDE_ALLOWED_PROXY_HOSTS: readonly string[] = [
+  "api.anthropic.com",
+  "console.anthropic.com",
+  "statsig.anthropic.com",
+  "claude.ai"
+];
+
+/**
+ * Egress hosts per agent provider. The proxy allows the union for the providers enabled in
+ * PROXY_PROVIDERS (default: agy), so enabling Claude never opens Anthropic for nothing else.
+ */
+export const PROVIDER_EGRESS_HOSTS: Readonly<Record<string, readonly string[]>> = {
+  agy: DEFAULT_ALLOWED_PROXY_HOSTS,
+  claude: CLAUDE_ALLOWED_PROXY_HOSTS
+};
+
+/** Union of the egress hosts of the given provider ids; unknown ids throw. */
+export function resolveProviderEgressHosts(providerIds: readonly string[]): string[] {
+  const hosts = new Set<string>();
+  for (const rawId of providerIds) {
+    const id = rawId.trim().toLowerCase();
+    if (!id) {
+      continue;
+    }
+    const providerHosts = PROVIDER_EGRESS_HOSTS[id];
+    if (!providerHosts) {
+      throw new Error(
+        `Unknown provider "${rawId}" in PROXY_PROVIDERS (known: ${Object.keys(PROVIDER_EGRESS_HOSTS).join(", ")})`
+      );
+    }
+    for (const host of providerHosts) {
+      hosts.add(host);
+    }
+  }
+  return [...hosts];
+}
+
 export const DEFAULT_ALLOWED_PROXY_PORTS: readonly number[] = [80, 443];
 
 export interface ResolvedAddress {

@@ -95,6 +95,43 @@ export class ProviderSettingsError extends Error {
   }
 }
 
+/** A file written into a provider's credential volume from `.env` (relative to the volume root). */
+export interface ProviderSeedFile {
+  relativePath: string;
+  contents: string;
+  /** Octal file mode, e.g. 0o600. */
+  mode: number;
+}
+
+export interface ProviderCredentialResolution {
+  /** Credential volume the seed files go into (Docker named volume). */
+  volume?: string;
+  /** Where the provider mounts that volume in its sandbox (seeding mounts it at the same path). */
+  mountPath?: string;
+  seedFiles: ProviderSeedFile[];
+  /**
+   * Secrets passed only to this provider's sandbox containers. They're forwarded by name
+   * (`-e KEY`) with the value in the docker process env, so values never appear in argv.
+   */
+  containerSecrets: Record<string, string>;
+  /** The `.env` keys that were used. */
+  usedEnvKeys: string[];
+  warnings: string[];
+}
+
+/**
+ * How a provider signs in from `.env` instead of an interactive login on the server.
+ * `resolve` returns null when none of its keys are set.
+ */
+export interface ProviderCredentialSpec {
+  /** Every `.env` key the provider understands, in order of preference. */
+  envKeys: readonly string[];
+  resolve(
+    env: NodeJS.ProcessEnv,
+    ctx: { oauthVolume?: string }
+  ): ProviderCredentialResolution | null;
+}
+
 export interface AgentProviderAdapter {
   readonly id: string;
   readonly displayName: string;
@@ -105,6 +142,9 @@ export interface AgentProviderAdapter {
   readonly allowedEgressHosts: readonly string[];
   readonly settingsSchema?: readonly ProviderSettingFieldSchema[];
   readonly settingsPathLabel?: string;
+
+  /** Sign-in from `.env` (optional; providers without it rely on their credential volume). */
+  readonly credentials?: ProviderCredentialSpec;
 
   buildLaunchSpec(ctx: ProviderLaunchContext): ProviderLaunchSpec;
   extractProviderMeta(initResult: unknown, newSessionResult: unknown): ProviderMeta | null;

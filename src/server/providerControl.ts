@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import net from "node:net";
 import { promisify } from "node:util";
 import type {
+  ProviderAuthStatus,
   ProviderCapabilitiesResponse,
   ProviderImageStatus,
   ProviderProxyStatus,
@@ -22,6 +23,7 @@ import {
   type AgentRuntime
 } from "./acpRuntime.js";
 import { loadSandboxConfig, type ServerConfig } from "./config.js";
+import type { ProviderCredentialState } from "./credentialSeeder.js";
 import type { RelayDatabase } from "./db.js";
 import {
   ProviderRegistryError,
@@ -64,6 +66,8 @@ export interface CreateProviderControlOptions {
   providerRegistry: ProviderRegistry;
   runtime?: AgentRuntime;
   db?: RelayDatabase;
+  /** `.env` sign-in state per provider (from the credential seeder). */
+  getCredentialState?: (providerId: string) => ProviderCredentialState | null;
   probeProcessSpecBuilder?: (provider: AgentProviderAdapter | { id: string }) => AcpProcessSpec;
   probeTimeoutMs?: number;
   proxyProbe?: (proxyUrl: string) => Promise<ProviderProxyStatus>;
@@ -188,6 +192,24 @@ async function defaultInspectDockerImage(
       error: error instanceof Error ? error.message : "Docker image inspect failed"
     };
   }
+}
+
+function describeCredentialSource(
+  state: ProviderCredentialState | null,
+  authenticated: boolean
+): Pick<
+  ProviderAuthStatus,
+  "source" | "envKeys" | "usedEnvKeys" | "credentialError" | "credentialWarnings"
+> {
+  const source: ProviderAuthStatus["source"] =
+    state?.source === "env" && !state.error ? "env" : authenticated ? "volume" : "none";
+  return {
+    source,
+    envKeys: state?.envKeys ?? [],
+    usedEnvKeys: state?.usedEnvKeys ?? [],
+    credentialError: state?.error ?? null,
+    credentialWarnings: state?.warnings ?? []
+  };
 }
 
 export function createProviderControl(options: CreateProviderControlOptions): ProviderControl {
@@ -450,7 +472,11 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
             ...(file.sizeBytes !== undefined ? { sizeBytes: file.sizeBytes } : {}),
             ...(file.modifiedAt !== undefined ? { modifiedAt: file.modifiedAt } : {})
           })),
-          configDirConfigured: Boolean(sandbox.agyConfigDir)
+          configDirConfigured: Boolean(sandbox.agyConfigDir),
+          ...describeCredentialSource(
+            options.getCredentialState?.(adapter.id) ?? null,
+            snapshot.auth.authenticated
+          )
         },
         proxy,
         image,

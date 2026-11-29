@@ -57,6 +57,8 @@ export interface SandboxConfig {
 
 export interface DockerSandboxOptions extends Partial<SandboxConfig> {
   reposRoot: string;
+  /** Names of provider secrets to forward into the container (values come from the spawn env). */
+  secretEnvNames?: readonly string[];
   sessionAttachmentsRoot?: string;
   timeoutMs?: number;
   provider?: AgentProviderAdapter;
@@ -342,6 +344,16 @@ export function buildDockerSandboxArgs(
     }
   }
 
+  // Provider secrets from `.env` (e.g. CLAUDE_CODE_OAUTH_TOKEN): forwarded by name only; the
+  // values travel in the docker process env (see createDockerAcpRuntime), never in argv.
+  const secretEnvArgs: string[] = [];
+  for (const name of options.secretEnvNames ?? []) {
+    if (!/^[A-Z][A-Z0-9_]*$/.test(name)) {
+      throw new Error(`Invalid provider secret name "${name}"`);
+    }
+    secretEnvArgs.push("-e", name);
+  }
+
   const ghToken = options.ghToken?.trim();
   const ghEnvArgs = ghToken
     ? [
@@ -407,6 +419,7 @@ export function buildDockerSandboxArgs(
     "-e",
     "npm_config_cache=/tmp/.npm",
     ...ghEnvArgs,
+    ...secretEnvArgs,
     ...adapterEnvArgs,
     ...volumeArgs,
     "-w",
@@ -461,14 +474,32 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
       attachedResources: input.attachedResources,
       mode: input.mode
     };
+    const providerSecrets =
+      provider.credentials?.resolve(process.env, { oauthVolume: options.oauthVolume })
+        ?.containerSecrets ?? {};
+    const secretNames = Object.keys(providerSecrets);
     const args = buildDockerSandboxArgs(
-      { ...effectiveOptions, skillsRoot: resolvedSkillsRoot, provider },
+      {
+        ...effectiveOptions,
+        skillsRoot: resolvedSkillsRoot,
+        provider,
+        secretEnvNames: secretNames
+      },
       target
     );
+    const needsEnv = Boolean(normalizedGhToken) || secretNames.length > 0;
     return {
       command: dockerBin,
       args,
-      ...(normalizedGhToken ? { env: { ...process.env, GH_TOKEN: normalizedGhToken } } : {}),
+      ...(needsEnv
+        ? {
+            env: {
+              ...process.env,
+              ...(normalizedGhToken ? { GH_TOKEN: normalizedGhToken } : {}),
+              ...providerSecrets
+            }
+          }
+        : {}),
       sessionCwd: resolveSandboxWorkdir(target)
     };
   };
