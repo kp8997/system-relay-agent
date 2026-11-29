@@ -1150,6 +1150,33 @@ export function ChatWorkspace() {
         setTurnLiveness(null);
       }
 
+      // Reasoning timer: a thinking segment starts at the first thought_delta and ends at the
+      // next event of another kind (answer text, tool call, approval, turn end…).
+      if (!isHistoricalAlreadyLoaded && event.type !== "user_message") {
+        const current = liveActivityRef.current;
+        if (event.type === "thought_delta") {
+          if (current.thoughtSegmentStartedAt === undefined) {
+            updateLiveActivity((prev) => ({ ...prev, thoughtSegmentStartedAt: Date.now() }));
+          }
+        } else if (
+          current.thoughtSegmentStartedAt !== undefined &&
+          event.type !== "usage_update" &&
+          event.type !== "turn_liveness"
+        ) {
+          updateLiveActivity((prev) => {
+            if (prev.thoughtSegmentStartedAt === undefined) {
+              return prev;
+            }
+            const { thoughtSegmentStartedAt, ...rest } = prev;
+            return {
+              ...rest,
+              thoughtDurationMs:
+                (prev.thoughtDurationMs ?? 0) + Math.max(0, Date.now() - thoughtSegmentStartedAt)
+            };
+          });
+        }
+      }
+
       if (event.type === "turn_liveness") {
         if (!isHistoricalAlreadyLoaded) {
           const payload = event.payload;

@@ -268,7 +268,11 @@ export const MessageTurnItem = memo(function MessageTurnItem({
         </Suspense>
       )}
       {turnActivity?.thoughtText && (
-        <ThoughtBlock thoughtText={turnActivity.thoughtText} isStreaming={false} />
+        <ThoughtBlock
+          thoughtText={turnActivity.thoughtText}
+          isStreaming={false}
+          durationMs={turnActivity.thoughtDurationMs}
+        />
       )}
       <article className="w-full py-1 text-sm text-zinc-200">
         <MarkdownContent
@@ -402,7 +406,12 @@ export function LiveTurnView({
           />
         </Suspense>
       )}
-      <ThoughtBlock thoughtText={liveActivity.thoughtText} isStreaming={isSending} />
+      <ThoughtBlock
+        thoughtText={liveActivity.thoughtText}
+        isStreaming={isSending}
+        durationMs={liveActivity.thoughtDurationMs}
+        segmentStartedAt={liveActivity.thoughtSegmentStartedAt}
+      />
       {streamingText && (
         <article
           aria-live="polite"

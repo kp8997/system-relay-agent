@@ -1075,11 +1075,38 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
   const turnActivities: Record<string, TurnActivityRecord> = {};
   let current = createEmptyTurnActivity();
   let lastTurnError: string | null = null;
+  // Thinking time: a segment runs from a thought_delta to the next event of another kind.
+  let thoughtSegmentStart: number | null = null;
+  let thoughtTotalMs = 0;
+  const closeThoughtSegment = (endIso: string) => {
+    if (thoughtSegmentStart === null) {
+      return;
+    }
+    const end = Date.parse(endIso);
+    if (Number.isFinite(end)) {
+      thoughtTotalMs += Math.max(0, end - thoughtSegmentStart);
+    }
+    thoughtSegmentStart = null;
+  };
+  const resetThoughtTiming = () => {
+    thoughtSegmentStart = null;
+    thoughtTotalMs = 0;
+  };
 
   for (const event of events) {
+    if (event.type === "thought_delta") {
+      if (thoughtSegmentStart === null) {
+        const start = Date.parse(event.createdAt);
+        thoughtSegmentStart = Number.isFinite(start) ? start : null;
+      }
+    } else if (event.type !== "usage_update" && event.type !== "turn_liveness") {
+      closeThoughtSegment(event.createdAt);
+    }
+
     switch (event.type) {
       case "user_message": {
         current = createEmptyTurnActivity();
+        resetThoughtTiming();
         lastTurnError = null;
         break;
       }
@@ -1137,6 +1164,7 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
         for (const removedId of event.payload.removedMessageIds ?? []) {
           delete turnActivities[removedId];
         }
+        resetThoughtTiming();
         current = createEmptyTurnActivity();
         lastTurnError = null;
         break;
@@ -1155,6 +1183,9 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
           turnActivities[messageId] = {
             toolCalls: [...current.toolCalls],
             thoughtText: current.thoughtText,
+            ...(current.thoughtText && thoughtTotalMs > 0
+              ? { thoughtDurationMs: thoughtTotalMs }
+              : {}),
             receipts: [...current.receipts],
             ...(current.planSteps ? { planSteps: [...current.planSteps] } : {}),
             ...(current.focusText ? { focusText: current.focusText } : {}),
@@ -1164,15 +1195,18 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
           };
         }
         current = createEmptyTurnActivity();
+        resetThoughtTiming();
         lastTurnError = null;
         break;
       }
       case "turn_error": {
+        resetThoughtTiming();
         current = createEmptyTurnActivity();
         lastTurnError = typeof event.payload.error === "string" ? event.payload.error : "Turn error";
         break;
       }
       case "turn_cancelled": {
+        resetThoughtTiming();
         current = createEmptyTurnActivity();
         lastTurnError = null;
         break;
@@ -1182,9 +1216,18 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
     }
   }
 
+  // A live turn carries its timing so a reconnecting client can keep the timer running.
+  const activeTurnActivity: TurnActivityRecord | null = isTurnActivityNonEmpty(current)
+    ? {
+        ...current,
+        ...(thoughtTotalMs > 0 ? { thoughtDurationMs: thoughtTotalMs } : {}),
+        ...(thoughtSegmentStart !== null ? { thoughtSegmentStartedAt: thoughtSegmentStart } : {})
+      }
+    : null;
+
   return {
     turnActivities,
-    activeTurnActivity: isTurnActivityNonEmpty(current) ? current : null,
+    activeTurnActivity,
     lastTurnError
   };
 }

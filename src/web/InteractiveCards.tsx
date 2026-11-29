@@ -22,12 +22,61 @@ export interface ToolCallItem {
 export interface ThoughtBlockProps {
   thoughtText: string;
   isStreaming?: boolean;
+  /** Finished thinking time (ms) across segments. */
+  durationMs?: number;
+  /** Epoch ms when the current thinking segment started; set while the agent is thinking. */
+  segmentStartedAt?: number;
 }
 
-export function ThoughtBlock({ thoughtText, isStreaming = false }: ThoughtBlockProps) {
+/** "12s", "1m 05s", or "<1s". */
+export function formatThinkingDuration(ms: number): string {
+  if (ms < 1_000) {
+    return "<1s";
+  }
+  const totalSeconds = Math.round(ms / 1_000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return minutes === 0 ? `${seconds}s` : `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+}
+
+/** Live "Thinking · 12s" (ticking) or finished "Thought for 14s", Antigravity-style. */
+function useThinkingLabel(
+  isStreaming: boolean,
+  durationMs: number | undefined,
+  segmentStartedAt: number | undefined
+): string {
+  const isThinkingNow = isStreaming && segmentStartedAt !== undefined;
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isThinkingNow) {
+      return;
+    }
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [isThinkingNow]);
+
+  const openMs = segmentStartedAt !== undefined ? Math.max(0, now - segmentStartedAt) : 0;
+  const totalMs = (durationMs ?? 0) + openMs;
+  if (isThinkingNow) {
+    return `Thinking · ${formatThinkingDuration(totalMs)}`;
+  }
+  if (totalMs > 0) {
+    return `Thought for ${formatThinkingDuration(totalMs)}`;
+  }
+  return isStreaming ? "Reasoning…" : "Reasoning";
+}
+
+export function ThoughtBlock({
+  thoughtText,
+  isStreaming = false,
+  durationMs,
+  segmentStartedAt
+}: ThoughtBlockProps) {
   const detailsRef = useRef<HTMLDetailsElement | null>(null);
   const summaryRef = useRef<HTMLElement | null>(null);
   const [isOpen, setIsOpen] = useState<boolean>(false);
+  const label = useThinkingLabel(isStreaming, durationMs, segmentStartedAt);
 
   if (!thoughtText) {
     return null;
@@ -75,7 +124,7 @@ export function ThoughtBlock({ thoughtText, isStreaming = false }: ThoughtBlockP
             <path d="M6 3.5 10.5 8 6 12.5" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
         )}
-        <span>{isStreaming ? "Reasoning…" : "Reasoning"}</span>
+        <span className="tabular-nums">{label}</span>
       </summary>
       <pre className="ml-2.5 mt-1 whitespace-pre-wrap break-words border-l border-zinc-800 pl-3 font-mono text-xs leading-relaxed text-zinc-400">
         {thoughtText}

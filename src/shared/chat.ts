@@ -563,6 +563,10 @@ export interface TurnApprovalReceipt {
 export interface TurnActivityRecord {
   toolCalls: TurnToolCallRecord[];
   thoughtText: string;
+  /** Total time spent in finished thinking segments (ms). */
+  thoughtDurationMs?: number;
+  /** Epoch ms when the current, still-open thinking segment started (live turns only). */
+  thoughtSegmentStartedAt?: number;
   receipts: TurnApprovalReceipt[];
   planSteps?: PlanStepEntry[];
   focusText?: string;
