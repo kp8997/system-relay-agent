@@ -14,6 +14,14 @@ import type {
   DeleteDocumentResponse,
   DeleteSessionAttachmentResponse,
   DeleteSessionResponse,
+  AgentSettingsResponse,
+  UpdateAgentSettingsRequest,
+  GetTaskResponse,
+  ListTasksResponse,
+  SaveTaskRequest,
+  TaskRecord,
+  VerificationJobRecord,
+  VerificationKind,
   ExtendTurnResponse,
   DeleteSkillResponse,
   DocumentZone,
@@ -138,6 +146,95 @@ export async function fetchProviders(signal?: AbortSignal): Promise<ListProvider
     "/api/providers",
     { signal },
     "Failed to load agent providers"
+  );
+}
+
+export async function fetchTasks(signal?: AbortSignal): Promise<TaskRecord[]> {
+  const data = await requestJson<ListTasksResponse>("/api/tasks", { signal }, "Failed to load tasks");
+  return data.tasks;
+}
+
+export async function fetchTask(id: string): Promise<GetTaskResponse> {
+  return await requestJson<GetTaskResponse>(`/api/tasks/${encodeURIComponent(id)}`, {}, "Failed to load task");
+}
+
+export async function createTask(input: SaveTaskRequest): Promise<GetTaskResponse> {
+  return await requestJson<GetTaskResponse>(
+    "/api/tasks",
+    { method: "POST", body: JSON.stringify(input) },
+    "Failed to create task"
+  );
+}
+
+export async function saveTask(id: string, input: SaveTaskRequest): Promise<GetTaskResponse> {
+  return await requestJson<GetTaskResponse>(
+    `/api/tasks/${encodeURIComponent(id)}`,
+    { method: "PUT", body: JSON.stringify(input) },
+    "Failed to save task"
+  );
+}
+
+export async function setTaskAutoRun(id: string, autoRun: boolean): Promise<TaskRecord> {
+  const data = await requestJson<{ task: TaskRecord }>(
+    `/api/tasks/${encodeURIComponent(id)}`,
+    { method: "PATCH", body: JSON.stringify({ autoRun }) },
+    "Failed to update task"
+  );
+  return data.task;
+}
+
+export async function stopTask(id: string): Promise<TaskRecord> {
+  const data = await requestJson<{ task: TaskRecord }>(
+    `/api/tasks/${encodeURIComponent(id)}/stop`,
+    { method: "POST" },
+    "Failed to stop task"
+  );
+  return data.task;
+}
+
+export async function runTaskAgain(id: string): Promise<TaskRecord> {
+  const data = await requestJson<{ task: TaskRecord }>(
+    `/api/tasks/${encodeURIComponent(id)}/run`,
+    { method: "POST" },
+    "Failed to start task"
+  );
+  return data.task;
+}
+
+export async function startVerification(
+  sessionId: string,
+  kind: VerificationKind
+): Promise<VerificationJobRecord> {
+  return await requestJson<VerificationJobRecord>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/verify`,
+    { method: "POST", body: JSON.stringify({ kind }) },
+    "Couldn't start verification"
+  );
+}
+
+export async function deleteTask(id: string): Promise<void> {
+  await requestJson<unknown>(`/api/tasks/${encodeURIComponent(id)}`, { method: "DELETE" }, "Failed to delete task");
+}
+
+export async function fetchTaskTemplate(): Promise<string> {
+  const response = await fetch("/api/tasks/template");
+  if (!response.ok) {
+    throw new Error("Failed to load the template");
+  }
+  return await response.text();
+}
+
+export async function fetchAgentSettings(signal?: AbortSignal): Promise<AgentSettingsResponse> {
+  return await requestJson<AgentSettingsResponse>("/api/settings/agents", { signal }, "Failed to load agent settings");
+}
+
+export async function updateAgentSettings(
+  input: UpdateAgentSettingsRequest
+): Promise<AgentSettingsResponse> {
+  return await requestJson<AgentSettingsResponse>(
+    "/api/settings/agents",
+    { method: "PUT", body: JSON.stringify(input) },
+    "Failed to save agent settings"
   );
 }
 
@@ -437,9 +534,12 @@ export async function uploadOriginalDocumentFile(input: {
   file: File;
   folder?: string;
   title?: string;
+  /** "task": a PRD for an agent (tasks/); "note" (default): notes/. */
+  kind?: "task" | "note";
 }): Promise<UploadDocumentResponse> {
   const form = new FormData();
   form.set("file", input.file);
+  form.set("kind", input.kind ?? "note");
   if (input.folder?.trim()) {
     form.set("folder", input.folder.trim());
   }
@@ -447,7 +547,7 @@ export async function uploadOriginalDocumentFile(input: {
     form.set("title", input.title.trim());
   }
 
-  const response = await fetch("/api/documents/originals", {
+  const response = await fetch("/api/documents/upload", {
     method: "POST",
     headers: { Accept: "application/json" },
     body: form

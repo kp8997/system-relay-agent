@@ -30,6 +30,7 @@ import {
 } from "./chatClient.js";
 import { DrawerSheet } from "./DrawerSheet.js";
 import { IconButton } from "./IconButton.js";
+import { AgentDefaultsPanel } from "./AgentDefaultsPanel.js";
 import { RefreshCwIcon, XIcon } from "./icons.js";
 import { formatQuotaWindowLabel, ProviderQuotaPanel } from "./ProviderQuotaPanel.js";
 import {
@@ -39,14 +40,15 @@ import {
   type SkillPackGroup
 } from "./skillGroups.js";
 
-export type ProviderInspectorTab = "overview" | "pool" | "usage" | "settings" | "skills";
+export type ProviderInspectorTab = "overview" | "pool" | "usage" | "settings" | "skills" | "agents";
 
 const INSPECTOR_TABS: ReadonlyArray<{ id: ProviderInspectorTab; label: string }> = [
   { id: "overview", label: "Overview" },
   { id: "pool", label: "Warm Pool" },
   { id: "usage", label: "Usage" },
   { id: "settings", label: "Settings" },
-  { id: "skills", label: "Skills" }
+  { id: "skills", label: "Skills" },
+  { id: "agents", label: "Agents" }
 ];
 
 export interface ProviderInspectorProps {
@@ -63,6 +65,8 @@ export interface ProviderInspectorProps {
   onClose: () => void;
   onCapabilitiesUpdated?: (capabilities: ProviderCapabilitiesResponse) => void;
   onSkillsChanged?: () => void;
+  /** Settings → Agents saved new defaults. */
+  onAgentDefaultsSaved?: (defaultProviderId: string, defaultModels: Record<string, string>) => void;
 }
 
 function formatDurationMs(ms: number): string {
@@ -100,7 +104,8 @@ export function ProviderInspector({
   turnUsages = [],
   onClose,
   onCapabilitiesUpdated,
-  onSkillsChanged
+  onSkillsChanged,
+  onAgentDefaultsSaved
 }: ProviderInspectorProps) {
   const [selectedProviderId, setSelectedProviderId] = useState<string>(initialProviderId);
   const [activeTab, setActiveTab] = useState<ProviderInspectorTab>(initialTab);
@@ -854,9 +859,49 @@ export function ProviderInspector({
                         : "bg-zinc-800 text-zinc-300"
                     }`}
                   >
-                    {status.auth.configured ? "Credentials Present" : "Not Configured"}
+                    {status.auth.source === "env"
+                      ? "Signed in from .env"
+                      : status.auth.configured
+                        ? "Signed in"
+                        : "Not signed in"}
                   </span>
                 </div>
+                {status.auth.source === "env" && (status.auth.usedEnvKeys?.length ?? 0) > 0 && (
+                  <p className="mt-1.5 text-zinc-400">
+                    Using{" "}
+                    {status.auth.usedEnvKeys!.map((key) => (
+                      <code key={key} className="mr-1 rounded bg-zinc-800 px-1 font-mono text-[11px] text-zinc-200">
+                        {key}
+                      </code>
+                    ))}
+                  </p>
+                )}
+                {!status.auth.configured &&
+                  status.auth.source !== "env" &&
+                  (status.auth.envKeys?.length ?? 0) > 0 && (
+                    <p className="mt-1.5 text-amber-300">
+                      Add{" "}
+                      {status.auth.envKeys!.map((key, idx) => (
+                        <span key={key}>
+                          {idx > 0 && " or "}
+                          <code className="rounded bg-zinc-800 px-1 font-mono text-[11px] text-amber-200">
+                            {key}
+                          </code>
+                        </span>
+                      ))}{" "}
+                      to the relay&apos;s .env and restart to sign in without SSH.
+                    </p>
+                  )}
+                {status.auth.credentialError && (
+                  <p role="alert" className="mt-1.5 text-rose-300">
+                    {status.auth.credentialError}
+                  </p>
+                )}
+                {(status.auth.credentialWarnings ?? []).map((warning) => (
+                  <p key={warning} className="mt-1.5 text-amber-300">
+                    {warning}
+                  </p>
+                ))}
                 {status.auth.activeAccount && (
                   <p className="mt-1.5 text-zinc-200">
                     Active account: <span className="font-mono">{status.auth.activeAccount}</span>
@@ -1183,6 +1228,10 @@ export function ProviderInspector({
                 </form>
               )}
             </div>
+          )}
+
+          {activeTab === "agents" && (
+            <AgentDefaultsPanel providers={providers} onSaved={onAgentDefaultsSaved} />
           )}
 
           {activeTab === "skills" && (

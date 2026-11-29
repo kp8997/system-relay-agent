@@ -1,0 +1,118 @@
+// @vitest-environment jsdom
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { TaskRecord } from "../../shared/chat.js";
+import { TasksPanel } from "../TasksPanel.js";
+
+const now = new Date().toISOString();
+const task = (overrides: Partial<TaskRecord>): TaskRecord => ({
+  id: "t1",
+  path: "tasks/landing.md",
+  title: "Landing page",
+  agent: "claude",
+  model: null,
+  repo: "intro-hub",
+  branch: null,
+  context: [],
+  labels: ["frontend"],
+  verify: "none",
+  autonomy: "ask",
+  autoRun: false,
+  state: "draft",
+  attempts: 0,
+  nextAttemptAt: null,
+  lastError: null,
+  createdAt: now,
+  updatedAt: now,
+  ...overrides
+});
+
+const TEMPLATE = "---\ntitle: My task\n---\n\n## Goal\n\n## Acceptance criteria\n";
+
+function mockApi(initial: TaskRecord[]) {
+  let tasks = [...initial];
+  const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = init?.method ?? "GET";
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ method, url, body });
+    const json = (data: unknown, status = 200) =>
+      new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+    if (url === "/api/tasks" && method === "GET") {
+      return json({ tasks });
+    }
+    if (url === "/api/tasks/template") {
+      return new Response(TEMPLATE, { status: 200 });
+    }
+    if (url === "/api/tasks" && method === "POST") {
+      const created = task({ id: "t-new", title: body.fields.title, labels: body.fields.labels, path: "tasks/new.md", repo: body.fields.repo });
+      tasks = [created, ...tasks];
+      return json({ task: created, body: body.body }, 201);
+    }
+    const match = /^\/api\/tasks\/([^/]+)$/.exec(url);
+    if (match && method === "PATCH") {
+      tasks = tasks.map((item) => (item.id === match[1] ? { ...item, autoRun: body.autoRun } : item));
+      return json({ task: tasks.find((item) => item.id === match[1]) });
+    }
+    if (match && method === "GET") {
+      return json({ task: tasks.find((item) => item.id === match[1]), body: "## Goal\nShip it.\n" });
+    }
+    return json({ error: { message: "unexpected" } }, 500);
+  });
+  return calls;
+}
+
+const providers = [
+  { id: "agy", displayName: "Antigravity CLI (agy)", transport: "acp", isDefault: true, supportsSettings: true, supportsSlashCommands: true, supportsQuota: true },
+  { id: "claude", displayName: "Claude Code", transport: "acp", isDefault: false, supportsSettings: false, supportsSlashCommands: true, supportsQuota: true }
+] as const;
+
+describe("TasksPanel", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("lists tasks by day with state, labels and a Run automatically toggle", async () => {
+    const calls = mockApi([task({}), task({ id: "t2", title: "Fix login", labels: ["bug"], agent: "agy", state: "failed" })]);
+    render(<TasksPanel repos={[{ name: "intro-hub" }]} providers={[...providers]} />);
+
+    const list = await screen.findByLabelText("Tasks");
+    expect(within(list).getByText("Today")).toBeTruthy();
+    expect(within(list).getByText("Landing page")).toBeTruthy();
+    expect(within(list).getByText("Failed")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Filter by label"), { target: { value: "bug" } });
+    expect(within(list).queryByText("Landing page")).toBeNull();
+    expect(within(list).getByText("Fix login")).toBeTruthy();
+
+    fireEvent.click(within(list).getByRole("checkbox", { name: "Run automatically" }));
+    await waitFor(() =>
+      expect(calls.some((call) => call.method === "PATCH" && call.url === "/api/tasks/t2" && (call.body as { autoRun: boolean }).autoRun)).toBe(true)
+    );
+  });
+
+  it("creates a task from the template with form fields", async () => {
+    const calls = mockApi([]);
+    render(<TasksPanel repos={[{ name: "intro-hub" }]} providers={[...providers]} />);
+    expect(await screen.findByText(/No tasks yet/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "+ New task" }));
+    const description = (await screen.findByLabelText("Task description")) as HTMLTextAreaElement;
+    expect(description.value).toContain("## Acceptance criteria");
+    expect(description.value).not.toContain("title: My task");
+
+    fireEvent.change(screen.getByLabelText("Task title"), { target: { value: "Landing page" } });
+    fireEvent.change(screen.getByLabelText("Task repository"), { target: { value: "intro-hub" } });
+    fireEvent.change(screen.getByLabelText("Task labels"), { target: { value: "frontend, cv, frontend" } });
+    expect(screen.getByRole("button", { name: /Suggested: Auto-approve file edits/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+
+    await waitFor(() => expect(calls.some((call) => call.method === "POST")).toBe(true));
+    const post = calls.find((call) => call.method === "POST")!.body as { fields: { labels: string[]; repo: string } };
+    expect(post.fields).toMatchObject({ repo: "intro-hub", labels: ["frontend", "cv"] });
+    expect(await screen.findByText("Saved to tasks/new.md")).toBeTruthy();
+  });
+});

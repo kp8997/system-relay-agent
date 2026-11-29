@@ -20,6 +20,13 @@ export default tseslint.config(
     }
   },
   {
+    // Runs inside the sandbox image; page.evaluate callbacks run in the browser.
+    files: ["docker/*.mjs"],
+    languageOptions: {
+      globals: { ...globals.node, ...globals.browser }
+    }
+  },
+  {
     files: ["public/sw.js"],
     languageOptions: {
       globals: globals.serviceworker

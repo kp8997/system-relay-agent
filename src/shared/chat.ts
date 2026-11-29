@@ -102,6 +102,18 @@ export interface ProviderCapabilitiesResponse {
 export interface ContextUsageSnapshot {
   used: number;
   size: number;
+  /** Plan rate-limit status the agent reported with this update (Claude). */
+  rateLimit?: AgentRateLimitInfo;
+}
+
+/** One plan window as reported live by the agent (Claude's rate_limit_event). */
+export interface AgentRateLimitInfo {
+  window: "5h" | "weekly" | "custom";
+  label: string;
+  /** 0–100, when the agent reports it. */
+  utilization: number | null;
+  resetsAt: string | null;
+  status: "allowed" | "allowed_warning" | "rejected" | "unknown";
 }
 
 export interface TurnUsageSummary {
@@ -288,6 +300,11 @@ export interface SessionRecord {
   updatedAt: string;
   /** ISO timestamp when the user pinned the session; null/absent when not pinned. */
   pinnedAt?: string | null;
+  /** "auto": created by the task runner for a PRD task. */
+  origin?: "manual" | "auto";
+  taskId?: string | null;
+  /** State of the linked task (auto sessions, in session lists). */
+  taskState?: TaskState | null;
 }
 
 /** What deleting a session frees: shown in the delete confirmation. */
@@ -446,6 +463,158 @@ export interface PushNotificationPayload {
   approvalId?: string;
   /** Approve / Always approve / Deny, in priority order (the OS may show fewer). */
   actions?: Array<{ action: "approve" | "approve_session" | "deny"; title: string }>;
+}
+
+/** Settings → Agents: the default agent for new sessions and a default model per agent. */
+export interface AgentSettingsResponse {
+  defaultProviderId: string;
+  defaultModels: Record<string, string>;
+}
+
+export interface UpdateAgentSettingsRequest {
+  defaultProviderId?: string;
+  /** Model id per agent; "" or null clears it. */
+  defaultModels?: Record<string, string | null>;
+}
+
+// ---- PRD tasks (Phase 13) ---------------------------------------------------------------
+
+/** Lifecycle of a PRD task. "blocked": waiting on the user (approval, question, plan review). */
+export type TaskState =
+  | "draft"
+  | "queued"
+  | "running"
+  | "blocked"
+  | "retrying"
+  | "waiting_quota"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export const TASK_STATES: readonly TaskState[] = [
+  "draft",
+  "queued",
+  "running",
+  "blocked",
+  "retrying",
+  "waiting_quota",
+  "done",
+  "failed",
+  "cancelled"
+];
+
+export type TaskVerify = "none" | "screenshots" | "video";
+/** Approvals in unattended runs: ask (push), auto-approve in-repo edits, or approve everything. */
+export type TaskAutonomy = "ask" | "auto_edits" | "full";
+
+/** Fields kept in the PRD's front matter. */
+export interface TaskFields {
+  title: string;
+  agent: string | null;
+  model: string | null;
+  repo: string | null;
+  branch: string | null;
+  context: string[];
+  labels: string[];
+  verify: TaskVerify;
+  autonomy: TaskAutonomy;
+}
+
+export interface TaskRecord extends TaskFields {
+  id: string;
+  /** Path under uploaded_documents/, e.g. tasks/landing-page.md */
+  path: string;
+  autoRun: boolean;
+  state: TaskState;
+  attempts: number;
+  nextAttemptAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ListTasksResponse {
+  tasks: TaskRecord[];
+}
+
+export interface TaskRunRecord {
+  id: string;
+  taskId: string;
+  sessionId: string | null;
+  attempt: number;
+  state: TaskState;
+  startedAt: string;
+  endedAt: string | null;
+  error: string | null;
+  /** The agent's one-line result summary. */
+  summary: string | null;
+}
+
+export interface GetTaskResponse {
+  task: TaskRecord;
+  /** Markdown body without front matter. */
+  body: string;
+  runs?: TaskRunRecord[];
+  /** Verification jobs for this task (newest first), with their media. */
+  verifications?: VerificationJobRecord[];
+}
+
+export interface SaveTaskRequest {
+  fields: TaskFields;
+  body: string;
+}
+
+export interface UpdateTaskRequest {
+  autoRun?: boolean;
+}
+
+// ---- Verification jobs (Phase 13) -------------------------------------------------------
+
+export type VerificationKind = "screenshots" | "video";
+export type VerificationState = "queued" | "running" | "passed" | "failed" | "error";
+
+export interface VerificationStep {
+  name: string;
+  status: "passed" | "failed" | "skipped";
+  durationMs: number;
+  detail: string;
+}
+
+export interface VerificationMediaRecord {
+  id: string;
+  jobId: string;
+  kind: "screenshot" | "video";
+  filename: string;
+  sizeBytes: number;
+  /** Relay URL that serves the file. */
+  url: string;
+  /** Google Drive link, once uploaded. */
+  driveUrl: string | null;
+  createdAt: string;
+}
+
+export interface VerificationJobRecord {
+  id: string;
+  sessionId: string;
+  taskId: string | null;
+  repoName: string;
+  kind: VerificationKind;
+  state: VerificationState;
+  commitSha: string | null;
+  steps: VerificationStep[];
+  error: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  endedAt: string | null;
+  media: VerificationMediaRecord[];
+}
+
+export interface StartVerificationRequest {
+  kind?: VerificationKind;
+}
+
+export interface ListVerificationsResponse {
+  jobs: VerificationJobRecord[];
 }
 
 export interface ExtendTurnResponse {
@@ -818,7 +987,8 @@ export interface GitRevertAllResponse {
   status: GitRepoStatusResponse;
 }
 
-export type DocumentZone = "originals" | "notes";
+/** "tasks": PRDs for agents; "notes": everything else. "originals" is the legacy name of tasks. */
+export type DocumentZone = "tasks" | "notes" | "originals";
 
 export type DocumentExtractionStatus = "indexed" | "empty" | "binary" | "failed";
 
@@ -1037,6 +1207,15 @@ export interface ProviderAuthStatus {
   } | null;
   credentialFiles: ProviderAuthFileStatus[];
   configDirConfigured: boolean;
+  /** "env": signed in from `.env`; "volume": existing login in the credential volume; "none". */
+  source?: "env" | "volume" | "none";
+  /** `.env` keys this agent understands (shown when it isn't signed in). */
+  envKeys?: string[];
+  /** `.env` keys currently set and used. */
+  usedEnvKeys?: string[];
+  /** Problem writing credentials from `.env`, if any (never contains secret values). */
+  credentialError?: string | null;
+  credentialWarnings?: string[];
 }
 
 export interface ProviderProxyStatus {
@@ -1282,7 +1461,7 @@ export interface ProviderQuotaResponse {
   tier?: ProviderMeta["tier"] | null;
   summaryNote?: string | null;
   groups: ProviderQuotaGroup[];
-  source: "cli_usage" | "api" | "mock" | "none";
+  source: "cli_usage" | "api" | "mock" | "none" | "estimate";
   fetchedAt: string;
   cached: boolean;
   error?: string | null;

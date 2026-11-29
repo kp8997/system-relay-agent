@@ -6,6 +6,7 @@ import {
   createAgyProviderAdapter,
   createDefaultProviderRegistry,
   type AgentProviderAdapter,
+  type ProviderLaunchSpec,
   type ProviderRegistry
 } from "./providers/index.js";
 import { assertValidRepoName } from "./repos.js";
@@ -39,6 +40,8 @@ export interface SandboxConfig {
   image: string;
   network: string;
   proxyUrl: string;
+  /** Proxy for verification jobs (adds package registries). */
+  verifyProxyUrl?: string;
   oauthVolume: string;
   contextRoot: string;
   uploadedDocsRoot: string;
@@ -57,6 +60,10 @@ export interface SandboxConfig {
 
 export interface DockerSandboxOptions extends Partial<SandboxConfig> {
   reposRoot: string;
+  /** Names of provider secrets to forward into the container (values come from the spawn env). */
+  secretEnvNames?: readonly string[];
+  /** Receives the provider's launch spec (for ACP session parameters such as extra folders). */
+  onLaunchSpec?: (spec: ProviderLaunchSpec) => void;
   sessionAttachmentsRoot?: string;
   timeoutMs?: number;
   provider?: AgentProviderAdapter;
@@ -245,6 +252,7 @@ export function buildDockerSandboxArgs(
     addDirs
   });
 
+  options.onLaunchSpec?.(launchSpec);
   const image = assertNonFlagOption(launchSpec.image ?? requestedImage, "image");
   if (!Array.isArray(launchSpec.command) || launchSpec.command.length === 0) {
     throw new Error(`Provider "${adapter.id}" returned an empty launch command`);
@@ -342,6 +350,16 @@ export function buildDockerSandboxArgs(
     }
   }
 
+  // Provider secrets from `.env` (e.g. CLAUDE_CODE_OAUTH_TOKEN): forwarded by name only; the
+  // values travel in the docker process env (see createDockerAcpRuntime), never in argv.
+  const secretEnvArgs: string[] = [];
+  for (const name of options.secretEnvNames ?? []) {
+    if (!/^[A-Z][A-Z0-9_]*$/.test(name)) {
+      throw new Error(`Invalid provider secret name "${name}"`);
+    }
+    secretEnvArgs.push("-e", name);
+  }
+
   const ghToken = options.ghToken?.trim();
   const ghEnvArgs = ghToken
     ? [
@@ -407,6 +425,7 @@ export function buildDockerSandboxArgs(
     "-e",
     "npm_config_cache=/tmp/.npm",
     ...ghEnvArgs,
+    ...secretEnvArgs,
     ...adapterEnvArgs,
     ...volumeArgs,
     "-w",
@@ -461,15 +480,41 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
       attachedResources: input.attachedResources,
       mode: input.mode
     };
+    const providerSecrets =
+      provider.credentials?.resolve(process.env, { oauthVolume: options.oauthVolume })
+        ?.containerSecrets ?? {};
+    const secretNames = Object.keys(providerSecrets);
+    let additionalDirectories: string[] | undefined;
     const args = buildDockerSandboxArgs(
-      { ...effectiveOptions, skillsRoot: resolvedSkillsRoot, provider },
+      {
+        ...effectiveOptions,
+        ...(input.sandboxCpus ? { cpus: input.sandboxCpus } : {}),
+        skillsRoot: resolvedSkillsRoot,
+        provider,
+        secretEnvNames: secretNames,
+        onLaunchSpec: (spec) => {
+          additionalDirectories = spec.additionalDirectories;
+        }
+      },
       target
     );
+    const needsEnv = Boolean(normalizedGhToken) || secretNames.length > 0;
     return {
       command: dockerBin,
       args,
-      ...(normalizedGhToken ? { env: { ...process.env, GH_TOKEN: normalizedGhToken } } : {}),
-      sessionCwd: resolveSandboxWorkdir(target)
+      ...(needsEnv
+        ? {
+            env: {
+              ...process.env,
+              ...(normalizedGhToken ? { GH_TOKEN: normalizedGhToken } : {}),
+              ...providerSecrets
+            }
+          }
+        : {}),
+      sessionCwd: resolveSandboxWorkdir(target),
+      ...(additionalDirectories && additionalDirectories.length > 0
+        ? { sessionNewExtras: { additionalDirectories } }
+        : {})
     };
   };
 

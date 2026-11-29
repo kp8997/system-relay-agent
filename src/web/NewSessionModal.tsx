@@ -216,7 +216,7 @@ export function NewSessionModal({
         {providers.length > 1 && (
           <div className="flex flex-col gap-1">
             <label htmlFor="provider-select" className="text-[11px] font-medium text-zinc-400">
-              Provider
+              Agent
             </label>
             <select
               id="provider-select"

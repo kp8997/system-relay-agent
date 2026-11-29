@@ -99,6 +99,17 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
 }
 
 const markdownComponents: Components = {
+  // Verification reports embed screenshots served by the relay.
+  img: ({ src, alt }) => (
+    <a href={typeof src === "string" ? src : undefined} target="_blank" rel="noreferrer" className="my-2 block w-fit">
+      <img
+        src={typeof src === "string" ? src : undefined}
+        alt={alt ?? ""}
+        loading="lazy"
+        className="max-h-96 max-w-full cursor-zoom-in rounded-lg border border-zinc-800 bg-zinc-950 object-contain"
+      />
+    </a>
+  ),
   h1: ({ children }) => (
     <h2 className="mt-4 mb-2 text-lg font-semibold tracking-tight text-zinc-50 first:mt-0">
       {children}

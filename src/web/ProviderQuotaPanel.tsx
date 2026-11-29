@@ -101,6 +101,15 @@ function getBucketTextColorClass(percent: number): string {
   return "text-rose-300";
 }
 
+/** "12.4k tokens", "42%". */
+export function formatUsedValue(value: number, unit: string): string {
+  if (unit === "%") {
+    return `${Math.round(value)}%`;
+  }
+  const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(value);
+  return `${compact} ${unit}`;
+}
+
 function QuotaBucketCard({ bucket }: { bucket: ProviderQuotaBucket }) {
   const windowHeading = formatQuotaWindowLabel(bucket.window, bucket.windowLabel ?? bucket.label);
   const hasFraction =
@@ -119,6 +128,10 @@ function QuotaBucketCard({ bucket }: { bucket: ProviderQuotaBucket }) {
             className={`font-mono text-[11px] font-semibold tabular-nums ${getBucketTextColorClass(percent)}`}
           >
             {percent}% remaining
+          </span>
+        ) : typeof bucket.usedValue === "number" && bucket.unit ? (
+          <span className="font-mono text-[11px] text-zinc-300 tabular-nums" title="Estimate">
+            {formatUsedValue(bucket.usedValue, bucket.unit)} used
           </span>
         ) : (
           <span className="font-mono text-[11px] text-zinc-400">Unknown</span>
@@ -139,6 +152,10 @@ function QuotaBucketCard({ bucket }: { bucket: ProviderQuotaBucket }) {
             className={`h-full rounded-full transition-all duration-300 ${getBucketBarColorClass(percent)}`}
           />
         </div>
+      )}
+
+      {bucket.description && (
+        <div className="text-[10px] text-amber-300">{bucket.description}</div>
       )}
 
       {resetText && (
@@ -311,6 +328,9 @@ export function ProviderQuotaPanel({
                     </span>
                   )}
                 </div>
+                {group.description && (
+                  <p className="text-[10px] text-zinc-400">{group.description}</p>
+                )}
 
                 {group.models.length > 0 && (
                   <div className="flex flex-wrap gap-1">

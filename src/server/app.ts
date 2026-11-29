@@ -65,6 +65,18 @@ import type {
   UpdateSessionResponse,
   SessionFootprint,
   ExtendTurnResponse,
+  AgentSettingsResponse,
+  UpdateAgentSettingsRequest,
+  GetTaskResponse,
+  ListTasksResponse,
+  SaveTaskRequest,
+  ListVerificationsResponse,
+  StartVerificationRequest,
+  VerificationJobRecord,
+  TaskAutonomy,
+  TaskFields,
+  TaskRecord,
+  UpdateTaskRequest,
   PushConfigResponse,
   PushNotificationKind,
   UpsertPushSubscriptionRequest,
@@ -100,6 +112,7 @@ import type { RelayDatabase } from "./db.js";
 import {
   buildDocumentPreview,
   deleteOriginalDocument,
+  migrateOriginalsFolder,
   DocumentLibraryError,
   parseMultipartBuffer,
   resolveStoredDocumentHostPath,
@@ -155,6 +168,7 @@ import {
   listWorkspaceResources,
   ResourcePathError,
   validateAttachedResources,
+  isValidResourceZone,
   type ResolvedAttachedResource,
   type WorkspaceRoots
 } from "./resources.js";
@@ -166,6 +180,32 @@ import {
 } from "./providerControl.js";
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
 import { createPushNotifier, type PushSendFn } from "./pushNotifier.js";
+import { createCredentialSeeder } from "./credentialSeeder.js";
+import { buildPrdTemplate, PRD_TEMPLATE_BODY } from "./prdTasks.js";
+import { installBuiltinSkills } from "./builtinSkills.js";
+import { createDriveClient, driveFileName, loadDriveConfig } from "./googleDrive.js";
+import {
+  createVerificationRunner,
+  formatVerificationMessage,
+  resolveVerifyEnv,
+  type VerificationRunner,
+  type VerificationRunnerDeps
+} from "./verification.js";
+import {
+  createTaskRunner,
+  DEFAULT_TASK_MAX_CONCURRENT,
+  type StartedTaskTurn,
+  type TaskRunner,
+  type TurnOutcome
+} from "./taskRunner.js";
+import {
+  createTaskFile,
+  deleteTaskFile,
+  readTask,
+  registerTaskFile,
+  saveTaskFile,
+  syncTasksFromFolder
+} from "./taskLibrary.js";
 import {
   createSessionAttachmentStore,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -199,6 +239,10 @@ export interface RelayAppDependencies {
   terminalIdleMs?: number;
   /** Web Push sender override (tests). */
   pushSend?: PushSendFn;
+  /** Verification container runner override (tests). */
+  verificationContainerRunner?: VerificationRunnerDeps["runContainer"];
+  /** fetch override for Google Drive (tests). */
+  driveFetch?: typeof fetch;
 }
 
 export interface RunningRelayServer {
@@ -303,6 +347,23 @@ function formatApprovalTitle(
     return `${toolName}: ${targetPaths[0]}`;
   }
   return toolName;
+}
+
+/** Turn raw "not signed in" errors into the `.env` keys to add (no SSH login needed). */
+function explainSignInError(message: string, providerId: string): string {
+  if (!/authentication required|not logged in|unauthenticated|invalid (bearer token|api key|x-api-key)|\b401\b/i.test(message)) {
+    return message;
+  }
+  const keys =
+    providerId === "claude"
+      ? "CLAUDE_CODE_OAUTH_TOKEN (subscription) or ANTHROPIC_API_KEY"
+      : providerId === "agy"
+        ? "AGY_OAUTH_TOKEN_B64"
+        : null;
+  if (!keys) {
+    return message;
+  }
+  return `${providerId === "claude" ? "Claude" : "Antigravity"} isn't signed in. Add ${keys} to the relay's .env and restart. (${message.split("\n")[0]?.slice(0, 160)})`;
 }
 
 function parseQuestionRequestParams(params: Record<string, unknown> | undefined): {
@@ -532,7 +593,9 @@ function createRelayAppWithResolvedRuntime(
     eventBus: providedEventBus,
     githubTransport,
     skillsGitCloneImpl,
-    pushSend
+    pushSend,
+    verificationContainerRunner,
+    driveFetch
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -541,13 +604,35 @@ function createRelayAppWithResolvedRuntime(
 } {
   const app = new Hono<{ Variables: AuthVariables }>();
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
+  // Agent sign-in from `.env` (seeded into credential volumes in docker mode).
+  const sandboxForCredentials = config.sandbox ?? loadSandboxConfig({});
+  const credentialSeeder = createCredentialSeeder({
+    providers: providerRegistry.list().map((summary) => providerRegistry.require(summary.id)),
+    db,
+    sandbox: sandboxForCredentials
+  });
+  if (config.runtimeMode === "docker-acp") {
+    void credentialSeeder.seedAll().then((states) => {
+      for (const state of states) {
+        if (state.error) {
+          console.warn(`[credentials] ${state.providerId}: ${state.error}`);
+        } else if (state.seeded) {
+          console.log(`[credentials] ${state.providerId}: signed in from .env (${state.usedEnvKeys.join(", ")})`);
+        }
+        for (const warning of state.warnings) {
+          console.warn(`[credentials] ${state.providerId}: ${warning}`);
+        }
+      }
+    });
+  }
   const providerControl =
     providedControl ??
     createProviderControl({
       config,
       providerRegistry,
       runtime: activeRuntime,
-      db
+      db,
+      getCredentialState: (providerId) => credentialSeeder.getState(providerId)
     });
   const eventBus = providedEventBus ?? createSessionEventBus();
   const notificationHub = createNotificationHub({ db, eventBus });
@@ -570,6 +655,40 @@ function createRelayAppWithResolvedRuntime(
     uploadedDocsRoot: config.sandbox?.uploadedDocsRoot ?? DEFAULT_UPLOADED_DOCS_ROOT
   };
   const attachmentStore = createSessionAttachmentStore(resolveSessionAttachmentsRoot(config));
+
+  // originals/ → tasks/ + notes/ (Phase 13). Idempotent; a no-op once originals/ is gone.
+  try {
+    const migration = migrateOriginalsFolder(db, workspaceRoots.uploadedDocsRoot);
+    if (migration.moved.length > 0 || migration.removedOriginalsDir) {
+      console.log(
+        `[documents] migrated originals/: ${migration.moved.length} file(s) moved${
+          migration.removedOriginalsDir ? ", folder removed" : ""
+        }`
+      );
+    }
+  } catch (error) {
+    console.warn("[documents] originals/ migration failed:", error);
+  }
+  try {
+    const synced = syncTasksFromFolder(db, workspaceRoots.uploadedDocsRoot);
+    if (synced.added > 0 || synced.removed > 0) {
+      console.log(`[tasks] synced tasks/: ${synced.added} added, ${synced.removed} removed`);
+    }
+  } catch (error) {
+    console.warn("[tasks] tasks/ sync failed:", error);
+  }
+  const taskSandboxCpus = process.env.TASK_SANDBOX_CPUS?.trim() || "1";
+  const verificationRunnerRef: { current: VerificationRunner | null } = { current: null };
+  const verificationMediaRootRef = { current: "" };
+  const verificationListeners = new Set<(job: VerificationJobRecord) => void>();
+  // Routes are registered before the runner exists; they reach it through this ref.
+  const taskRunnerRef: { current: TaskRunner | null } = { current: null };
+  const taskRunnerProxy = {
+    handleTaskChanged: (task: TaskRecord) => taskRunnerRef.current?.handleTaskChanged(task),
+    stop: async (taskId: string) => (taskRunnerRef.current ? taskRunnerRef.current.stop(taskId) : db.getTask(taskId)),
+    runAgain: (taskId: string) => taskRunnerRef.current?.runAgain(taskId) ?? db.getTask(taskId),
+    isRunning: (taskId: string) => Boolean(taskRunnerRef.current?.isRunning(taskId))
+  };
 
   // Safety net for blank "new chat" sessions left behind by a crash or a closed tab whose
   // discard request never arrived. Normal discards happen immediately from the client.
@@ -751,10 +870,65 @@ function createRelayAppWithResolvedRuntime(
     return c.json({ deleted: true, id: notificationId }, 200);
   });
 
+  // ---- Default agent and model (Settings → Agents) ---------------------------------------
+  const DEFAULT_AGENT_SETTING = "default_provider_id";
+  const defaultModelSetting = (providerId: string) => `default_model:${providerId}`;
+  const resolveDefaultProviderId = (): string => {
+    const stored = db.getRelaySetting(DEFAULT_AGENT_SETTING);
+    return stored && providerRegistry.has(stored) ? stored : providerRegistry.getDefaultId();
+  };
+  const readAgentSettings = (): AgentSettingsResponse => {
+    const defaultModels: Record<string, string> = {};
+    for (const provider of providerRegistry.list()) {
+      const model = db.getRelaySetting(defaultModelSetting(provider.id));
+      if (model) {
+        defaultModels[provider.id] = model;
+      }
+    }
+    return { defaultProviderId: resolveDefaultProviderId(), defaultModels };
+  };
+
+  app.get("/api/settings/agents", (c) => c.json(readAgentSettings()));
+
+  app.put("/api/settings/agents", async (c) => {
+    const body = await c.req.json<Partial<UpdateAgentSettingsRequest>>().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json(errorBody("bad_request", "Invalid JSON payload"), 400);
+    }
+    if (body.defaultProviderId !== undefined) {
+      if (typeof body.defaultProviderId !== "string" || !providerRegistry.has(body.defaultProviderId)) {
+        return c.json(errorBody("invalid_provider", `Unknown agent "${String(body.defaultProviderId)}"`), 400);
+      }
+      db.setRelaySetting(DEFAULT_AGENT_SETTING, body.defaultProviderId);
+    }
+    if (body.defaultModels !== undefined) {
+      if (!isPlainRecord(body.defaultModels)) {
+        return c.json(errorBody("bad_request", "defaultModels must be an object"), 400);
+      }
+      for (const [providerId, model] of Object.entries(body.defaultModels)) {
+        if (!providerRegistry.has(providerId)) {
+          return c.json(errorBody("invalid_provider", `Unknown agent "${providerId}"`), 400);
+        }
+        if (model === null || model === "") {
+          db.setRelaySetting(defaultModelSetting(providerId), "");
+          continue;
+        }
+        if (typeof model !== "string" || !MODEL_ID_REGEX.test(model)) {
+          return c.json(errorBody("bad_request", `Invalid model for "${providerId}"`), 400);
+        }
+        db.setRelaySetting(defaultModelSetting(providerId), model);
+      }
+    }
+    return c.json(readAgentSettings());
+  });
+
   app.get("/api/providers", (c) => {
     const payload: ListProvidersResponse = {
-      providers: providerRegistry.list(),
-      defaultProviderId: providerRegistry.getDefaultId()
+      providers: providerRegistry.list().map((provider) => ({
+        ...provider,
+        isDefault: provider.id === resolveDefaultProviderId()
+      })),
+      defaultProviderId: resolveDefaultProviderId()
     };
     return c.json(payload);
   });
@@ -1503,10 +1677,11 @@ function createRelayAppWithResolvedRuntime(
     const rawZone = c.req.query("zone")?.trim();
     let zone: DocumentZone | undefined;
     if (rawZone) {
-      if (rawZone !== "originals" && rawZone !== "notes") {
+      if (rawZone !== "originals" && rawZone !== "notes" && rawZone !== "tasks") {
         return c.json(errorBody("bad_request", `Invalid document zone "${rawZone}"`), 400);
       }
-      zone = rawZone;
+      // "originals" is the legacy name of tasks.
+      zone = rawZone === "originals" ? "tasks" : rawZone;
     }
 
     const documents = rawQuery
@@ -1522,7 +1697,9 @@ function createRelayAppWithResolvedRuntime(
     return c.json(payload);
   });
 
-  app.post("/api/documents/originals", async (c) => {
+  // Upload a task (PRD, Markdown, into tasks/) or a note (anything, into notes/).
+  // `/api/documents/originals` is kept as a legacy alias of `/api/documents/upload`.
+  const handleDocumentUpload = async (c: Context) => {
     const contentType = c.req.header("content-type") ?? "";
     const rawClone = c.req.raw.clone();
 
@@ -1531,6 +1708,7 @@ function createRelayAppWithResolvedRuntime(
     let buffer: Buffer | null = null;
     let folder: string | undefined;
     let title: string | undefined;
+    let kind: "task" | "note" = "note";
 
     try {
       const formData = await c.req.formData();
@@ -1551,6 +1729,7 @@ function createRelayAppWithResolvedRuntime(
       }
       const rawFolder = formData.get("folder");
       const rawTitle = formData.get("title");
+      kind = formData.get("kind") === "task" ? "task" : "note";
       folder = typeof rawFolder === "string" ? rawFolder : undefined;
       title = typeof rawTitle === "string" ? rawTitle : undefined;
       filename = typeof (fileEntry as File).name === "string" ? (fileEntry as File).name : "";
@@ -1572,6 +1751,7 @@ function createRelayAppWithResolvedRuntime(
         buffer = parsed.file.buffer;
         folder = parsed.fields.folder;
         title = parsed.fields.title;
+        kind = parsed.fields.kind === "task" ? "task" : "note";
       } catch (fallbackError) {
         return respondDocumentError(c, fallbackError);
       }
@@ -1582,9 +1762,34 @@ function createRelayAppWithResolvedRuntime(
     }
 
     try {
+      // Markdown notes go through the versioned notes repo, so they stay editable with history.
+      if (kind === "note" && filename.toLowerCase().endsWith(".md")) {
+        const notePath = [folder?.trim().replace(/^\/+|\/+$/g, ""), filename]
+          .filter((part) => part)
+          .join("/");
+        if (db.getDocumentByRelativePath(`notes/${notePath}`)) {
+          return c.json(errorBody("conflict", `A file already exists at "notes/${notePath}"`), 409);
+        }
+        if (buffer.length > maxFileBytes) {
+          return c.json(errorBody("payload_too_large", "File too large"), 413);
+        }
+        const saved = await saveLivingNote({
+          db,
+          uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+          notePath,
+          content: buffer.toString("utf8"),
+          title,
+          commitMessage: `Upload ${notePath}`
+        });
+        return c.json(
+          { document: saved.document, totalBytes: db.getTotalDocumentBytes(), maxFileBytes, maxTotalBytes },
+          201
+        );
+      }
       const { document, totalBytes } = uploadOriginalDocument({
         db,
         uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+        kind,
         filename,
         mimeType,
         folder,
@@ -1593,6 +1798,10 @@ function createRelayAppWithResolvedRuntime(
         maxFileBytes,
         maxTotalBytes
       });
+      if (kind === "task") {
+        // An uploaded PRD becomes a task (draft until "Run automatically" is ticked).
+        registerTaskFile(db, workspaceRoots.uploadedDocsRoot, document.relativePath);
+      }
 
       return c.json(
         {
@@ -1604,9 +1813,191 @@ function createRelayAppWithResolvedRuntime(
         201
       );
     } catch (error) {
+      if (error instanceof NoteError) {
+        return c.json(errorBody(error.code, error.message), error.status);
+      }
+      return respondDocumentError(c, error);
+    }
+  };
+  app.post("/api/documents/upload", handleDocumentUpload);
+
+  // ---- PRD tasks -------------------------------------------------------------------------
+  const parseTaskFields = (raw: unknown): { ok: true; fields: TaskFields } | { ok: false; message: string } => {
+    if (!isPlainRecord(raw)) {
+      return { ok: false, message: "fields must be an object" };
+    }
+    const text = (value: unknown, max: number): string | null => {
+      if (value === null || value === undefined) {
+        return null;
+      }
+      if (typeof value !== "string") {
+        throw new Error("Expected text");
+      }
+      const trimmed = value.trim();
+      if (trimmed.length > max || trimmed.includes("\0")) {
+        throw new Error("Value too long");
+      }
+      return trimmed.length > 0 ? trimmed : null;
+    };
+    const list = (value: unknown, maxItems: number, maxLen: number): string[] => {
+      if (value === undefined || value === null) {
+        return [];
+      }
+      if (!Array.isArray(value) || value.length > maxItems) {
+        throw new Error("Expected a short list");
+      }
+      return Array.from(new Set(value.map((item) => text(item, maxLen)).filter((item): item is string => Boolean(item))));
+    };
+    try {
+      const title = text(raw.title, 120);
+      if (!title) {
+        return { ok: false, message: "A task needs a title" };
+      }
+      const agent = text(raw.agent, 40);
+      if (agent && !providerRegistry.has(agent)) {
+        return { ok: false, message: `Unknown agent "${agent}"` };
+      }
+      const repo = text(raw.repo, 100);
+      if (repo) {
+        try {
+          resolveRepoPath(config.reposRoot, repo);
+        } catch {
+          return { ok: false, message: `Unknown repository "${repo}"` };
+        }
+      }
+      const model = text(raw.model, 128);
+      if (model && !MODEL_ID_REGEX.test(model)) {
+        return { ok: false, message: `Invalid model "${model}"` };
+      }
+      const branch = text(raw.branch, 120);
+      if (branch && !/^[A-Za-z0-9._/-]+$/.test(branch)) {
+        return { ok: false, message: `Invalid branch name "${branch}"` };
+      }
+      const verify = raw.verify === "screenshots" || raw.verify === "video" ? raw.verify : "none";
+      const autonomy = raw.autonomy === "auto_edits" || raw.autonomy === "full" ? raw.autonomy : "ask";
+      return {
+        ok: true,
+        fields: {
+          title,
+          agent,
+          model,
+          repo,
+          branch,
+          context: list(raw.context, 10, 200),
+          labels: list(raw.labels, 12, 32),
+          verify,
+          autonomy
+        }
+      };
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : "Invalid task fields" };
+    }
+  };
+
+  const taskResponse = (task: TaskRecord): GetTaskResponse => ({
+    task,
+    body: readTask(workspaceRoots.uploadedDocsRoot, task).body,
+    runs: db.listTaskRuns(task.id),
+    verifications: db.listVerificationJobs({ taskId: task.id })
+  });
+
+  app.get("/api/tasks", (c) => {
+    const payload: ListTasksResponse = { tasks: db.listTasks() };
+    return c.json(payload);
+  });
+
+  app.get("/api/tasks/template", () => {
+    return new Response(buildPrdTemplate(), {
+      status: 200,
+      headers: {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Content-Disposition": 'attachment; filename="prd-template.md"',
+        "X-Content-Type-Options": "nosniff"
+      }
+    });
+  });
+
+  app.post("/api/tasks", async (c) => {
+    const body = await c.req.json<Partial<SaveTaskRequest>>().catch(() => null);
+    const parsed = parseTaskFields(body?.fields);
+    if (!parsed.ok) {
+      return c.json(errorBody("bad_request", parsed.message), 400);
+    }
+    const markdown = typeof body?.body === "string" ? body.body : PRD_TEMPLATE_BODY;
+    const task = createTaskFile(db, workspaceRoots.uploadedDocsRoot, parsed.fields, markdown);
+    return c.json(taskResponse(task), 201);
+  });
+
+  app.get("/api/tasks/:id", (c) => {
+    const task = db.getTask(c.req.param("id"));
+    if (!task) {
+      return c.json(errorBody("not_found", "Task not found"), 404);
+    }
+    try {
+      return c.json(taskResponse(task));
+    } catch (error) {
       return respondDocumentError(c, error);
     }
   });
+
+  app.put("/api/tasks/:id", async (c) => {
+    const task = db.getTask(c.req.param("id"));
+    if (!task) {
+      return c.json(errorBody("not_found", "Task not found"), 404);
+    }
+    const body = await c.req.json<Partial<SaveTaskRequest>>().catch(() => null);
+    const parsed = parseTaskFields(body?.fields);
+    if (!parsed.ok || typeof body?.body !== "string") {
+      return c.json(errorBody("bad_request", parsed.ok ? "body must be Markdown text" : parsed.message), 400);
+    }
+    const saved = saveTaskFile(db, workspaceRoots.uploadedDocsRoot, task, parsed.fields, body.body);
+    return c.json(taskResponse(saved));
+  });
+
+  app.patch("/api/tasks/:id", async (c) => {
+    const body = await c.req.json<Partial<UpdateTaskRequest>>().catch(() => null);
+    if (!body || typeof body.autoRun !== "boolean") {
+      return c.json(errorBody("bad_request", "autoRun must be true or false"), 400);
+    }
+    const updated = db.setTaskAutoRun(c.req.param("id"), body.autoRun);
+    if (!updated) {
+      return c.json(errorBody("not_found", "Task not found"), 404);
+    }
+    taskRunnerProxy.handleTaskChanged(updated);
+    return c.json({ task: db.getTask(updated.id) ?? updated });
+  });
+
+  app.post("/api/tasks/:id/stop", async (c) => {
+    if (!db.getTask(c.req.param("id"))) {
+      return c.json(errorBody("not_found", "Task not found"), 404);
+    }
+    const task = await taskRunnerProxy.stop(c.req.param("id"));
+    return c.json({ task });
+  });
+
+  app.post("/api/tasks/:id/run", (c) => {
+    const task = db.getTask(c.req.param("id"));
+    if (!task) {
+      return c.json(errorBody("not_found", "Task not found"), 404);
+    }
+    if (taskRunnerProxy.isRunning(task.id)) {
+      return c.json(errorBody("conflict", "This task is already running"), 409);
+    }
+    return c.json({ task: taskRunnerProxy.runAgain(task.id) });
+  });
+
+  app.delete("/api/tasks/:id", (c) => {
+    const task = db.getTask(c.req.param("id"));
+    if (!task) {
+      return c.json(errorBody("not_found", "Task not found"), 404);
+    }
+    if (task.state === "running" || task.state === "blocked") {
+      return c.json(errorBody("conflict", "Stop the task before deleting it"), 409);
+    }
+    deleteTaskFile(db, workspaceRoots.uploadedDocsRoot, task);
+    return c.json({ deleted: true, id: task.id });
+  });
+  app.post("/api/documents/originals", handleDocumentUpload);
 
   app.get("/api/documents/:id/content", (c) => {
     const id = c.req.param("id");
@@ -1801,7 +2192,9 @@ function createRelayAppWithResolvedRuntime(
     // Empty "new chat" sessions stay out of the list until their first prompt (Antigravity-style).
     const includeEmpty = c.req.query("includeEmpty") === "1";
     const payload: ListSessionsResponse = {
-      sessions: db.listSessions({ nonEmptyOnly: !includeEmpty })
+      sessions: db.listSessions({ nonEmptyOnly: !includeEmpty }).map((session) =>
+        session.taskId ? { ...session, taskState: db.getTask(session.taskId)?.state ?? null } : session
+      )
     };
     return c.json(payload);
   });
@@ -1885,7 +2278,7 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("bad_request", parsedEffort.message), 400);
     }
 
-    let providerId = providerRegistry.getDefaultId();
+    let providerId = resolveDefaultProviderId();
     if (body.providerId !== undefined) {
       if (typeof body.providerId !== "string" || body.providerId.trim().length === 0) {
         return c.json(errorBody("invalid_provider", "providerId must be a non-empty string"), 400);
@@ -1900,12 +2293,13 @@ function createRelayAppWithResolvedRuntime(
       providerId = requestedProviderId;
     }
 
+    const defaultModel = db.getRelaySetting(defaultModelSetting(providerId)) || null;
     const session = db.createSession({
       repoName,
       attachedResources,
       providerId,
       mode,
-      model: parsedModel.value ?? null,
+      model: parsedModel.value ?? defaultModel,
       effort: parsedEffort.value ?? null,
       title: typeof body.title === "string" ? body.title : undefined
     });
@@ -1939,7 +2333,20 @@ function createRelayAppWithResolvedRuntime(
     if (body.pinned !== undefined && typeof body.pinned !== "boolean") {
       return c.json(errorBody("bad_request", "pinned must be a boolean"), 400);
     }
-    const presentationOnly = Object.keys(body).every((key) => key === "title" || key === "pinned");
+    // A session keeps its agent: the conversation lives inside that agent's own session.
+    const requestedProvider = (body as { providerId?: unknown }).providerId;
+    if (requestedProvider !== undefined && requestedProvider !== detail.session.providerId) {
+      return c.json(
+        errorBody(
+          "agent_locked",
+          "A session keeps its agent. Start a new session to use a different agent."
+        ),
+        409
+      );
+    }
+    const presentationOnly = Object.keys(body).every(
+      (key) => key === "title" || key === "pinned" || key === "providerId"
+    );
 
     if (!presentationOnly && activeTurns.has(sessionId)) {
       return c.json(errorBody("conflict", "Cannot update session while a turn is active"), 409);
@@ -2708,6 +3115,27 @@ function createRelayAppWithResolvedRuntime(
       repoName: detail.session.repoName,
       attachedResources: detail.session.attachedResources
     };
+    // Auto (task) sessions: autonomy is read fresh, so changing it mid-run applies at once.
+    const linkedTaskId = detail.session.origin === "auto" ? detail.session.taskId ?? null : null;
+    const currentTaskAutonomy = (): TaskAutonomy | null =>
+      linkedTaskId ? db.getTask(linkedTaskId)?.autonomy ?? null : null;
+    let humanWaits = 0;
+    /** blocked while the run waits on the user (push notification already sent); running after. */
+    const setTaskBlocked = (blocked: boolean) => {
+      if (!linkedTaskId) {
+        return;
+      }
+      humanWaits = Math.max(0, humanWaits + (blocked ? 1 : -1));
+      const task = db.getTask(linkedTaskId);
+      if (!task) {
+        return;
+      }
+      if (humanWaits > 0 && task.state === "running") {
+        db.updateTaskState(linkedTaskId, { state: "blocked" });
+      } else if (humanWaits === 0 && task.state === "blocked") {
+        db.updateTaskState(linkedTaskId, { state: "running" });
+      }
+    };
 
     const done = (async () => {
       const turnWrittenPaths = new Set<string>();
@@ -2743,6 +3171,8 @@ function createRelayAppWithResolvedRuntime(
           ...(turnImages.length > 0 ? { images: turnImages } : {}),
           priorMessages,
           signal: abortController.signal,
+          // Auto (task) sandboxes get less CPU so manual sessions stay responsive.
+          ...(detail.session.origin === "auto" ? { sandboxCpus: taskSandboxCpus } : {}),
           hasRunningBackgroundTasks: () => tracker.hasRunningTasks(),
           onLiveness(update) {
             if (abortController.signal.aborted) {
@@ -2798,6 +3228,9 @@ function createRelayAppWithResolvedRuntime(
               return;
             }
             safeAppendAndPublish(sessionId, "usage_update", usageUpdate);
+            if (usageUpdate.rateLimit) {
+              providerControl.noteRateLimit?.(detail.session.providerId, usageUpdate.rateLimit);
+            }
           },
           onCapabilitiesObserved(snapshot) {
             providerControl.recordCapabilities(detail.session.providerId, snapshot);
@@ -2923,6 +3356,19 @@ function createRelayAppWithResolvedRuntime(
               }
             }
 
+            // Auto (task) sessions: the task's autonomy may answer without a human.
+            const taskAutonomy = currentTaskAutonomy();
+            const autoApproved =
+              taskAutonomy === "full" ||
+              (taskAutonomy === "auto_edits" &&
+                classification.accessMode === "write" &&
+                !classification.command &&
+                !classification.noteProposal);
+
+            let decision: ApprovalDecision;
+            if (autoApproved) {
+              decision = "approve";
+            } else {
             const approval = db.createApproval({
               sessionId,
               toolName: classification.toolName,
@@ -2951,8 +3397,9 @@ function createRelayAppWithResolvedRuntime(
               }
             });
             safeAppendAndPublish(sessionId, "approval_required", { approval });
+            setTaskBlocked(true);
 
-            const decision = await new Promise<ApprovalDecision>((resolve, reject) => {
+            decision = await new Promise<ApprovalDecision>((resolve, reject) => {
               const onAbort = () => {
                 pendingApprovalWaiters.delete(approval.id);
                 reject(new TurnCancelledError());
@@ -2971,7 +3418,8 @@ function createRelayAppWithResolvedRuntime(
                 }
               });
               abortController.signal.addEventListener("abort", onAbort, { once: true });
-            });
+            }).finally(() => setTaskBlocked(false));
+            }
 
             if (decision === "approve" || decision === "approve_session") {
               if (classification.accessMode === "write") {
@@ -3004,6 +3452,7 @@ function createRelayAppWithResolvedRuntime(
               allowFreeText: parsed.allowFreeText
             });
             safeAppendAndPublish(sessionId, "question_required", { question });
+            setTaskBlocked(true);
 
             return await new Promise<QuestionAnswer>((resolve, reject) => {
               const onAbort = () => {
@@ -3024,7 +3473,7 @@ function createRelayAppWithResolvedRuntime(
                 }
               });
               abortController.signal.addEventListener("abort", onAbort, { once: true });
-            });
+            }).finally(() => setTaskBlocked(false));
           }
         });
 
@@ -3081,7 +3530,9 @@ function createRelayAppWithResolvedRuntime(
           return;
         }
         tracker.onTurnSettled("failed");
-        safeAppendAndPublish(sessionId, "turn_error", { error: err.message });
+        safeAppendAndPublish(sessionId, "turn_error", {
+          error: explainSignInError(err.message, detail.session.providerId)
+        });
       } finally {
         tracker.dispose();
         activeTurns.delete(sessionId);
@@ -3091,6 +3542,255 @@ function createRelayAppWithResolvedRuntime(
 
     activeTurns.set(sessionId, { abortController, done });
   };
+
+  // ---- Task runner: PRD tasks run in auto sessions with no browser attached --------------
+  const startTaskTurn = async (task: TaskRecord, prompt: string): Promise<StartedTaskTurn> => {
+    if (!activeRuntime) {
+      throw new Error(`Runtime mode "${config.runtimeMode}" is not configured`);
+    }
+    const providerId = task.agent && providerRegistry.has(task.agent) ? task.agent : resolveDefaultProviderId();
+    const attachedResources = validateAttachedResources(
+      workspaceRoots,
+      task.context.map((entry) => {
+        const [zone, ...rest] = entry.replace(/^\/+/, "").split("/");
+        if (!zone || !isValidResourceZone(zone)) {
+          throw new Error(`Context "${entry}" must start with context/, repos/ or uploaded_documents/`);
+        }
+        const resource: AttachedResource = { zone, path: rest.join("/"), kind: "directory" };
+        return resource;
+      })
+    ).map((item) => item.resource);
+    resolveRepoPath(config.reposRoot, task.repo ?? "");
+    const session = db.createSession({
+      repoName: task.repo,
+      attachedResources,
+      providerId,
+      mode: "execute",
+      model: task.model ?? (db.getRelaySetting(defaultModelSetting(providerId)) || null),
+      title: task.title,
+      origin: "auto",
+      taskId: task.id
+    });
+    return runPromptInSession(session.id, prompt);
+  };
+
+  /** Add a user prompt to a session and run it, resolving with how the turn ended. */
+  const runPromptInSession = (sessionId: string, prompt: string): StartedTaskTurn => {
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      throw new Error("The task's session no longer exists");
+    }
+    if (activeTurns.has(sessionId)) {
+      throw new Error("The task's session is already running a turn");
+    }
+    const session = detail.session;
+    const resolvedTargets = resolveSessionTurnTargets(detail.session);
+    if (!resolvedTargets.ok) {
+      throw new Error("The task's repository or context couldn't be opened");
+    }
+    // Watch for the turn's end before starting it.
+    const outcome = new Promise<TurnOutcome>((resolve) => {
+      const unsubscribe = eventBus.subscribe(session.id, (event) => {
+        if (event.type === "turn_done") {
+          unsubscribe();
+          resolve({ kind: "done", text: event.payload.message.content });
+        } else if (event.type === "turn_error") {
+          unsubscribe();
+          resolve({ kind: "error", error: event.payload.error });
+        } else if (event.type === "turn_cancelled") {
+          unsubscribe();
+          resolve({ kind: "cancelled" });
+        }
+      });
+    });
+    const userMessage = db.addMessage({ sessionId: session.id, role: "user", content: prompt });
+    safeAppendAndPublish(session.id, "user_message", { message: userMessage });
+    startTurnExecution({
+      sessionId: session.id,
+      detail,
+      resolvedRepoPath: resolvedTargets.resolvedRepoPath,
+      resolvedAttachments: resolvedTargets.resolvedAttachments,
+      runtimePromptText: prompt,
+      turnImages: [],
+      priorMessages: detail.messages
+    });
+    return { sessionId: session.id, outcome };
+  };
+
+  // ---- Verification jobs (background, one at a time, low priority) ------------------------
+  const verificationMediaRoot = path.join(
+    path.dirname(resolveSessionAttachmentsRoot(config)),
+    "verification_media"
+  );
+  const driveConfig = loadDriveConfig();
+  const driveClient = driveConfig ? createDriveClient(driveConfig, db, driveFetch ?? fetch) : null;
+
+  /** Upload a job's media to Google Drive; returns the folder link, or a note why not. */
+  const uploadVerificationMedia = async (job: VerificationJobRecord): Promise<string> => {
+    if (job.media.length === 0) {
+      return "";
+    }
+    if (!driveClient) {
+      return "_Media is kept on the relay for 14 days. Add the GOOGLE_DRIVE_* keys to .env to also save it to Google Drive._";
+    }
+    const subject = (job.taskId ? db.getTask(job.taskId)?.title : null) ?? db.getSession(job.sessionId)?.session.title ?? "session";
+    const day = (job.endedAt ?? new Date().toISOString()).slice(0, 10);
+    let folderLink = "";
+    try {
+      for (const media of job.media) {
+        const stored = db.getVerificationMedia(media.id);
+        if (!stored || !fs.existsSync(stored.localPath)) {
+          continue;
+        }
+        const uploaded = await driveClient.upload({
+          folderName: `${day} ${subject}`.slice(0, 120),
+          fileName: driveFileName(subject, job.commitSha, media.filename),
+          mimeType: media.kind === "video" ? "video/webm" : "image/png",
+          localPath: stored.localPath,
+          appProperties: {
+            relaySessionId: job.sessionId,
+            relayJobId: job.id,
+            ...(job.taskId ? { relayTaskId: job.taskId } : {}),
+            ...(job.commitSha ? { commit: job.commitSha } : {})
+          }
+        });
+        db.setVerificationMediaDrive(media.id, uploaded.fileId, uploaded.webViewLink);
+        folderLink = uploaded.folderLink;
+      }
+      return folderLink ? `Saved to [Google Drive](${folderLink}).` : "";
+    } catch (error) {
+      console.warn("[drive] upload failed:", error);
+      return `_Couldn't upload to Google Drive: ${error instanceof Error ? error.message : String(error)}. Media is kept on the relay for 14 days._`;
+    }
+  };
+
+  /** Post a finished verification to its session (after any running turn there). */
+  const postVerificationReport = async (job: VerificationJobRecord) => {
+    const driveNote = await uploadVerificationMedia(job);
+    job = db.getVerificationJob(job.id) ?? job;
+    for (let waited = 0; activeTurns.has(job.sessionId) && waited < 10 * 60_000; waited += 2_000) {
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    }
+    if (!db.getSession(job.sessionId)) {
+      return;
+    }
+    const content = [formatVerificationMessage(job), driveNote].filter(Boolean).join("\n\n");
+    const message = db.addMessage({ sessionId: job.sessionId, role: "assistant", content });
+    safeAppendAndPublish(job.sessionId, "turn_done", { message });
+  };
+  const verificationRunner = createVerificationRunner({
+    db,
+    reposRoot: config.reposRoot,
+    mediaRoot: verificationMediaRoot,
+    runContainer: verificationContainerRunner,
+    buildContainer(job, repoHostPath, outRel) {
+      const sandbox = config.sandbox ?? loadSandboxConfig({});
+      const verifyEnv = resolveVerifyEnv(repoHostPath);
+      const proxy = sandbox.verifyProxyUrl ?? sandbox.proxyUrl;
+      const workdir = `/workspace/repos/${job.repoName}`;
+      return {
+        command: sandbox.dockerBin,
+        args: [
+          "run", "--rm", "--init",
+          "--user", `${sandbox.uid}:${sandbox.gid}`,
+          "--read-only", "--tmpfs", "/tmp:rw,nosuid,size=1g", "--shm-size=256m",
+          "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
+          // Low priority: one CPU at most, and the lowest CPU share when the host is busy.
+          "--memory", "3g", "--memory-swap", "3g", "--cpus", "1", "--cpu-shares", "128", "--pids-limit", "512",
+          "--network", sandbox.network,
+          "-e", "HOME=/tmp",
+          "-e", `HTTP_PROXY=${proxy}`, "-e", `HTTPS_PROXY=${proxy}`,
+          "-e", `http_proxy=${proxy}`, "-e", `https_proxy=${proxy}`,
+          "-e", "NO_PROXY=localhost,127.0.0.1", "-e", "no_proxy=localhost,127.0.0.1",
+          "-e", "npm_config_cache=/tmp/.npm",
+          ...Object.keys(verifyEnv).flatMap((name) => ["-e", name]),
+          "-v", `${repoHostPath}:${workdir}:rw`,
+          "-w", workdir,
+          sandbox.image,
+          "relay-verify", "--mode", job.kind, "--out", outRel
+        ],
+        env: { ...process.env, ...verifyEnv }
+      };
+    },
+    onFinished(job) {
+      void postVerificationReport(job).catch(() => {});
+      verificationListeners.forEach((listener) => listener(job));
+    }
+  });
+  verificationRunnerRef.current = verificationRunner;
+  verificationMediaRootRef.current = verificationMediaRoot;
+  queueMicrotask(() => {
+    try {
+      verificationRunner.recover();
+    } catch {
+      // The database may already be closed (shutdown, or an app created only briefly).
+    }
+  });
+  try {
+    // Only for real sandboxes: the skills folder belongs to the user's agents.
+    const installed =
+      config.runtimeMode === "docker-acp"
+        ? installBuiltinSkills((config.sandbox ?? loadSandboxConfig({})).skillsRoot)
+        : [];
+    if (installed.length > 0) {
+      console.log(`[skills] installed relay skills: ${installed.join(", ")}`);
+    }
+  } catch (error) {
+    console.warn("[skills] couldn't install relay skills:", error);
+  }
+
+  const taskRunner = createTaskRunner({
+    db,
+    maxConcurrent: Number.parseInt(process.env.TASK_MAX_CONCURRENT ?? "", 10) || DEFAULT_TASK_MAX_CONCURRENT,
+    readBody: (task) => readTask(workspaceRoots.uploadedDocsRoot, task).body,
+    startTaskTurn,
+    async resumeTaskTurn(sessionId, prompt) {
+      if (!db.getSession(sessionId) || !activeRuntime) {
+        return null;
+      }
+      return runPromptInSession(sessionId, prompt);
+    },
+    verifyTask: (task, sessionId) =>
+      new Promise((resolve) => {
+        const job = verificationRunner.enqueue({
+          sessionId,
+          repoName: task.repo ?? "",
+          kind: task.verify === "video" ? "video" : "screenshots",
+          taskId: task.id
+        });
+        const listener = (finished: VerificationJobRecord) => {
+          if (finished.id !== job.id) {
+            return;
+          }
+          verificationListeners.delete(listener);
+          const failedStep = finished.steps.find((step) => step.status === "failed");
+          resolve({
+            state: finished.state,
+            reason: failedStep ? `${failedStep.name} failed` : finished.error
+          });
+        };
+        verificationListeners.add(listener);
+      }),
+    quotaResetAt: (task) =>
+      providerControl.latestRateLimitReset?.(
+        task.agent && providerRegistry.has(task.agent) ? task.agent : resolveDefaultProviderId()
+      ) ?? null,
+    async stopSession(sessionId) {
+      const active = activeTurns.get(sessionId);
+      if (active) {
+        active.abortController.abort();
+        await active.done;
+      }
+    }
+  });
+  taskRunnerRef.current = taskRunner;
+  queueMicrotask(() => {
+    try {
+      taskRunner.recoverAfterRestart();
+    } catch {
+      // The database may already be closed (shutdown, or an app created only briefly).
+    }
+  });
 
   app.post("/api/sessions/:id/messages", async (c) => {
     const sessionId = c.req.param("id");
@@ -3484,6 +4184,52 @@ function createRelayAppWithResolvedRuntime(
     return c.body(null, 204);
   });
 
+  app.post("/api/sessions/:id/verify", async (c) => {
+    const detail = db.getSession(c.req.param("id"));
+    if (!detail) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    if (!detail.session.repoName) {
+      return c.json(errorBody("bad_request", "Verification needs a session with a repository"), 400);
+    }
+    const body = await c.req.json<StartVerificationRequest>().catch(() => ({}) as StartVerificationRequest);
+    const job = verificationRunnerRef.current!.enqueue({
+      sessionId: detail.session.id,
+      repoName: detail.session.repoName,
+      kind: body.kind === "video" ? "video" : "screenshots",
+      taskId: detail.session.taskId ?? null
+    });
+    return c.json(job, 202);
+  });
+
+  app.get("/api/sessions/:id/verifications", (c) => {
+    const payload: ListVerificationsResponse = { jobs: db.listVerificationJobs({ sessionId: c.req.param("id") }) };
+    return c.json(payload);
+  });
+
+  app.get("/api/verification/media/:id", (c) => {
+    const media = db.getVerificationMedia(c.req.param("id"));
+    if (!media) {
+      return c.json(errorBody("not_found", "Media not found"), 404);
+    }
+    const root = path.resolve(verificationMediaRootRef.current);
+    const file = path.resolve(media.localPath);
+    if (!file.startsWith(`${root}${path.sep}`) || !fs.existsSync(file)) {
+      return c.json(
+        errorBody("gone", media.driveUrl ? `Local copy expired; it's on Google Drive: ${media.driveUrl}` : "Local copy expired"),
+        410
+      );
+    }
+    return new Response(fs.readFileSync(file), {
+      status: 200,
+      headers: {
+        "Content-Type": media.kind === "video" ? "video/webm" : media.filename.endsWith(".png") ? "image/png" : "image/jpeg",
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff"
+      }
+    });
+  });
+
   /** "Keep going": push the running turn's total time limit out by 30 minutes. */
   app.post("/api/sessions/:id/turn/extend", (c) => {
     const sessionId = c.req.param("id");
@@ -3538,6 +4284,7 @@ function createRelayAppWithResolvedRuntime(
   return {
     app,
     dispose: () => {
+      taskRunnerRef.current?.dispose();
       unsubscribePush();
       notificationHub.dispose();
     }

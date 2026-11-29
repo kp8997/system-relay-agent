@@ -684,10 +684,14 @@ function sanitizeSafeSegment(raw: string, label: string): string {
   return raw;
 }
 
+/** Folders a file can be uploaded into: PRD tasks or notes. */
+export type UploadZone = "tasks" | "notes";
+
 export function sanitizeOriginalsTargetPath(
   uploadedDocsRoot: string,
   rawFilename: string,
-  rawFolder?: string | null
+  rawFolder?: string | null,
+  zone: UploadZone = "notes"
 ): {
   filename: string;
   relativePath: string;
@@ -720,7 +724,7 @@ export function sanitizeOriginalsTargetPath(
     }
   }
 
-  const originalsHostRoot = path.join(path.resolve(uploadedDocsRoot), "originals");
+  const originalsHostRoot = path.join(path.resolve(uploadedDocsRoot), zone);
   fs.mkdirSync(originalsHostRoot, { recursive: true });
   const originalsRealRoot = fs.realpathSync(originalsHostRoot);
 
@@ -732,13 +736,13 @@ export function sanitizeOriginalsTargetPath(
   const parentReal = fs.realpathSync(targetParent);
   const parentRel = path.relative(originalsRealRoot, parentReal);
   if (parentRel.startsWith("..") || path.isAbsolute(parentRel)) {
-    throw new DocumentLibraryError("forbidden_path", "Upload target escapes originals directory", 403);
+    throw new DocumentLibraryError("forbidden_path", `Upload target escapes ${zone} directory`, 403);
   }
 
   const targetPath = path.join(parentReal, filename);
   return {
     filename,
-    relativePath: `originals/${relativeInsideOriginals}`,
+    relativePath: `${zone}/${relativeInsideOriginals}`,
     originalsRealRoot,
     targetPath
   };
@@ -747,6 +751,8 @@ export function sanitizeOriginalsTargetPath(
 export interface UploadOriginalDocumentInput {
   db: RelayDatabase;
   uploadedDocsRoot: string;
+  /** "task": a PRD in tasks/ (Markdown only); "note" (default): anything, in notes/. */
+  kind?: "task" | "note";
   filename: string;
   mimeType?: string | null;
   folder?: string | null;
@@ -764,6 +770,7 @@ export interface UploadOriginalDocumentResult {
 export function uploadOriginalDocument({
   db,
   uploadedDocsRoot,
+  kind = "note",
   filename,
   mimeType,
   folder,
@@ -789,13 +796,21 @@ export function uploadOriginalDocument({
     );
   }
 
-  const safeTarget = sanitizeOriginalsTargetPath(uploadedDocsRoot, filename, folder);
+  const zone: UploadZone = kind === "task" ? "tasks" : "notes";
+  const safeTarget = sanitizeOriginalsTargetPath(uploadedDocsRoot, filename, folder, zone);
   const typeSpec = validateUploadMagicAndMime(buffer, safeTarget.filename, mimeType);
+  if (zone === "tasks" && typeSpec.extension !== ".md") {
+    throw new DocumentLibraryError(
+      "unsupported_media_type",
+      "Tasks must be Markdown (.md) PRD files. Upload other files as notes.",
+      415
+    );
+  }
 
   if (fs.existsSync(safeTarget.targetPath) || db.getDocumentByRelativePath(safeTarget.relativePath)) {
     throw new DocumentLibraryError(
       "conflict",
-      `Immutable original already exists at "${safeTarget.relativePath}"`,
+      `A file already exists at "${safeTarget.relativePath}"`,
       409
     );
   }
@@ -809,7 +824,7 @@ export function uploadOriginalDocument({
 
   try {
     const document = db.upsertDocument({
-      zone: "originals",
+      zone,
       relativePath: safeTarget.relativePath,
       title: cleanTitle,
       filename: safeTarget.filename,
@@ -882,15 +897,17 @@ export function deleteOriginalDocument(
   if (!found) {
     throw new DocumentLibraryError("not_found", "Document not found", 404);
   }
-  if (found.document.zone !== "originals") {
+  const zone = found.document.zone;
+  const isUploadedNoteFile = zone === "notes" && found.document.extension !== ".md";
+  if (zone !== "tasks" && zone !== "originals" && !isUploadedNoteFile) {
     throw new DocumentLibraryError(
       "forbidden_path",
-      "Only user-owned originals can be deleted from the Document Library",
+      "Living notes are versioned; edit or revert them from the note editor instead",
       403
     );
   }
 
-  const originalsRoot = path.join(path.resolve(uploadedDocsRoot), "originals");
+  const originalsRoot = path.join(path.resolve(uploadedDocsRoot), zone);
   if (fs.existsSync(originalsRoot)) {
     const originalsReal = fs.realpathSync(originalsRoot);
     const candidate = path.resolve(path.resolve(uploadedDocsRoot), found.document.relativePath);
@@ -898,7 +915,7 @@ export function deleteOriginalDocument(
       const targetReal = fs.realpathSync(candidate);
       const rel = path.relative(originalsReal, targetReal);
       if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
-        throw new DocumentLibraryError("forbidden_path", "Document escapes originals directory", 403);
+        throw new DocumentLibraryError("forbidden_path", `Document escapes ${zone} directory`, 403);
       }
       fs.unlinkSync(targetReal);
     }
@@ -995,4 +1012,91 @@ export function parseMultipartBuffer(body: Buffer, contentTypeHeader: string): P
   }
 
   return { file: uploadedFile, fields };
+}
+
+
+const PRD_FRONT_MATTER = /^---\r?\n([\s\S]*?)\r?\n---/;
+
+/** A Markdown file whose front matter names an agent or repo is treated as a PRD task. */
+export function looksLikePrd(filename: string, content: string): boolean {
+  if (path.extname(filename).toLowerCase() !== ".md") {
+    return false;
+  }
+  const match = PRD_FRONT_MATTER.exec(content);
+  return Boolean(match && /^(agent|repo)\s*:/m.test(match[1] ?? ""));
+}
+
+function listFilesRecursive(dir: string, prefix = ""): string[] {
+  const out: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...listFilesRecursive(full, rel));
+    } else if (entry.isFile()) {
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+function removeEmptyDirs(dir: string): boolean {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      removeEmptyDirs(path.join(dir, entry.name));
+    }
+  }
+  if (fs.readdirSync(dir).length === 0) {
+    fs.rmdirSync(dir);
+    return true;
+  }
+  return false;
+}
+
+export interface OriginalsMigrationResult {
+  moved: Array<{ from: string; to: string }>;
+  removedOriginalsDir: boolean;
+}
+
+/**
+ * One-time move of the legacy `originals/` folder: PRD Markdown goes to `tasks/`, everything else
+ * to `notes/`, keeping relative paths. Index rows and session attachments are rewritten. Safe to
+ * run on every start (a missing or empty `originals/` is a no-op apart from removing it).
+ */
+export function migrateOriginalsFolder(
+  db: RelayDatabase,
+  uploadedDocsRoot: string
+): OriginalsMigrationResult {
+  const root = path.resolve(uploadedDocsRoot);
+  const originalsDir = path.join(root, "originals");
+  const result: OriginalsMigrationResult = { moved: [], removedOriginalsDir: false };
+  if (!fs.existsSync(originalsDir) || !fs.statSync(originalsDir).isDirectory()) {
+    db.relocateLegacyDocuments([]);
+    return result;
+  }
+
+  for (const rel of listFilesRecursive(originalsDir)) {
+    const source = path.join(originalsDir, rel);
+    let content = "";
+    try {
+      content = path.extname(rel).toLowerCase() === ".md" ? fs.readFileSync(source, "utf8") : "";
+    } catch {
+      content = "";
+    }
+    const zone: UploadZone = looksLikePrd(rel, content) ? "tasks" : "notes";
+    let destRel = rel;
+    let dest = path.join(root, zone, destRel);
+    if (fs.existsSync(dest)) {
+      const ext = path.extname(rel);
+      destRel = `${rel.slice(0, rel.length - ext.length)}-migrated${ext}`;
+      dest = path.join(root, zone, destRel);
+    }
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.renameSync(source, dest);
+    result.moved.push({ from: `originals/${rel}`, to: `${zone}/${destRel}` });
+  }
+
+  db.relocateLegacyDocuments(result.moved);
+  result.removedOriginalsDir = removeEmptyDirs(originalsDir);
+  return result;
 }

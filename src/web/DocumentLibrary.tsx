@@ -6,7 +6,9 @@ import type {
   DocumentZone,
   GetDocumentContentResponse,
   NoteCommitEntry,
-  NoteDiffResponse
+  NoteDiffResponse,
+  ProviderSummary,
+  RepoSummary
 } from "../shared/chat.js";
 import {
   deleteOriginalDocumentById,
@@ -23,10 +25,16 @@ import { DrawerSheet } from "./DrawerSheet.js";
 import { IconButton } from "./IconButton.js";
 import { XIcon } from "./icons.js";
 import { MarkdownContent } from "./MarkdownContent.js";
+import { TasksPanel } from "./TasksPanel.js";
 
 export interface DocumentLibraryProps {
   open: boolean;
   hasActiveSession: boolean;
+  /** For the Tasks view (repository and agent pickers). */
+  repos?: readonly RepoSummary[];
+  providers?: readonly ProviderSummary[];
+  /** Open a session (e.g. a task's auto session) and close the Library. */
+  onOpenSession?: (sessionId: string) => void;
   onClose: () => void;
   onAttachToChat: (resource: AttachedResource) => void;
 }
@@ -43,9 +51,17 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/** Markdown notes are versioned and edited in place; other note files are plain uploads. */
+function isMarkdownDocument(doc: { extension?: string; relativePath: string }): boolean {
+  return (doc.extension ?? "").toLowerCase() === ".md" || doc.relativePath.toLowerCase().endsWith(".md");
+}
+
 export function DocumentLibrary({
   open,
   hasActiveSession,
+  repos = [],
+  providers = [],
+  onOpenSession,
   onClose,
   onAttachToChat
 }: DocumentLibraryProps) {
@@ -65,6 +81,7 @@ export function DocumentLibrary({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploadTitle, setUploadTitle] = useState<string>("");
   const [uploadFolder, setUploadFolder] = useState<string>("");
+  const [uploadAsTask, setUploadAsTask] = useState<boolean>(false);
   const [isUploading, setIsUploading] = useState<boolean>(false);
 
   const [rightPaneMode, setRightPaneMode] = useState<RightPaneMode>("preview");
@@ -162,11 +179,13 @@ export function DocumentLibrary({
       await uploadOriginalDocumentFile({
         file: selectedFile,
         folder: uploadFolder,
-        title: uploadTitle
+        title: uploadTitle,
+        kind: uploadAsTask ? "task" : "note"
       });
       setSelectedFile(null);
       setUploadTitle("");
       setUploadFolder("");
+      setUploadAsTask(false);
       await loadDocuments();
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Failed to upload document");
@@ -436,9 +455,26 @@ export function DocumentLibrary({
           onSubmit={(e) => void handleUploadSubmit(e)}
           className="flex flex-col gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3"
         >
-          <div className="text-xs font-medium text-zinc-300">
-            Upload Immutable Original (<span className="font-mono">originals/</span>)
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-medium text-zinc-300">
+              Upload to{" "}
+              <span className="font-mono">{uploadAsTask ? "tasks/" : "notes/"}</span>
+            </div>
+            <label className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 text-xs text-zinc-200">
+              <input
+                type="checkbox"
+                checked={uploadAsTask}
+                onChange={(e) => setUploadAsTask(e.target.checked)}
+                className="h-4 w-4 accent-sky-400"
+              />
+              This is a task for an agent
+            </label>
           </div>
+          {uploadAsTask && (
+            <p className="text-[11px] text-zinc-400">
+              Tasks are Markdown PRDs. Agents can read them but never edit them.
+            </p>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             <input
               type="file"
@@ -487,7 +523,7 @@ export function DocumentLibrary({
           role="group"
           aria-label="Document zone filter"
         >
-          {(["all", "originals", "notes"] as const).map((zoneOption) => (
+          {(["all", "tasks", "notes"] as const).map((zoneOption) => (
             <button
               key={zoneOption}
               type="button"
@@ -505,6 +541,9 @@ export function DocumentLibrary({
         </div>
       </div>
 
+      {zoneFilter === "tasks" ? (
+        <TasksPanel repos={repos} providers={providers} onOpenSession={onOpenSession} />
+      ) : (
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-2">
         <div className="flex min-h-0 flex-col gap-2 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950/60 p-2">
           {loadingList && documents.length === 0 ? (
@@ -526,7 +565,7 @@ export function DocumentLibrary({
                   </div>
                   <span
                     className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] uppercase ${
-                      doc.zone === "originals"
+                      doc.zone === "tasks" || doc.zone === "originals"
                         ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
                         : "border-sky-500/40 bg-sky-500/15 text-sky-200"
                     }`}
@@ -548,7 +587,7 @@ export function DocumentLibrary({
                   >
                     {loadingPreviewId === doc.id ? "Loading…" : "Preview"}
                   </button>
-                  {doc.zone === "notes" && (
+                  {doc.zone === "notes" && isMarkdownDocument(doc) && (
                     <>
                       <button
                         type="button"
@@ -579,7 +618,9 @@ export function DocumentLibrary({
                   >
                     {hasActiveSession ? "Attach to Chat" : "Attach to Draft"}
                   </button>
-                  {doc.zone === "originals" &&
+                  {(doc.zone === "tasks" ||
+                    doc.zone === "originals" ||
+                    (doc.zone === "notes" && !isMarkdownDocument(doc))) &&
                     (confirmDeleteId === doc.id ? (
                       <>
                         <button
@@ -811,6 +852,7 @@ export function DocumentLibrary({
           )}
         </div>
       </div>
+      )}
     </DrawerSheet>
   );
 }

@@ -11,6 +11,20 @@ console.log(
   `Outbound allowlist proxy listening on http://${running.host}:${running.port} (hosts: ${config.allowedHosts.join(", ")})`
 );
 
+// Verification jobs only (package registries allowed); agent sessions use the port above.
+const verifyRunning = config.verify
+  ? await startAllowlistProxyServer({
+      host: config.host,
+      port: config.verify.port,
+      allowedHosts: config.verify.allowedHosts
+    })
+  : null;
+if (verifyRunning && config.verify) {
+  console.log(
+    `Verification proxy listening on http://${verifyRunning.host}:${verifyRunning.port} (hosts: ${config.verify.allowedHosts.join(", ")})`
+  );
+}
+
 let shuttingDown = false;
 
 function shutdown(): void {
@@ -18,7 +32,7 @@ function shutdown(): void {
     return;
   }
   shuttingDown = true;
-  void running.close().then(() => {
+  void Promise.all([running.close(), verifyRunning?.close()]).then(() => {
     process.exit(0);
   });
 }

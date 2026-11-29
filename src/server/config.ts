@@ -160,6 +160,11 @@ export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): Sandbox
       env.SANDBOX_PROXY_URL?.trim() || DEFAULT_SANDBOX_PROXY_URL,
       "SANDBOX_PROXY_URL"
     ),
+    // Verification jobs only: the proxy port that also allows package registries.
+    verifyProxyUrl: assertValidProxyUrl(
+      env.SANDBOX_VERIFY_PROXY_URL?.trim() || "http://relay-proxy:3129",
+      "SANDBOX_VERIFY_PROXY_URL"
+    ),
     oauthVolume: env.SANDBOX_OAUTH_VOLUME?.trim() || DEFAULT_SANDBOX_OAUTH_VOLUME,
     contextRoot: env.CONTEXT_ROOT?.trim() || DEFAULT_CONTEXT_ROOT,
     uploadedDocsRoot: env.UPLOADED_DOCS_ROOT?.trim() || DEFAULT_UPLOADED_DOCS_ROOT,

@@ -32,6 +32,19 @@ export const AGY_CONTAINER_HOME_DIR = "/home/relay-agent";
 export const AGY_CONTAINER_CONFIG_DIR = `${AGY_CONTAINER_HOME_DIR}/.gemini`;
 export const AGY_SKILLS_CONTAINER_DIR = `${AGY_CONTAINER_CONFIG_DIR}/config/skills`;
 export const AGY_ALLOWED_EGRESS_HOSTS: readonly string[] = DEFAULT_ALLOWED_PROXY_HOSTS;
+/** `.env` key: base64 of `antigravity-cli/antigravity-oauth-token` from an existing login. */
+export const AGY_OAUTH_TOKEN_ENV_KEY = "AGY_OAUTH_TOKEN_B64";
+
+/** Decode a base64 credential; null when it isn't base64 or decodes to nothing. */
+export function decodeBase64Credential(raw: string): string | null {
+  const compact = raw.replace(/\s+/g, "");
+  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(compact)) {
+    return null;
+  }
+  const decoded = Buffer.from(compact.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
+  return decoded.trim().length > 0 ? decoded : null;
+}
+
 export const AGY_CREDENTIAL_STAT_FILES = [
   "antigravity-cli/antigravity-oauth-token",
   "gemini-credentials.json"
@@ -573,6 +586,35 @@ export function createAgyProviderAdapter(
     allowedEgressHosts: AGY_ALLOWED_EGRESS_HOSTS,
     settingsSchema: AGY_ALLOWED_SETTINGS_SCHEMA,
     settingsPathLabel: `${AGY_CONTAINER_CONFIG_DIR}/settings.json`,
+
+    credentials: {
+      envKeys: [AGY_OAUTH_TOKEN_ENV_KEY],
+      resolve(env, ctx) {
+        const raw = env[AGY_OAUTH_TOKEN_ENV_KEY]?.trim();
+        if (!raw) {
+          return null;
+        }
+        const decoded = decodeBase64Credential(raw);
+        if (!decoded) {
+          return {
+            seedFiles: [],
+            containerSecrets: {},
+            usedEnvKeys: [AGY_OAUTH_TOKEN_ENV_KEY],
+            warnings: [`${AGY_OAUTH_TOKEN_ENV_KEY} is not valid base64 of the token file`]
+          };
+        }
+        return {
+          volume: ctx.oauthVolume?.trim() || fallbackOAuthVolume,
+          mountPath: AGY_CONTAINER_CONFIG_DIR,
+          seedFiles: [
+            { relativePath: AGY_CREDENTIAL_STAT_FILES[0], contents: decoded, mode: 0o600 }
+          ],
+          containerSecrets: {},
+          usedEnvKeys: [AGY_OAUTH_TOKEN_ENV_KEY],
+          warnings: []
+        };
+      }
+    },
 
     buildLaunchSpec(ctx: ProviderLaunchContext): ProviderLaunchSpec {
       const oauthVolume = ctx.oauthVolume?.trim() || fallbackOAuthVolume;

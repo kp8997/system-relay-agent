@@ -123,6 +123,15 @@ describe("Modular AgentProviderAdapter & ProviderRegistry", () => {
         supportsSettings: true,
         supportsSlashCommands: true,
         supportsQuota: true
+      },
+      {
+        id: "claude",
+        displayName: "Claude Code",
+        transport: "acp",
+        isDefault: false,
+        supportsSettings: false,
+        supportsSlashCommands: true,
+        supportsQuota: true
       }
     ]);
 
@@ -272,7 +281,7 @@ describe("Modular AgentProviderAdapter & ProviderRegistry", () => {
         providers: Array<{ id: string; isDefault: boolean }>;
       };
       expect(providersBody.defaultProviderId).toBe("agy");
-      expect(providersBody.providers.map((item) => item.id)).toEqual(["agy", "mock-cli"]);
+      expect(providersBody.providers.map((item) => item.id)).toEqual(["agy", "claude", "mock-cli"]);
 
       const invalidCreateRes = await app.request("/api/sessions", {
         method: "POST",

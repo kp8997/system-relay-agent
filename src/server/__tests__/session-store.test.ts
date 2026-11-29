@@ -663,7 +663,8 @@ describe("SQLite SessionStore on RelayDatabase", () => {
       });
 
       const detail = db.getSession(session.id);
-      expect(detail?.turnActivities?.[a1.id]).toEqual({
+      // toMatchObject: thinking-time fields depend on wall-clock gaps between events.
+      expect(detail?.turnActivities?.[a1.id]).toMatchObject({
         toolCalls: [
           {
             callId: "call-1",
@@ -682,7 +683,7 @@ describe("SQLite SessionStore on RelayDatabase", () => {
           }
         ]
       });
-      expect(detail?.activeTurnActivity).toEqual({
+      expect(detail?.activeTurnActivity).toMatchObject({
         toolCalls: [{ callId: "call-2", title: "git status", status: "completed" }],
         thoughtText: "Running step 2",
         receipts: []

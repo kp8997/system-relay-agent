@@ -523,7 +523,10 @@ function classifyUploadedNoteWriteProposal(
   }
 
   const posixRel = relFromDocs.split(path.sep).join("/");
-  if (posixRel === "originals" || posixRel.startsWith("originals/")) {
+  const protectedZone = ["tasks", "originals"].find(
+    (zone) => posixRel === zone || posixRel.startsWith(`${zone}/`)
+  );
+  if (protectedZone) {
     return {
       action: "auto_deny",
       tier: 2,
@@ -531,7 +534,10 @@ function classifyUploadedNoteWriteProposal(
       accessMode: "write",
       targetPaths: [rawTarget],
       resolvedPaths: [],
-      denyReason: "Direct writes to immutable originals/ are strictly prohibited"
+      denyReason:
+        protectedZone === "tasks"
+          ? "Agents can't edit PRD tasks in tasks/; the user edits them in the Library"
+          : "Direct writes to immutable originals/ are strictly prohibited"
     };
   }
 

@@ -1,0 +1,43 @@
+name: Sandbox image (arm64)
+
+# The production server is Arm64 (Oracle Ampere A1). Build the sandbox image for linux/arm64
+# whenever it changes, so a broken agent install never reaches the server. QEMU emulation is
+# used because hosted Arm runners aren't available for this private repository.
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - docker/sandbox.Dockerfile
+      - .github/workflows/sandbox-image.yml
+  workflow_dispatch:
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build sandbox image for linux/arm64
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/sandbox.Dockerfile
+          platforms: linux/arm64
+          push: false
+          load: true
+          tags: system-relay-sandbox:ci
+
+      - name: Agent binaries are installed
+        run: |
+          docker run --rm --platform linux/arm64 --entrypoint sh system-relay-sandbox:ci -c \
+            'command -v agy && command -v claude-agent-acp'

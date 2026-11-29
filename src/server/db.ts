@@ -47,6 +47,17 @@ import {
   type TurnUsageSummary,
   type SessionFootprint,
   type PushNotificationKind,
+  type TaskAutonomy,
+  type TaskFields,
+  type TaskRecord,
+  type TaskRunRecord,
+  type TaskState,
+  type TaskVerify,
+  type VerificationJobRecord,
+  type VerificationKind,
+  type VerificationMediaRecord,
+  type VerificationState,
+  TASK_STATES,
   type PushSubscriptionRecord,
   PUSH_NOTIFICATION_KINDS
 } from "../shared/chat.js";
@@ -60,6 +71,9 @@ export interface CreateSessionInput {
   model?: string | null;
   effort?: ReasoningEffort | null;
   title?: string;
+  /** "auto": created by the task runner for a PRD task. */
+  origin?: "manual" | "auto";
+  taskId?: string | null;
 }
 
 export interface UpsertPushSubscriptionInput {
@@ -76,6 +90,13 @@ export interface StoredPushSubscription {
   endpoint: string;
   p256dh: string;
   auth: string;
+}
+
+export interface TaskStatePatch {
+  state?: TaskState;
+  attempts?: number;
+  nextAttemptAt?: string | null;
+  lastError?: string | null;
 }
 
 export interface ListSessionsOptions {
@@ -259,11 +280,33 @@ export interface RelayDatabase {
   getSession(sessionId: string, options?: GetSessionOptions): GetSessionResponse | null;
   sessionExists(sessionId: string): boolean;
   deleteSession(sessionId: string): boolean;
+  /** Point index rows and session attachments at files moved out of legacy originals/. */
+  relocateLegacyDocuments(moves: ReadonlyArray<{ from: string; to: string }>): void;
   upsertPushSubscription(input: UpsertPushSubscriptionInput): PushSubscriptionRecord;
   listPushSubscriptions(): StoredPushSubscription[];
   deletePushSubscription(id: string): boolean;
   markPushSubscriptionSuccess(id: string, at: string): void;
   getRelaySetting(key: string): string | null;
+  /** PRD tasks: the database owns state and the auto-run checkbox; the file owns the fields. */
+  upsertTaskFromFile(path: string, fields: TaskFields): TaskRecord;
+  getTask(id: string): TaskRecord | null;
+  getTaskByPath(path: string): TaskRecord | null;
+  listTasks(): TaskRecord[];
+  setTaskAutoRun(id: string, autoRun: boolean): TaskRecord | null;
+  updateTaskState(id: string, patch: TaskStatePatch): TaskRecord | null;
+  deleteTask(id: string): boolean;
+  createVerificationJob(input: { sessionId: string; taskId: string | null; repoName: string; kind: VerificationKind }): VerificationJobRecord;
+  updateVerificationJob(id: string, patch: Partial<Pick<VerificationJobRecord, "state" | "commitSha" | "steps" | "error" | "startedAt" | "endedAt">>): VerificationJobRecord | null;
+  getVerificationJob(id: string): VerificationJobRecord | null;
+  listVerificationJobs(filter: { sessionId?: string; taskId?: string; states?: VerificationState[] }): VerificationJobRecord[];
+  addVerificationMedia(input: { jobId: string; sessionId: string; taskId: string | null; commitSha: string | null; kind: "screenshot" | "video"; filename: string; localPath: string; sizeBytes: number }): VerificationMediaRecord;
+  getVerificationMedia(id: string): (VerificationMediaRecord & { localPath: string }) | null;
+  setVerificationMediaDrive(id: string, driveFileId: string, driveUrl: string): void;
+  startTaskRun(input: { taskId: string; sessionId: string | null; attempt: number }): TaskRunRecord;
+  finishTaskRun(id: string, patch: { state: TaskState; error?: string | null; summary?: string | null; sessionId?: string | null }): void;
+  listTaskRuns(taskId: string): TaskRunRecord[];
+  /** Token totals for an agent's turns since a time (usage estimates). */
+  sumTurnUsageSince(providerId: string, sinceIso: string): { totalTokens: number; turns: number };
   setRelaySetting(key: string, value: string): void;
   addMessage(input: AddMessageInput): ChatMessage;
   createPendingAttachment(input: CreatePendingAttachmentInput): MessageAttachmentRecord;
@@ -338,6 +381,8 @@ interface SessionRow {
   created_at: string;
   updated_at: string;
   pinned_at?: string | null;
+  origin?: string | null;
+  task_id?: string | null;
 }
 
 interface TurnUsageRow {
@@ -449,7 +494,9 @@ const SESSIONS_TABLE_SQL = `
   updated_at TEXT NOT NULL,
   activity_seq INTEGER NOT NULL DEFAULT 0,
   pinned_at TEXT,
-  title_locked INTEGER NOT NULL DEFAULT 0
+  title_locked INTEGER NOT NULL DEFAULT 0,
+  origin TEXT NOT NULL DEFAULT 'manual',
+  task_id TEXT
 `;
 
 const EVENTS_TABLE_SQL = `
@@ -538,7 +585,7 @@ const AUXILIARY_TABLES_SQL = `
 
   CREATE TABLE IF NOT EXISTS documents (
     id TEXT PRIMARY KEY,
-    zone TEXT NOT NULL CHECK (zone IN ('originals', 'notes')),
+    zone TEXT NOT NULL CHECK (zone IN ('tasks', 'notes', 'originals')),
     relative_path TEXT NOT NULL UNIQUE,
     title TEXT NOT NULL,
     filename TEXT NOT NULL,
@@ -669,6 +716,77 @@ const AUXILIARY_TABLES_SQL = `
     last_success_at TEXT
   );
 
+  CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    agent TEXT,
+    model TEXT,
+    repo TEXT,
+    branch TEXT,
+    context_json TEXT NOT NULL DEFAULT '[]',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    verify TEXT NOT NULL DEFAULT 'none',
+    autonomy TEXT NOT NULL DEFAULT 'ask',
+    auto_run INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'draft',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state, updated_at);
+
+  CREATE TABLE IF NOT EXISTS task_runs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session_id TEXT,
+    attempt INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    error TEXT,
+    summary TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, started_at);
+
+  CREATE TABLE IF NOT EXISTS verification_jobs (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    task_id TEXT,
+    repo_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL,
+    commit_sha TEXT,
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    error TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    ended_at TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_verification_jobs_state ON verification_jobs(state, created_at);
+
+  CREATE TABLE IF NOT EXISTS verification_media (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES verification_jobs(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    task_id TEXT,
+    commit_sha TEXT,
+    kind TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    local_path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    drive_file_id TEXT,
+    drive_url TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_verification_media_job ON verification_media(job_id);
+
   CREATE TABLE IF NOT EXISTS relay_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -735,6 +853,83 @@ function parseAcpConfigJson(raw: string): Record<string, string> {
   }
 }
 
+interface TaskRow {
+  id: string;
+  path: string;
+  title: string;
+  agent: string | null;
+  model: string | null;
+  repo: string | null;
+  branch: string | null;
+  context_json: string;
+  labels_json: string;
+  verify: string;
+  autonomy: string;
+  auto_run: number;
+  state: string;
+  attempts: number;
+  next_attempt_at: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function parseStringArray(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function mapTaskRow(row: TaskRow): TaskRecord {
+  return {
+    id: row.id,
+    path: row.path,
+    title: row.title,
+    agent: row.agent,
+    model: row.model,
+    repo: row.repo,
+    branch: row.branch,
+    context: parseStringArray(row.context_json),
+    labels: parseStringArray(row.labels_json),
+    verify: (row.verify === "screenshots" || row.verify === "video" ? row.verify : "none") as TaskVerify,
+    autonomy: (row.autonomy === "auto_edits" || row.autonomy === "full" ? row.autonomy : "ask") as TaskAutonomy,
+    autoRun: row.auto_run === 1,
+    state: (TASK_STATES as readonly string[]).includes(row.state) ? (row.state as TaskState) : "draft",
+    attempts: row.attempts,
+    nextAttemptAt: row.next_attempt_at,
+    lastError: row.last_error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+interface VerificationMediaRow {
+  id: string;
+  job_id: string;
+  kind: string;
+  filename: string;
+  local_path: string;
+  size_bytes: number;
+  drive_url: string | null;
+  created_at: string;
+}
+
+function mapVerificationMediaRow(row: VerificationMediaRow): VerificationMediaRecord {
+  return {
+    id: row.id,
+    jobId: row.job_id,
+    kind: row.kind === "video" ? "video" : "screenshot",
+    filename: row.filename,
+    sizeBytes: row.size_bytes,
+    url: `/api/verification/media/${row.id}`,
+    driveUrl: row.drive_url,
+    createdAt: row.created_at
+  };
+}
+
 interface PushSubscriptionRow {
   id: string;
   endpoint: string;
@@ -788,7 +983,9 @@ function mapSessionRow(row: SessionRow): SessionRecord {
     title: row.title,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-    pinnedAt: row.pinned_at ?? null
+    pinnedAt: row.pinned_at ?? null,
+    origin: row.origin === "auto" ? "auto" : "manual",
+    taskId: row.task_id ?? null
   };
 }
 
@@ -1375,6 +1572,32 @@ function eventsTableAllows(db: Database.Database, eventType: string): boolean {
   return Boolean(row?.sql.includes(`'${eventType}'`));
 }
 
+/**
+ * Phase 13: the documents table gains the 'tasks' zone ('originals' stays allowed for legacy
+ * rows). SQLite can't alter a CHECK constraint, so rebuild the table once, losslessly.
+ */
+function ensureDocumentsTasksZone(db: Database.Database): void {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'documents'")
+    .get() as { sql: string } | undefined;
+  if (!row || row.sql.includes("'tasks'")) {
+    return;
+  }
+  const createSql = row.sql
+    .replace(/CREATE TABLE\s+"?documents"?/i, "CREATE TABLE documents_v13")
+    .replace(/zone IN \('originals',\s*'notes'\)/, "zone IN ('tasks', 'notes', 'originals')");
+  const rebuild = db.transaction(() => {
+    db.exec(createSql);
+    db.exec(`
+      INSERT INTO documents_v13 SELECT * FROM documents;
+      DROP TABLE documents;
+      ALTER TABLE documents_v13 RENAME TO documents;
+      CREATE INDEX IF NOT EXISTS idx_documents_zone_updated ON documents(zone, updated_at DESC);
+    `);
+  });
+  rebuild();
+}
+
 function ensureSessionV11Columns(db: Database.Database): void {
   const columns = getColumnNames(db, "sessions");
   const upgrade = db.transaction(() => {
@@ -1383,6 +1606,13 @@ function ensureSessionV11Columns(db: Database.Database): void {
     }
     if (!columns.has("title_locked")) {
       db.exec("ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0;");
+    }
+    // Phase 13: auto sessions created by the task runner.
+    if (!columns.has("origin")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual';");
+    }
+    if (!columns.has("task_id")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN task_id TEXT;");
     }
     db.exec(`
       INSERT INTO schema_meta (key, value) VALUES ('schema_version', '${CURRENT_SCHEMA_VERSION}')
@@ -1435,6 +1665,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     eventsTableAllows(db, "turn_liveness")
   ) {
     db.exec(AUXILIARY_TABLES_SQL);
+    ensureDocumentsTasksZone(db);
     ensureSessionV11Columns(db);
     db.pragma("foreign_keys = ON");
     return;
@@ -1466,17 +1697,19 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     const activityExpr = sessionColumns.has("activity_seq") ? "activity_seq" : "0";
     const pinnedExpr = sessionColumns.has("pinned_at") ? "pinned_at" : "NULL";
     const titleLockedExpr = sessionColumns.has("title_locked") ? "title_locked" : "0";
+    const originExpr = sessionColumns.has("origin") ? "origin" : "'manual'";
+    const taskIdExpr = sessionColumns.has("task_id") ? "task_id" : "NULL";
 
     db.exec(`
       INSERT INTO sessions_v6 (
         id, repo_name, attached_resources_json, provider_id, acp_config_json,
         mode, model, effort, title, created_at, updated_at, activity_seq,
-        pinned_at, title_locked
+        pinned_at, title_locked, origin, task_id
       )
       SELECT
         id, repo_name, ${attachedExpr}, ${providerExpr}, ${acpConfigExpr},
         ${modeExpr}, ${modelExpr}, ${effortExpr}, title, created_at, updated_at, ${activityExpr},
-        ${pinnedExpr}, ${titleLockedExpr}
+        ${pinnedExpr}, ${titleLockedExpr}, ${originExpr}, ${taskIdExpr}
       FROM sessions;
       DROP TABLE sessions;
       ALTER TABLE sessions_v6 RENAME TO sessions;
@@ -1497,6 +1730,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     }
 
     db.exec(`${AUXILIARY_TABLES_SQL}`);
+    ensureDocumentsTasksZone(db);
 
     const turnUsageColumns = getColumnNames(db, "turn_usage");
     if (!turnUsageColumns.has("message_id")) {
@@ -1532,26 +1766,26 @@ export function createDatabase(dbPath: string): RelayDatabase {
   const insertSessionStmt = db.prepare(`
     INSERT INTO sessions (
       id, repo_name, attached_resources_json, provider_id, acp_config_json,
-      mode, model, effort, title, created_at, updated_at, activity_seq
+      mode, model, effort, title, created_at, updated_at, origin, task_id, activity_seq
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1)
   `);
   const listSessionsStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id
     FROM sessions
     ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC, activity_seq DESC
   `);
   const listNonEmptySessionsStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id
     FROM sessions s
     WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)
     ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC, activity_seq DESC
   `);
   const getSessionStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id
     FROM sessions
     WHERE id = ?
   `);
@@ -1579,6 +1813,56 @@ export function createDatabase(dbPath: string): RelayDatabase {
     INSERT INTO relay_settings (key, value) VALUES (?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `);
+  const fetchVerificationJob = (id: string): VerificationJobRecord | null => {
+    const row = db.prepare("SELECT * FROM verification_jobs WHERE id = ?").get(id) as
+      | {
+          id: string;
+          session_id: string;
+          task_id: string | null;
+          repo_name: string;
+          kind: string;
+          state: string;
+          commit_sha: string | null;
+          steps_json: string;
+          error: string | null;
+          created_at: string;
+          started_at: string | null;
+          ended_at: string | null;
+        }
+      | undefined;
+    if (!row) {
+      return null;
+    }
+    let steps: VerificationJobRecord["steps"] = [];
+    try {
+      const parsed = JSON.parse(row.steps_json) as unknown;
+      steps = Array.isArray(parsed) ? (parsed as VerificationJobRecord["steps"]) : [];
+    } catch {
+      steps = [];
+    }
+    const media = (
+      db.prepare("SELECT * FROM verification_media WHERE job_id = ? ORDER BY created_at, filename").all(id) as VerificationMediaRow[]
+    ).map(mapVerificationMediaRow);
+    return {
+      id: row.id,
+      sessionId: row.session_id,
+      taskId: row.task_id,
+      repoName: row.repo_name,
+      kind: row.kind === "video" ? "video" : "screenshots",
+      state: (["queued", "running", "passed", "failed", "error"].includes(row.state) ? row.state : "error") as VerificationState,
+      commitSha: row.commit_sha,
+      steps,
+      error: row.error,
+      createdAt: row.created_at,
+      startedAt: row.started_at,
+      endedAt: row.ended_at,
+      media
+    };
+  };
+  const fetchTask = (id: string): TaskRecord | null => {
+    const row = db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRow | undefined;
+    return row ? mapTaskRow(row) : null;
+  };
   const renameSessionStmt = db.prepare(`
     UPDATE sessions SET title = ?, title_locked = 1 WHERE id = ?
   `);
@@ -2606,7 +2890,9 @@ export function createDatabase(dbPath: string): RelayDatabase {
         effort,
         title,
         now,
-        now
+        now,
+        input.origin === "auto" ? "auto" : "manual",
+        input.taskId ?? null
       );
 
       return {
@@ -2620,7 +2906,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
         effort,
         title,
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
+        pinnedAt: null,
+        origin: input.origin === "auto" ? "auto" : "manual",
+        taskId: input.taskId ?? null
       };
     },
     updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null {
@@ -2765,6 +3054,54 @@ export function createDatabase(dbPath: string): RelayDatabase {
         ...(isPaginated ? { hasMoreMessages, totalMessageCount } : {})
       };
     },
+    relocateLegacyDocuments(moves) {
+      const relocate = db.transaction(() => {
+        for (const move of moves) {
+          const zone = move.to.split("/")[0] === "tasks" ? "tasks" : "notes";
+          const doc = db
+            .prepare("SELECT id FROM documents WHERE relative_path = ?")
+            .get(move.from) as { id: string } | undefined;
+          if (doc) {
+            db.prepare("UPDATE documents SET zone = ?, relative_path = ? WHERE id = ?").run(
+              zone,
+              move.to,
+              doc.id
+            );
+            db.prepare(
+              "UPDATE documents_fts SET zone = ?, relative_path = ? WHERE document_id = ?"
+            ).run(zone, move.to, doc.id);
+          }
+        }
+        if (moves.length === 0) {
+          return;
+        }
+        const byFrom = new Map(moves.map((move) => [move.from, move.to]));
+        const rows = db
+          .prepare(
+            "SELECT id, attached_resources_json FROM sessions WHERE attached_resources_json LIKE '%originals%'"
+          )
+          .all() as Array<{ id: string; attached_resources_json: string }>;
+        for (const row of rows) {
+          const resources = parseAttachedResourcesJson(row.attached_resources_json);
+          let changed = false;
+          const next = resources.map((resource) => {
+            const moved = resource.zone === "uploaded_documents" ? byFrom.get(resource.path) : undefined;
+            if (moved) {
+              changed = true;
+              return { ...resource, path: moved };
+            }
+            return resource;
+          });
+          if (changed) {
+            db.prepare("UPDATE sessions SET attached_resources_json = ? WHERE id = ?").run(
+              JSON.stringify(next),
+              row.id
+            );
+          }
+        }
+      });
+      relocate();
+    },
     upsertPushSubscription(input: UpsertPushSubscriptionInput): PushSubscriptionRecord {
       upsertPushSubscriptionStmt.run({
         id: randomUUID(),
@@ -2786,6 +3123,211 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     markPushSubscriptionSuccess(id: string, at: string): void {
       markPushSuccessStmt.run(at, id);
+    },
+    sumTurnUsageSince(providerId: string, sinceIso: string) {
+      const row = db
+        .prepare(
+          "SELECT COALESCE(SUM(total_tokens), 0) AS total, COUNT(*) AS turns FROM turn_usage WHERE provider_id = ? AND created_at >= ?"
+        )
+        .get(providerId, sinceIso) as { total: number; turns: number };
+      return { totalTokens: row.total, turns: row.turns };
+    },
+    upsertTaskFromFile(taskPath: string, fields: TaskFields): TaskRecord {
+      const now = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO tasks (id, path, title, agent, model, repo, branch, context_json, labels_json, verify, autonomy, created_at, updated_at)
+        VALUES (@id, @path, @title, @agent, @model, @repo, @branch, @context, @labels, @verify, @autonomy, @now, @now)
+        ON CONFLICT(path) DO UPDATE SET
+          title = excluded.title, agent = excluded.agent, model = excluded.model, repo = excluded.repo,
+          branch = excluded.branch, context_json = excluded.context_json, labels_json = excluded.labels_json,
+          verify = excluded.verify, autonomy = excluded.autonomy, updated_at = excluded.updated_at
+      `).run({
+        id: randomUUID(),
+        path: taskPath,
+        title: fields.title || taskPath.split("/").pop() || "Task",
+        agent: fields.agent,
+        model: fields.model,
+        repo: fields.repo,
+        branch: fields.branch,
+        context: JSON.stringify(fields.context),
+        labels: JSON.stringify(fields.labels),
+        verify: fields.verify,
+        autonomy: fields.autonomy,
+        now
+      });
+      return mapTaskRow(db.prepare("SELECT * FROM tasks WHERE path = ?").get(taskPath) as TaskRow);
+    },
+    getTask(id: string): TaskRecord | null {
+      const row = db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRow | undefined;
+      return row ? mapTaskRow(row) : null;
+    },
+    getTaskByPath(taskPath: string): TaskRecord | null {
+      const row = db.prepare("SELECT * FROM tasks WHERE path = ?").get(taskPath) as TaskRow | undefined;
+      return row ? mapTaskRow(row) : null;
+    },
+    listTasks(): TaskRecord[] {
+      return (db.prepare("SELECT * FROM tasks ORDER BY created_at DESC").all() as TaskRow[]).map(mapTaskRow);
+    },
+    setTaskAutoRun(id: string, autoRun: boolean): TaskRecord | null {
+      const result = db
+        .prepare("UPDATE tasks SET auto_run = ?, updated_at = ? WHERE id = ?")
+        .run(autoRun ? 1 : 0, new Date().toISOString(), id);
+      return result.changes > 0 ? fetchTask(id) : null;
+    },
+    updateTaskState(id: string, patch: TaskStatePatch): TaskRecord | null {
+      const current = fetchTask(id);
+      if (!current) {
+        return null;
+      }
+      db.prepare(`
+        UPDATE tasks SET state = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? WHERE id = ?
+      `).run(
+        patch.state ?? current.state,
+        patch.attempts ?? current.attempts,
+        patch.nextAttemptAt !== undefined ? patch.nextAttemptAt : current.nextAttemptAt,
+        patch.lastError !== undefined ? patch.lastError : current.lastError,
+        new Date().toISOString(),
+        id
+      );
+      return fetchTask(id);
+    },
+    startTaskRun(input) {
+      const run = {
+        id: randomUUID(),
+        task_id: input.taskId,
+        session_id: input.sessionId,
+        attempt: input.attempt,
+        state: "running",
+        started_at: new Date().toISOString()
+      };
+      db.prepare(
+        "INSERT INTO task_runs (id, task_id, session_id, attempt, state, started_at) VALUES (@id, @task_id, @session_id, @attempt, @state, @started_at)"
+      ).run(run);
+      return {
+        id: run.id,
+        taskId: run.task_id,
+        sessionId: run.session_id,
+        attempt: run.attempt,
+        state: "running",
+        startedAt: run.started_at,
+        endedAt: null,
+        error: null,
+        summary: null
+      };
+    },
+    finishTaskRun(id, patch) {
+      db.prepare(
+        "UPDATE task_runs SET state = ?, ended_at = ?, error = ?, summary = ?, session_id = COALESCE(?, session_id) WHERE id = ?"
+      ).run(
+        patch.state,
+        patch.state === "running" ? null : new Date().toISOString(),
+        patch.error ?? null,
+        patch.summary ?? null,
+        patch.sessionId ?? null,
+        id
+      );
+    },
+    listTaskRuns(taskId) {
+      const rows = db
+        .prepare("SELECT * FROM task_runs WHERE task_id = ? ORDER BY started_at DESC")
+        .all(taskId) as Array<{
+        id: string;
+        task_id: string;
+        session_id: string | null;
+        attempt: number;
+        state: string;
+        started_at: string;
+        ended_at: string | null;
+        error: string | null;
+        summary: string | null;
+      }>;
+      return rows.map((row) => ({
+        id: row.id,
+        taskId: row.task_id,
+        sessionId: row.session_id,
+        attempt: row.attempt,
+        state: (TASK_STATES as readonly string[]).includes(row.state) ? (row.state as TaskState) : "failed",
+        startedAt: row.started_at,
+        endedAt: row.ended_at,
+        error: row.error,
+        summary: row.summary
+      }));
+    },
+    createVerificationJob(input) {
+      const id = randomUUID();
+      db.prepare(
+        "INSERT INTO verification_jobs (id, session_id, task_id, repo_name, kind, state, created_at) VALUES (?, ?, ?, ?, ?, 'queued', ?)"
+      ).run(id, input.sessionId, input.taskId, input.repoName, input.kind, new Date().toISOString());
+      return fetchVerificationJob(id)!;
+    },
+    updateVerificationJob(id, patch) {
+      const current = fetchVerificationJob(id);
+      if (!current) {
+        return null;
+      }
+      db.prepare(
+        "UPDATE verification_jobs SET state = ?, commit_sha = ?, steps_json = ?, error = ?, started_at = ?, ended_at = ? WHERE id = ?"
+      ).run(
+        patch.state ?? current.state,
+        patch.commitSha !== undefined ? patch.commitSha : current.commitSha,
+        JSON.stringify(patch.steps ?? current.steps),
+        patch.error !== undefined ? patch.error : current.error,
+        patch.startedAt !== undefined ? patch.startedAt : current.startedAt,
+        patch.endedAt !== undefined ? patch.endedAt : current.endedAt,
+        id
+      );
+      return fetchVerificationJob(id);
+    },
+    getVerificationJob(id) {
+      return fetchVerificationJob(id);
+    },
+    listVerificationJobs(filter) {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      if (filter.sessionId) {
+        clauses.push("session_id = ?");
+        params.push(filter.sessionId);
+      }
+      if (filter.taskId) {
+        clauses.push("task_id = ?");
+        params.push(filter.taskId);
+      }
+      if (filter.states && filter.states.length > 0) {
+        clauses.push(`state IN (${filter.states.map(() => "?").join(", ")})`);
+        params.push(...filter.states);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const rows = db
+        .prepare(`SELECT id FROM verification_jobs ${where} ORDER BY created_at DESC`)
+        .all(...params) as Array<{ id: string }>;
+      return rows.map((row) => fetchVerificationJob(row.id)!).filter(Boolean);
+    },
+    addVerificationMedia(input) {
+      const id = randomUUID();
+      const createdAt = new Date().toISOString();
+      db.prepare(
+        "INSERT INTO verification_media (id, job_id, session_id, task_id, commit_sha, kind, filename, local_path, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      ).run(id, input.jobId, input.sessionId, input.taskId, input.commitSha, input.kind, input.filename, input.localPath, input.sizeBytes, createdAt);
+      return {
+        id,
+        jobId: input.jobId,
+        kind: input.kind,
+        filename: input.filename,
+        sizeBytes: input.sizeBytes,
+        url: `/api/verification/media/${id}`,
+        driveUrl: null,
+        createdAt
+      };
+    },
+    getVerificationMedia(id) {
+      const row = db.prepare("SELECT * FROM verification_media WHERE id = ?").get(id) as VerificationMediaRow | undefined;
+      return row ? { ...mapVerificationMediaRow(row), localPath: row.local_path } : null;
+    },
+    setVerificationMediaDrive(id, driveFileId, driveUrl) {
+      db.prepare("UPDATE verification_media SET drive_file_id = ?, drive_url = ? WHERE id = ?").run(driveFileId, driveUrl, id);
+    },
+    deleteTask(id: string): boolean {
+      return db.prepare("DELETE FROM tasks WHERE id = ?").run(id).changes > 0;
     },
     getRelaySetting(key: string): string | null {
       const row = getRelaySettingStmt.get(key) as { value: string } | undefined;

@@ -6,6 +6,8 @@ export {
   AGY_CONTAINER_HOME_DIR,
   AGY_CREDENTIAL_STAT_FILES,
   AGY_DEFAULT_OAUTH_VOLUME,
+  AGY_OAUTH_TOKEN_ENV_KEY,
+  decodeBase64Credential,
   AGY_PROVIDER_ID,
   AGY_SKILLS_CONTAINER_DIR,
   createAgyProviderAdapter,
@@ -28,6 +30,9 @@ export {
   type AgentProviderAdapter,
   type ProviderAuthFileStat,
   type ProviderAuthHealth,
+  type ProviderCredentialResolution,
+  type ProviderCredentialSpec,
+  type ProviderSeedFile,
   type ProviderLaunchContext,
   type ProviderLaunchSpec,
   type ProviderQuotaContext,
@@ -37,3 +42,12 @@ export {
   type ProviderStatusContext,
   type ProviderStatusSnapshot
 } from "./types.js";
+export {
+  CLAUDE_API_KEY_ENV_KEY,
+  CLAUDE_CONTAINER_CONFIG_DIR,
+  CLAUDE_DEFAULT_CONFIG_VOLUME,
+  CLAUDE_OAUTH_TOKEN_ENV_KEY,
+  CLAUDE_PROVIDER_ID,
+  createClaudeProviderAdapter,
+  type CreateClaudeProviderOptions
+} from "./claudeProvider.js";

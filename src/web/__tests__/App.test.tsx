@@ -1195,7 +1195,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
     }
   });
 
-  it("uploads documents to originals/, searches via FTS5, previews text, attaches to chat, and deletes originals", async () => {
+  it("uploads a task to tasks/, searches via FTS5, previews text, attaches to chat, and deletes it", async () => {
     const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-web-docs-"));
     tempDirs.push(baseDir);
     const reposRoot = path.join(baseDir, "repos");
@@ -1234,9 +1234,10 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       });
       await user.upload(fileInput, specFile);
       await user.type(screen.getByLabelText("Document title"), "API Spec");
+      await user.click(screen.getByRole("checkbox", { name: "This is a task for an agent" }));
       await user.click(screen.getByRole("button", { name: /^Upload$/i }));
 
-      expect(await screen.findByText(/originals\/api-spec\.md/)).toBeInTheDocument();
+      expect(await screen.findByText(/tasks\/api-spec\.md/)).toBeInTheDocument();
 
       // FTS5 Search filter
       await user.type(screen.getByLabelText("Search documents"), "FTS5");
@@ -1250,13 +1251,13 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
         await screen.findByText(/Supports FTS5 full text lookup\./, { selector: "pre" })
       ).toBeInTheDocument();
 
-      // Attach to Chat closes drawer and attaches originals/api-spec.md to active session
+      // Attach to Chat closes drawer and attaches tasks/api-spec.md to active session
       await user.click(screen.getByRole("button", { name: "Attach to Chat" }));
       await waitFor(() => {
         expect(screen.queryByRole("dialog", { name: "Document Library" })).not.toBeInTheDocument();
       });
       await user.click(screen.getByRole("button", { name: "Workspace scope" }));
-      expect(await screen.findByText("uploaded_documents/originals/api-spec.md")).toBeInTheDocument();
+      expect(await screen.findByText("uploaded_documents/tasks/api-spec.md")).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: "Close workspace scope" }));
 
       // Reopen library and delete original behind confirmation
@@ -1267,10 +1268,10 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
 
       await waitFor(() => {
         expect(
-          within(reopenedLibrary).queryByText(/originals\/api-spec\.md/)
+          within(reopenedLibrary).queryByText(/tasks\/api-spec\.md/)
         ).not.toBeInTheDocument();
       });
-      expect(fs.existsSync(path.join(uploadedDocsRoot, "originals", "api-spec.md"))).toBe(false);
+      expect(fs.existsSync(path.join(uploadedDocsRoot, "tasks", "api-spec.md"))).toBe(false);
     } finally {
       db.close();
     }
@@ -1688,7 +1689,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       // Switch to non-agy custom provider inside New conversation modal -> dynamic provider-defined selector ("Sandbox Profile") appears
       await user.click(await screen.findByRole("button", { name: "New conversation" }));
       const newDialog = await screen.findByRole("dialog", { name: "New conversation" });
-      await user.selectOptions(within(newDialog).getByLabelText("Provider"), "custom-cli");
+      await user.selectOptions(within(newDialog).getByLabelText("Agent"), "custom-cli");
       expect(await within(newDialog).findByRole("option", { name: "Custom Alpha" })).toBeInTheDocument();
       await user.click(within(newDialog).getByRole("button", { name: /new session/i }));
 

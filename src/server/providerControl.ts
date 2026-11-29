@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import net from "node:net";
 import { promisify } from "node:util";
 import type {
+  AgentRateLimitInfo,
+  ProviderAuthStatus,
   ProviderCapabilitiesResponse,
   ProviderImageStatus,
   ProviderProxyStatus,
@@ -22,6 +24,7 @@ import {
   type AgentRuntime
 } from "./acpRuntime.js";
 import { loadSandboxConfig, type ServerConfig } from "./config.js";
+import type { ProviderCredentialState } from "./credentialSeeder.js";
 import type { RelayDatabase } from "./db.js";
 import {
   ProviderRegistryError,
@@ -64,6 +67,8 @@ export interface CreateProviderControlOptions {
   providerRegistry: ProviderRegistry;
   runtime?: AgentRuntime;
   db?: RelayDatabase;
+  /** `.env` sign-in state per provider (from the credential seeder). */
+  getCredentialState?: (providerId: string) => ProviderCredentialState | null;
   probeProcessSpecBuilder?: (provider: AgentProviderAdapter | { id: string }) => AcpProcessSpec;
   probeTimeoutMs?: number;
   proxyProbe?: (proxyUrl: string) => Promise<ProviderProxyStatus>;
@@ -77,6 +82,10 @@ export interface CreateProviderControlOptions {
 
 export interface ProviderControl {
   recordCapabilities(providerId: string, snapshot: AcpCapabilitiesSnapshot): void;
+  /** Plan window status an agent reported during a live turn (used when no probe answer). */
+  noteRateLimit?(providerId: string, info: AgentRateLimitInfo): void;
+  /** When the agent's exhausted usage window resets (latest live report), if known. */
+  latestRateLimitReset?(providerId: string): string | null;
   invalidateCapabilities?(providerId?: string): void;
   getCachedCapabilities(providerId: string): ProviderCapabilitiesResponse | null;
   getCapabilities(
@@ -190,6 +199,24 @@ async function defaultInspectDockerImage(
   }
 }
 
+function describeCredentialSource(
+  state: ProviderCredentialState | null,
+  authenticated: boolean
+): Pick<
+  ProviderAuthStatus,
+  "source" | "envKeys" | "usedEnvKeys" | "credentialError" | "credentialWarnings"
+> {
+  const source: ProviderAuthStatus["source"] =
+    state?.source === "env" && !state.error ? "env" : authenticated ? "volume" : "none";
+  return {
+    source,
+    envKeys: state?.envKeys ?? [],
+    usedEnvKeys: state?.usedEnvKeys ?? [],
+    credentialError: state?.error ?? null,
+    credentialWarnings: state?.warnings ?? []
+  };
+}
+
 export function createProviderControl(options: CreateProviderControlOptions): ProviderControl {
   const {
     config,
@@ -206,6 +233,72 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
   const cache = new Map<string, Omit<ProviderCapabilitiesResponse, "cached">>();
   const quotaCache = new Map<string, { expiresAt: number; response: ProviderQuotaResponse }>();
   const inFlightQuotaByProvider = new Map<string, Promise<ProviderQuotaResponse>>();
+  const liveRateLimits = new Map<string, Map<string, AgentRateLimitInfo & { seenAt: number }>>();
+
+  /**
+   * When the agent's own usage source can't answer, show what we do know: plan windows the agent
+   * reported during recent turns, plus this relay's own token totals (clearly labelled estimates).
+   */
+  const withUsageFallback = (response: ProviderQuotaResponse): ProviderQuotaResponse => {
+    if (response.status === "available") {
+      return response;
+    }
+    const groups: ProviderQuotaResponse["groups"] = [];
+    const now = Date.now();
+    const live = [...(liveRateLimits.get(response.providerId)?.values() ?? [])].filter(
+      (info) => now - info.seenAt < 7 * 24 * 3_600_000 && (!info.resetsAt || Date.parse(info.resetsAt) > now)
+    );
+    if (live.length > 0) {
+      groups.push({
+        id: "live-rate-limits",
+        name: "Reported during recent turns",
+        models: [],
+        buckets: live.map((info) => ({
+          id: `live-${info.label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+          label: info.label,
+          window: info.window,
+          windowLabel: info.window === "5h" ? "5h" : "Weekly",
+          remainingFraction:
+            info.utilization === null ? null : Math.max(0, Math.round((100 - info.utilization) * 100) / 10_000),
+          usedValue: info.utilization,
+          limitValue: info.utilization === null ? null : 100,
+          unit: "%",
+          resetAt: info.resetsAt,
+          description: info.status === "rejected" ? "Limit reached" : undefined
+        }))
+      });
+    }
+    if (db) {
+      const iso = (ms: number) => new Date(now - ms).toISOString();
+      const fiveHours = db.sumTurnUsageSince(response.providerId, iso(5 * 3_600_000));
+      const week = db.sumTurnUsageSince(response.providerId, iso(7 * 24 * 3_600_000));
+      if (week.turns > 0) {
+        groups.push({
+          id: "relay-estimate",
+          name: "Estimate from this relay's turns",
+          description: "Tokens used by this relay only; not your plan's remaining quota.",
+          models: [],
+          buckets: [
+            { id: "estimate-5h", label: "Last 5 hours", window: "5h", windowLabel: "5h", remainingFraction: null, usedValue: fiveHours.totalTokens, unit: "tokens" },
+            { id: "estimate-7d", label: "Last 7 days", window: "weekly", windowLabel: "Weekly", remainingFraction: null, usedValue: week.totalTokens, unit: "tokens" }
+          ]
+        });
+      }
+    }
+    if (groups.length === 0) {
+      return response;
+    }
+    return {
+      ...response,
+      status: "available",
+      source: live.length > 0 ? "api" : "estimate",
+      groups,
+      summaryNote: `${response.error ? `${response.error} ` : ""}Showing ${
+        live.length > 0 ? "limits reported during recent turns" : "estimates"
+      } instead.`,
+      error: null
+    };
+  };
 
   const resolveSandbox = (): SandboxConfig => config.sandbox ?? loadSandboxConfig({});
 
@@ -450,7 +543,11 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
             ...(file.sizeBytes !== undefined ? { sizeBytes: file.sizeBytes } : {}),
             ...(file.modifiedAt !== undefined ? { modifiedAt: file.modifiedAt } : {})
           })),
-          configDirConfigured: Boolean(sandbox.agyConfigDir)
+          configDirConfigured: Boolean(sandbox.agyConfigDir),
+          ...describeCredentialSource(
+            options.getCredentialState?.(adapter.id) ?? null,
+            snapshot.auth.authenticated
+          )
         },
         proxy,
         image,
@@ -592,6 +689,25 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
       }
     },
 
+    latestRateLimitReset(providerId: string): string | null {
+      const now = Date.now();
+      const windows = [...(liveRateLimits.get(providerId)?.values() ?? [])].filter(
+        (info) => info.resetsAt && Date.parse(info.resetsAt) > now
+      );
+      // The window that's exhausted decides; otherwise the latest reset we know of.
+      const blocking = windows.filter((info) => info.status === "rejected" || (info.utilization ?? 0) >= 100);
+      const pool = blocking.length > 0 ? blocking : windows;
+      const latest = pool.map((info) => Date.parse(info.resetsAt!)).sort((a, b) => b - a)[0];
+      return latest ? new Date(latest).toISOString() : null;
+    },
+
+    noteRateLimit(providerId: string, info: AgentRateLimitInfo) {
+      const byWindow = liveRateLimits.get(providerId) ?? new Map();
+      byWindow.set(info.label, { ...info, seenAt: Date.now() });
+      liveRateLimits.set(providerId, byWindow);
+      quotaCache.delete(providerId);
+    },
+
     async getQuota(
       providerId: string,
       quotaOptions: { refresh?: boolean } = {}
@@ -648,12 +764,12 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
             runtimeMode: config.runtimeMode,
             cachedTier: cachedCaps?.providerMeta?.tier ?? null
           });
-          const response: ProviderQuotaResponse = {
+          const response: ProviderQuotaResponse = withUsageFallback({
             ...snapshot,
             providerId: adapter.id,
             displayName: adapter.displayName,
             cached: false
-          };
+          });
           if (response.status === "available" && quotaCacheTtlMs > 0) {
             quotaCache.set(adapter.id, {
               expiresAt: Date.now() + quotaCacheTtlMs,
