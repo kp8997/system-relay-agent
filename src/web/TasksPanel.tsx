@@ -427,8 +427,13 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                   <TaskStateChip state={draft.state} />
                 </div>
               </div>
-              {draft.lastError && (draft.state === "failed" || draft.state === "blocked") && (
+              {draft.lastError && draft.state === "failed" && (
                 <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/5 px-2.5 py-1.5 text-[11px] text-rose-200">
+                  {draft.lastError}
+                </p>
+              )}
+              {draft.lastError && (draft.state === "retrying" || draft.state === "waiting_quota") && (
+                <p role="status" className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-2.5 py-1.5 text-[11px] text-amber-200">
                   {draft.lastError}
                 </p>
               )}

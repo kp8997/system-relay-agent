@@ -84,6 +84,8 @@ export interface ProviderControl {
   recordCapabilities(providerId: string, snapshot: AcpCapabilitiesSnapshot): void;
   /** Plan window status an agent reported during a live turn (used when no probe answer). */
   noteRateLimit?(providerId: string, info: AgentRateLimitInfo): void;
+  /** When the agent's exhausted usage window resets (latest live report), if known. */
+  latestRateLimitReset?(providerId: string): string | null;
   invalidateCapabilities?(providerId?: string): void;
   getCachedCapabilities(providerId: string): ProviderCapabilitiesResponse | null;
   getCapabilities(
@@ -685,6 +687,18 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
       } else {
         quotaCache.clear();
       }
+    },
+
+    latestRateLimitReset(providerId: string): string | null {
+      const now = Date.now();
+      const windows = [...(liveRateLimits.get(providerId)?.values() ?? [])].filter(
+        (info) => info.resetsAt && Date.parse(info.resetsAt) > now
+      );
+      // The window that's exhausted decides; otherwise the latest reset we know of.
+      const blocking = windows.filter((info) => info.status === "rejected" || (info.utilization ?? 0) >= 100);
+      const pool = blocking.length > 0 ? blocking : windows;
+      const latest = pool.map((info) => Date.parse(info.resetsAt!)).sort((a, b) => b - a)[0];
+      return latest ? new Date(latest).toISOString() : null;
     },
 
     noteRateLimit(providerId: string, info: AgentRateLimitInfo) {

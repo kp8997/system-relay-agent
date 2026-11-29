@@ -77,7 +77,7 @@ describe("task runner", () => {
     const db = createDatabase(":memory:");
     try {
       const turns = fakeTurns();
-      const runner = createTaskRunner({ db, readBody: () => "## Goal", startTaskTurn: turns.start, stopSession: async () => {}, maxConcurrent: 2 });
+      const runner = createTaskRunner({ db, readBody: () => "## Goal", startTaskTurn: turns.start, stopSession: async () => {}, maxConcurrent: 2, schedulerIntervalMs: 3_600_000 });
       const a1 = addTask(db, "a1", "alpha");
       const a2 = addTask(db, "a2", "alpha");
       const b1 = addTask(db, "b1", "beta");
@@ -101,7 +101,8 @@ describe("task runner", () => {
       await flush();
       await flush();
       expect(db.getTask(b1.id)).toMatchObject({ state: "failed", lastError: "no access" });
-      expect(db.getTask(a2.id)).toMatchObject({ state: "failed", lastError: "ACP process failed" });
+      // A crash is transient: the task waits to retry instead of failing.
+      expect(db.getTask(a2.id)).toMatchObject({ state: "retrying", lastError: "ACP process failed (retry 1 of 2)" });
       turns.pending.get("c1")!({ kind: "done", text: "finished without a result line" });
       await runner.idle();
       expect(db.getTask(c1.id)!.state).toBe("done");
@@ -312,6 +313,127 @@ describe("task autonomy and the blocked state (fake agent)", () => {
       const taskId = await runTask(app, "full", "## Goal\n[NEED_APPROVAL_TIER2]\n");
       expect(await waitFor(db, taskId, ["done", "failed"], seen)).toBe("done");
       expect(seen.has("blocked")).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("retries, usage-limit waits and restart recovery", () => {
+  it("classifies failures", async () => {
+    const { classifyTaskFailure } = await import("../taskRunner.js");
+    expect(classifyTaskFailure("ACP process failed (exit code 137)")).toEqual({ kind: "transient", maxRetries: 2 });
+    expect(classifyTaskFailure("ACP turn timed out: no activity from the agent for 20 min")).toEqual({ kind: "transient", maxRetries: 1 });
+    expect(classifyTaskFailure("Claude usage limit reached (429)")).toEqual({ kind: "quota" });
+    expect(classifyTaskFailure("Claude isn't signed in. Add CLAUDE_CODE_OAUTH_TOKEN")).toMatchObject({ kind: "fatal" });
+    expect(classifyTaskFailure("ACP turn stopped: reached the 60 min turn limit")).toMatchObject({
+      kind: "fatal",
+      message: expect.stringMatching(/Took longer than the turn limit/)
+    });
+  });
+
+  it("retries transient failures twice with backoff, then fails", async () => {
+    const db = createDatabase(":memory:");
+    let clock = Date.parse("2026-11-30T10:00:00.000Z");
+    try {
+      const turns = fakeTurns();
+      const runner = createTaskRunner({
+        db,
+        readBody: () => "x",
+        startTaskTurn: turns.start,
+        stopSession: async () => {},
+        retryDelaysMs: [60_000, 300_000],
+        schedulerIntervalMs: 3_600_000,
+        now: () => clock
+      });
+      const task = addTask(db, "flaky", "alpha");
+      runner.handleTaskChanged(task);
+      await flush();
+
+      turns.pending.get("flaky")!({ kind: "error", error: "ACP process failed (exit 1)" });
+      await runner.idle();
+      expect(db.getTask(task.id)).toMatchObject({ state: "retrying", nextAttemptAt: "2026-11-30T10:01:00.000Z" });
+
+      runner.releaseDueTasks();
+      expect(db.getTask(task.id)!.state).toBe("retrying");
+      clock += 60_000;
+      runner.releaseDueTasks();
+      await flush();
+      turns.pending.get("flaky")!({ kind: "error", error: "ECONNRESET from proxy" });
+      await runner.idle();
+      expect(db.getTask(task.id)).toMatchObject({ state: "retrying", nextAttemptAt: "2026-11-30T10:06:00.000Z" });
+
+      clock += 300_000;
+      runner.releaseDueTasks();
+      await flush();
+      turns.pending.get("flaky")!({ kind: "error", error: "ACP process failed again" });
+      await runner.idle();
+      expect(db.getTask(task.id)).toMatchObject({ state: "failed", attempts: 3, lastError: expect.stringMatching(/gave up after 2 retries/) });
+      expect(db.listTaskRuns(task.id).map((run) => run.state)).toEqual(["failed", "retrying", "retrying"]);
+      runner.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("waits for the usage-limit reset, then continues", async () => {
+    const db = createDatabase(":memory:");
+    let clock = Date.parse("2026-11-30T10:00:00.000Z");
+    try {
+      const turns = fakeTurns();
+      const runner = createTaskRunner({
+        db,
+        readBody: () => "x",
+        startTaskTurn: turns.start,
+        stopSession: async () => {},
+        quotaResetAt: () => "2026-11-30T12:30:00.000Z",
+        schedulerIntervalMs: 3_600_000,
+        now: () => clock
+      });
+      const task = addTask(db, "big", "alpha");
+      runner.handleTaskChanged(task);
+      await flush();
+      turns.pending.get("big")!({ kind: "error", error: "rate_limit: 5-hour usage limit reached" });
+      await runner.idle();
+      expect(db.getTask(task.id)).toMatchObject({ state: "waiting_quota", nextAttemptAt: "2026-11-30T12:30:00.000Z" });
+
+      clock = Date.parse("2026-11-30T12:31:00.000Z");
+      runner.releaseDueTasks();
+      await flush();
+      expect(db.getTask(task.id)!.state).toBe("running");
+      turns.pending.get("big")!({ kind: "done", text: "RESULT: done — ok" });
+      await runner.idle();
+      runner.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("resumes an interrupted task in its own session after a restart", async () => {
+    const db = createDatabase(":memory:");
+    try {
+      const task = addTask(db, "interrupted", "alpha");
+      db.updateTaskState(task.id, { state: "running", attempts: 1 });
+      const run = db.startTaskRun({ taskId: task.id, sessionId: "s-old", attempt: 1 });
+      const resumed: Array<{ sessionId: string; prompt: string }> = [];
+      const runner = createTaskRunner({
+        db,
+        readBody: () => "x",
+        startTaskTurn: async () => {
+          throw new Error("should resume, not start fresh");
+        },
+        async resumeTaskTurn(sessionId, prompt) {
+          resumed.push({ sessionId, prompt });
+          return { sessionId, outcome: Promise.resolve({ kind: "done", text: "RESULT: done — finished" } as TurnOutcome) };
+        },
+        stopSession: async () => {}
+      });
+      runner.recoverAfterRestart();
+      await runner.idle();
+      expect(resumed).toEqual([{ sessionId: "s-old", prompt: expect.stringMatching(/Continue from where you stopped/) }]);
+      expect(db.getTask(task.id)).toMatchObject({ state: "done", attempts: 1 });
+      expect(db.listTaskRuns(task.id).find((item) => item.id === run.id)?.state).toBe("cancelled");
+      runner.dispose();
     } finally {
       db.close();
     }

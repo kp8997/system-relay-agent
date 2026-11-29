@@ -24,6 +24,17 @@ export interface StartedTaskTurn {
 
 export interface TaskRunnerDeps {
   db: RelayDatabase;
+  /** Continue a task in its existing session after a relay restart. */
+  resumeTaskTurn?(sessionId: string, prompt: string): Promise<StartedTaskTurn | null>;
+  /** When the task's agent reported its usage limit resets (live rate-limit info), if known. */
+  quotaResetAt?(task: TaskRecord): string | null;
+  /** Retry delays (ms) for transient failures; default 1 min then 5 min. */
+  retryDelaysMs?: readonly number[];
+  /** Wait when a usage limit was hit but no reset time is known (default 60 min). */
+  quotaFallbackWaitMs?: number;
+  /** How often waiting tasks are re-checked (default 30 s). */
+  schedulerIntervalMs?: number;
+  now?(): number;
   /** Read the PRD body (without front matter). */
   readBody(task: TaskRecord): string;
   /** Create an auto session for the task and start its first turn with `prompt`. */
@@ -46,6 +57,40 @@ export interface TaskRunner {
   isRunning(taskId: string): boolean;
   /** Wait for every running task (tests and shutdown). */
   idle(): Promise<void>;
+  /** Move retrying / waiting_quota tasks whose wait is over back to the queue. */
+  releaseDueTasks(): void;
+  dispose(): void;
+}
+
+export type FailureClass =
+  | { kind: "transient"; maxRetries: number }
+  | { kind: "quota" }
+  | { kind: "fatal"; message: string };
+
+/**
+ * Decide what a failed turn means for an unattended task:
+ *  - transient (agent crash, sandbox or network trouble): retry twice;
+ *  - stopped for silence (idle limit): retry once;
+ *  - usage limit: wait for the reset;
+ *  - everything else (not signed in, 60-min limit, other errors): fail with the reason.
+ */
+export function classifyTaskFailure(error: string): FailureClass {
+  if (/isn't signed in|not signed in|authentication required|invalid (bearer token|api key)/i.test(error)) {
+    return { kind: "fatal", message: error };
+  }
+  if (/turn limit|reached the .* limit/i.test(error)) {
+    return { kind: "fatal", message: `Took longer than the turn limit. Retry gives it another run. (${error})` };
+  }
+  if (/rate.?limit|usage limit|quota|\b429\b|limit reached|overloaded|resource.?exhausted/i.test(error)) {
+    return { kind: "quota" };
+  }
+  if (/timed out: no activity/i.test(error)) {
+    return { kind: "transient", maxRetries: 1 };
+  }
+  if (/ACP process failed|exited|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|socket hang up|proxy|\b50[234]\b|docker|sandbox|connection is closed/i.test(error)) {
+    return { kind: "transient", maxRetries: 2 };
+  }
+  return { kind: "fatal", message: error };
 }
 
 export const DEFAULT_TASK_MAX_CONCURRENT = 2;
@@ -88,8 +133,15 @@ export function buildTaskPrompt(task: TaskRecord, body: string): string {
   ].join("\n");
 }
 
+export const RESUME_PROMPT =
+  "The relay restarted while you were working on this task. Continue from where you stopped, " +
+  "and end with the RESULT line as instructed.";
+
 export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
   const maxConcurrent = Math.max(1, deps.maxConcurrent ?? DEFAULT_TASK_MAX_CONCURRENT);
+  const retryDelays = deps.retryDelaysMs ?? [60_000, 5 * 60_000];
+  const quotaFallbackWaitMs = deps.quotaFallbackWaitMs ?? 60 * 60_000;
+  const now = deps.now ?? (() => Date.now());
   const running = new Map<string, { sessionId: string | null; repo: string | null; done: Promise<void> }>();
   const stopping = new Set<string>();
 
@@ -106,7 +158,59 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
     setState(task.id, { state, lastError: state === "failed" ? extra.error ?? "Failed" : null, nextAttemptAt: null });
   };
 
-  const start = (task: TaskRecord) => {
+  /** Retries in a row for this task (since the last run that wasn't an automatic retry). */
+  const consecutiveRetries = (taskId: string): number => {
+    let count = 0;
+    for (const run of deps.db.listTaskRuns(taskId).slice(1)) {
+      if (run.state !== "retrying") {
+        break;
+      }
+      count += 1;
+    }
+    return count;
+  };
+
+  const handleFailure = (task: TaskRecord, runId: string, error: string) => {
+    const failure = classifyTaskFailure(error);
+    if (failure.kind === "quota") {
+      const reset = deps.quotaResetAt?.(task) ?? null;
+      const resumeAt =
+        reset && Date.parse(reset) > now() ? reset : new Date(now() + quotaFallbackWaitMs).toISOString();
+      deps.db.finishTaskRun(runId, { state: "waiting_quota", error });
+      setState(task.id, { state: "waiting_quota", nextAttemptAt: resumeAt, lastError: `Usage limit reached; resuming at ${resumeAt}.` });
+      ensureScheduler();
+      return;
+    }
+    if (failure.kind === "transient") {
+      const done = consecutiveRetries(task.id);
+      if (done < Math.min(failure.maxRetries, retryDelays.length)) {
+        const delay = retryDelays[done] ?? retryDelays.at(-1)!;
+        deps.db.finishTaskRun(runId, { state: "retrying", error });
+        setState(task.id, {
+          state: "retrying",
+          nextAttemptAt: new Date(now() + delay).toISOString(),
+          lastError: `${error} (retry ${done + 1} of ${failure.maxRetries})`
+        });
+        ensureScheduler();
+        return;
+      }
+      finish(task, runId, "failed", { error: `${error} (gave up after ${done} ${done === 1 ? "retry" : "retries"})` });
+      return;
+    }
+    finish(task, runId, "failed", { error: failure.message });
+  };
+
+  let scheduler: ReturnType<typeof setInterval> | null = null;
+  let disposed = false;
+  const ensureScheduler = () => {
+    if (scheduler || disposed) {
+      return;
+    }
+    scheduler = setInterval(() => runner.releaseDueTasks(), deps.schedulerIntervalMs ?? 30_000);
+    scheduler.unref?.();
+  };
+
+  const start = (task: TaskRecord, resumeSessionId: string | null = null) => {
     const attempt = task.attempts + 1;
     setState(task.id, { state: "running", attempts: attempt, lastError: null });
     const run = deps.db.startTaskRun({ taskId: task.id, sessionId: null, attempt });
@@ -130,14 +234,18 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
           finish(task, run.id, "failed", { error: "The task's PRD file couldn't be read." });
           return;
         }
-        const started = await deps.startTaskTurn(task, buildTaskPrompt(task, body));
+        const resumed =
+          resumeSessionId && deps.resumeTaskTurn
+            ? await deps.resumeTaskTurn(resumeSessionId, RESUME_PROMPT)
+            : null;
+        const started = resumed ?? (await deps.startTaskTurn(task, buildTaskPrompt(task, body)));
         entry.sessionId = started.sessionId;
         deps.db.finishTaskRun(run.id, { state: "running", sessionId: started.sessionId });
         const outcome = await started.outcome;
         if (outcome.kind === "cancelled" || stopping.has(task.id)) {
           finish(task, run.id, "cancelled", {});
         } else if (outcome.kind === "error") {
-          finish(task, run.id, "failed", { error: outcome.error });
+          handleFailure(task, run.id, outcome.error);
         } else {
           const result = parseTaskResult(outcome.text);
           if (result?.status === "failed") {
@@ -147,7 +255,7 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
           }
         }
       } catch (error) {
-        finish(task, run.id, "failed", { error: error instanceof Error ? error.message : String(error) });
+        handleFailure(task, run.id, error instanceof Error ? error.message : String(error));
       } finally {
         running.delete(task.id);
         stopping.delete(task.id);
@@ -219,11 +327,51 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
 
     recoverAfterRestart() {
       for (const task of deps.db.listTasks()) {
-        if (task.state === "running" && !running.has(task.id)) {
-          setState(task.id, { state: "queued" });
+        if ((task.state === "running" || task.state === "blocked") && !running.has(task.id)) {
+          // Close the interrupted run, then continue in the same session (not from scratch).
+          const lastRun = deps.db.listTaskRuns(task.id)[0];
+          if (lastRun && lastRun.state === "running") {
+            deps.db.finishTaskRun(lastRun.id, { state: "cancelled", error: "The relay restarted" });
+          }
+          setState(task.id, { state: "queued", attempts: Math.max(0, task.attempts - 1) });
+          const fresh = deps.db.getTask(task.id);
+          if (fresh && running.size < maxConcurrent) {
+            start(fresh, lastRun?.sessionId ?? null);
+          }
         }
       }
+      runner.releaseDueTasks();
       runner.tick();
+    },
+
+    releaseDueTasks() {
+      let stillWaiting = false;
+      for (const task of deps.db.listTasks()) {
+        if (task.state !== "retrying" && task.state !== "waiting_quota") {
+          continue;
+        }
+        if (!task.nextAttemptAt || Date.parse(task.nextAttemptAt) <= now()) {
+          setState(task.id, { state: "queued", nextAttemptAt: null });
+        } else {
+          stillWaiting = true;
+        }
+      }
+      // Only keep the scheduler alive while something is waiting.
+      if (stillWaiting) {
+        ensureScheduler();
+      } else if (scheduler) {
+        clearInterval(scheduler);
+        scheduler = null;
+      }
+      runner.tick();
+    },
+
+    dispose() {
+      disposed = true;
+      if (scheduler) {
+        clearInterval(scheduler);
+        scheduler = null;
+      }
     },
 
     isRunning(taskId) {
@@ -236,5 +384,6 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
       }
     }
   };
+  runner.releaseDueTasks();
   return runner;
 }

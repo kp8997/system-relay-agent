@@ -3549,7 +3549,19 @@ function createRelayAppWithResolvedRuntime(
       origin: "auto",
       taskId: task.id
     });
-    const detail = db.getSession(session.id)!;
+    return runPromptInSession(session.id, prompt);
+  };
+
+  /** Add a user prompt to a session and run it, resolving with how the turn ended. */
+  const runPromptInSession = (sessionId: string, prompt: string): StartedTaskTurn => {
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      throw new Error("The task's session no longer exists");
+    }
+    if (activeTurns.has(sessionId)) {
+      throw new Error("The task's session is already running a turn");
+    }
+    const session = detail.session;
     const resolvedTargets = resolveSessionTurnTargets(detail.session);
     if (!resolvedTargets.ok) {
       throw new Error("The task's repository or context couldn't be opened");
@@ -3588,6 +3600,16 @@ function createRelayAppWithResolvedRuntime(
     maxConcurrent: Number.parseInt(process.env.TASK_MAX_CONCURRENT ?? "", 10) || DEFAULT_TASK_MAX_CONCURRENT,
     readBody: (task) => readTask(workspaceRoots.uploadedDocsRoot, task).body,
     startTaskTurn,
+    async resumeTaskTurn(sessionId, prompt) {
+      if (!db.getSession(sessionId) || !activeRuntime) {
+        return null;
+      }
+      return runPromptInSession(sessionId, prompt);
+    },
+    quotaResetAt: (task) =>
+      providerControl.latestRateLimitReset?.(
+        task.agent && providerRegistry.has(task.agent) ? task.agent : resolveDefaultProviderId()
+      ) ?? null,
     async stopSession(sessionId) {
       const active = activeTurns.get(sessionId);
       if (active) {
@@ -4045,6 +4067,7 @@ function createRelayAppWithResolvedRuntime(
   return {
     app,
     dispose: () => {
+      taskRunnerRef.current?.dispose();
       unsubscribePush();
       notificationHub.dispose();
     }
