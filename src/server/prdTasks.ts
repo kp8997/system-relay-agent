@@ -68,8 +68,15 @@ function optional(value: string | undefined): string | null {
   return clean.length > 0 ? clean : null;
 }
 
-/** Split a PRD into front-matter fields and the Markdown body. */
-export function parsePrd(content: string, fallbackTitle = ""): { fields: TaskFields; body: string } {
+/** Pasted images live in tasks/_images/ under content-hash names; nothing else is accepted. */
+export const TASK_IMAGE_NAME = /^[a-f0-9]{16}\.(png|jpg|jpeg|webp|gif)$/;
+export const MAX_TASK_IMAGES = 4;
+
+/** Split a PRD into front-matter fields, the Markdown body, and its pasted images. */
+export function parsePrd(
+  content: string,
+  fallbackTitle = ""
+): { fields: TaskFields; body: string; images: string[] } {
   const match = FRONT_MATTER.exec(content);
   const raw: Record<string, string> = {};
   const listItems: Record<string, string[]> = {};
@@ -107,7 +114,11 @@ export function parsePrd(content: string, fallbackTitle = ""): { fields: TaskFie
       verify: VERIFY_VALUES.includes(verify) ? verify : "none",
       autonomy: AUTONOMY_VALUES.includes(autonomy) ? autonomy : "ask"
     },
-    body
+    body,
+    images: list("images")
+      .map((item) => item.replace(/^_images\//, ""))
+      .filter((name) => TASK_IMAGE_NAME.test(name))
+      .slice(0, MAX_TASK_IMAGES)
   };
 }
 
@@ -116,7 +127,7 @@ function quoteIfNeeded(value: string): string {
 }
 
 /** Write fields back as canonical front matter followed by the body. */
-export function serializePrd(fields: TaskFields, body: string): string {
+export function serializePrd(fields: TaskFields, body: string, images: readonly string[] = []): string {
   const scalar = (value: string | null) => (value ? quoteIfNeeded(value) : "");
   const list = (values: readonly string[]) => `[${values.map(quoteIfNeeded).join(", ")}]`;
   const lines = [
@@ -130,6 +141,7 @@ export function serializePrd(fields: TaskFields, body: string): string {
     `labels: ${list(fields.labels)}`,
     `verify: ${fields.verify}           # none | screenshots | video`,
     `autonomy: ${fields.autonomy}          # ask | auto_edits | full`,
+    ...(images.length > 0 ? [`images: ${list(images.map((name) => `_images/${name}`))}   # pasted in the editor`] : []),
     "---",
     ""
   ];

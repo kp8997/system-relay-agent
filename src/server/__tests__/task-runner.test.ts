@@ -195,10 +195,21 @@ describe("task runner in the relay (fake agent)", () => {
     const AUTH = { "Tailscale-User-Login": "owner@example.com" };
     try {
       const app = createRelayApp({ config, db, eventBus: createSessionEventBus() });
+      // A screenshot pasted into the PRD goes to the agent with the first prompt.
+      const png = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        "base64"
+      );
+      const uploaded = await app.request("/api/tasks/images", {
+        method: "POST",
+        headers: { ...AUTH, "Content-Type": "image/png", "X-Filename": "mockup.png" },
+        body: png
+      });
+      const { image } = (await uploaded.json()) as { image: { name: string } };
       const created = await app.request("/api/tasks", {
         method: "POST",
         headers: { ...AUTH, "Content-Type": "application/json" },
-        body: JSON.stringify({ fields: FIELDS, body: "## Goal\nSay hello.\n" })
+        body: JSON.stringify({ fields: FIELDS, body: "## Goal\nSay hello.\n", images: [image.name] })
       });
       const { task } = (await created.json()) as GetTaskResponse;
       await app.request(`/api/tasks/${task.id}`, {
@@ -218,6 +229,10 @@ describe("task runner in the relay (fake agent)", () => {
 
       const detail = (await (await app.request(`/api/tasks/${task.id}`, { headers: AUTH })).json()) as GetTaskResponse;
       expect(detail.runs?.[0]).toMatchObject({ state: "done", sessionId: auto!.id, attempt: 1 });
+
+      const firstPrompt = db.getSession(auto!.id)!.messages.find((message) => message.role === "user")!;
+      expect(firstPrompt.content).toContain("1 attached image");
+      expect(firstPrompt.attachments?.map((item) => item.mimeType)).toEqual(["image/png"]);
     } finally {
       db.close();
     }
