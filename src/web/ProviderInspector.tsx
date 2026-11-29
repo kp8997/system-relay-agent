@@ -32,6 +32,7 @@ import { DrawerSheet } from "./DrawerSheet.js";
 import { IconButton } from "./IconButton.js";
 import { AgentDefaultsPanel } from "./AgentDefaultsPanel.js";
 import { RefreshCwIcon, XIcon } from "./icons.js";
+import { OtherAgentsQuota } from "./OtherAgentsQuota.js";
 import { formatQuotaWindowLabel, ProviderQuotaPanel } from "./ProviderQuotaPanel.js";
 import {
   filterSkillPacks,
@@ -1023,15 +1024,23 @@ export function ProviderInspector({
 
           {activeTab === "usage" && (
             <div className="space-y-3">
-              <ProviderQuotaPanel
-                providerId={selectedProviderId}
-                quota={quotaData}
-                loading={quotaLoading}
-                refreshing={quotaRefreshing}
-                error={quotaError}
-                activeModelId={activeModelId}
-                onRefresh={() => void loadQuotaData(selectedProviderId, { refresh: true })}
-              />
+              <div className="space-y-1.5" data-agent-quota={selectedProviderId}>
+                {providers.length > 1 && (
+                  <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    {providers.find((provider) => provider.id === selectedProviderId)?.displayName ?? selectedProviderId}
+                  </h3>
+                )}
+                <ProviderQuotaPanel
+                  providerId={selectedProviderId}
+                  quota={quotaData}
+                  loading={quotaLoading}
+                  refreshing={quotaRefreshing}
+                  error={quotaError}
+                  activeModelId={activeModelId}
+                  onRefresh={() => void loadQuotaData(selectedProviderId, { refresh: true })}
+                />
+              </div>
+              <OtherAgentsQuota providers={providers} excludeProviderId={selectedProviderId} />
 
               {!activeSessionId ? (
                 <p className="rounded-xl border border-zinc-800 bg-[#111113]/60 p-4 text-center text-zinc-400">

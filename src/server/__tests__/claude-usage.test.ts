@@ -7,6 +7,7 @@ import {
   parseClaudeUsageMarkdown,
   runClaudeUsageProbe
 } from "../providers/claudeUsage.js";
+import { CLAUDE_LIMITS_PENDING_NOTE } from "../providers/claudeProvider.js";
 import { createClaudeProviderAdapter, createDefaultProviderRegistry } from "../providers/index.js";
 
 // Output shape of claude-agent-acp 0.107.0 formatUsageResponse.
@@ -100,6 +101,30 @@ describe("Claude /usage probe", () => {
       }
     }
   });
+
+  it("explains that limits come after the first turn when a fresh session has none", async () => {
+    // What the adapter answered on the real server: no requests yet, so no Limits section.
+    const freshSession = [
+      "## Usage", "", "---", "", "### This session", "", "| Cost | API time | Active |", "|:--|:--|:--|",
+      "| $0.00 | 0s | 1s |", "", "### What’s using your limits?", "", "**Last 24h** · 0 requests · 0 sessions"
+    ].join("\n");
+    const previous = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = "sk-ant-oat01-secret";
+    try {
+      const snapshot = await createClaudeProviderAdapter({ usageProbe: async () => freshSession }).getQuotaSnapshot!({
+        runtimeMode: "docker-acp"
+      });
+      expect(snapshot.status).toBe("unsupported");
+      expect(snapshot.error ?? null).toBeNull();
+      expect(snapshot.summaryNote).toBe(CLAUDE_LIMITS_PENDING_NOTE);
+    } finally {
+      if (previous === undefined) {
+        delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+      } else {
+        process.env.CLAUDE_CODE_OAUTH_TOKEN = previous;
+      }
+    }
+  });
 });
 
 describe("live rate limits and estimates", () => {
@@ -158,6 +183,34 @@ describe("live rate limits and estimates", () => {
       const withLive = await control.getQuota("claude", { refresh: true });
       expect(withLive.source).toBe("api");
       expect(withLive.groups[0]!.buckets[0]).toMatchObject({ label: "5-hour limit", remainingFraction: 0.36 });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps limits reported during turns across a relay restart", async () => {
+    const db = createDatabase(":memory:");
+    try {
+      const options = {
+        config: { host: "127.0.0.1", port: 1, dbPath: ":memory:", reposRoot: "/tmp", auth: { allowedTailscaleUser: "x", isProduction: false, devAuthBypass: false, devAuthUser: "x" }, runtimeMode: "docker-acp" as const },
+        providerRegistry: createDefaultProviderRegistry(),
+        db,
+        quotaFetcher: async () => ({ status: "unsupported" as const, groups: [], source: "cli_usage" as const, fetchedAt: new Date().toISOString(), summaryNote: CLAUDE_LIMITS_PENDING_NOTE })
+      };
+      const before = createProviderControl(options);
+      expect((await before.getQuota("claude", { refresh: true })).status).toBe("unsupported");
+      before.noteRateLimit!("claude", {
+        window: "weekly",
+        label: "Weekly · all models",
+        utilization: 20,
+        resetsAt: new Date(Date.now() + 86_400_000).toISOString(),
+        status: "allowed"
+      });
+
+      const after = createProviderControl(options);
+      const quota = await after.getQuota("claude", { refresh: true });
+      expect(quota).toMatchObject({ status: "available", source: "api" });
+      expect(quota.groups[0]!.buckets[0]).toMatchObject({ label: "Weekly · all models", remainingFraction: 0.8 });
     } finally {
       db.close();
     }

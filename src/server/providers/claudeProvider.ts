@@ -27,6 +27,8 @@ import type {
 export const CLAUDE_PROVIDER_ID = "claude";
 export const CLAUDE_DEFAULT_CONFIG_VOLUME = "system-relay-claude-config";
 export const CLAUDE_CONTAINER_CONFIG_DIR = "/home/relay-agent/.claude";
+export const CLAUDE_LIMITS_PENDING_NOTE =
+  "Claude shares its 5-hour and weekly limits after its first turn on this relay. Run a prompt in a Claude session, then refresh.";
 export const CLAUDE_SKILLS_CONTAINER_DIR = `${CLAUDE_CONTAINER_CONFIG_DIR}/skills`;
 /** Subscription token from `claude setup-token` (Pro/Max plan). Preferred. */
 export const CLAUDE_OAUTH_TOKEN_ENV_KEY = "CLAUDE_CODE_OAUTH_TOKEN";
@@ -167,12 +169,16 @@ export function createClaudeProviderAdapter(
         });
         const parsed = parseClaudeUsageMarkdown(markdown);
         if (parsed.groups.length === 0) {
+          // Claude Code learns plan limits from its own API responses, so a fresh probe session
+          // (no requests yet) answers /usage without them. Limits reported during real turns
+          // are filled in by the relay's usage fallback.
           return {
-            status: "error",
+            status: "unsupported",
+            tier: parsed.subscription ? { id: `claude-${parsed.subscription}`, name: `Claude ${parsed.subscription}` } : null,
             groups: [],
             source: "cli_usage",
             fetchedAt,
-            error: "Claude didn't report plan limits."
+            summaryNote: CLAUDE_LIMITS_PENDING_NOTE
           };
         }
         return {

@@ -260,3 +260,81 @@ describe("ProviderQuotaPanel & ProviderInspector quota integration", () => {
     });
   });
 });
+
+describe("Usage tab with several agents", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("shows every agent's limits at once, with Claude's first-turn note instead of an error", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : "";
+      if (url.startsWith("/api/providers/agy/quota")) {
+        return new Response(JSON.stringify(makeAvailableQuota()), { status: 200 });
+      }
+      if (url.startsWith("/api/providers/claude/quota")) {
+        const claude: ProviderQuotaResponse = {
+          providerId: "claude",
+          displayName: "Claude Code",
+          status: "unsupported",
+          groups: [],
+          source: "cli_usage",
+          fetchedAt: new Date().toISOString(),
+          cached: false,
+          summaryNote: "Claude shares its 5-hour and weekly limits after its first turn on this relay."
+        };
+        return new Response(JSON.stringify(claude), { status: 200 });
+      }
+      const status = /^\/api\/providers\/(\w+)\/status/.exec(url);
+      if (status) {
+        return new Response(
+          JSON.stringify({
+            providerId: status[1],
+            displayName: status[1],
+            cliVersion: null,
+            supportsSettings: false,
+            checkedAt: new Date().toISOString(),
+            auth: { configured: true, activeAccount: null, tier: null, credentialFiles: [], configDirConfigured: true },
+            proxy: { proxyUrl: null, healthy: true, latencyMs: 1, error: null },
+            image: { image: "sandbox:latest", available: true, imageId: null, createdAt: null, error: null },
+            skillsCount: 0,
+            warmPool: { activeCount: 0, maxWarmSessions: 4, warmIdleMs: 600000, entries: [] },
+            capabilitiesCachedAt: null
+          }),
+          { status: 200 }
+        );
+      }
+      const settings = /^\/api\/providers\/(\w+)\/settings/.exec(url);
+      if (settings) {
+        return new Response(
+          JSON.stringify({ providerId: settings[1], supportsSettings: false, settingsPath: null, allowedKeys: [], schema: [], settings: {} }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    render(
+      <ProviderInspector
+        open
+        providers={[
+          { id: "agy", displayName: "Antigravity", transport: "acp", isDefault: true, supportsSettings: true, supportsSlashCommands: true, supportsQuota: true },
+          { id: "claude", displayName: "Claude Code", transport: "acp", isDefault: false, supportsSettings: false, supportsSlashCommands: true, supportsQuota: true }
+        ]}
+        initialProviderId="agy"
+        initialTab="usage"
+        activeSessionId={null}
+        onClose={() => {}}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Gemini Models")).toBeTruthy();
+      expect(screen.getByText(/after its first turn on this relay/)).toBeTruthy();
+    });
+    expect(document.querySelector('[data-agent-quota="agy"]')).toBeTruthy();
+    expect(document.querySelector('[data-agent-quota="claude"]')).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});

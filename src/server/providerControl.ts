@@ -234,6 +234,30 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
   const quotaCache = new Map<string, { expiresAt: number; response: ProviderQuotaResponse }>();
   const inFlightQuotaByProvider = new Map<string, Promise<ProviderQuotaResponse>>();
   const liveRateLimits = new Map<string, Map<string, AgentRateLimitInfo & { seenAt: number }>>();
+  /** Plan windows reported during turns, kept in relay_settings so a restart doesn't lose them. */
+  const liveRateLimitKey = (providerId: string) => `live_rate_limits:${providerId}`;
+  const liveRateLimitsFor = (providerId: string): Map<string, AgentRateLimitInfo & { seenAt: number }> => {
+    let byWindow = liveRateLimits.get(providerId);
+    if (byWindow) {
+      return byWindow;
+    }
+    byWindow = new Map();
+    try {
+      const stored = db?.getRelaySetting(liveRateLimitKey(providerId));
+      const parsed = stored ? (JSON.parse(stored) as unknown) : null;
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed as Array<AgentRateLimitInfo & { seenAt: number }>) {
+          if (entry && typeof entry.label === "string" && typeof entry.seenAt === "number") {
+            byWindow.set(entry.label, entry);
+          }
+        }
+      }
+    } catch {
+      // Unreadable or closed: start empty.
+    }
+    liveRateLimits.set(providerId, byWindow);
+    return byWindow;
+  };
 
   /**
    * When the agent's own usage source can't answer, show what we do know: plan windows the agent
@@ -245,7 +269,7 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
     }
     const groups: ProviderQuotaResponse["groups"] = [];
     const now = Date.now();
-    const live = [...(liveRateLimits.get(response.providerId)?.values() ?? [])].filter(
+    const live = [...liveRateLimitsFor(response.providerId).values()].filter(
       (info) => now - info.seenAt < 7 * 24 * 3_600_000 && (!info.resetsAt || Date.parse(info.resetsAt) > now)
     );
     if (live.length > 0) {
@@ -691,7 +715,7 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
 
     latestRateLimitReset(providerId: string): string | null {
       const now = Date.now();
-      const windows = [...(liveRateLimits.get(providerId)?.values() ?? [])].filter(
+      const windows = [...liveRateLimitsFor(providerId).values()].filter(
         (info) => info.resetsAt && Date.parse(info.resetsAt) > now
       );
       // The window that's exhausted decides; otherwise the latest reset we know of.
@@ -702,9 +726,13 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
     },
 
     noteRateLimit(providerId: string, info: AgentRateLimitInfo) {
-      const byWindow = liveRateLimits.get(providerId) ?? new Map();
+      const byWindow = liveRateLimitsFor(providerId);
       byWindow.set(info.label, { ...info, seenAt: Date.now() });
-      liveRateLimits.set(providerId, byWindow);
+      try {
+        db?.setRelaySetting(liveRateLimitKey(providerId), JSON.stringify([...byWindow.values()]));
+      } catch {
+        // Best effort: the in-memory copy still serves this process.
+      }
       quotaCache.delete(providerId);
     },
 
