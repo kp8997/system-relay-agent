@@ -6,7 +6,9 @@ import type {
   DocumentZone,
   GetDocumentContentResponse,
   NoteCommitEntry,
-  NoteDiffResponse
+  NoteDiffResponse,
+  ProviderSummary,
+  RepoSummary
 } from "../shared/chat.js";
 import {
   deleteOriginalDocumentById,
@@ -23,10 +25,14 @@ import { DrawerSheet } from "./DrawerSheet.js";
 import { IconButton } from "./IconButton.js";
 import { XIcon } from "./icons.js";
 import { MarkdownContent } from "./MarkdownContent.js";
+import { TasksPanel } from "./TasksPanel.js";
 
 export interface DocumentLibraryProps {
   open: boolean;
   hasActiveSession: boolean;
+  /** For the Tasks view (repository and agent pickers). */
+  repos?: readonly RepoSummary[];
+  providers?: readonly ProviderSummary[];
   onClose: () => void;
   onAttachToChat: (resource: AttachedResource) => void;
 }
@@ -51,6 +57,8 @@ function isMarkdownDocument(doc: { extension?: string; relativePath: string }): 
 export function DocumentLibrary({
   open,
   hasActiveSession,
+  repos = [],
+  providers = [],
   onClose,
   onAttachToChat
 }: DocumentLibraryProps) {
@@ -530,6 +538,9 @@ export function DocumentLibrary({
         </div>
       </div>
 
+      {zoneFilter === "tasks" ? (
+        <TasksPanel repos={repos} providers={providers} />
+      ) : (
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-2">
         <div className="flex min-h-0 flex-col gap-2 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950/60 p-2">
           {loadingList && documents.length === 0 ? (
@@ -838,6 +849,7 @@ export function DocumentLibrary({
           )}
         </div>
       </div>
+      )}
     </DrawerSheet>
   );
 }

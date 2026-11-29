@@ -4109,6 +4109,8 @@ export function ChatWorkspace() {
           <DocumentLibrary
             open={documentLibraryOpen}
             hasActiveSession={Boolean(activeSession)}
+            repos={repos}
+            providers={providers}
             onClose={() => setDocumentLibraryOpen(false)}
             onAttachToChat={(resource) => {
               if (activeSession) {

@@ -472,6 +472,81 @@ export interface UpdateAgentSettingsRequest {
   defaultModels?: Record<string, string | null>;
 }
 
+// ---- PRD tasks (Phase 13) ---------------------------------------------------------------
+
+/** Lifecycle of a PRD task. "blocked": waiting on the user (approval, question, plan review). */
+export type TaskState =
+  | "draft"
+  | "queued"
+  | "running"
+  | "blocked"
+  | "retrying"
+  | "waiting_quota"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export const TASK_STATES: readonly TaskState[] = [
+  "draft",
+  "queued",
+  "running",
+  "blocked",
+  "retrying",
+  "waiting_quota",
+  "done",
+  "failed",
+  "cancelled"
+];
+
+export type TaskVerify = "none" | "screenshots" | "video";
+/** Approvals in unattended runs: ask (push), auto-approve in-repo edits, or approve everything. */
+export type TaskAutonomy = "ask" | "auto_edits" | "full";
+
+/** Fields kept in the PRD's front matter. */
+export interface TaskFields {
+  title: string;
+  agent: string | null;
+  model: string | null;
+  repo: string | null;
+  branch: string | null;
+  context: string[];
+  labels: string[];
+  verify: TaskVerify;
+  autonomy: TaskAutonomy;
+}
+
+export interface TaskRecord extends TaskFields {
+  id: string;
+  /** Path under uploaded_documents/, e.g. tasks/landing-page.md */
+  path: string;
+  autoRun: boolean;
+  state: TaskState;
+  attempts: number;
+  nextAttemptAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ListTasksResponse {
+  tasks: TaskRecord[];
+}
+
+export interface GetTaskResponse {
+  task: TaskRecord;
+  /** Markdown body without front matter. */
+  body: string;
+}
+
+export interface SaveTaskRequest {
+  fields: TaskFields;
+  body: string;
+}
+
+export interface UpdateTaskRequest {
+  autoRun?: boolean;
+}
+
 export interface ExtendTurnResponse {
   /** When the extended turn limit now ends. */
   limitAt: string;

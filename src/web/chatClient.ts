@@ -16,6 +16,10 @@ import type {
   DeleteSessionResponse,
   AgentSettingsResponse,
   UpdateAgentSettingsRequest,
+  GetTaskResponse,
+  ListTasksResponse,
+  SaveTaskRequest,
+  TaskRecord,
   ExtendTurnResponse,
   DeleteSkillResponse,
   DocumentZone,
@@ -141,6 +145,52 @@ export async function fetchProviders(signal?: AbortSignal): Promise<ListProvider
     { signal },
     "Failed to load agent providers"
   );
+}
+
+export async function fetchTasks(signal?: AbortSignal): Promise<TaskRecord[]> {
+  const data = await requestJson<ListTasksResponse>("/api/tasks", { signal }, "Failed to load tasks");
+  return data.tasks;
+}
+
+export async function fetchTask(id: string): Promise<GetTaskResponse> {
+  return await requestJson<GetTaskResponse>(`/api/tasks/${encodeURIComponent(id)}`, {}, "Failed to load task");
+}
+
+export async function createTask(input: SaveTaskRequest): Promise<GetTaskResponse> {
+  return await requestJson<GetTaskResponse>(
+    "/api/tasks",
+    { method: "POST", body: JSON.stringify(input) },
+    "Failed to create task"
+  );
+}
+
+export async function saveTask(id: string, input: SaveTaskRequest): Promise<GetTaskResponse> {
+  return await requestJson<GetTaskResponse>(
+    `/api/tasks/${encodeURIComponent(id)}`,
+    { method: "PUT", body: JSON.stringify(input) },
+    "Failed to save task"
+  );
+}
+
+export async function setTaskAutoRun(id: string, autoRun: boolean): Promise<TaskRecord> {
+  const data = await requestJson<{ task: TaskRecord }>(
+    `/api/tasks/${encodeURIComponent(id)}`,
+    { method: "PATCH", body: JSON.stringify({ autoRun }) },
+    "Failed to update task"
+  );
+  return data.task;
+}
+
+export async function deleteTask(id: string): Promise<void> {
+  await requestJson<unknown>(`/api/tasks/${encodeURIComponent(id)}`, { method: "DELETE" }, "Failed to delete task");
+}
+
+export async function fetchTaskTemplate(): Promise<string> {
+  const response = await fetch("/api/tasks/template");
+  if (!response.ok) {
+    throw new Error("Failed to load the template");
+  }
+  return await response.text();
 }
 
 export async function fetchAgentSettings(signal?: AbortSignal): Promise<AgentSettingsResponse> {

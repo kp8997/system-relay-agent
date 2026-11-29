@@ -67,6 +67,12 @@ import type {
   ExtendTurnResponse,
   AgentSettingsResponse,
   UpdateAgentSettingsRequest,
+  GetTaskResponse,
+  ListTasksResponse,
+  SaveTaskRequest,
+  TaskFields,
+  TaskRecord,
+  UpdateTaskRequest,
   PushConfigResponse,
   PushNotificationKind,
   UpsertPushSubscriptionRequest,
@@ -170,6 +176,16 @@ import {
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
 import { createPushNotifier, type PushSendFn } from "./pushNotifier.js";
 import { createCredentialSeeder } from "./credentialSeeder.js";
+import { EventEmitter } from "node:events";
+import { buildPrdTemplate, PRD_TEMPLATE_BODY } from "./prdTasks.js";
+import {
+  createTaskFile,
+  deleteTaskFile,
+  readTask,
+  registerTaskFile,
+  saveTaskFile,
+  syncTasksFromFolder
+} from "./taskLibrary.js";
 import {
   createSessionAttachmentStore,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -627,6 +643,16 @@ function createRelayAppWithResolvedRuntime(
   } catch (error) {
     console.warn("[documents] originals/ migration failed:", error);
   }
+  try {
+    const synced = syncTasksFromFolder(db, workspaceRoots.uploadedDocsRoot);
+    if (synced.added > 0 || synced.removed > 0) {
+      console.log(`[tasks] synced tasks/: ${synced.added} added, ${synced.removed} removed`);
+    }
+  } catch (error) {
+    console.warn("[tasks] tasks/ sync failed:", error);
+  }
+  // Task changes (auto-run toggles, state transitions) for the task runner.
+  const taskEvents = new EventEmitter();
 
   // Safety net for blank "new chat" sessions left behind by a crash or a closed tab whose
   // discard request never arrived. Normal discards happen immediately from the client.
@@ -1736,6 +1762,10 @@ function createRelayAppWithResolvedRuntime(
         maxFileBytes,
         maxTotalBytes
       });
+      if (kind === "task") {
+        // An uploaded PRD becomes a task (draft until "Run automatically" is ticked).
+        registerTaskFile(db, workspaceRoots.uploadedDocsRoot, document.relativePath);
+      }
 
       return c.json(
         {
@@ -1754,6 +1784,162 @@ function createRelayAppWithResolvedRuntime(
     }
   };
   app.post("/api/documents/upload", handleDocumentUpload);
+
+  // ---- PRD tasks -------------------------------------------------------------------------
+  const parseTaskFields = (raw: unknown): { ok: true; fields: TaskFields } | { ok: false; message: string } => {
+    if (!isPlainRecord(raw)) {
+      return { ok: false, message: "fields must be an object" };
+    }
+    const text = (value: unknown, max: number): string | null => {
+      if (value === null || value === undefined) {
+        return null;
+      }
+      if (typeof value !== "string") {
+        throw new Error("Expected text");
+      }
+      const trimmed = value.trim();
+      if (trimmed.length > max || trimmed.includes("\0")) {
+        throw new Error("Value too long");
+      }
+      return trimmed.length > 0 ? trimmed : null;
+    };
+    const list = (value: unknown, maxItems: number, maxLen: number): string[] => {
+      if (value === undefined || value === null) {
+        return [];
+      }
+      if (!Array.isArray(value) || value.length > maxItems) {
+        throw new Error("Expected a short list");
+      }
+      return Array.from(new Set(value.map((item) => text(item, maxLen)).filter((item): item is string => Boolean(item))));
+    };
+    try {
+      const title = text(raw.title, 120);
+      if (!title) {
+        return { ok: false, message: "A task needs a title" };
+      }
+      const agent = text(raw.agent, 40);
+      if (agent && !providerRegistry.has(agent)) {
+        return { ok: false, message: `Unknown agent "${agent}"` };
+      }
+      const repo = text(raw.repo, 100);
+      if (repo) {
+        try {
+          resolveRepoPath(config.reposRoot, repo);
+        } catch {
+          return { ok: false, message: `Unknown repository "${repo}"` };
+        }
+      }
+      const model = text(raw.model, 128);
+      if (model && !MODEL_ID_REGEX.test(model)) {
+        return { ok: false, message: `Invalid model "${model}"` };
+      }
+      const branch = text(raw.branch, 120);
+      if (branch && !/^[A-Za-z0-9._/-]+$/.test(branch)) {
+        return { ok: false, message: `Invalid branch name "${branch}"` };
+      }
+      const verify = raw.verify === "screenshots" || raw.verify === "video" ? raw.verify : "none";
+      const autonomy = raw.autonomy === "auto_edits" || raw.autonomy === "full" ? raw.autonomy : "ask";
+      return {
+        ok: true,
+        fields: {
+          title,
+          agent,
+          model,
+          repo,
+          branch,
+          context: list(raw.context, 10, 200),
+          labels: list(raw.labels, 12, 32),
+          verify,
+          autonomy
+        }
+      };
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : "Invalid task fields" };
+    }
+  };
+
+  const taskResponse = (task: TaskRecord): GetTaskResponse => ({
+    task,
+    body: readTask(workspaceRoots.uploadedDocsRoot, task).body
+  });
+
+  app.get("/api/tasks", (c) => {
+    const payload: ListTasksResponse = { tasks: db.listTasks() };
+    return c.json(payload);
+  });
+
+  app.get("/api/tasks/template", () => {
+    return new Response(buildPrdTemplate(), {
+      status: 200,
+      headers: {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Content-Disposition": 'attachment; filename="prd-template.md"',
+        "X-Content-Type-Options": "nosniff"
+      }
+    });
+  });
+
+  app.post("/api/tasks", async (c) => {
+    const body = await c.req.json<Partial<SaveTaskRequest>>().catch(() => null);
+    const parsed = parseTaskFields(body?.fields);
+    if (!parsed.ok) {
+      return c.json(errorBody("bad_request", parsed.message), 400);
+    }
+    const markdown = typeof body?.body === "string" ? body.body : PRD_TEMPLATE_BODY;
+    const task = createTaskFile(db, workspaceRoots.uploadedDocsRoot, parsed.fields, markdown);
+    return c.json(taskResponse(task), 201);
+  });
+
+  app.get("/api/tasks/:id", (c) => {
+    const task = db.getTask(c.req.param("id"));
+    if (!task) {
+      return c.json(errorBody("not_found", "Task not found"), 404);
+    }
+    try {
+      return c.json(taskResponse(task));
+    } catch (error) {
+      return respondDocumentError(c, error);
+    }
+  });
+
+  app.put("/api/tasks/:id", async (c) => {
+    const task = db.getTask(c.req.param("id"));
+    if (!task) {
+      return c.json(errorBody("not_found", "Task not found"), 404);
+    }
+    const body = await c.req.json<Partial<SaveTaskRequest>>().catch(() => null);
+    const parsed = parseTaskFields(body?.fields);
+    if (!parsed.ok || typeof body?.body !== "string") {
+      return c.json(errorBody("bad_request", parsed.ok ? "body must be Markdown text" : parsed.message), 400);
+    }
+    const saved = saveTaskFile(db, workspaceRoots.uploadedDocsRoot, task, parsed.fields, body.body);
+    return c.json(taskResponse(saved));
+  });
+
+  app.patch("/api/tasks/:id", async (c) => {
+    const body = await c.req.json<Partial<UpdateTaskRequest>>().catch(() => null);
+    if (!body || typeof body.autoRun !== "boolean") {
+      return c.json(errorBody("bad_request", "autoRun must be true or false"), 400);
+    }
+    const updated = db.setTaskAutoRun(c.req.param("id"), body.autoRun);
+    if (!updated) {
+      return c.json(errorBody("not_found", "Task not found"), 404);
+    }
+    taskEvents.emit("changed", updated);
+    return c.json({ task: updated });
+  });
+
+  app.delete("/api/tasks/:id", (c) => {
+    const task = db.getTask(c.req.param("id"));
+    if (!task) {
+      return c.json(errorBody("not_found", "Task not found"), 404);
+    }
+    if (task.state === "running" || task.state === "blocked") {
+      return c.json(errorBody("conflict", "Stop the task before deleting it"), 409);
+    }
+    deleteTaskFile(db, workspaceRoots.uploadedDocsRoot, task);
+    return c.json({ deleted: true, id: task.id });
+  });
   app.post("/api/documents/originals", handleDocumentUpload);
 
   app.get("/api/documents/:id/content", (c) => {

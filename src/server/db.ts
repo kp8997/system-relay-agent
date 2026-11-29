@@ -47,6 +47,12 @@ import {
   type TurnUsageSummary,
   type SessionFootprint,
   type PushNotificationKind,
+  type TaskAutonomy,
+  type TaskFields,
+  type TaskRecord,
+  type TaskState,
+  type TaskVerify,
+  TASK_STATES,
   type PushSubscriptionRecord,
   PUSH_NOTIFICATION_KINDS
 } from "../shared/chat.js";
@@ -76,6 +82,13 @@ export interface StoredPushSubscription {
   endpoint: string;
   p256dh: string;
   auth: string;
+}
+
+export interface TaskStatePatch {
+  state?: TaskState;
+  attempts?: number;
+  nextAttemptAt?: string | null;
+  lastError?: string | null;
 }
 
 export interface ListSessionsOptions {
@@ -266,6 +279,14 @@ export interface RelayDatabase {
   deletePushSubscription(id: string): boolean;
   markPushSubscriptionSuccess(id: string, at: string): void;
   getRelaySetting(key: string): string | null;
+  /** PRD tasks: the database owns state and the auto-run checkbox; the file owns the fields. */
+  upsertTaskFromFile(path: string, fields: TaskFields): TaskRecord;
+  getTask(id: string): TaskRecord | null;
+  getTaskByPath(path: string): TaskRecord | null;
+  listTasks(): TaskRecord[];
+  setTaskAutoRun(id: string, autoRun: boolean): TaskRecord | null;
+  updateTaskState(id: string, patch: TaskStatePatch): TaskRecord | null;
+  deleteTask(id: string): boolean;
   /** Token totals for an agent's turns since a time (usage estimates). */
   sumTurnUsageSince(providerId: string, sinceIso: string): { totalTokens: number; turns: number };
   setRelaySetting(key: string, value: string): void;
@@ -673,6 +694,29 @@ const AUXILIARY_TABLES_SQL = `
     last_success_at TEXT
   );
 
+  CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    agent TEXT,
+    model TEXT,
+    repo TEXT,
+    branch TEXT,
+    context_json TEXT NOT NULL DEFAULT '[]',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    verify TEXT NOT NULL DEFAULT 'none',
+    autonomy TEXT NOT NULL DEFAULT 'ask',
+    auto_run INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'draft',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state, updated_at);
+
   CREATE TABLE IF NOT EXISTS relay_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -737,6 +781,59 @@ function parseAcpConfigJson(raw: string): Record<string, string> {
   } catch {
     return {};
   }
+}
+
+interface TaskRow {
+  id: string;
+  path: string;
+  title: string;
+  agent: string | null;
+  model: string | null;
+  repo: string | null;
+  branch: string | null;
+  context_json: string;
+  labels_json: string;
+  verify: string;
+  autonomy: string;
+  auto_run: number;
+  state: string;
+  attempts: number;
+  next_attempt_at: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function parseStringArray(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function mapTaskRow(row: TaskRow): TaskRecord {
+  return {
+    id: row.id,
+    path: row.path,
+    title: row.title,
+    agent: row.agent,
+    model: row.model,
+    repo: row.repo,
+    branch: row.branch,
+    context: parseStringArray(row.context_json),
+    labels: parseStringArray(row.labels_json),
+    verify: (row.verify === "screenshots" || row.verify === "video" ? row.verify : "none") as TaskVerify,
+    autonomy: (row.autonomy === "auto_edits" || row.autonomy === "full" ? row.autonomy : "ask") as TaskAutonomy,
+    autoRun: row.auto_run === 1,
+    state: (TASK_STATES as readonly string[]).includes(row.state) ? (row.state as TaskState) : "draft",
+    attempts: row.attempts,
+    nextAttemptAt: row.next_attempt_at,
+    lastError: row.last_error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
 }
 
 interface PushSubscriptionRow {
@@ -1611,6 +1708,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
     INSERT INTO relay_settings (key, value) VALUES (?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `);
+  const fetchTask = (id: string): TaskRecord | null => {
+    const row = db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRow | undefined;
+    return row ? mapTaskRow(row) : null;
+  };
   const renameSessionStmt = db.prepare(`
     UPDATE sessions SET title = ?, title_locked = 1 WHERE id = ?
   `);
@@ -2874,6 +2975,68 @@ export function createDatabase(dbPath: string): RelayDatabase {
         )
         .get(providerId, sinceIso) as { total: number; turns: number };
       return { totalTokens: row.total, turns: row.turns };
+    },
+    upsertTaskFromFile(taskPath: string, fields: TaskFields): TaskRecord {
+      const now = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO tasks (id, path, title, agent, model, repo, branch, context_json, labels_json, verify, autonomy, created_at, updated_at)
+        VALUES (@id, @path, @title, @agent, @model, @repo, @branch, @context, @labels, @verify, @autonomy, @now, @now)
+        ON CONFLICT(path) DO UPDATE SET
+          title = excluded.title, agent = excluded.agent, model = excluded.model, repo = excluded.repo,
+          branch = excluded.branch, context_json = excluded.context_json, labels_json = excluded.labels_json,
+          verify = excluded.verify, autonomy = excluded.autonomy, updated_at = excluded.updated_at
+      `).run({
+        id: randomUUID(),
+        path: taskPath,
+        title: fields.title || taskPath.split("/").pop() || "Task",
+        agent: fields.agent,
+        model: fields.model,
+        repo: fields.repo,
+        branch: fields.branch,
+        context: JSON.stringify(fields.context),
+        labels: JSON.stringify(fields.labels),
+        verify: fields.verify,
+        autonomy: fields.autonomy,
+        now
+      });
+      return mapTaskRow(db.prepare("SELECT * FROM tasks WHERE path = ?").get(taskPath) as TaskRow);
+    },
+    getTask(id: string): TaskRecord | null {
+      const row = db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRow | undefined;
+      return row ? mapTaskRow(row) : null;
+    },
+    getTaskByPath(taskPath: string): TaskRecord | null {
+      const row = db.prepare("SELECT * FROM tasks WHERE path = ?").get(taskPath) as TaskRow | undefined;
+      return row ? mapTaskRow(row) : null;
+    },
+    listTasks(): TaskRecord[] {
+      return (db.prepare("SELECT * FROM tasks ORDER BY created_at DESC").all() as TaskRow[]).map(mapTaskRow);
+    },
+    setTaskAutoRun(id: string, autoRun: boolean): TaskRecord | null {
+      const result = db
+        .prepare("UPDATE tasks SET auto_run = ?, updated_at = ? WHERE id = ?")
+        .run(autoRun ? 1 : 0, new Date().toISOString(), id);
+      return result.changes > 0 ? fetchTask(id) : null;
+    },
+    updateTaskState(id: string, patch: TaskStatePatch): TaskRecord | null {
+      const current = fetchTask(id);
+      if (!current) {
+        return null;
+      }
+      db.prepare(`
+        UPDATE tasks SET state = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? WHERE id = ?
+      `).run(
+        patch.state ?? current.state,
+        patch.attempts ?? current.attempts,
+        patch.nextAttemptAt !== undefined ? patch.nextAttemptAt : current.nextAttemptAt,
+        patch.lastError !== undefined ? patch.lastError : current.lastError,
+        new Date().toISOString(),
+        id
+      );
+      return fetchTask(id);
+    },
+    deleteTask(id: string): boolean {
+      return db.prepare("DELETE FROM tasks WHERE id = ?").run(id).changes > 0;
     },
     getRelaySetting(key: string): string | null {
       const row = getRelaySettingStmt.get(key) as { value: string } | undefined;
