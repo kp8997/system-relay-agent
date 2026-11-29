@@ -70,6 +70,7 @@ import type {
   GetTaskResponse,
   ListTasksResponse,
   SaveTaskRequest,
+  TaskAutonomy,
   TaskFields,
   TaskRecord,
   UpdateTaskRequest,
@@ -3092,6 +3093,27 @@ function createRelayAppWithResolvedRuntime(
       repoName: detail.session.repoName,
       attachedResources: detail.session.attachedResources
     };
+    // Auto (task) sessions: autonomy is read fresh, so changing it mid-run applies at once.
+    const linkedTaskId = detail.session.origin === "auto" ? detail.session.taskId ?? null : null;
+    const currentTaskAutonomy = (): TaskAutonomy | null =>
+      linkedTaskId ? db.getTask(linkedTaskId)?.autonomy ?? null : null;
+    let humanWaits = 0;
+    /** blocked while the run waits on the user (push notification already sent); running after. */
+    const setTaskBlocked = (blocked: boolean) => {
+      if (!linkedTaskId) {
+        return;
+      }
+      humanWaits = Math.max(0, humanWaits + (blocked ? 1 : -1));
+      const task = db.getTask(linkedTaskId);
+      if (!task) {
+        return;
+      }
+      if (humanWaits > 0 && task.state === "running") {
+        db.updateTaskState(linkedTaskId, { state: "blocked" });
+      } else if (humanWaits === 0 && task.state === "blocked") {
+        db.updateTaskState(linkedTaskId, { state: "running" });
+      }
+    };
 
     const done = (async () => {
       const turnWrittenPaths = new Set<string>();
@@ -3312,6 +3334,19 @@ function createRelayAppWithResolvedRuntime(
               }
             }
 
+            // Auto (task) sessions: the task's autonomy may answer without a human.
+            const taskAutonomy = currentTaskAutonomy();
+            const autoApproved =
+              taskAutonomy === "full" ||
+              (taskAutonomy === "auto_edits" &&
+                classification.accessMode === "write" &&
+                !classification.command &&
+                !classification.noteProposal);
+
+            let decision: ApprovalDecision;
+            if (autoApproved) {
+              decision = "approve";
+            } else {
             const approval = db.createApproval({
               sessionId,
               toolName: classification.toolName,
@@ -3340,8 +3375,9 @@ function createRelayAppWithResolvedRuntime(
               }
             });
             safeAppendAndPublish(sessionId, "approval_required", { approval });
+            setTaskBlocked(true);
 
-            const decision = await new Promise<ApprovalDecision>((resolve, reject) => {
+            decision = await new Promise<ApprovalDecision>((resolve, reject) => {
               const onAbort = () => {
                 pendingApprovalWaiters.delete(approval.id);
                 reject(new TurnCancelledError());
@@ -3360,7 +3396,8 @@ function createRelayAppWithResolvedRuntime(
                 }
               });
               abortController.signal.addEventListener("abort", onAbort, { once: true });
-            });
+            }).finally(() => setTaskBlocked(false));
+            }
 
             if (decision === "approve" || decision === "approve_session") {
               if (classification.accessMode === "write") {
@@ -3393,6 +3430,7 @@ function createRelayAppWithResolvedRuntime(
               allowFreeText: parsed.allowFreeText
             });
             safeAppendAndPublish(sessionId, "question_required", { question });
+            setTaskBlocked(true);
 
             return await new Promise<QuestionAnswer>((resolve, reject) => {
               const onAbort = () => {
@@ -3413,7 +3451,7 @@ function createRelayAppWithResolvedRuntime(
                 }
               });
               abortController.signal.addEventListener("abort", onAbort, { once: true });
-            });
+            }).finally(() => setTaskBlocked(false));
           }
         });
 

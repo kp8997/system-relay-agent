@@ -222,3 +222,98 @@ describe("task runner in the relay (fake agent)", () => {
     }
   });
 });
+
+describe("task autonomy and the blocked state (fake agent)", () => {
+  const AUTH = { "Tailscale-User-Login": "owner@example.com" };
+  const JSON_AUTH = { ...AUTH, "Content-Type": "application/json" };
+
+  function setup() {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "relay-autonomy-"));
+    tempDirs.push(base);
+    const reposRoot = path.join(base, "repos");
+    const uploadedDocsRoot = path.join(base, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(base, "context"), { recursive: true });
+    const config: ServerConfig = {
+      host: "127.0.0.1",
+      port: 8787,
+      dbPath: ":memory:",
+      reposRoot,
+      auth: { allowedTailscaleUser: "owner@example.com", isProduction: false, devAuthBypass: false, devAuthUser: "dev@local.tailnet" },
+      runtimeMode: "fake-acp",
+      sandbox: { contextRoot: path.join(base, "context"), uploadedDocsRoot } as ServerConfig["sandbox"]
+    };
+    const db = createDatabase(":memory:");
+    return { app: createRelayApp({ config, db, eventBus: createSessionEventBus() }), db };
+  }
+
+  async function runTask(app: ReturnType<typeof createRelayApp>, autonomy: TaskFields["autonomy"], body: string) {
+    const created = await app.request("/api/tasks", {
+      method: "POST",
+      headers: JSON_AUTH,
+      body: JSON.stringify({ fields: { ...FIELDS, autonomy }, body })
+    });
+    const { task } = (await created.json()) as GetTaskResponse;
+    await app.request(`/api/tasks/${task.id}`, { method: "PATCH", headers: JSON_AUTH, body: JSON.stringify({ autoRun: true }) });
+    return task.id;
+  }
+
+  async function waitFor(db: RelayDatabase, taskId: string, states: string[], seen?: Set<string>) {
+    for (let i = 0; i < 200; i += 1) {
+      const state = db.getTask(taskId)!.state;
+      seen?.add(state);
+      if (states.includes(state)) {
+        return state;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error(`Task stuck in ${db.getTask(taskId)!.state}`);
+  }
+
+  it("Ask: a permission request blocks the task until the user answers", async () => {
+    const { app, db } = setup();
+    try {
+      const taskId = await runTask(app, "ask", "## Goal\n[NEED_APPROVAL_TIER1]\n");
+      expect(await waitFor(db, taskId, ["blocked"])).toBe("blocked");
+      const session = db.listSessions().find((item) => item.taskId === taskId)!;
+      const approval = db.getSession(session.id)!.pendingApprovals[0]!;
+      await app.request(`/api/sessions/${session.id}/approvals/${approval.id}`, {
+        method: "POST",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ decision: "approve" })
+      });
+      expect(await waitFor(db, taskId, ["done", "failed"])).toBe("done");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("Auto-approve edits: file edits pass, shell commands still block", async () => {
+    const { app, db } = setup();
+    try {
+      const seen = new Set<string>();
+      const editTask = await runTask(app, "auto_edits", "## Goal\n[NEED_APPROVAL_TIER1]\n");
+      expect(await waitFor(db, editTask, ["done", "failed"], seen)).toBe("done");
+      expect(seen.has("blocked")).toBe(false);
+
+      const pushTask = await runTask(app, "auto_edits", "## Goal\n[NEED_APPROVAL_TIER2]\n");
+      expect(await waitFor(db, pushTask, ["blocked"])).toBe("blocked");
+      await app.request(`/api/tasks/${pushTask}/stop`, { method: "POST", headers: AUTH });
+      expect(db.getTask(pushTask)!.state).toBe("cancelled");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("Full auto never blocks on approvals", async () => {
+    const { app, db } = setup();
+    try {
+      const seen = new Set<string>();
+      const taskId = await runTask(app, "full", "## Goal\n[NEED_APPROVAL_TIER2]\n");
+      expect(await waitFor(db, taskId, ["done", "failed"], seen)).toBe("done");
+      expect(seen.has("blocked")).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+});
