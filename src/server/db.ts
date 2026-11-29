@@ -450,7 +450,8 @@ const EVENTS_TABLE_SQL = `
       'session_reverted',
       'turn_done',
       'turn_error',
-      'turn_cancelled'
+      'turn_cancelled',
+      'turn_liveness'
     )
   ),
   payload_json TEXT NOT NULL,
@@ -1242,6 +1243,14 @@ function getSchemaVersion(db: Database.Database): string | null {
  */
 const CURRENT_SCHEMA_VERSION = "11";
 
+/** Whether the events table's type CHECK constraint already lists `eventType`. */
+function eventsTableAllows(db: Database.Database, eventType: string): boolean {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'events'")
+    .get() as { sql: string } | undefined;
+  return Boolean(row?.sql.includes(`'${eventType}'`));
+}
+
 function ensureSessionV11Columns(db: Database.Database): void {
   const columns = getColumnNames(db, "sessions");
   const upgrade = db.transaction(() => {
@@ -1298,7 +1307,8 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     tableExists(db, "artifacts") &&
     tableExists(db, "artifacts_fts") &&
     tableExists(db, "message_attachments") &&
-    tableExists(db, "notifications")
+    tableExists(db, "notifications") &&
+    eventsTableAllows(db, "turn_liveness")
   ) {
     db.exec(AUXILIARY_TABLES_SQL);
     ensureSessionV11Columns(db);

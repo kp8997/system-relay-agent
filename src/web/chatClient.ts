@@ -14,6 +14,7 @@ import type {
   DeleteDocumentResponse,
   DeleteSessionAttachmentResponse,
   DeleteSessionResponse,
+  ExtendTurnResponse,
   DeleteSkillResponse,
   DocumentZone,
   ExplorerFileResponse,
@@ -747,6 +748,15 @@ export async function updateSession(
     "Failed to update session"
   );
   return data.session;
+}
+
+/** "Keep going": extend the running turn's total time limit by 30 minutes. */
+export async function extendSessionTurn(sessionId: string): Promise<ExtendTurnResponse> {
+  return await requestJson<ExtendTurnResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/turn/extend`,
+    { method: "POST" },
+    "Couldn't extend the turn"
+  );
 }
 
 export async function cancelSessionTurn(sessionId: string): Promise<CancelTurnResponse> {

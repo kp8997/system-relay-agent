@@ -393,7 +393,23 @@ export interface BackgroundTaskRecord {
   parentCallId?: string;
 }
 
+/**
+ * Live-turn liveness notice. "quiet": the agent has sent nothing since `quietSince` (it may be
+ * writing a large file); "active": activity resumed; "near_limit": the turn reaches its total
+ * time limit at `limitAt` unless extended.
+ */
+export type TurnLivenessPayload =
+  | { state: "quiet"; quietSince: string }
+  | { state: "active" }
+  | { state: "near_limit"; limitAt: string };
+
+export interface ExtendTurnResponse {
+  /** When the extended turn limit now ends. */
+  limitAt: string;
+}
+
 export type SessionEventType =
+  | "turn_liveness"
   | "user_message"
   | "assistant_delta"
   | "thought_delta"
@@ -465,6 +481,7 @@ export interface SessionEventPayloadMap {
   };
   turn_done: { message: ChatMessage; usage?: TurnUsageRecord };
   turn_error: { error: string };
+  turn_liveness: TurnLivenessPayload;
   turn_cancelled: { reason: string };
 }
 

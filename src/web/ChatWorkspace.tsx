@@ -36,6 +36,7 @@ import {
   createSession,
   deleteSession,
   discardSessionIfEmpty,
+  extendSessionTurn,
   fetchSessionFootprint,
   deleteSessionAttachment,
   dismissNotification,
@@ -89,6 +90,7 @@ import { getSkillPackInfo } from "./skillGroups.js";
 import { applySlashCompletion, findSlashTokenAtCaret } from "./slashToken.js";
 import { SessionListItem } from "./SessionListItem.js";
 import { QuestionDock } from "./QuestionDock.js";
+import { TurnLivenessBar, type TurnLivenessState } from "./TurnLivenessBar.js";
 import { detectAssistantQuestion } from "./questionDetection.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
 import { WorkspaceScopePopover } from "./WorkspaceScopePopover.js";
@@ -394,6 +396,8 @@ export function ChatWorkspace() {
   // Sessions that exist on the server but never received a prompt ("new chat"). They stay out of
   // the session list (Antigravity-style) and are discarded as soon as the user leaves them.
   const [blankSessionIds, setBlankSessionIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [turnLiveness, setTurnLiveness] = useState<TurnLivenessState | null>(null);
+  const [isExtendingTurn, setIsExtendingTurn] = useState(false);
   // Assistant replies whose detected question form was answered or dismissed.
   const [dismissedQuestionMessageIds, setDismissedQuestionMessageIds] = useState<
     ReadonlySet<string>
@@ -1046,6 +1050,7 @@ export function ChatWorkspace() {
     const cursorStore = getCursorStore();
     const controller = new AbortController();
     const seenEventIds = new Set<number>();
+    setTurnLiveness(null);
     const resolvedApprovalIds = new Set<string>();
     const resolvedQuestionIds = new Set<string>();
 
@@ -1136,7 +1141,30 @@ export function ChatWorkspace() {
       const isHistoricalAlreadyLoaded =
         detailCompletedAssistantTurn && event.id <= detailLatestEventId;
 
-      if (event.type === "user_message") {
+      if (
+        event.type === "user_message" ||
+        event.type === "turn_done" ||
+        event.type === "turn_error" ||
+        event.type === "turn_cancelled"
+      ) {
+        setTurnLiveness(null);
+      }
+
+      if (event.type === "turn_liveness") {
+        if (!isHistoricalAlreadyLoaded) {
+          const payload = event.payload;
+          setTurnLiveness((prev) => {
+            const base: TurnLivenessState = prev ?? { quietSince: null, limitAt: null };
+            if (payload.state === "quiet") {
+              return { ...base, quietSince: payload.quietSince };
+            }
+            if (payload.state === "near_limit") {
+              return { ...base, limitAt: payload.limitAt };
+            }
+            return { quietSince: null, limitAt: base.limitAt };
+          });
+        }
+      } else if (event.type === "user_message") {
         markSessionBlank(sessionId, false);
         pendingAssistantDelta = "";
         pendingThoughtDelta = "";
@@ -3345,6 +3373,29 @@ export function ChatWorkspace() {
                     />
                   ))}
                 </div>
+              )}
+
+              {isSending && turnLiveness && activeSessionId && (
+                <TurnLivenessBar
+                  liveness={turnLiveness}
+                  extending={isExtendingTurn}
+                  onKeepGoing={() => {
+                    const targetId = activeSessionId;
+                    setIsExtendingTurn(true);
+                    void extendSessionTurn(targetId)
+                      .then(() => {
+                        if (activeSessionIdRef.current === targetId) {
+                          setTurnLiveness((prev) => (prev ? { ...prev, limitAt: null } : prev));
+                        }
+                      })
+                      .catch((error: unknown) => {
+                        setWorkspaceError(
+                          error instanceof Error ? error.message : "Couldn't extend the turn"
+                        );
+                      })
+                      .finally(() => setIsExtendingTurn(false));
+                  }}
+                />
               )}
 
               {detectedQuestion && latestAssistantMessage && (

@@ -64,6 +64,7 @@ import type {
   UpdateSessionRequest,
   UpdateSessionResponse,
   SessionFootprint,
+  ExtendTurnResponse,
   UpdateSkillRequest,
   UpdateSkillResponse,
   UploadSessionAttachmentResponse,
@@ -76,9 +77,11 @@ import {
   AcpConfigError,
   createFakeAcpRuntime,
   findConfigOptionByRole,
+  TURN_EXTENSION_MS,
   TurnCancelledError,
   type AgentRuntime,
-  type PermissionRequestOutcome
+  type PermissionRequestOutcome,
+  type TurnControls
 } from "./acpRuntime.js";
 import { createTailscaleAuthMiddleware, type AuthVariables } from "./auth.js";
 import {
@@ -541,6 +544,8 @@ function createRelayAppWithResolvedRuntime(
   const eventBus = providedEventBus ?? createSessionEventBus();
   const notificationHub = createNotificationHub({ db, eventBus });
   const activeTurns = new Map<string, ActiveTurnState>();
+  // Runtime-provided controls ("Keep going") for running turns, keyed by session.
+  const turnControlsBySession = new Map<string, TurnControls>();
   const pendingApprovalWaiters = new Map<string, PendingApprovalWaiter>();
   const pendingQuestionWaiters = new Map<string, PendingQuestionWaiter>();
   const workspaceRoots: WorkspaceRoots = {
@@ -2723,6 +2728,19 @@ function createRelayAppWithResolvedRuntime(
           priorMessages,
           signal: abortController.signal,
           hasRunningBackgroundTasks: () => tracker.hasRunningTasks(),
+          onLiveness(update) {
+            if (abortController.signal.aborted) {
+              return;
+            }
+            safeAppendAndPublish(sessionId, "turn_liveness", update);
+          },
+          registerTurnControls(controls) {
+            if (controls) {
+              turnControlsBySession.set(sessionId, controls);
+            } else {
+              turnControlsBySession.delete(sessionId);
+            }
+          },
           onDelta(delta) {
             if (!delta || abortController.signal.aborted) {
               return;
@@ -3388,6 +3406,21 @@ function createRelayAppWithResolvedRuntime(
     pendingQuestionWaiters.get(questionId)?.resolve(answer);
 
     const payload: AnswerQuestionResponse = { question: outcome.question };
+    return c.json(payload, 200);
+  });
+
+  /** "Keep going": push the running turn's total time limit out by 30 minutes. */
+  app.post("/api/sessions/:id/turn/extend", (c) => {
+    const sessionId = c.req.param("id");
+    if (!db.sessionExists(sessionId)) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    const controls = activeTurns.has(sessionId) ? turnControlsBySession.get(sessionId) : undefined;
+    const limitAt = controls?.extend(TURN_EXTENSION_MS) ?? null;
+    if (!limitAt) {
+      return c.json(errorBody("conflict", "No running turn to extend"), 409);
+    }
+    const payload: ExtendTurnResponse = { limitAt };
     return c.json(payload, 200);
   });
 
