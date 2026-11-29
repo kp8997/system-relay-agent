@@ -45,7 +45,10 @@ import {
   type TurnToolCallRecord,
   type TurnUsageRecord,
   type TurnUsageSummary,
-  type SessionFootprint
+  type SessionFootprint,
+  type PushNotificationKind,
+  type PushSubscriptionRecord,
+  PUSH_NOTIFICATION_KINDS
 } from "../shared/chat.js";
 
 export interface CreateSessionInput {
@@ -57,6 +60,22 @@ export interface CreateSessionInput {
   model?: string | null;
   effort?: ReasoningEffort | null;
   title?: string;
+}
+
+export interface UpsertPushSubscriptionInput {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  deviceLabel: string;
+  kinds: PushNotificationKind[];
+}
+
+/** A push subscription including its encryption keys (server-side only). */
+export interface StoredPushSubscription {
+  record: PushSubscriptionRecord;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
 }
 
 export interface ListSessionsOptions {
@@ -240,6 +259,12 @@ export interface RelayDatabase {
   getSession(sessionId: string, options?: GetSessionOptions): GetSessionResponse | null;
   sessionExists(sessionId: string): boolean;
   deleteSession(sessionId: string): boolean;
+  upsertPushSubscription(input: UpsertPushSubscriptionInput): PushSubscriptionRecord;
+  listPushSubscriptions(): StoredPushSubscription[];
+  deletePushSubscription(id: string): boolean;
+  markPushSubscriptionSuccess(id: string, at: string): void;
+  getRelaySetting(key: string): string | null;
+  setRelaySetting(key: string, value: string): void;
   addMessage(input: AddMessageInput): ChatMessage;
   createPendingAttachment(input: CreatePendingAttachmentInput): MessageAttachmentRecord;
   getAttachment(sessionId: string, attachmentId: string): StoredMessageAttachment | null;
@@ -632,6 +657,22 @@ const AUXILIARY_TABLES_SQL = `
 
   CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_question_id
     ON notifications(question_id) WHERE question_id IS NOT NULL;
+
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id TEXT PRIMARY KEY,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    device_label TEXT NOT NULL,
+    kinds_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_success_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS relay_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
 `;
 
 interface MessageAttachmentRow {
@@ -692,6 +733,46 @@ function parseAcpConfigJson(raw: string): Record<string, string> {
   } catch {
     return {};
   }
+}
+
+interface PushSubscriptionRow {
+  id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  device_label: string;
+  kinds_json: string;
+  created_at: string;
+  last_success_at: string | null;
+}
+
+function parsePushKinds(raw: string): PushNotificationKind[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.filter((kind): kind is PushNotificationKind =>
+        (PUSH_NOTIFICATION_KINDS as readonly string[]).includes(kind as string)
+      );
+    }
+  } catch {
+    // Fall through to defaults.
+  }
+  return [...PUSH_NOTIFICATION_KINDS];
+}
+
+function mapPushSubscriptionRow(row: PushSubscriptionRow): StoredPushSubscription {
+  return {
+    record: {
+      id: row.id,
+      deviceLabel: row.device_label,
+      kinds: parsePushKinds(row.kinds_json),
+      createdAt: row.created_at,
+      lastSuccessAt: row.last_success_at
+    },
+    endpoint: row.endpoint,
+    p256dh: row.p256dh,
+    auth: row.auth
+  };
 }
 
 function mapSessionRow(row: SessionRow): SessionRecord {
@@ -1473,6 +1554,30 @@ export function createDatabase(dbPath: string): RelayDatabase {
            mode, model, effort, title, created_at, updated_at, pinned_at
     FROM sessions
     WHERE id = ?
+  `);
+  const upsertPushSubscriptionStmt = db.prepare(`
+    INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, device_label, kinds_json, created_at)
+    VALUES (@id, @endpoint, @p256dh, @auth, @device_label, @kinds_json, @created_at)
+    ON CONFLICT(endpoint) DO UPDATE SET
+      p256dh = excluded.p256dh,
+      auth = excluded.auth,
+      device_label = excluded.device_label,
+      kinds_json = excluded.kinds_json
+  `);
+  const getPushSubscriptionByEndpointStmt = db.prepare(`
+    SELECT * FROM push_subscriptions WHERE endpoint = ?
+  `);
+  const listPushSubscriptionsStmt = db.prepare(`
+    SELECT * FROM push_subscriptions ORDER BY created_at ASC
+  `);
+  const deletePushSubscriptionStmt = db.prepare(`DELETE FROM push_subscriptions WHERE id = ?`);
+  const markPushSuccessStmt = db.prepare(
+    `UPDATE push_subscriptions SET last_success_at = ? WHERE id = ?`
+  );
+  const getRelaySettingStmt = db.prepare(`SELECT value FROM relay_settings WHERE key = ?`);
+  const setRelaySettingStmt = db.prepare(`
+    INSERT INTO relay_settings (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `);
   const renameSessionStmt = db.prepare(`
     UPDATE sessions SET title = ?, title_locked = 1 WHERE id = ?
@@ -2659,6 +2764,35 @@ export function createDatabase(dbPath: string): RelayDatabase {
         pendingAttachments,
         ...(isPaginated ? { hasMoreMessages, totalMessageCount } : {})
       };
+    },
+    upsertPushSubscription(input: UpsertPushSubscriptionInput): PushSubscriptionRecord {
+      upsertPushSubscriptionStmt.run({
+        id: randomUUID(),
+        endpoint: input.endpoint,
+        p256dh: input.p256dh,
+        auth: input.auth,
+        device_label: input.deviceLabel,
+        kinds_json: JSON.stringify(input.kinds),
+        created_at: new Date().toISOString()
+      });
+      const row = getPushSubscriptionByEndpointStmt.get(input.endpoint) as PushSubscriptionRow;
+      return mapPushSubscriptionRow(row).record;
+    },
+    listPushSubscriptions(): StoredPushSubscription[] {
+      return (listPushSubscriptionsStmt.all() as PushSubscriptionRow[]).map(mapPushSubscriptionRow);
+    },
+    deletePushSubscription(id: string): boolean {
+      return deletePushSubscriptionStmt.run(id).changes > 0;
+    },
+    markPushSubscriptionSuccess(id: string, at: string): void {
+      markPushSuccessStmt.run(at, id);
+    },
+    getRelaySetting(key: string): string | null {
+      const row = getRelaySettingStmt.get(key) as { value: string } | undefined;
+      return row?.value ?? null;
+    },
+    setRelaySetting(key: string, value: string): void {
+      setRelaySettingStmt.run(key, value);
     },
     deleteSession(sessionId: string): boolean {
       return deleteSessionTx(sessionId);

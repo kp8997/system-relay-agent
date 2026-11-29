@@ -113,6 +113,13 @@ services:
       DOC_MAX_FILE_BYTES: "${DOC_MAX_FILE_BYTES:-26214400}"
       DOC_MAX_TOTAL_BYTES: "${DOC_MAX_TOTAL_BYTES:-524288000}"
       GITHUB_PAT: ${GITHUB_PAT:-}
+      # Turn limits (Phase 11): silence limit and total active-time limit per turn.
+      RELAY_ACP_IDLE_TIMEOUT_MS: "${RELAY_ACP_IDLE_TIMEOUT_MS:-1200000}"
+      RELAY_ACP_TURN_MAX_MS: "${RELAY_ACP_TURN_MAX_MS:-3600000}"
+      # OS push notifications (Phase 12). Keys are generated and stored in the DB when unset.
+      RELAY_VAPID_SUBJECT: ${RELAY_VAPID_SUBJECT:-}
+      RELAY_VAPID_PUBLIC_KEY: ${RELAY_VAPID_PUBLIC_KEY:-}
+      RELAY_VAPID_PRIVATE_KEY: ${RELAY_VAPID_PRIVATE_KEY:-}
       SANDBOX_GH_TOKEN: ${SANDBOX_GH_TOKEN:-}
       GITHUB_API_BASE_URL: ${GITHUB_API_BASE_URL:-https://api.github.com}
       GIT_AUTHOR_NAME: ${GIT_AUTHOR_NAME:-System Relay Agent}

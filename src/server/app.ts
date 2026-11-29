@@ -65,6 +65,9 @@ import type {
   UpdateSessionResponse,
   SessionFootprint,
   ExtendTurnResponse,
+  PushConfigResponse,
+  PushNotificationKind,
+  UpsertPushSubscriptionRequest,
   UpdateSkillRequest,
   UpdateSkillResponse,
   UploadSessionAttachmentResponse,
@@ -72,6 +75,7 @@ import type {
   InitRepoRequest,
   UpsertPullRequestRequest
 } from "../shared/chat.js";
+import { PUSH_NOTIFICATION_KINDS } from "../shared/chat.js";
 import type { HealthResponse } from "../shared/health.js";
 import {
   AcpConfigError,
@@ -161,6 +165,7 @@ import {
   type ProviderControl
 } from "./providerControl.js";
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
+import { createPushNotifier, type PushSendFn } from "./pushNotifier.js";
 import {
   createSessionAttachmentStore,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -192,6 +197,8 @@ export interface RelayAppDependencies {
   skillsGitCloneImpl?: GitCloneImpl;
   terminalSpawner?: TerminalSpawner;
   terminalIdleMs?: number;
+  /** Web Push sender override (tests). */
+  pushSend?: PushSendFn;
 }
 
 export interface RunningRelayServer {
@@ -524,7 +531,8 @@ function createRelayAppWithResolvedRuntime(
     providerControl: providedControl,
     eventBus: providedEventBus,
     githubTransport,
-    skillsGitCloneImpl
+    skillsGitCloneImpl,
+    pushSend
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -543,6 +551,14 @@ function createRelayAppWithResolvedRuntime(
     });
   const eventBus = providedEventBus ?? createSessionEventBus();
   const notificationHub = createNotificationHub({ db, eventBus });
+  const pushNotifier = createPushNotifier({ db, ...(pushSend ? { send: pushSend } : {}) });
+  const unsubscribePush = notificationHub.subscribe((event) => {
+    if (event.type === "notification_created") {
+      void pushNotifier.notify(event.notification).catch(() => {
+        // Push is best-effort; the in-app notification centre still has the record.
+      });
+    }
+  });
   const activeTurns = new Map<string, ActiveTurnState>();
   // Runtime-provided controls ("Keep going") for running turns, keyed by session.
   const turnControlsBySession = new Map<string, TurnControls>();
@@ -3409,6 +3425,65 @@ function createRelayAppWithResolvedRuntime(
     return c.json(payload, 200);
   });
 
+  // ---- OS push notifications -------------------------------------------------------------
+
+  app.get("/api/push/config", (c) => {
+    const payload: PushConfigResponse = {
+      publicKey: pushNotifier.publicKey,
+      subscriptions: db.listPushSubscriptions().map((item) => item.record)
+    };
+    return c.json(payload);
+  });
+
+  app.post("/api/push/subscriptions", async (c) => {
+    const body = await c.req.json<Partial<UpsertPushSubscriptionRequest>>().catch(() => null);
+    const sub = body?.subscription;
+    const endpoint = typeof sub?.endpoint === "string" ? sub.endpoint.trim() : "";
+    const p256dh = typeof sub?.keys?.p256dh === "string" ? sub.keys.p256dh.trim() : "";
+    const auth = typeof sub?.keys?.auth === "string" ? sub.keys.auth.trim() : "";
+    if (!/^https:\/\//.test(endpoint) || !p256dh || !auth) {
+      return c.json(errorBody("bad_request", "A push subscription with endpoint and keys is required"), 400);
+    }
+    const kinds =
+      Array.isArray(body?.kinds) && body.kinds.length > 0
+        ? body.kinds.filter((kind): kind is PushNotificationKind =>
+            (PUSH_NOTIFICATION_KINDS as readonly string[]).includes(kind)
+          )
+        : [...PUSH_NOTIFICATION_KINDS];
+    const deviceLabel =
+      typeof body?.deviceLabel === "string" && body.deviceLabel.trim()
+        ? body.deviceLabel.trim().slice(0, 80)
+        : "This device";
+    const record = db.upsertPushSubscription({ endpoint, p256dh, auth, deviceLabel, kinds });
+    return c.json(record, 201);
+  });
+
+  app.delete("/api/push/subscriptions/:id", (c) => {
+    const deleted = db.deletePushSubscription(c.req.param("id"));
+    return deleted
+      ? c.json({ deleted: true }, 200)
+      : c.json(errorBody("not_found", "Device not found"), 404);
+  });
+
+  app.post("/api/push/subscriptions/:id/test", async (c) => {
+    const delivered = await pushNotifier.sendTest(c.req.param("id"));
+    return delivered
+      ? c.json({ delivered: true }, 200)
+      : c.json(errorBody("push_failed", "The push service didn't accept the test notification"), 502);
+  });
+
+  /** Heartbeat from a device with the app on screen: its pushes are skipped meanwhile. */
+  app.post("/api/push/presence", async (c) => {
+    const body = await c.req
+      .json<{ subscriptionId?: unknown; visible?: unknown }>()
+      .catch(() => null);
+    if (!body || typeof body.subscriptionId !== "string") {
+      return c.json(errorBody("bad_request", "subscriptionId is required"), 400);
+    }
+    pushNotifier.notePresence(body.subscriptionId, body.visible !== false);
+    return c.body(null, 204);
+  });
+
   /** "Keep going": push the running turn's total time limit out by 30 minutes. */
   app.post("/api/sessions/:id/turn/extend", (c) => {
     const sessionId = c.req.param("id");
@@ -3463,6 +3538,7 @@ function createRelayAppWithResolvedRuntime(
   return {
     app,
     dispose: () => {
+      unsubscribePush();
       notificationHub.dispose();
     }
   };

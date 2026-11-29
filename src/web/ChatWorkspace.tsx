@@ -90,6 +90,7 @@ import { getSkillPackInfo } from "./skillGroups.js";
 import { applySlashCompletion, findSlashTokenAtCaret } from "./slashToken.js";
 import { SessionListItem } from "./SessionListItem.js";
 import { QuestionDock } from "./QuestionDock.js";
+import { getStoredSubscriptionId, parseDeepLink, reportPresence } from "./pushClient.js";
 import { TurnLivenessBar, type TurnLivenessState } from "./TurnLivenessBar.js";
 import { detectAssistantQuestion } from "./questionDetection.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
@@ -649,6 +650,59 @@ export function ChatWorkspace() {
     return () => window.removeEventListener("pagehide", handlePageHide);
   }, []);
 
+  // OS push: tell the relay while this device has the app on screen (so it skips pushing here),
+  // and open the session a tapped notification points at.
+  useEffect(() => {
+    const report = () => void reportPresence(document.visibilityState === "visible");
+    report();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        report();
+      }
+    }, 15_000);
+    document.addEventListener("visibilitychange", report);
+    window.addEventListener("pagehide", report);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", report);
+      window.removeEventListener("pagehide", report);
+    };
+  }, []);
+
+  const openDeepLink = useCallback((url: string) => {
+    const link = parseDeepLink(url);
+    if (!link) {
+      return;
+    }
+    selectSessionRef.current(link.sessionId);
+    setNotificationsOpen(false);
+    if (link.notificationId) {
+      void markNotificationRead(link.notificationId).catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    if (window.location.search.includes("session=")) {
+      openDeepLink(window.location.href);
+      // Drop the query so a reload doesn't jump back to this session.
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+    if (typeof navigator === "undefined" || !navigator.serviceWorker) {
+      return;
+    }
+    const handleMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; url?: string } | null;
+      if (data?.type === "relay-open" && typeof data.url === "string") {
+        openDeepLink(data.url);
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", handleMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", handleMessage);
+  }, [openDeepLink]);
+
   const handleRenameSession = useCallback(async (sessionId: string, title: string) => {
     const updated = await updateSession(sessionId, { title });
     setSessions((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
@@ -899,6 +953,8 @@ export function ChatWorkspace() {
 
             if (
               browserAlertsEnabledRef.current &&
+              // With OS push on, the service worker shows the notification instead.
+              !getStoredSubscriptionId() &&
               typeof Notification !== "undefined" &&
               Notification.permission === "granted" &&
               typeof document !== "undefined" &&

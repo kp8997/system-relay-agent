@@ -1,7 +1,7 @@
 # Phase 12 Spec: Reasoning Timer & OS Push Notifications
 
 - **Target modules:** `src/web/InteractiveCards.tsx` (ThoughtBlock), `src/web/MessageTurnItem.tsx`, `src/server/db.ts`, `src/server/notificationHub.ts`, new `src/server/pushNotifier.ts`, new `public/sw.js`, `src/web/ChatWorkspace.tsx`, `src/web/NotificationCenter.tsx`
-- **Status:** Draft. Waiting for user review.
+- **Status:** Implemented on the PR #65 branch (2026-11-29). Needs on-device checks (Home Screen PWA on iPhone/iPad, macOS Safari and Chrome).
 - **Source:** user feedback on 2026-11-29 (iPad screenshot of a live turn showing "Reasoning…" with no timer).
 - **Base:** stacked on PR #65 (`feat/phase-11-mobile-liveness-questions-sessions`), because it builds on the `turn_liveness` and notification code there.
 

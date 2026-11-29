@@ -20,6 +20,12 @@ export default tseslint.config(
     }
   },
   {
+    files: ["public/sw.js"],
+    languageOptions: {
+      globals: globals.serviceworker
+    }
+  },
+  {
     files: ["src/server/**/*.ts", "*.ts", "*.js"],
     languageOptions: {
       globals: globals.node

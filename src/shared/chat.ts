@@ -403,6 +403,51 @@ export type TurnLivenessPayload =
   | { state: "active" }
   | { state: "near_limit"; limitAt: string };
 
+/** Notification kinds a device can receive as OS push notifications. */
+export const PUSH_NOTIFICATION_KINDS = [
+  "approval_required",
+  "question_required",
+  "turn_done",
+  "turn_error"
+] as const;
+export type PushNotificationKind = (typeof PUSH_NOTIFICATION_KINDS)[number];
+
+export interface PushSubscriptionRecord {
+  id: string;
+  deviceLabel: string;
+  kinds: PushNotificationKind[];
+  createdAt: string;
+  lastSuccessAt: string | null;
+}
+
+export interface PushConfigResponse {
+  /** VAPID public key (base64url) for PushManager.subscribe. */
+  publicKey: string;
+  subscriptions: PushSubscriptionRecord[];
+}
+
+export interface UpsertPushSubscriptionRequest {
+  subscription: { endpoint: string; keys: { p256dh: string; auth: string } };
+  deviceLabel: string;
+  kinds?: PushNotificationKind[];
+}
+
+/** Payload delivered to the service worker (encrypted by Web Push). */
+export interface PushNotificationPayload {
+  title: string;
+  body: string;
+  /** Same tag replaces the previous notification for that session and kind. */
+  tag: string;
+  /** Deep link opened when the notification is tapped. */
+  url: string;
+  notificationId: string | null;
+  sessionId: string | null;
+  kind: PushNotificationKind | "test";
+  approvalId?: string;
+  /** Approve / Always approve / Deny, in priority order (the OS may show fewer). */
+  actions?: Array<{ action: "approve" | "approve_session" | "deny"; title: string }>;
+}
+
 export interface ExtendTurnResponse {
   /** When the extended turn limit now ends. */
   limitAt: string;
