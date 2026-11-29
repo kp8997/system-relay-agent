@@ -260,7 +260,33 @@ export function extractSupportsImagePrompt(
   return (promptCaps as Record<string, unknown>).image === true;
 }
 
+/**
+ * Sent once per ACP connection (first turn): teaches the agent to ask multiple-choice questions
+ * in a fenced `relay-question` block, which the web client renders as a clickable question form.
+ */
+export const RELAY_QUESTION_PROTOCOL_NOTE = [
+  "---",
+  "Relay app note (applies to this whole conversation): when you need the user to choose between options before you continue, end your reply with exactly one fenced block so the app can show a clickable form, then stop and wait for the answer:",
+  "```relay-question",
+  '{"question":"Which identity should I use for the commit?","options":[{"label":"Short label","description":"One-line detail"}],"multiSelect":false,"allowFreeText":true}',
+  "```",
+  "Use 2-6 options with short labels. Only use the block for real choices, not for every reply."
+].join("\n");
+
 export function formatPromptWithContext(input: {
+  prompt: string;
+  repoName: string | null;
+  attachedScopePaths?: readonly string[];
+  priorMessages?: readonly ChatMessage[];
+  fallbackImages?: readonly TurnImageAttachment[];
+  /** Append the one-time relay-question protocol note after the request. */
+  includeQuestionProtocol?: boolean;
+}): string {
+  const body = formatPromptBody(input);
+  return input.includeQuestionProtocol ? `${body}\n\n${RELAY_QUESTION_PROTOCOL_NOTE}` : body;
+}
+
+function formatPromptBody(input: {
   prompt: string;
   repoName: string | null;
   attachedScopePaths?: readonly string[];
@@ -1280,6 +1306,8 @@ export class LiveAcpConnection {
   private broken = false;
   private stdoutBuffer = "";
   private stderrText = "";
+  /** The relay-question protocol note goes out with the first prompt of each connection. */
+  private questionProtocolSent = false;
   private nextRequestId = 1;
   private termTimer: NodeJS.Timeout | undefined;
   private killTimer: NodeJS.Timeout | undefined;
@@ -1998,8 +2026,10 @@ export class LiveAcpConnection {
             attachedScopePaths: input.attachedScopePaths,
             priorMessages: options.includePriorHistory ? input.priorMessages : undefined,
             fallbackImages:
-              turnImages.length > 0 && !supportsImagePrompt ? turnImages : undefined
+              turnImages.length > 0 && !supportsImagePrompt ? turnImages : undefined,
+            includeQuestionProtocol: !this.questionProtocolSent
           });
+          this.questionProtocolSent = true;
           const promptBlocks: Array<Record<string, unknown>> = [{ type: "text", text: promptText }];
           if (turnImages.length > 0 && supportsImagePrompt) {
             for (const image of turnImages) {

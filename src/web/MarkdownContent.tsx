@@ -1,6 +1,7 @@
 import { createContext, isValidElement, lazy, type ReactNode, Suspense, useContext, useMemo, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { parseRelayQuestionJson, RELAY_QUESTION_LANGUAGE } from "./questionDetection.js";
 import {
   type ExplorerFileTarget,
   parseInlineFileToken,
@@ -218,6 +219,42 @@ function InlineCodeRenderer({ className, children }: { className?: string; child
   );
 }
 
+/**
+ * Transcript view of a ```relay-question block: the question and its options as plain text.
+ * The interactive form itself is docked above the composer (QuestionDock).
+ */
+function RelayQuestionSummary({ code }: { code: string }) {
+  const question = parseRelayQuestionJson(code);
+  if (!question) {
+    return (
+      <p className="my-2 text-xs italic text-zinc-500" aria-live="polite">
+        Preparing a question…
+      </p>
+    );
+  }
+  return (
+    <div
+      aria-label="Agent question"
+      className="my-2 flex flex-col gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-2.5"
+    >
+      <p className="text-[13px] font-medium text-zinc-100">{question.question}</p>
+      <ol className="flex list-none flex-col gap-1 p-0 text-xs text-zinc-300">
+        {question.options.map((option) => (
+          <li key={option.id} className="flex gap-2">
+            <span className="font-mono text-zinc-500">{option.marker}.</span>
+            <span>
+              {option.label}
+              {option.description && (
+                <span className="text-zinc-500"> — {option.description}</span>
+              )}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
 function PreCodeBlock({ children }: { children: ReactNode }) {
   const isStreaming = useContext(StreamingMarkdownContext);
   const childElement = Array.isArray(children) ? children[0] : children;
@@ -231,6 +268,9 @@ function PreCodeBlock({ children }: { children: ReactNode }) {
           <LazyMermaidBlock code={code} isStreaming={isStreaming} />
         </Suspense>
       );
+    }
+    if (language.toLowerCase() === RELAY_QUESTION_LANGUAGE) {
+      return <RelayQuestionSummary code={code} />;
     }
     return <CodeBlock language={language} code={code} />;
   }

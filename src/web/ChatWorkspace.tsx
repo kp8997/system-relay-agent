@@ -1,4 +1,4 @@
-import { type FormEvent, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { type FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AGY_MODEL_PRESETS,
   DEFAULT_PROVIDER_ID,
@@ -88,6 +88,8 @@ import { formatFullTimestamp, formatRelativeTimeShort } from "./relativeTime.js"
 import { getSkillPackInfo } from "./skillGroups.js";
 import { applySlashCompletion, findSlashTokenAtCaret } from "./slashToken.js";
 import { SessionListItem } from "./SessionListItem.js";
+import { QuestionDock } from "./QuestionDock.js";
+import { detectAssistantQuestion } from "./questionDetection.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
 import { WorkspaceScopePopover } from "./WorkspaceScopePopover.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
@@ -392,6 +394,10 @@ export function ChatWorkspace() {
   // Sessions that exist on the server but never received a prompt ("new chat"). They stay out of
   // the session list (Antigravity-style) and are discarded as soon as the user leaves them.
   const [blankSessionIds, setBlankSessionIds] = useState<ReadonlySet<string>>(() => new Set());
+  // Assistant replies whose detected question form was answered or dismissed.
+  const [dismissedQuestionMessageIds, setDismissedQuestionMessageIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
   const [sessionTitleInput, setSessionTitleInput] = useState<string>("");
   const [workspaceScopeOpen, setWorkspaceScopeOpen] = useState<boolean>(false);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState<boolean>(false);
@@ -1943,6 +1949,25 @@ export function ChatWorkspace() {
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
 
+  // A question the agent asked in plain text (or a relay-question block) in its latest reply.
+  const lastMessage = messages.at(-1) ?? null;
+  const latestAssistantMessage =
+    lastMessage && lastMessage.role === "assistant" ? lastMessage : null;
+  const latestAssistantContent = latestAssistantMessage?.content ?? "";
+  const detectedQuestionCandidate = useMemo(
+    () => (latestAssistantContent ? detectAssistantQuestion(latestAssistantContent) : null),
+    [latestAssistantContent]
+  );
+  const detectedQuestion =
+    detectedQuestionCandidate &&
+    latestAssistantMessage &&
+    !isSending &&
+    pendingQuestions.length === 0 &&
+    pendingApprovals.length === 0 &&
+    !dismissedQuestionMessageIds.has(latestAssistantMessage.id)
+      ? detectedQuestionCandidate
+      : null;
+
   const activeRepoName = activeSession?.repoName ?? null;
   useEffect(() => {
     setRepoSyncStatus(null);
@@ -3320,6 +3345,25 @@ export function ChatWorkspace() {
                     />
                   ))}
                 </div>
+              )}
+
+              {detectedQuestion && latestAssistantMessage && (
+                <QuestionDock
+                  question={detectedQuestion}
+                  busy={isSending}
+                  onSubmit={(answer) => {
+                    setDismissedQuestionMessageIds((prev) =>
+                      new Set(prev).add(latestAssistantMessage.id)
+                    );
+                    void sendPromptText(answer);
+                  }}
+                  onDismiss={() => {
+                    setDismissedQuestionMessageIds((prev) =>
+                      new Set(prev).add(latestAssistantMessage.id)
+                    );
+                    promptTextareaRef.current?.focus();
+                  }}
+                />
               )}
 
               {showApprovePlanCta && (
