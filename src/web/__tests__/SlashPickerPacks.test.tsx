@@ -186,4 +186,35 @@ describe("ChatWorkspace Pack-Aware Slash Command Picker (#44)", () => {
       expect(within(listbox).queryByText("/compact")).toBeNull();
     });
   });
+
+  it("suggests commands for a second /token and replaces only that token", async () => {
+    render(<ChatWorkspace />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /UI cleanup/ }));
+    const promptInput = (await screen.findByLabelText("Prompt")) as HTMLTextAreaElement;
+
+    const typed = "/tdd then /pol";
+    fireEvent.change(promptInput, {
+      target: { value: typed, selectionStart: typed.length, selectionEnd: typed.length }
+    });
+
+    const listbox = await screen.findByRole("listbox", { name: "Slash commands menu" });
+    await waitFor(() => {
+      expect(within(listbox).getByText("/polish")).toBeTruthy();
+      expect(within(listbox).queryByText("/tdd")).toBeNull();
+    });
+
+    fireEvent.keyDown(promptInput, { key: "Enter" });
+    await waitFor(() => {
+      expect(promptInput.value).toBe("/tdd then /polish ");
+    });
+    expect(screen.queryByRole("listbox", { name: "Slash commands menu" })).toBeNull();
+
+    // A path containing "/" mid-word never opens the menu.
+    const pathText = "look at src/web";
+    fireEvent.change(promptInput, {
+      target: { value: pathText, selectionStart: pathText.length, selectionEnd: pathText.length }
+    });
+    expect(screen.queryByRole("listbox", { name: "Slash commands menu" })).toBeNull();
+  });
 });

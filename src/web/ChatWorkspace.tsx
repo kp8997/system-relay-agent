@@ -83,6 +83,7 @@ import type { ProviderInspectorTab } from "./ProviderInspector.js";
 import { isSameResource } from "./ResourceChips.js";
 import { formatFullTimestamp, formatRelativeTimeShort } from "./relativeTime.js";
 import { getSkillPackInfo } from "./skillGroups.js";
+import { applySlashCompletion, findSlashTokenAtCaret } from "./slashToken.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
 import { WorkspaceScopePopover } from "./WorkspaceScopePopover.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
@@ -425,6 +426,8 @@ export function ChatWorkspace() {
 
   const [promptInput, setPromptInput] = useState<string>("");
   const [activeSlashIndex, setActiveSlashIndex] = useState<number>(0);
+  const [promptCaret, setPromptCaret] = useState<number>(0);
+  const [dismissedSlashStart, setDismissedSlashStart] = useState<number | null>(null);
   const [streamStatus, setStreamStatus] = useState<"idle" | "live" | "reconnecting">("idle");
   const [reconnectingAfterId, setReconnectingAfterId] = useState<number | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
@@ -2032,10 +2035,12 @@ export function ChatWorkspace() {
     return items;
   })();
 
-  const slashPrefixMatch = /^\/([^\s]*)$/.exec(promptInput);
-  const slashQuery = slashPrefixMatch ? slashPrefixMatch[1]!.toLowerCase() : "";
+  const caretSlashToken = findSlashTokenAtCaret(promptInput, promptCaret);
+  const activeSlashToken =
+    caretSlashToken && caretSlashToken.start !== dismissedSlashStart ? caretSlashToken : null;
+  const slashQuery = activeSlashToken ? activeSlashToken.query : "";
   const isSlashMenuVisible =
-    mergedSlashItems.length > 0 && (slashMenuOpen || slashPrefixMatch !== null);
+    mergedSlashItems.length > 0 && (slashMenuOpen || activeSlashToken !== null);
   const filteredCommands = slashQuery
     ? mergedSlashItems.filter(
         (cmd) =>
@@ -2051,6 +2056,45 @@ export function ChatWorkspace() {
   useEffect(() => {
     setActiveSlashIndex(0);
   }, [slashQuery, isSlashMenuVisible]);
+
+  // A dismissed (Esc) slash token stays dismissed only while the caret remains in it.
+  useEffect(() => {
+    if (dismissedSlashStart !== null && caretSlashToken?.start !== dismissedSlashStart) {
+      setDismissedSlashStart(null);
+    }
+  }, [caretSlashToken?.start, dismissedSlashStart]);
+
+  const applySlashCommand = (name: string) => {
+    const textarea = promptTextareaRef.current;
+    const caret = textarea?.selectionStart ?? promptCaret;
+    const token = findSlashTokenAtCaret(promptInput, caret);
+    let baseText = promptInput;
+    let insertAt = caret;
+    if (!token && caret > 0 && !/\s/.test(promptInput[caret - 1]!)) {
+      // Opened from the "/" button mid-word: keep the new command as its own word.
+      baseText = `${promptInput.slice(0, caret)} ${promptInput.slice(caret)}`;
+      insertAt = caret + 1;
+    }
+    const completion = applySlashCompletion(
+      baseText,
+      token ?? { start: insertAt, end: insertAt },
+      name
+    );
+    setPromptInput(completion.value);
+    setPromptCaret(completion.caret);
+    if (activeSessionId) {
+      writeSessionDraft(activeSessionId, completion.value);
+    }
+    setSlashMenuOpen(false);
+    requestAnimationFrame(() => {
+      const el = promptTextareaRef.current;
+      if (!el) {
+        return;
+      }
+      el.focus();
+      el.setSelectionRange(completion.caret, completion.caret);
+    });
+  };
 
   useEffect(() => {
     if (!pendingJumpMessageId || !activeSessionId) {
@@ -3245,15 +3289,8 @@ export function ChatWorkspace() {
                           type="button"
                           role="option"
                           aria-selected={isOptionActive}
-                          onClick={() => {
-                            const nextVal = `/${cmd.name} `;
-                            setPromptInput(nextVal);
-                            if (activeSessionId) {
-                              writeSessionDraft(activeSessionId, nextVal);
-                            }
-                            setSlashMenuOpen(false);
-                            promptTextareaRef.current?.focus();
-                          }}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => applySlashCommand(cmd.name)}
                           className={`flex min-h-11 items-center justify-between gap-3 rounded-lg px-3 py-1.5 text-left text-xs text-zinc-200 transition hover:bg-zinc-800 sm:min-h-9 ${
                             isOptionActive ? "bg-zinc-800 text-zinc-50" : ""
                           }`}
@@ -3421,8 +3458,10 @@ export function ChatWorkspace() {
                         ? `slash-option-${filteredCommands[safeSlashIndex]!.name}`
                         : undefined
                     }
+                    onSelect={(e) => setPromptCaret(e.currentTarget.selectionStart ?? 0)}
                     onChange={(e) => {
                       const next = e.target.value;
+                      setPromptCaret(e.target.selectionStart ?? next.length);
                       setPromptInput(next);
                       if (activeSessionId) {
                         writeSessionDraft(activeSessionId, next);
@@ -3449,18 +3488,16 @@ export function ChatWorkspace() {
                           const chosen = filteredCommands[safeSlashIndex];
                           if (chosen) {
                             e.preventDefault();
-                            const nextVal = `/${chosen.name} `;
-                            setPromptInput(nextVal);
-                            if (activeSessionId) {
-                              writeSessionDraft(activeSessionId, nextVal);
-                            }
-                            setSlashMenuOpen(false);
+                            applySlashCommand(chosen.name);
                             return;
                           }
                         }
                         if (e.key === "Escape") {
                           e.preventDefault();
                           setSlashMenuOpen(false);
+                          if (caretSlashToken) {
+                            setDismissedSlashStart(caretSlashToken.start);
+                          }
                           return;
                         }
                       }
