@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ProviderSummary,
+  TaskImageRef,
   RepoSummary,
   TaskAutonomy,
   TaskFields,
@@ -20,8 +21,17 @@ import {
   runTaskAgain,
   saveTask,
   setTaskAutoRun,
-  stopTask
+  stopTask,
+  fetchAgentSettings,
+  fetchProviderCapabilities,
+  uploadTaskImage
 } from "./chatClient.js";
+import { modelChoices } from "./AgentDefaultsPanel.js";
+import { ImageIcon, XIcon } from "./icons.js";
+import { formatBytesCompact } from "./imageMeta.js";
+
+/** Same limit as images on a chat message: they're sent with the task's first prompt. */
+const MAX_TASK_IMAGES = 4;
 
 export interface TasksPanelProps {
   repos: readonly RepoSummary[];
@@ -102,6 +112,7 @@ interface Draft {
   runs: TaskRunRecord[];
   lastError: string | null;
   verifications: VerificationJobRecord[];
+  images: TaskImageRef[];
 }
 
 /** Tasks view of the Library: PRDs listed by date, with an editor for fields and Markdown. */
@@ -119,6 +130,27 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const [uploadingImages, setUploadingImages] = useState(0);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const [defaultAgentId, setDefaultAgentId] = useState<string>("");
+  const [modelsByAgent, setModelsByAgent] = useState<Record<string, Array<{ value: string; name: string }>>>({});
+
+  // Model choices come from each agent's own model list (the same one the composer shows).
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchAgentSettings(controller.signal)
+      .then((settings) => setDefaultAgentId(settings.defaultProviderId))
+      .catch(() => setDefaultAgentId(providers.find((provider) => provider.isDefault)?.id ?? ""));
+    for (const provider of providers) {
+      void fetchProviderCapabilities(provider.id, { signal: controller.signal })
+        .then((caps) => setModelsByAgent((prev) => ({ ...prev, [provider.id]: modelChoices(caps.configOptions) })))
+        .catch(() => {
+          // Without a list the model can still be typed.
+        });
+    }
+    return () => controller.abort();
+  }, [providers]);
 
   const reload = useCallback(async () => {
     setTasks(await fetchTasks());
@@ -189,7 +221,7 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
   const openTask = (task: TaskRecord) =>
     guard(() => {
       void fetchTask(task.id)
-        .then((loaded) => loadDraft({ id: loaded.task.id, fields: loaded.task, body: loaded.body, autoRun: loaded.task.autoRun, state: loaded.task.state, runs: loaded.runs ?? [], lastError: loaded.task.lastError, verifications: loaded.verifications ?? [] }))
+        .then((loaded) => loadDraft({ id: loaded.task.id, fields: loaded.task, body: loaded.body, autoRun: loaded.task.autoRun, state: loaded.task.state, runs: loaded.runs ?? [], lastError: loaded.task.lastError, verifications: loaded.verifications ?? [], images: loaded.images ?? [] }))
         .catch((error: unknown) => setMessage({ tone: "error", text: error instanceof Error ? error.message : "Couldn't open task" }));
     });
 
@@ -198,10 +230,10 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
       void fetchTaskTemplate()
         .then((template) => {
           const body = template.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").replace(/^\n+/, "");
-          loadDraft({ id: null, fields: { ...EMPTY_FIELDS }, body, autoRun: false, state: "draft", runs: [], lastError: null, verifications: [] });
+          loadDraft({ id: null, fields: { ...EMPTY_FIELDS }, body, autoRun: false, state: "draft", runs: [], lastError: null, verifications: [], images: [] });
           setDirty(true);
         })
-        .catch(() => loadDraft({ id: null, fields: { ...EMPTY_FIELDS }, body: "## Goal\n\n", autoRun: false, state: "draft", runs: [], lastError: null, verifications: [] }));
+        .catch(() => loadDraft({ id: null, fields: { ...EMPTY_FIELDS }, body: "## Goal\n\n", autoRun: false, state: "draft", runs: [], lastError: null, verifications: [], images: [] }));
     });
 
   const downloadTemplate = async () => {
@@ -254,13 +286,13 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
     setMessage(null);
     try {
       const saved = draft.id
-        ? await saveTask(draft.id, { fields, body: draft.body })
-        : await createTask({ fields, body: draft.body });
+        ? await saveTask(draft.id, { fields, body: draft.body, images: draft.images.map((image) => image.name) })
+        : await createTask({ fields, body: draft.body, images: draft.images.map((image) => image.name) });
       if (!draft.id && draft.autoRun) {
         await setTaskAutoRun(saved.task.id, true);
       }
       await reload();
-      loadDraft({ id: saved.task.id, fields: saved.task, body: saved.body, autoRun: draft.autoRun || saved.task.autoRun, state: saved.task.state, runs: saved.runs ?? [], lastError: saved.task.lastError, verifications: saved.verifications ?? [] });
+      loadDraft({ id: saved.task.id, fields: saved.task, body: saved.body, autoRun: draft.autoRun || saved.task.autoRun, state: saved.task.state, runs: saved.runs ?? [], lastError: saved.task.lastError, verifications: saved.verifications ?? [], images: saved.images ?? [] });
       setMessage({ tone: "ok", text: `Saved to ${saved.task.path}` });
     } catch (error) {
       setMessage({ tone: "error", text: error instanceof Error ? error.message : "Couldn't save" });
@@ -287,6 +319,42 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
     }
   };
 
+  /** Paste, drop or pick images: uploaded right away, saved with the task. */
+  const addImages = async (files: readonly File[]) => {
+    const images = files.filter((file) => file.type.startsWith("image/"));
+    if (images.length === 0 || !draft) {
+      return;
+    }
+    const room = MAX_TASK_IMAGES - draft.images.length - uploadingImages;
+    if (room <= 0) {
+      setImageError(`A task can have up to ${MAX_TASK_IMAGES} images.`);
+      return;
+    }
+    setImageError(images.length > room ? `Only ${room} more image${room === 1 ? "" : "s"} fit (max ${MAX_TASK_IMAGES}).` : null);
+    for (const file of images.slice(0, room)) {
+      setUploadingImages((count) => count + 1);
+      try {
+        const uploaded = await uploadTaskImage(file, file.name || "pasted-image.png");
+        setDraft((prev) =>
+          prev && !prev.images.some((image) => image.name === uploaded.name)
+            ? { ...prev, images: [...prev.images, uploaded] }
+            : prev
+        );
+        setDirty(true);
+      } catch (error) {
+        setImageError(error instanceof Error ? error.message : "Couldn't upload the image");
+      } finally {
+        setUploadingImages((count) => count - 1);
+      }
+    }
+  };
+
+  const removeImage = (name: string) => {
+    setDraft((prev) => (prev ? { ...prev, images: prev.images.filter((image) => image.name !== name) } : prev));
+    setImageError(null);
+    setDirty(true);
+  };
+
   const remove = async () => {
     if (!draft?.id) {
       return;
@@ -305,6 +373,16 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
     }
   };
 
+  const modelOptions = (() => {
+    if (!draft) {
+      return [];
+    }
+    const options = modelsByAgent[draft.fields.agent ?? defaultAgentId] ?? [];
+    const current = draft.fields.model;
+    // Keep a model set in an uploaded PRD visible even when the agent doesn't list it.
+    return current && !options.some((option) => option.value === current) ? [...options, { value: current, name: current }] : options;
+  })();
+
   const suggested = draft ? suggestTaskAutonomy({ repo: draft.fields.repo, context: splitList(contextText) }, draft.body) : "ask";
   const selectClass =
     "min-h-9 rounded-lg border border-zinc-700 bg-zinc-950 px-2 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none";
@@ -317,7 +395,7 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
         <button
           type="button"
           onClick={newTask}
-          className="min-h-9 rounded-lg bg-sky-500 px-3 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400"
+          className="min-h-9 rounded-lg border border-sky-500 bg-sky-500 px-3 text-xs font-semibold text-zinc-950 transition hover:border-sky-400 hover:bg-sky-400"
         >
           + New task
         </button>
@@ -446,8 +524,32 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <label className="flex flex-col gap-1 text-[11px] text-zinc-400">
                   Agent
-                  <select aria-label="Task agent" value={draft.fields.agent ?? ""} onChange={(e) => updateField("agent", e.target.value || null)} className={selectClass}>
-                    <option value="">Default agent</option>
+                  <select
+                    aria-label="Task agent"
+                    value={draft.fields.agent ?? ""}
+                    onChange={(e) => {
+                      const agent = e.target.value || null;
+                      const choices = modelsByAgent[agent ?? defaultAgentId] ?? [];
+                      setDraft((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              fields: {
+                                ...prev.fields,
+                                agent,
+                                // A model belongs to one agent: drop it when the new agent doesn't have it.
+                                model: prev.fields.model && choices.some((choice) => choice.value === prev.fields.model) ? prev.fields.model : null
+                              }
+                            }
+                          : prev
+                      );
+                      setDirty(true);
+                    }}
+                    className={selectClass}
+                  >
+                    <option value="">
+                      Default agent{defaultAgentId ? ` (${(providers.find((p) => p.id === defaultAgentId)?.displayName ?? defaultAgentId).replace(/\s*\(.*\)$/, "")})` : ""}
+                    </option>
                     {providers.map((provider) => (
                       <option key={provider.id} value={provider.id}>{provider.displayName}</option>
                     ))}
@@ -455,7 +557,16 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                 </label>
                 <label className="flex flex-col gap-1 text-[11px] text-zinc-400">
                   Model (optional)
-                  <input aria-label="Task model" value={draft.fields.model ?? ""} onChange={(e) => updateField("model", e.target.value.trim() || null)} placeholder="Agent default" className={inputClass} />
+                  {modelOptions.length > 0 ? (
+                    <select aria-label="Task model" value={draft.fields.model ?? ""} onChange={(e) => updateField("model", e.target.value || null)} className={selectClass}>
+                      <option value="">Agent default</option>
+                      {modelOptions.map((option) => (
+                        <option key={option.value} value={option.value}>{option.name}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input aria-label="Task model" value={draft.fields.model ?? ""} onChange={(e) => updateField("model", e.target.value.trim() || null)} placeholder="Agent default" className={inputClass} />
+                  )}
                 </label>
                 <label className="flex flex-col gap-1 text-[11px] text-zinc-400">
                   Repository
@@ -503,11 +614,88 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                   )}
                 </label>
               </div>
-              <label className="flex flex-col gap-1 text-[11px] text-zinc-400">
-                PRD (Markdown)
+              <div className="flex flex-col gap-1 text-[11px] text-zinc-400">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="task-prd-body">PRD (Markdown)</label>
+                  <button
+                    type="button"
+                    onClick={() => imageInputRef.current?.click()}
+                    disabled={draft.images.length + uploadingImages >= MAX_TASK_IMAGES}
+                    className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 text-[11px] text-zinc-200 transition hover:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5" />
+                    Add image
+                  </button>
+                  <input
+                    ref={imageInputRef}
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    hidden
+                    aria-label="Add images to the PRD"
+                    onChange={(e) => {
+                      void addImages(Array.from(e.target.files ?? []));
+                      e.target.value = "";
+                    }}
+                  />
+                </div>
+                {(draft.images.length > 0 || uploadingImages > 0) && (
+                  <div aria-label="PRD images" className="flex flex-wrap gap-2">
+                    {draft.images.map((image) => (
+                      <div
+                        key={image.name}
+                        className="relative flex items-center gap-2 rounded-xl border border-zinc-700/80 bg-zinc-950/90 p-1.5 pr-7 text-[11px]"
+                      >
+                        <a href={image.url} target="_blank" rel="noreferrer" className="h-11 w-11 shrink-0 cursor-zoom-in overflow-hidden rounded-lg border border-zinc-800">
+                          <img src={image.url} alt={`PRD image ${image.name}`} className="h-full w-full object-cover" />
+                        </a>
+                        <div className="flex min-w-0 max-w-36 flex-col">
+                          <span className="truncate font-medium text-zinc-200">{image.name}</span>
+                          {image.sizeBytes !== undefined && (
+                            <span className="font-mono text-[10px] text-zinc-400">{formatBytesCompact(image.sizeBytes)}</span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          aria-label={`Remove ${image.name}`}
+                          onClick={() => removeImage(image.name)}
+                          className="absolute top-1 right-1 flex h-5 w-5 cursor-pointer items-center justify-center rounded-full bg-zinc-800/90 text-zinc-300 transition hover:bg-zinc-700 hover:text-white"
+                        >
+                          <XIcon className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                    {uploadingImages > 0 && (
+                      <div className="flex items-center gap-2 rounded-xl border border-dashed border-zinc-700 p-1.5 px-3 text-[10px] text-sky-300">
+                        Uploading {uploadingImages}…
+                      </div>
+                    )}
+                  </div>
+                )}
+                {imageError && <p role="status" className="text-[11px] text-amber-300">{imageError}</p>}
                 <textarea
+                  id="task-prd-body"
                   aria-label="Task description"
                   value={draft.body}
+                  onPaste={(e) => {
+                    const files = Array.from(e.clipboardData.files).filter((file) => file.type.startsWith("image/"));
+                    if (files.length > 0) {
+                      e.preventDefault();
+                      void addImages(files);
+                    }
+                  }}
+                  onDragOver={(e) => {
+                    if (Array.from(e.dataTransfer.items).some((item) => item.type.startsWith("image/"))) {
+                      e.preventDefault();
+                    }
+                  }}
+                  onDrop={(e) => {
+                    const files = Array.from(e.dataTransfer.files).filter((file) => file.type.startsWith("image/"));
+                    if (files.length > 0) {
+                      e.preventDefault();
+                      void addImages(files);
+                    }
+                  }}
                   onChange={(e) => {
                     setDraft((prev) => (prev ? { ...prev, body: e.target.value } : prev));
                     setDirty(true);
@@ -516,7 +704,8 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                   spellCheck
                   className="min-h-64 w-full resize-y rounded-lg border border-zinc-700 bg-[#0c0c0e] p-3 font-mono text-[13px] leading-relaxed text-zinc-100 focus:border-sky-500 focus:outline-none sm:text-xs"
                 />
-              </label>
+                <p className="text-[10px] text-zinc-500">Paste or drop screenshots here (up to {MAX_TASK_IMAGES}); the agent gets them with the task.</p>
+              </div>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="inline-flex min-h-9 cursor-pointer items-center gap-2 text-xs text-zinc-200">
                   <input type="checkbox" checked={draft.autoRun} onChange={(e) => void toggleAutoRun(draft, e.target.checked)} className="h-4 w-4 accent-sky-400" />

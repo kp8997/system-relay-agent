@@ -8,7 +8,7 @@ export interface AgentDefaultsPanelProps {
   onSaved?: (defaultProviderId: string, defaultModels: Record<string, string>) => void;
 }
 
-function modelChoices(configOptions: readonly AcpConfigOption[]): Array<{ value: string; name: string }> {
+export function modelChoices(configOptions: readonly AcpConfigOption[]): Array<{ value: string; name: string }> {
   const modelOption = configOptions.find((option) => option.id === "model" || option.category === "model");
   return modelOption ? modelOption.options.map((option) => ({ value: option.value, name: option.name })) : [];
 }

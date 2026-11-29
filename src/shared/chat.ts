@@ -557,11 +557,26 @@ export interface GetTaskResponse {
   runs?: TaskRunRecord[];
   /** Verification jobs for this task (newest first), with their media. */
   verifications?: VerificationJobRecord[];
+  /** Images pasted into the PRD; sent to the agent with the task's first prompt. */
+  images?: TaskImageRef[];
+}
+
+export interface TaskImageRef {
+  /** Content-hash file name in tasks/_images/, e.g. "3f2a9c0d1e4b5a67.png". */
+  name: string;
+  url: string;
+  sizeBytes?: number;
+}
+
+export interface UploadTaskImageResponse {
+  image: TaskImageRef;
 }
 
 export interface SaveTaskRequest {
   fields: TaskFields;
   body: string;
+  /** Pasted image names (TaskImageRef.name), at most 4. */
+  images?: string[];
 }
 
 export interface UpdateTaskRequest {

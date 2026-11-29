@@ -83,6 +83,8 @@ import type {
   UpdateSkillRequest,
   UpdateSkillResponse,
   UploadSessionAttachmentResponse,
+  TaskImageRef,
+  UploadTaskImageResponse,
   CloneRepoRequest,
   InitRepoRequest,
   UpsertPullRequestRequest
@@ -181,7 +183,7 @@ import {
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
 import { createPushNotifier, type PushSendFn } from "./pushNotifier.js";
 import { createCredentialSeeder } from "./credentialSeeder.js";
-import { buildPrdTemplate, PRD_TEMPLATE_BODY } from "./prdTasks.js";
+import { buildPrdTemplate, MAX_TASK_IMAGES, PRD_TEMPLATE_BODY, TASK_IMAGE_NAME } from "./prdTasks.js";
 import { installBuiltinSkills } from "./builtinSkills.js";
 import { createDriveClient, driveFileName, loadDriveConfig } from "./googleDrive.js";
 import {
@@ -204,7 +206,9 @@ import {
   readTask,
   registerTaskFile,
   saveTaskFile,
-  syncTasksFromFolder
+  syncTasksFromFolder,
+  resolveTaskImage,
+  saveTaskImage
 } from "./taskLibrary.js";
 import {
   createSessionAttachmentStore,
@@ -1894,11 +1898,71 @@ function createRelayAppWithResolvedRuntime(
     }
   };
 
-  const taskResponse = (task: TaskRecord): GetTaskResponse => ({
-    task,
-    body: readTask(workspaceRoots.uploadedDocsRoot, task).body,
-    runs: db.listTaskRuns(task.id),
-    verifications: db.listVerificationJobs({ taskId: task.id })
+  const taskImageRef = (name: string): TaskImageRef => {
+    const file = resolveTaskImage(workspaceRoots.uploadedDocsRoot, name);
+    let sizeBytes: number | undefined;
+    try {
+      sizeBytes = file ? fs.statSync(file).size : undefined;
+    } catch {
+      sizeBytes = undefined;
+    }
+    return { name, url: `/api/tasks/images/${encodeURIComponent(name)}`, ...(sizeBytes !== undefined ? { sizeBytes } : {}) };
+  };
+
+  const taskResponse = (task: TaskRecord): GetTaskResponse => {
+    const file = readTask(workspaceRoots.uploadedDocsRoot, task);
+    return {
+      task,
+      body: file.body,
+      runs: db.listTaskRuns(task.id),
+      verifications: db.listVerificationJobs({ taskId: task.id }),
+      images: file.images.map(taskImageRef)
+    };
+  };
+
+  const parseTaskImages = (raw: unknown): string[] =>
+    Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string" && TASK_IMAGE_NAME.test(item)) : [];
+
+  /** Paste an image into a PRD: optimized like chat images, stored once by content hash. */
+  app.post("/api/tasks/images", async (c) => {
+    const contentType = (c.req.header("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+    if (!contentType.startsWith("image/")) {
+      return c.json(errorBody("bad_request", "Expected an image/* body"), 400);
+    }
+    try {
+      const buffer = await readBoundedRequestBuffer(c.req.raw, MAX_RAW_UPLOAD_BYTES);
+      const optimized = await attachmentStore.optimizeAndHashUpload({
+        buffer,
+        filename: c.req.header("x-filename")?.trim() || "pasted-image",
+        declaredMime: contentType
+      });
+      const name = saveTaskImage(workspaceRoots.uploadedDocsRoot, optimized.buffer, optimized.extension);
+      const payload: UploadTaskImageResponse = { image: taskImageRef(name) };
+      return c.json(payload, 201);
+    } catch (error) {
+      if (error instanceof DocumentLibraryError) {
+        return respondDocumentError(c, error);
+      }
+      return respondAttachmentError(c, error);
+    }
+  });
+
+  app.get("/api/tasks/images/:name", (c) => {
+    const name = c.req.param("name");
+    const file = resolveTaskImage(workspaceRoots.uploadedDocsRoot, name);
+    if (!file || !fs.existsSync(file)) {
+      return c.json(errorBody("not_found", "Image not found"), 404);
+    }
+    const ext = name.split(".").pop()!;
+    const mime = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : `image/${ext}`;
+    return new Response(new Uint8Array(fs.readFileSync(file)), {
+      status: 200,
+      headers: {
+        "Content-Type": mime,
+        "Cache-Control": "private, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff"
+      }
+    });
   });
 
   app.get("/api/tasks", (c) => {
@@ -1924,7 +1988,7 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("bad_request", parsed.message), 400);
     }
     const markdown = typeof body?.body === "string" ? body.body : PRD_TEMPLATE_BODY;
-    const task = createTaskFile(db, workspaceRoots.uploadedDocsRoot, parsed.fields, markdown);
+    const task = createTaskFile(db, workspaceRoots.uploadedDocsRoot, parsed.fields, markdown, parseTaskImages(body?.images));
     return c.json(taskResponse(task), 201);
   });
 
@@ -1950,7 +2014,7 @@ function createRelayAppWithResolvedRuntime(
     if (!parsed.ok || typeof body?.body !== "string") {
       return c.json(errorBody("bad_request", parsed.ok ? "body must be Markdown text" : parsed.message), 400);
     }
-    const saved = saveTaskFile(db, workspaceRoots.uploadedDocsRoot, task, parsed.fields, body.body);
+    const saved = saveTaskFile(db, workspaceRoots.uploadedDocsRoot, task, parsed.fields, body.body, parseTaskImages(body.images));
     return c.json(taskResponse(saved));
   });
 
@@ -3571,11 +3635,56 @@ function createRelayAppWithResolvedRuntime(
       origin: "auto",
       taskId: task.id
     });
-    return runPromptInSession(session.id, prompt);
+    let images: string[] = [];
+    try {
+      images = readTask(workspaceRoots.uploadedDocsRoot, task).images.slice(0, MAX_TASK_IMAGES);
+    } catch {
+      images = [];
+    }
+    const promptWithImages =
+      images.length > 0
+        ? `${prompt}\n\nThe PRD includes ${images.length} attached image${images.length === 1 ? "" : "s"} (screenshots or mockups); use them as part of the requirements.`
+        : prompt;
+    return await runPromptInSession(session.id, promptWithImages, images);
+  };
+
+  /** Copy a task's pasted images into the session as attachments of its next message. */
+  const attachTaskImages = async (sessionId: string, names: readonly string[]): Promise<string[]> => {
+    const ids: string[] = [];
+    for (const name of names.slice(0, MAX_ATTACHMENTS_PER_MESSAGE)) {
+      const file = resolveTaskImage(workspaceRoots.uploadedDocsRoot, name);
+      if (!file || !fs.existsSync(file)) {
+        continue;
+      }
+      const optimized = await attachmentStore.optimizeAndHashUpload({
+        buffer: fs.readFileSync(file),
+        filename: name,
+        declaredMime: name.endsWith(".jpg") || name.endsWith(".jpeg") ? "image/jpeg" : `image/${name.split(".").pop()}`
+      });
+      const id = randomUUID();
+      const storedName = `${id}${optimized.extension}`;
+      attachmentStore.writeOptimizedUpload({ sessionId, storedName, buffer: optimized.buffer });
+      db.createPendingAttachment({
+        id,
+        sessionId,
+        filename: optimized.filename,
+        storedName,
+        mimeType: optimized.mimeType,
+        sizeBytes: optimized.sizeBytes,
+        sha256: optimized.sha256,
+        createdAt: new Date().toISOString()
+      });
+      ids.push(id);
+    }
+    return ids;
   };
 
   /** Add a user prompt to a session and run it, resolving with how the turn ended. */
-  const runPromptInSession = (sessionId: string, prompt: string): StartedTaskTurn => {
+  const runPromptInSession = async (
+    sessionId: string,
+    prompt: string,
+    imageNames: readonly string[] = []
+  ): Promise<StartedTaskTurn> => {
     const detail = db.getSession(sessionId);
     if (!detail) {
       throw new Error("The task's session no longer exists");
@@ -3603,7 +3712,15 @@ function createRelayAppWithResolvedRuntime(
         }
       });
     });
-    const userMessage = db.addMessage({ sessionId: session.id, role: "user", content: prompt });
+    const attachmentIds = imageNames.length > 0 ? await attachTaskImages(session.id, imageNames) : [];
+    const userMessage = db.addMessage({
+      sessionId: session.id,
+      role: "user",
+      content: prompt,
+      ...(attachmentIds.length > 0 ? { attachmentIds } : {})
+    });
+    const turnImages =
+      attachmentIds.length > 0 ? attachmentStore.loadTurnImages(db.listMessageAttachments(session.id, userMessage.id)) : [];
     safeAppendAndPublish(session.id, "user_message", { message: userMessage });
     startTurnExecution({
       sessionId: session.id,
@@ -3611,7 +3728,7 @@ function createRelayAppWithResolvedRuntime(
       resolvedRepoPath: resolvedTargets.resolvedRepoPath,
       resolvedAttachments: resolvedTargets.resolvedAttachments,
       runtimePromptText: prompt,
-      turnImages: [],
+      turnImages,
       priorMessages: detail.messages
     });
     return { sessionId: session.id, outcome };

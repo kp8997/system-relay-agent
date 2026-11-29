@@ -36,12 +36,27 @@ function mockApi(initial: TaskRecord[]) {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const method = init?.method ?? "GET";
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    const isJson = typeof init?.body === "string";
+    const body = isJson ? JSON.parse(String(init!.body)) : undefined;
     calls.push({ method, url, body });
     const json = (data: unknown, status = 200) =>
       new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
     if (url === "/api/tasks" && method === "GET") {
       return json({ tasks });
+    }
+    if (url === "/api/settings/agents") {
+      return json({ defaultProviderId: "claude", defaultModels: {} });
+    }
+    const caps = /^\/api\/providers\/(\w+)\/capabilities/.exec(url);
+    if (caps) {
+      const models =
+        caps[1] === "claude"
+          ? [{ value: "default", name: "Default (recommended)" }, { value: "opus", name: "Opus" }]
+          : [{ value: "gemini-pro", name: "Gemini Pro" }];
+      return json({ providerId: caps[1], availableCommands: [], modes: [], configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: models[0]!.value, options: models }] });
+    }
+    if (url === "/api/tasks/images" && method === "POST") {
+      return json({ image: { name: "0123456789abcdef.png", url: "/api/tasks/images/0123456789abcdef.png", sizeBytes: 2048 } }, 201);
     }
     if (url === "/api/tasks/template") {
       return new Response(TEMPLATE, { status: 200 });
@@ -49,7 +64,7 @@ function mockApi(initial: TaskRecord[]) {
     if (url === "/api/tasks" && method === "POST") {
       const created = task({ id: "t-new", title: body.fields.title, labels: body.fields.labels, path: "tasks/new.md", repo: body.fields.repo });
       tasks = [created, ...tasks];
-      return json({ task: created, body: body.body }, 201);
+      return json({ task: created, body: body.body, images: (body.images ?? []).map((name: string) => ({ name, url: `/api/tasks/images/${name}` })) }, 201);
     }
     const match = /^\/api\/tasks\/([^/]+)$/.exec(url);
     if (match && method === "PATCH") {
@@ -114,5 +129,37 @@ describe("TasksPanel", () => {
     const post = calls.find((call) => call.method === "POST")!.body as { fields: { labels: string[]; repo: string } };
     expect(post.fields).toMatchObject({ repo: "intro-hub", labels: ["frontend", "cv"] });
     expect(await screen.findByText("Saved to tasks/new.md")).toBeTruthy();
+  });
+
+  it("pastes images into the PRD and picks the model from the chosen agent's list", async () => {
+    const calls = mockApi([]);
+    render(<TasksPanel repos={[{ name: "intro-hub" }]} providers={[...providers]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "+ New task" }));
+    const description = await screen.findByLabelText("Task description");
+
+    // Default agent is Claude (from settings), so its models are offered.
+    const model = (await screen.findByLabelText("Task model")) as HTMLSelectElement;
+    await waitFor(() => expect(within(model).getByRole("option", { name: "Opus" })).toBeTruthy());
+    fireEvent.change(model, { target: { value: "opus" } });
+
+    // Switching to Antigravity drops a model it doesn't have and lists its own.
+    fireEvent.change(screen.getByLabelText("Task agent"), { target: { value: "agy" } });
+    const agyModel = screen.getByLabelText("Task model") as HTMLSelectElement;
+    expect(agyModel.value).toBe("");
+    expect(within(agyModel).getByRole("option", { name: "Gemini Pro" })).toBeTruthy();
+
+    const file = new File([new Uint8Array([137, 80, 78, 71])], "mockup.png", { type: "image/png" });
+    fireEvent.paste(description, { clipboardData: { files: [file], types: ["Files"] } });
+    expect(await screen.findByAltText("PRD image 0123456789abcdef.png")).toBeTruthy();
+    expect(calls.some((call) => call.method === "POST" && call.url === "/api/tasks/images")).toBe(true);
+
+    fireEvent.change(screen.getByLabelText("Task title"), { target: { value: "Landing page" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+    await waitFor(() => expect(calls.some((call) => call.method === "POST" && call.url === "/api/tasks")).toBe(true));
+    const post = calls.find((call) => call.method === "POST" && call.url === "/api/tasks")!.body as { images: string[]; fields: { agent: string } };
+    expect(post).toMatchObject({ images: ["0123456789abcdef.png"], fields: { agent: "agy" } });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Remove 0123456789abcdef.png" }));
+    expect(screen.queryByAltText("PRD image 0123456789abcdef.png")).toBeNull();
   });
 });

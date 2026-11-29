@@ -106,7 +106,61 @@ function makeApp() {
   return { app: createRelayApp({ config, db, eventBus: createSessionEventBus() }), db, uploadedDocsRoot };
 }
 
+// A valid 1x1 PNG.
+const PNG_1PX = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64"
+);
+
+describe("PRD images", () => {
+  it("round-trips pasted image names and drops anything that isn't one", () => {
+    const content = serializePrd(FIELDS, "## Goal\n", ["0123456789abcdef.png"]);
+    expect(content).toContain("images: [_images/0123456789abcdef.png]");
+    expect(parsePrd(content).images).toEqual(["0123456789abcdef.png"]);
+    expect(parsePrd(content).fields).toEqual(FIELDS);
+    const hostile = content.replace("_images/0123456789abcdef.png", "../../etc/passwd, _images/0123456789abcdef.png");
+    expect(parsePrd(hostile).images).toEqual(["0123456789abcdef.png"]);
+    expect(serializePrd(FIELDS, "x")).not.toContain("images:");
+  });
+});
+
 describe("task API", () => {
+  it("stores pasted images with a task and serves them", async () => {
+    const { app, db } = makeApp();
+    try {
+      const uploaded = await app.request("/api/tasks/images", {
+        method: "POST",
+        headers: { ...AUTH, "Content-Type": "image/png", "X-Filename": "mockup.png" },
+        body: PNG_1PX
+      });
+      expect(uploaded.status).toBe(201);
+      const { image } = (await uploaded.json()) as { image: { name: string; url: string } };
+      expect(image.name).toMatch(/^[a-f0-9]{16}\.png$/);
+
+      const created = await app.request("/api/tasks", {
+        method: "POST",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ fields: FIELDS, body: "## Goal\n", images: [image.name, "nope.png"] })
+      });
+      const createdJson = (await created.json()) as GetTaskResponse;
+      expect(createdJson.images?.map((item) => item.name)).toEqual([image.name]);
+
+      const served = await app.request(image.url, { headers: AUTH });
+      expect(served.status).toBe(200);
+      expect(served.headers.get("content-type")).toBe("image/png");
+      expect((await app.request("/api/tasks/images/..%2Fsecret.png", { headers: AUTH })).status).toBe(404);
+
+      const cleared = await app.request(`/api/tasks/${createdJson.task.id}`, {
+        method: "PUT",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ fields: FIELDS, body: "## Goal\n", images: [] })
+      });
+      expect(((await cleared.json()) as GetTaskResponse).images).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
   it("creates, edits, toggles and deletes a task backed by a file in tasks/", async () => {
     const { app, db, uploadedDocsRoot } = makeApp();
     try {

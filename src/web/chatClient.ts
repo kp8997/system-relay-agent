@@ -10,6 +10,8 @@ import type {
   CloneRepoResponse,
   CreateSessionRequest,
   CreateSessionResponse,
+  TaskImageRef,
+  UploadTaskImageResponse,
   DeleteArtifactResponse,
   DeleteDocumentResponse,
   DeleteSessionAttachmentResponse,
@@ -164,6 +166,19 @@ export async function createTask(input: SaveTaskRequest): Promise<GetTaskRespons
     { method: "POST", body: JSON.stringify(input) },
     "Failed to create task"
   );
+}
+
+/** Paste an image into a task's PRD; the server optimizes and stores it once by content hash. */
+export async function uploadTaskImage(file: Blob, filename: string): Promise<TaskImageRef> {
+  const response = await fetch("/api/tasks/images", {
+    method: "POST",
+    headers: { "Content-Type": file.type || "image/png", "X-Filename": filename, Accept: "application/json" },
+    body: file
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response, "Failed to upload image"));
+  }
+  return ((await response.json()) as UploadTaskImageResponse).image;
 }
 
 export async function saveTask(id: string, input: SaveTaskRequest): Promise<GetTaskResponse> {

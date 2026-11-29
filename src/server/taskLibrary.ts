@@ -4,7 +4,7 @@ import path from "node:path";
 import type { TaskFields, TaskRecord } from "../shared/chat.js";
 import type { RelayDatabase } from "./db.js";
 import { DocumentLibraryError } from "./documents.js";
-import { parsePrd, serializePrd, slugifyTaskTitle } from "./prdTasks.js";
+import { MAX_TASK_IMAGES, parsePrd, serializePrd, slugifyTaskTitle, TASK_IMAGE_NAME } from "./prdTasks.js";
 
 /**
  * PRD task files in uploaded_documents/tasks/. Each file has a task row (state, auto-run) and a
@@ -49,16 +49,57 @@ function indexTaskDocument(db: RelayDatabase, taskPath: string, title: string, c
   });
 }
 
-export function readTask(uploadedDocsRoot: string, task: TaskRecord): { body: string; content: string } {
+export function readTask(
+  uploadedDocsRoot: string,
+  task: TaskRecord
+): { body: string; content: string; images: string[] } {
   const content = fs.readFileSync(resolveTaskFile(uploadedDocsRoot, task.path), "utf8");
-  return { body: parsePrd(content, task.title).body, content };
+  const parsed = parsePrd(content, task.title);
+  return { body: parsed.body, content, images: parsed.images.filter((name) => taskImageExists(uploadedDocsRoot, name)) };
+}
+
+const TASK_IMAGES_DIR = "_images";
+
+/** Host path of a pasted task image, or null for a name that isn't one. */
+export function resolveTaskImage(uploadedDocsRoot: string, name: string): string | null {
+  if (!TASK_IMAGE_NAME.test(name)) {
+    return null;
+  }
+  return path.join(tasksRoot(uploadedDocsRoot), TASK_IMAGES_DIR, name);
+}
+
+export function taskImageExists(uploadedDocsRoot: string, name: string): boolean {
+  const file = resolveTaskImage(uploadedDocsRoot, name);
+  return Boolean(file && fs.existsSync(file));
+}
+
+/** Store an (already optimized) pasted image under its content hash; the same image is kept once. */
+export function saveTaskImage(uploadedDocsRoot: string, buffer: Buffer, extension: string): string {
+  const ext = extension.replace(/^\./, "").toLowerCase();
+  const name = `${createHash("sha256").update(buffer).digest("hex").slice(0, 16)}.${ext}`;
+  const file = resolveTaskImage(uploadedDocsRoot, name);
+  if (!file) {
+    throw new DocumentLibraryError("bad_request", "Unsupported image type", 400);
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  if (!fs.existsSync(file)) {
+    fs.writeFileSync(file, buffer, { mode: 0o644 });
+  }
+  return name;
+}
+
+function cleanImageList(uploadedDocsRoot: string, images: readonly string[]): string[] {
+  return Array.from(new Set(images))
+    .filter((name) => taskImageExists(uploadedDocsRoot, name))
+    .slice(0, MAX_TASK_IMAGES);
 }
 
 export function createTaskFile(
   db: RelayDatabase,
   uploadedDocsRoot: string,
   fields: TaskFields,
-  body: string
+  body: string,
+  images: readonly string[] = []
 ): TaskRecord {
   const root = tasksRoot(uploadedDocsRoot);
   const slug = slugifyTaskTitle(fields.title);
@@ -67,7 +108,7 @@ export function createTaskFile(
     name = `${slug}-${n}.md`;
   }
   const taskPath = `${TASKS_DIR}/${name}`;
-  const content = serializePrd(fields, body);
+  const content = serializePrd(fields, body, cleanImageList(uploadedDocsRoot, images));
   fs.writeFileSync(path.join(root, name), content, { flag: "wx", mode: 0o644 });
   indexTaskDocument(db, taskPath, fields.title, content);
   return db.upsertTaskFromFile(taskPath, fields);
@@ -78,9 +119,10 @@ export function saveTaskFile(
   uploadedDocsRoot: string,
   task: TaskRecord,
   fields: TaskFields,
-  body: string
+  body: string,
+  images: readonly string[] = []
 ): TaskRecord {
-  const content = serializePrd(fields, body);
+  const content = serializePrd(fields, body, cleanImageList(uploadedDocsRoot, images));
   fs.writeFileSync(resolveTaskFile(uploadedDocsRoot, task.path), content, { mode: 0o644 });
   indexTaskDocument(db, task.path, fields.title, content);
   return db.upsertTaskFromFile(task.path, fields);
