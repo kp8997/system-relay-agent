@@ -286,10 +286,17 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       ]);
       expect(created.session.title).toBe("Inspect Alpha");
 
+      // A blank session stays out of the default list until its first prompt.
       const listRes = await app.request("/api/sessions", { headers: AUTH_HEADERS });
       expect(listRes.status).toBe(200);
       const listed = (await listRes.json()) as { sessions: Array<{ id: string }> };
-      expect(listed.sessions.map((s) => s.id)).toEqual([created.session.id]);
+      expect(listed.sessions).toEqual([]);
+
+      const listAllRes = await app.request("/api/sessions?includeEmpty=1", {
+        headers: AUTH_HEADERS
+      });
+      const listedAll = (await listAllRes.json()) as { sessions: Array<{ id: string }> };
+      expect(listedAll.sessions.map((s) => s.id)).toEqual([created.session.id]);
 
       const missingRes = await app.request("/api/sessions/does-not-exist", {
         headers: AUTH_HEADERS

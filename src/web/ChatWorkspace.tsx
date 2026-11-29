@@ -34,6 +34,9 @@ import {
   cancelSessionTurn,
   clearResolvedNotifications,
   createSession,
+  deleteSession,
+  discardSessionIfEmpty,
+  fetchSessionFootprint,
   deleteSessionAttachment,
   dismissNotification,
   fetchGitStatus,
@@ -84,6 +87,7 @@ import { isSameResource } from "./ResourceChips.js";
 import { formatFullTimestamp, formatRelativeTimeShort } from "./relativeTime.js";
 import { getSkillPackInfo } from "./skillGroups.js";
 import { applySlashCompletion, findSlashTokenAtCaret } from "./slashToken.js";
+import { SessionListItem } from "./SessionListItem.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
 import { WorkspaceScopePopover } from "./WorkspaceScopePopover.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
@@ -385,6 +389,9 @@ export function ChatWorkspace() {
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  // Sessions that exist on the server but never received a prompt ("new chat"). They stay out of
+  // the session list (Antigravity-style) and are discarded as soon as the user leaves them.
+  const [blankSessionIds, setBlankSessionIds] = useState<ReadonlySet<string>>(() => new Set());
   const [sessionTitleInput, setSessionTitleInput] = useState<string>("");
   const [workspaceScopeOpen, setWorkspaceScopeOpen] = useState<boolean>(false);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState<boolean>(false);
@@ -467,6 +474,10 @@ export function ChatWorkspace() {
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const liveActivityRef = useRef<TurnActivityRecord>(EMPTY_TURN_ACTIVITY);
   activeSessionIdRef.current = activeSessionId;
+  const sessionsRef = useRef<SessionRecord[]>(sessions);
+  sessionsRef.current = sessions;
+  const blankSessionIdsRef = useRef<ReadonlySet<string>>(blankSessionIds);
+  blankSessionIdsRef.current = blankSessionIds;
   isSendingRef.current = isSending;
   promptInputRef.current = promptInput;
   mainViewRef.current = mainView;
@@ -569,7 +580,41 @@ export function ChatWorkspace() {
     []
   );
 
+  const markSessionBlank = useCallback((sessionId: string, blank: boolean) => {
+    setBlankSessionIds((prev) => {
+      if (prev.has(sessionId) === blank) {
+        return prev;
+      }
+      const next = new Set(prev);
+      if (blank) {
+        next.add(sessionId);
+      } else {
+        next.delete(sessionId);
+      }
+      return next;
+    });
+  }, []);
+
+  /** Drop a blank session the user is leaving: server-side delete plus local list cleanup. */
+  const discardBlankSession = useCallback(
+    (sessionId: string) => {
+      if (!blankSessionIdsRef.current.has(sessionId)) {
+        return;
+      }
+      markSessionBlank(sessionId, false);
+      setSessions((prev) => prev.filter((item) => item.id !== sessionId));
+      void discardSessionIfEmpty(sessionId).catch(() => {
+        // Server startup housekeeping removes any blank session this misses.
+      });
+    },
+    [markSessionBlank]
+  );
+
   const selectSession = useCallback((nextId: string | null) => {
+    const previousId = activeSessionIdRef.current;
+    if (previousId && previousId !== nextId) {
+      discardBlankSession(previousId);
+    }
     setActiveSessionId(nextId);
     setWorkspaceScopeOpen(false);
     setWorkspacePickerOpen(false);
@@ -581,7 +626,42 @@ export function ChatWorkspace() {
       setSidebarOpen(false);
     }
     void getCursorStore().setActiveSessionId(nextId);
+  }, [discardBlankSession]);
+  // Closing or reloading the tab on a blank chat discards it too (keepalive survives unload).
+  useEffect(() => {
+    const handlePageHide = () => {
+      const currentId = activeSessionIdRef.current;
+      if (currentId && blankSessionIdsRef.current.has(currentId)) {
+        void discardSessionIfEmpty(currentId, { keepalive: true }).catch(() => {});
+      }
+    };
+    window.addEventListener("pagehide", handlePageHide);
+    return () => window.removeEventListener("pagehide", handlePageHide);
   }, []);
+
+  const handleRenameSession = useCallback(async (sessionId: string, title: string) => {
+    const updated = await updateSession(sessionId, { title });
+    setSessions((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+  }, []);
+
+  const handleToggleSessionPin = useCallback(async (session: SessionRecord) => {
+    const updated = await updateSession(session.id, { pinned: !session.pinnedAt });
+    setSessions((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+  }, []);
+
+  const handleDeleteSession = useCallback(async (sessionId: string) => {
+    await deleteSession(sessionId);
+    writeSessionDraft(sessionId, "");
+    if (activeSessionIdRef.current === sessionId) {
+      const nextId =
+        sessionsRef.current.find(
+          (item) => item.id !== sessionId && !blankSessionIdsRef.current.has(item.id)
+        )?.id ?? null;
+      selectSessionRef.current(nextId);
+    }
+    setSessions((prev) => prev.filter((item) => item.id !== sessionId));
+  }, []);
+
   const selectSessionRef = useRef(selectSession);
   selectSessionRef.current = selectSession;
 
@@ -1051,6 +1131,7 @@ export function ChatWorkspace() {
         detailCompletedAssistantTurn && event.id <= detailLatestEventId;
 
       if (event.type === "user_message") {
+        markSessionBlank(sessionId, false);
         pendingAssistantDelta = "";
         pendingThoughtDelta = "";
         cancelDeltaFrame();
@@ -1320,6 +1401,7 @@ export function ChatWorkspace() {
           !detail.activeTurn && detail.messages.at(-1)?.role === "assistant";
         recordCursor(detailLatestEventId);
 
+        const isListedSession = sessionsRef.current.some((item) => item.id === detail.session.id);
         setSessions((prev) => {
           const exists = prev.some((item) => item.id === detail.session.id);
           if (!exists) {
@@ -1327,6 +1409,12 @@ export function ChatWorkspace() {
           }
           return prev.map((item) => (item.id === detail.session.id ? detail.session : item));
         });
+        if (detail.messages.length > 0 || detail.activeTurn) {
+          markSessionBlank(detail.session.id, false);
+        } else if (!isListedSession) {
+          // Reopened (e.g. after a reload) a blank chat the server list doesn't include.
+          markSessionBlank(detail.session.id, true);
+        }
         setMessages((prev) => mergeMessages(prev, detail.messages));
         setHasMoreMessages(Boolean(detail.hasMoreMessages));
         setSessionArtifactCount(detail.artifactCount ?? 0);
@@ -1520,7 +1608,7 @@ export function ChatWorkspace() {
       window.removeEventListener("online", onOnline);
       controller.abort();
     };
-  }, [activeSessionId, pinToBottom, resetLiveActivity, updateLiveActivity]);
+  }, [activeSessionId, markSessionBlank, pinToBottom, resetLiveActivity, updateLiveActivity]);
 
   const effectiveDraftMode: SessionMode = selectedRepo === "" ? "plan" : draftMode;
   const canCreateSession =
@@ -1543,6 +1631,11 @@ export function ChatWorkspace() {
     setWorkspaceError(null);
     setIsCreatingSession(true);
     try {
+      // Reuse instead of piling up: a blank chat being replaced by a new one is discarded.
+      const previousId = activeSessionIdRef.current;
+      if (previousId) {
+        discardBlankSession(previousId);
+      }
       const created = await createSession({
         repoName: selectedRepo || null,
         providerId: selectedProviderId,
@@ -1556,6 +1649,7 @@ export function ChatWorkspace() {
       setDraftModel("");
       setDraftEffort("");
       setDraftAttachments([]);
+      markSessionBlank(created.id, true);
       setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
       selectSession(created.id);
       if (created.repoName) {
@@ -1786,6 +1880,7 @@ export function ChatWorkspace() {
         }
       }
       writeSessionDraft(targetSessionId, "");
+      markSessionBlank(targetSessionId, false);
       if (activeSessionIdRef.current !== targetSessionId) {
         return;
       }
@@ -1847,8 +1942,6 @@ export function ChatWorkspace() {
   };
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
-  const sessionsRef = useRef<SessionRecord[]>(sessions);
-  sessionsRef.current = sessions;
 
   const activeRepoName = activeSession?.repoName ?? null;
   useEffect(() => {
@@ -2533,13 +2626,16 @@ export function ChatWorkspace() {
       ? repoSyncStatus.files.length
       : 0;
 
+  const listedSessions = sessions.filter((s) => !blankSessionIds.has(s.id));
   const filteredSessions = sessionSearch.trim()
-    ? sessions.filter(
+    ? listedSessions.filter(
         (s) =>
           s.title.toLowerCase().includes(sessionSearch.trim().toLowerCase()) ||
           (s.repoName ?? "read-only").toLowerCase().includes(sessionSearch.trim().toLowerCase())
       )
-    : sessions;
+    : listedSessions;
+  const pinnedSessions = filteredSessions.filter((s) => Boolean(s.pinnedAt));
+  const unpinnedSessions = filteredSessions.filter((s) => !s.pinnedAt);
 
   return (
     <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/60 lg:flex-row">
@@ -2601,77 +2697,68 @@ export function ChatWorkspace() {
                 <div className="flex flex-1 flex-col gap-2 overflow-y-auto">
                   {filteredSessions.length === 0 ? (
                     <p className="px-1 text-xs text-zinc-400">
-                      {sessions.length === 0
+                      {listedSessions.length === 0
                         ? "No sessions yet. Click + to create a session."
                         : "No matching sessions."}
                     </p>
                   ) : (
                     <div className="flex flex-col gap-1">
-                      {filteredSessions.map((session) => {
-                        const isSelected = session.id === activeSessionId;
-                        const timestamp = session.updatedAt || session.createdAt;
-                        const relativeLabel = formatRelativeTimeShort(timestamp, nowMs);
-                        const hasPendingSessionAlert = notifications.some(
-                          (item) =>
-                            item.sessionId === session.id &&
-                            ((item.kind === "approval_required" &&
-                              item.approval?.status === "pending") ||
-                              (item.kind === "question_required" &&
-                                item.question?.status === "pending"))
-                        );
-                        const hasUnreadResult =
-                          !isSelected &&
-                          notifications.some(
-                            (item) =>
-                              item.sessionId === session.id &&
-                              item.kind === "turn_done" &&
-                              item.status === "unread"
-                          );
-                        return (
-                          <button
-                            key={session.id}
-                            type="button"
-                            aria-pressed={isSelected}
-                            onClick={() => selectSession(session.id)}
-                            className={`flex min-h-11 w-full flex-col gap-0.5 rounded-xl border px-3 py-2 text-left text-xs transition focus-visible:ring-2 focus-visible:ring-sky-400 ${
-                              isSelected
-                                ? "border-zinc-700 bg-zinc-800/85 text-zinc-50"
-                                : "border-transparent bg-transparent text-zinc-400 hover:bg-zinc-900/80 hover:text-zinc-200"
-                            }`}
-                          >
-                            <div className="flex w-full items-center justify-between gap-2">
-                              <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                                {hasPendingSessionAlert ? (
-                                  <span
-                                    aria-label="Session awaiting approval"
-                                    className="h-2 w-2 shrink-0 rounded-full bg-amber-400 motion-safe:animate-pulse"
-                                  />
-                                ) : hasUnreadResult ? (
-                                  <span
-                                    aria-label="Session has unread result"
-                                    className="h-2 w-2 shrink-0 rounded-full bg-emerald-400"
-                                  />
-                                ) : null}
-                                <span className="min-w-0 flex-1 truncate font-medium">
-                                  {session.title}
-                                </span>
-                              </span>
-                              {relativeLabel && (
-                                <time
-                                  dateTime={timestamp}
-                                  title={formatFullTimestamp(timestamp)}
-                                  className="shrink-0 font-mono text-[10px] tabular-nums text-zinc-400"
-                                >
-                                  {relativeLabel}
-                                </time>
-                              )}
-                            </div>
-                            <span className="font-mono text-[10px] text-zinc-400">
-                              {session.repoName ?? "read-only"} · {session.mode}
-                            </span>
-                          </button>
-                        );
-                      })}
+                      {[
+                        { key: "pinned", label: "Pinned", items: pinnedSessions },
+                        {
+                          key: "recent",
+                          label: pinnedSessions.length > 0 ? "Recent" : null,
+                          items: unpinnedSessions
+                        }
+                      ].map((group) =>
+                        group.items.length === 0 ? null : (
+                          <div key={group.key} className="flex flex-col gap-1">
+                            {group.label && (
+                              <h3 className="px-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                                {group.label}
+                              </h3>
+                            )}
+                            {group.items.map((session) => {
+                              const isSelected = session.id === activeSessionId;
+                              const timestamp = session.updatedAt || session.createdAt;
+                              const hasPendingSessionAlert = notifications.some(
+                                (item) =>
+                                  item.sessionId === session.id &&
+                                  ((item.kind === "approval_required" &&
+                                    item.approval?.status === "pending") ||
+                                    (item.kind === "question_required" &&
+                                      item.question?.status === "pending"))
+                              );
+                              const hasUnreadResult =
+                                !isSelected &&
+                                notifications.some(
+                                  (item) =>
+                                    item.sessionId === session.id &&
+                                    item.kind === "turn_done" &&
+                                    item.status === "unread"
+                                );
+                              return (
+                                <SessionListItem
+                                  key={session.id}
+                                  session={session}
+                                  isSelected={isSelected}
+                                  relativeLabel={formatRelativeTimeShort(timestamp, nowMs) || null}
+                                  timestamp={timestamp}
+                                  fullTimestamp={formatFullTimestamp(timestamp)}
+                                  hasPendingAlert={hasPendingSessionAlert}
+                                  hasUnreadResult={hasUnreadResult}
+                                  isBusy={isSelected && isSending}
+                                  onSelect={() => selectSession(session.id)}
+                                  onRename={(title) => handleRenameSession(session.id, title)}
+                                  onTogglePin={() => handleToggleSessionPin(session)}
+                                  onDelete={() => handleDeleteSession(session.id)}
+                                  loadFootprint={() => fetchSessionFootprint(session.id)}
+                                />
+                              );
+                            })}
+                          </div>
+                        )
+                      )}
                     </div>
                   )}
                 </div>

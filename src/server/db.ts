@@ -44,7 +44,8 @@ import {
   type TurnApprovalReceipt,
   type TurnToolCallRecord,
   type TurnUsageRecord,
-  type TurnUsageSummary
+  type TurnUsageSummary,
+  type SessionFootprint
 } from "../shared/chat.js";
 
 export interface CreateSessionInput {
@@ -56,6 +57,11 @@ export interface CreateSessionInput {
   model?: string | null;
   effort?: ReasoningEffort | null;
   title?: string;
+}
+
+export interface ListSessionsOptions {
+  /** Only sessions with at least one message (empty "new chat" sessions are hidden). */
+  nonEmptyOnly?: boolean;
 }
 
 export interface UpdateSessionInput {
@@ -222,7 +228,15 @@ export interface RelayDatabase {
   close(): void;
   createSession(input: CreateSessionInput): SessionRecord;
   updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null;
-  listSessions(): SessionRecord[];
+  listSessions(options?: ListSessionsOptions): SessionRecord[];
+  /** User rename: sets the title and locks it against agent-provided titles. */
+  renameSession(sessionId: string, title: string): SessionRecord | null;
+  /** Agent-provided title; ignored once the user has renamed the session. */
+  applyAgentTitle(sessionId: string, title: string): boolean;
+  setSessionPinned(sessionId: string, pinned: boolean): SessionRecord | null;
+  getSessionFootprint(sessionId: string): SessionFootprint;
+  sessionHasMessages(sessionId: string): boolean;
+  listEmptySessionIdsCreatedBefore(isoTimestamp: string): string[];
   getSession(sessionId: string, options?: GetSessionOptions): GetSessionResponse | null;
   sessionExists(sessionId: string): boolean;
   deleteSession(sessionId: string): boolean;
@@ -298,6 +312,7 @@ interface SessionRow {
   title: string;
   created_at: string;
   updated_at: string;
+  pinned_at?: string | null;
 }
 
 interface TurnUsageRow {
@@ -407,7 +422,9 @@ const SESSIONS_TABLE_SQL = `
   title TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  activity_seq INTEGER NOT NULL DEFAULT 0
+  activity_seq INTEGER NOT NULL DEFAULT 0,
+  pinned_at TEXT,
+  title_locked INTEGER NOT NULL DEFAULT 0
 `;
 
 const EVENTS_TABLE_SQL = `
@@ -688,7 +705,8 @@ function mapSessionRow(row: SessionRow): SessionRecord {
     effort: row.effort ?? null,
     title: row.title,
     createdAt: row.created_at,
-    updatedAt: row.updated_at
+    updatedAt: row.updated_at,
+    pinnedAt: row.pinned_at ?? null
   };
 }
 
@@ -1218,6 +1236,29 @@ function getSchemaVersion(db: Database.Database): string | null {
   return row?.value ?? null;
 }
 
+/**
+ * v11: session pinning and user-locked titles. Additive columns, so existing v10 databases
+ * are upgraded in place without a table rebuild.
+ */
+const CURRENT_SCHEMA_VERSION = "11";
+
+function ensureSessionV11Columns(db: Database.Database): void {
+  const columns = getColumnNames(db, "sessions");
+  const upgrade = db.transaction(() => {
+    if (!columns.has("pinned_at")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN pinned_at TEXT;");
+    }
+    if (!columns.has("title_locked")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0;");
+    }
+    db.exec(`
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '${CURRENT_SCHEMA_VERSION}')
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+    `);
+  });
+  upgrade();
+}
+
 function initializeOrMigrateSchema(db: Database.Database): void {
   const hasSessions = tableExists(db, "sessions");
   const version = getSchemaVersion(db);
@@ -1231,7 +1272,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
       CREATE TABLE sessions (${SESSIONS_TABLE_SQL});
       CREATE TABLE events (${EVENTS_TABLE_SQL});
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '10')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '${CURRENT_SCHEMA_VERSION}')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
     db.pragma("foreign_keys = ON");
@@ -1248,7 +1289,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     sessionColumns.has("effort");
 
   if (
-    version === "10" &&
+    (version === "10" || version === CURRENT_SCHEMA_VERSION) &&
     hasLatestColumns &&
     tableExists(db, "turn_usage") &&
     getColumnNames(db, "turn_usage").has("message_id") &&
@@ -1260,6 +1301,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     tableExists(db, "notifications")
   ) {
     db.exec(AUXILIARY_TABLES_SQL);
+    ensureSessionV11Columns(db);
     db.pragma("foreign_keys = ON");
     return;
   }
@@ -1288,15 +1330,19 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     const modelExpr = sessionColumns.has("model") ? "model" : "NULL";
     const effortExpr = sessionColumns.has("effort") ? "effort" : "NULL";
     const activityExpr = sessionColumns.has("activity_seq") ? "activity_seq" : "0";
+    const pinnedExpr = sessionColumns.has("pinned_at") ? "pinned_at" : "NULL";
+    const titleLockedExpr = sessionColumns.has("title_locked") ? "title_locked" : "0";
 
     db.exec(`
       INSERT INTO sessions_v6 (
         id, repo_name, attached_resources_json, provider_id, acp_config_json,
-        mode, model, effort, title, created_at, updated_at, activity_seq
+        mode, model, effort, title, created_at, updated_at, activity_seq,
+        pinned_at, title_locked
       )
       SELECT
         id, repo_name, ${attachedExpr}, ${providerExpr}, ${acpConfigExpr},
-        ${modeExpr}, ${modelExpr}, ${effortExpr}, title, created_at, updated_at, ${activityExpr}
+        ${modeExpr}, ${modelExpr}, ${effortExpr}, title, created_at, updated_at, ${activityExpr},
+        ${pinnedExpr}, ${titleLockedExpr}
       FROM sessions;
       DROP TABLE sessions;
       ALTER TABLE sessions_v6 RENAME TO sessions;
@@ -1326,7 +1372,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     }
 
     db.exec(`
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '10')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '${CURRENT_SCHEMA_VERSION}')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
   });
@@ -1358,15 +1404,47 @@ export function createDatabase(dbPath: string): RelayDatabase {
   `);
   const listSessionsStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at
+           mode, model, effort, title, created_at, updated_at, pinned_at
     FROM sessions
-    ORDER BY updated_at DESC, activity_seq DESC
+    ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC, activity_seq DESC
+  `);
+  const listNonEmptySessionsStmt = db.prepare(`
+    SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
+           mode, model, effort, title, created_at, updated_at, pinned_at
+    FROM sessions s
+    WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)
+    ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC, activity_seq DESC
   `);
   const getSessionStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at
+           mode, model, effort, title, created_at, updated_at, pinned_at
     FROM sessions
     WHERE id = ?
+  `);
+  const renameSessionStmt = db.prepare(`
+    UPDATE sessions SET title = ?, title_locked = 1 WHERE id = ?
+  `);
+  const applyAgentTitleStmt = db.prepare(`
+    UPDATE sessions SET title = ?, updated_at = ? WHERE id = ? AND title_locked = 0
+  `);
+  const setSessionPinnedStmt = db.prepare(`
+    UPDATE sessions SET pinned_at = ? WHERE id = ?
+  `);
+  const sessionFootprintStmt = db.prepare(`
+    SELECT
+      (SELECT COUNT(*) FROM messages WHERE session_id = @id) AS message_count,
+      (SELECT COUNT(*) FROM message_attachments WHERE session_id = @id) AS image_count,
+      (SELECT COALESCE(SUM(size_bytes), 0) FROM message_attachments WHERE session_id = @id) AS image_bytes,
+      (SELECT COUNT(*) FROM artifacts WHERE session_id = @id) AS artifact_count,
+      (SELECT COALESCE(SUM(LENGTH(content)), 0) FROM artifacts WHERE session_id = @id) AS artifact_bytes
+  `);
+  const listEmptySessionIdsStmt = db.prepare(`
+    SELECT id FROM sessions s
+    WHERE s.created_at < ?
+      AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)
+  `);
+  const sessionHasMessagesStmt = db.prepare(`
+    SELECT EXISTS (SELECT 1 FROM messages WHERE session_id = ?) AS has_messages
   `);
   const updateSessionStmt = db.prepare(`
     UPDATE sessions
@@ -2390,9 +2468,51 @@ export function createDatabase(dbPath: string): RelayDatabase {
     updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null {
       return updateSessionTx(sessionId, input);
     },
-    listSessions(): SessionRecord[] {
-      const rows = listSessionsStmt.all() as SessionRow[];
+    listSessions(options?: ListSessionsOptions): SessionRecord[] {
+      const stmt = options?.nonEmptyOnly ? listNonEmptySessionsStmt : listSessionsStmt;
+      const rows = stmt.all() as SessionRow[];
       return rows.map(mapSessionRow);
+    },
+    renameSession(sessionId: string, title: string): SessionRecord | null {
+      const result = renameSessionStmt.run(title, sessionId);
+      if (result.changes === 0) {
+        return null;
+      }
+      const row = getSessionStmt.get(sessionId) as SessionRow | undefined;
+      return row ? mapSessionRow(row) : null;
+    },
+    applyAgentTitle(sessionId: string, title: string): boolean {
+      return applyAgentTitleStmt.run(title, new Date().toISOString(), sessionId).changes > 0;
+    },
+    setSessionPinned(sessionId: string, pinned: boolean): SessionRecord | null {
+      const result = setSessionPinnedStmt.run(pinned ? new Date().toISOString() : null, sessionId);
+      if (result.changes === 0) {
+        return null;
+      }
+      const row = getSessionStmt.get(sessionId) as SessionRow | undefined;
+      return row ? mapSessionRow(row) : null;
+    },
+    getSessionFootprint(sessionId: string): SessionFootprint {
+      const row = sessionFootprintStmt.get({ id: sessionId }) as {
+        message_count: number;
+        image_count: number;
+        image_bytes: number;
+        artifact_count: number;
+        artifact_bytes: number;
+      };
+      return {
+        messageCount: row.message_count,
+        imageCount: row.image_count,
+        artifactCount: row.artifact_count,
+        totalBytes: row.image_bytes + row.artifact_bytes
+      };
+    },
+    sessionHasMessages(sessionId: string): boolean {
+      const row = sessionHasMessagesStmt.get(sessionId) as { has_messages: number } | undefined;
+      return Boolean(row?.has_messages);
+    },
+    listEmptySessionIdsCreatedBefore(isoTimestamp: string): string[] {
+      return (listEmptySessionIdsStmt.all(isoTimestamp) as Array<{ id: string }>).map((r) => r.id);
     },
     getSession(sessionId: string, options?: GetSessionOptions): GetSessionResponse | null {
       const row = getSessionStmt.get(sessionId) as SessionRow | undefined;

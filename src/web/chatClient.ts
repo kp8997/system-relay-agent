@@ -13,6 +13,7 @@ import type {
   DeleteArtifactResponse,
   DeleteDocumentResponse,
   DeleteSessionAttachmentResponse,
+  DeleteSessionResponse,
   DeleteSkillResponse,
   DocumentZone,
   ExplorerFileResponse,
@@ -68,6 +69,7 @@ import type {
   ResolveApprovalResponse,
   ResourceZone,
   RetryMessageResponse,
+  SessionFootprint,
   RevertMessageResponse,
   RevertNoteResponse,
   SaveNoteRequest,
@@ -555,6 +557,37 @@ export async function fetchSessions(signal?: AbortSignal): Promise<SessionRecord
     "Failed to load sessions"
   );
   return data.sessions;
+}
+
+export async function fetchSessionFootprint(sessionId: string): Promise<SessionFootprint> {
+  return await requestJson<SessionFootprint>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/footprint`,
+    {},
+    "Failed to load session size"
+  );
+}
+
+export async function deleteSession(sessionId: string): Promise<DeleteSessionResponse> {
+  return await requestJson<DeleteSessionResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}`,
+    { method: "DELETE" },
+    "Failed to delete session"
+  );
+}
+
+/**
+ * Delete a blank "new chat" session that never received a prompt. `keepalive` lets the request
+ * finish while the page is being hidden or unloaded.
+ */
+export async function discardSessionIfEmpty(
+  sessionId: string,
+  options: { keepalive?: boolean } = {}
+): Promise<{ discarded: boolean; id: string }> {
+  return await requestJson<{ discarded: boolean; id: string }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/discard-if-empty`,
+    { method: "POST", keepalive: options.keepalive ?? false },
+    "Failed to discard empty session"
+  );
 }
 
 export async function createSession(input: CreateSessionRequest): Promise<SessionRecord> {

@@ -63,6 +63,7 @@ import type {
   SyncSkillsRequest,
   UpdateSessionRequest,
   UpdateSessionResponse,
+  SessionFootprint,
   UpdateSkillRequest,
   UpdateSkillResponse,
   UploadSessionAttachmentResponse,
@@ -214,6 +215,8 @@ interface PendingQuestionWaiter {
 }
 
 const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
+const MAX_SESSION_TITLE_LENGTH = 120;
+const STALE_EMPTY_SESSION_MS = 10 * 60_000;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -546,6 +549,19 @@ function createRelayAppWithResolvedRuntime(
     uploadedDocsRoot: config.sandbox?.uploadedDocsRoot ?? DEFAULT_UPLOADED_DOCS_ROOT
   };
   const attachmentStore = createSessionAttachmentStore(resolveSessionAttachmentsRoot(config));
+
+  // Safety net for blank "new chat" sessions left behind by a crash or a closed tab whose
+  // discard request never arrived. Normal discards happen immediately from the client.
+  try {
+    const cutoff = new Date(Date.now() - STALE_EMPTY_SESSION_MS).toISOString();
+    for (const staleId of db.listEmptySessionIdsCreatedBefore(cutoff)) {
+      if (db.deleteSession(staleId)) {
+        attachmentStore.deleteSessionDirectory(staleId);
+      }
+    }
+  } catch {
+    // Never block startup on housekeeping.
+  }
 
   app.use("/api/*", createTailscaleAuthMiddleware(config.auth));
 
@@ -1761,10 +1777,21 @@ function createRelayAppWithResolvedRuntime(
   });
 
   app.get("/api/sessions", (c) => {
+    // Empty "new chat" sessions stay out of the list until their first prompt (Antigravity-style).
+    const includeEmpty = c.req.query("includeEmpty") === "1";
     const payload: ListSessionsResponse = {
-      sessions: db.listSessions()
+      sessions: db.listSessions({ nonEmptyOnly: !includeEmpty })
     };
     return c.json(payload);
+  });
+
+  app.get("/api/sessions/:id/footprint", (c) => {
+    const sessionId = c.req.param("id");
+    if (!db.sessionExists(sessionId)) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    const footprint: SessionFootprint = db.getSessionFootprint(sessionId);
+    return c.json(footprint, 200);
   });
 
   app.post("/api/sessions", async (c) => {
@@ -1871,13 +1898,46 @@ function createRelayAppWithResolvedRuntime(
     if (!detail) {
       return c.json(errorBody("not_found", "Session not found"), 404);
     }
-    if (activeTurns.has(sessionId)) {
-      return c.json(errorBody("conflict", "Cannot update session while a turn is active"), 409);
-    }
-
     const body = await c.req.json<Partial<UpdateSessionRequest>>().catch(() => null);
     if (!body || typeof body !== "object") {
       return c.json(errorBody("bad_request", "Invalid JSON payload"), 400);
+    }
+
+    // Rename and pin are list-presentation changes: they are allowed while a turn runs.
+    let nextTitle: string | undefined;
+    if (body.title !== undefined) {
+      const trimmed = typeof body.title === "string" ? body.title.trim() : "";
+      if (trimmed.length === 0 || trimmed.length > MAX_SESSION_TITLE_LENGTH || trimmed.includes("\0")) {
+        return c.json(
+          errorBody("bad_request", `title must be 1–${MAX_SESSION_TITLE_LENGTH} characters`),
+          400
+        );
+      }
+      nextTitle = trimmed;
+    }
+    if (body.pinned !== undefined && typeof body.pinned !== "boolean") {
+      return c.json(errorBody("bad_request", "pinned must be a boolean"), 400);
+    }
+    const presentationOnly = Object.keys(body).every((key) => key === "title" || key === "pinned");
+
+    if (!presentationOnly && activeTurns.has(sessionId)) {
+      return c.json(errorBody("conflict", "Cannot update session while a turn is active"), 409);
+    }
+
+    if (nextTitle !== undefined) {
+      db.renameSession(sessionId, nextTitle);
+      safeAppendAndPublish(sessionId, "session_info_update", { title: nextTitle });
+    }
+    if (typeof body.pinned === "boolean") {
+      db.setSessionPinned(sessionId, body.pinned);
+    }
+    if (presentationOnly) {
+      const refreshed = db.getSession(sessionId, { limit: 1 });
+      if (!refreshed) {
+        return c.json(errorBody("not_found", "Session not found"), 404);
+      }
+      const payload: UpdateSessionResponse = { session: refreshed.session };
+      return c.json(payload, 200);
     }
 
     let nextRepoName: string | null | undefined;
@@ -2121,6 +2181,26 @@ function createRelayAppWithResolvedRuntime(
       activeTurn: activeTurns.has(sessionId),
       artifactCount: db.countSessionArtifacts(sessionId)
     });
+  });
+
+  /**
+   * Delete a session only if it never received a prompt. Used by the client when the user leaves
+   * a blank "new chat" (switching sessions or closing the tab), so empty sessions never pile up.
+   */
+  app.post("/api/sessions/:id/discard-if-empty", async (c) => {
+    const sessionId = c.req.param("id");
+    if (!db.sessionExists(sessionId)) {
+      return c.json({ discarded: false, id: sessionId }, 200);
+    }
+    if (activeTurns.has(sessionId) || db.sessionHasMessages(sessionId)) {
+      return c.json({ discarded: false, id: sessionId }, 200);
+    }
+    await activeRuntime?.invalidateSession?.(sessionId);
+    const discarded = db.deleteSession(sessionId);
+    if (discarded) {
+      attachmentStore.deleteSessionDirectory(sessionId);
+    }
+    return c.json({ discarded, id: sessionId }, 200);
   });
 
   app.delete("/api/sessions/:id", async (c) => {
@@ -2736,9 +2816,13 @@ function createRelayAppWithResolvedRuntime(
               return;
             }
             try {
-              db.updateSession(sessionId, { title: title.trim() });
+              if (!db.applyAgentTitle(sessionId, title.trim())) {
+                // The user renamed this session: keep their title.
+                return;
+              }
             } catch {
               // Ignore DB errors if closed mid-shutdown.
+              return;
             }
             safeAppendAndPublish(sessionId, "session_info_update", { title: title.trim() });
           },

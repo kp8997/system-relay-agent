@@ -286,6 +286,17 @@ export interface SessionRecord {
   title: string;
   createdAt: string;
   updatedAt: string;
+  /** ISO timestamp when the user pinned the session; null/absent when not pinned. */
+  pinnedAt?: string | null;
+}
+
+/** What deleting a session frees: shown in the delete confirmation. */
+export interface SessionFootprint {
+  messageCount: number;
+  imageCount: number;
+  artifactCount: number;
+  /** Image bytes on disk plus artifact content bytes. */
+  totalBytes: number;
 }
 
 export type ChatRole = "user" | "assistant";
@@ -490,6 +501,10 @@ export interface CreateSessionResponse {
 }
 
 export interface UpdateSessionRequest {
+  /** User rename (1–120 chars). Locks the title against agent-provided titles. */
+  title?: string;
+  /** Pin or unpin the session in the session list. */
+  pinned?: boolean;
   repoName?: string | null;
   mode?: SessionMode;
   attachedResources?: AttachedResource[];
