@@ -8,9 +8,17 @@ export interface AgentDefaultsPanelProps {
   onSaved?: (defaultProviderId: string, defaultModels: Record<string, string>) => void;
 }
 
-export function modelChoices(configOptions: readonly AcpConfigOption[]): Array<{ value: string; name: string }> {
+export function modelChoices(
+  configOptions: readonly AcpConfigOption[]
+): Array<{ value: string; name: string; description?: string }> {
   const modelOption = configOptions.find((option) => option.id === "model" || option.category === "model");
-  return modelOption ? modelOption.options.map((option) => ({ value: option.value, name: option.name })) : [];
+  return modelOption
+    ? modelOption.options.map((option) => ({
+        value: option.value,
+        name: option.name,
+        ...(option.description ? { description: option.description } : {})
+      }))
+    : [];
 }
 
 /** Settings → Agents: the default agent for new sessions and a default model per agent. */

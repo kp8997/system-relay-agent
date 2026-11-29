@@ -1,4 +1,5 @@
 import { type FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { defaultChoiceLabel, selectValue, withoutAgentDefault } from "./modelLabels.js";
 import {
   AGY_MODEL_PRESETS,
   DEFAULT_PROVIDER_ID,
@@ -4011,7 +4012,7 @@ export function ChatWorkspace() {
 
                       <select
                         aria-label="Session model"
-                        value={activeSession.model ?? ""}
+                        value={selectValue(activeSession.model)}
                         disabled={isSending || isUpdatingSession}
                         onChange={(e) => {
                           const nextModel = e.target.value || null;
@@ -4019,14 +4020,14 @@ export function ChatWorkspace() {
                             void handleUpdateActiveSession({ model: nextModel });
                           }
                         }}
-                        className="min-h-11 max-w-44 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-base text-zinc-200 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:text-xs"
+                        className="min-h-11 max-w-64 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-base text-zinc-200 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:text-xs"
                       >
-                        <option value="">Default Model</option>
-                        {activeSession.model &&
+                        <option value="">{defaultChoiceLabel(modelChoices, "Default model")}</option>
+                        {selectValue(activeSession.model) &&
                           !modelChoices.some((choice) => choice.value === activeSession.model) && (
-                            <option value={activeSession.model}>{activeSession.model}</option>
+                            <option value={activeSession.model!}>{activeSession.model}</option>
                           )}
-                        {modelChoices.map((choice) => (
+                        {withoutAgentDefault(modelChoices).map((choice) => (
                           <option key={choice.value} value={choice.value}>
                             {choice.name}
                           </option>
@@ -4035,7 +4036,7 @@ export function ChatWorkspace() {
 
                       <select
                         aria-label="Reasoning effort"
-                        value={activeSession.effort ?? ""}
+                        value={selectValue(activeSession.effort)}
                         disabled={isSending || isUpdatingSession}
                         onChange={(e) => {
                           const nextEffort = (e.target.value || null) as ReasoningEffort | null;
@@ -4045,12 +4046,12 @@ export function ChatWorkspace() {
                         }}
                         className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-base text-zinc-200 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:text-xs"
                       >
-                        <option value="">Default Effort</option>
-                        {activeSession.effort &&
+                        <option value="">{defaultChoiceLabel(effortChoices, "Default effort")}</option>
+                        {selectValue(activeSession.effort) &&
                           !effortChoices.some((choice) => choice.value === activeSession.effort) && (
-                            <option value={activeSession.effort}>{activeSession.effort}</option>
+                            <option value={activeSession.effort!}>{activeSession.effort}</option>
                           )}
-                        {effortChoices.map((choice) => (
+                        {withoutAgentDefault(effortChoices).map((choice) => (
                           <option key={choice.value} value={choice.value}>
                             {choice.name}
                           </option>

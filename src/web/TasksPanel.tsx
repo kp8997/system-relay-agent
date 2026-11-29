@@ -29,6 +29,7 @@ import {
 import { modelChoices } from "./AgentDefaultsPanel.js";
 import { ImageIcon, XIcon } from "./icons.js";
 import { formatBytesCompact } from "./imageMeta.js";
+import { defaultChoiceLabel, selectValue, withoutAgentDefault } from "./modelLabels.js";
 
 /** Same limit as images on a chat message: they're sent with the task's first prompt. */
 const MAX_TASK_IMAGES = 4;
@@ -134,7 +135,7 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
   const [imageError, setImageError] = useState<string | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const [defaultAgentId, setDefaultAgentId] = useState<string>("");
-  const [modelsByAgent, setModelsByAgent] = useState<Record<string, Array<{ value: string; name: string }>>>({});
+  const [modelsByAgent, setModelsByAgent] = useState<Record<string, Array<{ value: string; name: string; description?: string }>>>({});
 
   // Model choices come from each agent's own model list (the same one the composer shows).
   useEffect(() => {
@@ -558,9 +559,9 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                 <label className="flex flex-col gap-1 text-[11px] text-zinc-400">
                   Model (optional)
                   {modelOptions.length > 0 ? (
-                    <select aria-label="Task model" value={draft.fields.model ?? ""} onChange={(e) => updateField("model", e.target.value || null)} className={selectClass}>
-                      <option value="">Agent default</option>
-                      {modelOptions.map((option) => (
+                    <select aria-label="Task model" value={selectValue(draft.fields.model)} onChange={(e) => updateField("model", e.target.value || null)} className={selectClass}>
+                      <option value="">{defaultChoiceLabel(modelOptions, "Agent default")}</option>
+                      {withoutAgentDefault(modelOptions).map((option) => (
                         <option key={option.value} value={option.value}>{option.name}</option>
                       ))}
                     </select>
