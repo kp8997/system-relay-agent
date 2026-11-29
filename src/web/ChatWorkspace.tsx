@@ -403,6 +403,8 @@ export function ChatWorkspace() {
   // Sessions that exist on the server but never received a prompt ("new chat"). They stay out of
   // the session list (Antigravity-style) and are discarded as soon as the user leaves them.
   const [blankSessionIds, setBlankSessionIds] = useState<ReadonlySet<string>>(() => new Set());
+  // Session panel filter: manual sessions by default; auto sessions are created by the task runner.
+  const [sessionOriginFilter, setSessionOriginFilter] = useState<"manual" | "auto" | "all">("manual");
   const [turnLiveness, setTurnLiveness] = useState<TurnLivenessState | null>(null);
   const [isExtendingTurn, setIsExtendingTurn] = useState(false);
   // Assistant replies whose detected question form was answered or dismissed.
@@ -655,6 +657,25 @@ export function ChatWorkspace() {
     window.addEventListener("pagehide", handlePageHide);
     return () => window.removeEventListener("pagehide", handlePageHide);
   }, []);
+
+  // Auto sessions appear and change state without a browser prompt: refresh the list while shown.
+  useEffect(() => {
+    if (sessionOriginFilter === "manual") {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void fetchSessions()
+        .then((list) =>
+          setSessions((prev) => {
+            const byId = new Map(list.map((item) => [item.id, item]));
+            const kept = prev.filter((item) => !byId.has(item.id));
+            return [...list, ...kept.filter((item) => blankSessionIdsRef.current.has(item.id))];
+          })
+        )
+        .catch(() => {});
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [sessionOriginFilter]);
 
   // OS push: tell the relay while this device has the app on screen (so it skips pushing here),
   // and open the session a tapped notification points at.
@@ -2768,7 +2789,14 @@ export function ChatWorkspace() {
       ? repoSyncStatus.files.length
       : 0;
 
-  const listedSessions = sessions.filter((s) => !blankSessionIds.has(s.id));
+  const listedSessions = sessions.filter(
+    (s) =>
+      !blankSessionIds.has(s.id) &&
+      (sessionOriginFilter === "all" ||
+        (sessionOriginFilter === "auto" ? s.origin === "auto" : s.origin !== "auto") ||
+        // The open session always stays visible.
+        s.id === activeSessionId)
+  );
   const filteredSessions = sessionSearch.trim()
     ? listedSessions.filter(
         (s) =>
@@ -2835,6 +2863,29 @@ export function ChatWorkspace() {
                     className="min-h-8 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
                   />
                 )}
+                {sessions.some((s) => s.origin === "auto") && (
+                  <div role="group" aria-label="Session type" className="inline-flex w-fit rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+                    {(
+                      [
+                        { id: "manual", label: "Manual" },
+                        { id: "auto", label: "Auto" },
+                        { id: "all", label: "All" }
+                      ] as const
+                    ).map((option) => (
+                      <button
+                        key={option.id}
+                        type="button"
+                        aria-pressed={sessionOriginFilter === option.id}
+                        onClick={() => setSessionOriginFilter(option.id)}
+                        className={`min-h-7 rounded-md px-2.5 font-medium transition ${
+                          sessionOriginFilter === option.id ? "bg-zinc-700 text-zinc-50" : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {option.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 <div className="flex flex-1 flex-col gap-2 overflow-y-auto">
                   {filteredSessions.length === 0 ? (
@@ -2888,6 +2939,7 @@ export function ChatWorkspace() {
                                   timestamp={timestamp}
                                   fullTimestamp={formatFullTimestamp(timestamp)}
                                   hasPendingAlert={hasPendingSessionAlert}
+                                  taskState={session.origin === "auto" ? (session.taskState ?? null) : null}
                                   hasUnreadResult={hasUnreadResult}
                                   isBusy={isSelected && isSending}
                                   onSelect={() => selectSession(session.id)}
@@ -4111,6 +4163,16 @@ export function ChatWorkspace() {
             hasActiveSession={Boolean(activeSession)}
             repos={repos}
             providers={providers}
+            onOpenSession={(sessionId) => {
+              setDocumentLibraryOpen(false);
+              setSessionOriginFilter("auto");
+              void fetchSessions()
+                .then((list) =>
+                  setSessions((prev) => [...prev.filter((item) => !list.some((next) => next.id === item.id)), ...list])
+                )
+                .catch(() => {});
+              selectSession(sessionId);
+            }}
             onClose={() => setDocumentLibraryOpen(false)}
             onAttachToChat={(resource) => {
               if (activeSession) {

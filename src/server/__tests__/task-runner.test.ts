@@ -1,0 +1,224 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { GetTaskResponse, ListSessionsResponse, TaskFields, TaskRecord } from "../../shared/chat.js";
+import { createRelayApp } from "../app.js";
+import type { ServerConfig } from "../config.js";
+import { createDatabase, type RelayDatabase } from "../db.js";
+import { createSessionEventBus } from "../eventBus.js";
+import {
+  buildTaskPrompt,
+  createTaskRunner,
+  parseTaskResult,
+  type TurnOutcome
+} from "../taskRunner.js";
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+const FIELDS: TaskFields = {
+  title: "Landing page",
+  agent: null,
+  model: null,
+  repo: "alpha",
+  branch: null,
+  context: [],
+  labels: [],
+  verify: "none",
+  autonomy: "ask"
+};
+
+function addTask(db: RelayDatabase, name: string, repo: string | null): TaskRecord {
+  const task = db.upsertTaskFromFile(`tasks/${name}.md`, { ...FIELDS, title: name, repo });
+  return db.setTaskAutoRun(task.id, true)!;
+}
+
+/** Fake turns the test resolves by hand. */
+function fakeTurns() {
+  const pending = new Map<string, (outcome: TurnOutcome) => void>();
+  const started: string[] = [];
+  return {
+    started,
+    pending,
+    start: async (task: TaskRecord) => {
+      started.push(task.title);
+      let resolve!: (outcome: TurnOutcome) => void;
+      const outcome = new Promise<TurnOutcome>((r) => (resolve = r));
+      pending.set(task.title, resolve);
+      return { sessionId: `s-${task.title}`, outcome };
+    }
+  };
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+describe("task result parsing and prompt", () => {
+  it("reads the last RESULT line", () => {
+    expect(parseTaskResult("work...\nRESULT: done — Built the page")).toEqual({ status: "done", summary: "Built the page" });
+    expect(parseTaskResult("RESULT: done — a\nRESULT: failed — tests broke")).toEqual({ status: "failed", summary: "tests broke" });
+    expect(parseTaskResult("no result here")).toBeNull();
+  });
+
+  it("puts working rules and a task branch before the PRD, without a parsable RESULT line", () => {
+    const prompt = buildTaskPrompt({ ...FIELDS, id: "t", path: "tasks/x.md", autoRun: true, state: "queued", attempts: 0, nextAttemptAt: null, lastError: null, createdAt: "", updatedAt: "" }, "## Goal\nShip.");
+    expect(prompt).toContain("`task/landing-page`");
+    expect(prompt.endsWith("## Goal\nShip.")).toBe(true);
+    expect(parseTaskResult(prompt)).toBeNull();
+  });
+});
+
+describe("task runner", () => {
+  it("queues on tick, runs 2 at once but one per repo, and records results", async () => {
+    const db = createDatabase(":memory:");
+    try {
+      const turns = fakeTurns();
+      const runner = createTaskRunner({ db, readBody: () => "## Goal", startTaskTurn: turns.start, stopSession: async () => {}, maxConcurrent: 2 });
+      const a1 = addTask(db, "a1", "alpha");
+      const a2 = addTask(db, "a2", "alpha");
+      const b1 = addTask(db, "b1", "beta");
+      const c1 = addTask(db, "c1", "gamma");
+      for (const task of [a1, a2, b1, c1]) {
+        runner.handleTaskChanged(task);
+      }
+      await flush();
+      expect(turns.started).toEqual(["a1", "b1"]);
+      expect(db.getTask(a2.id)!.state).toBe("queued");
+
+      turns.pending.get("a1")!({ kind: "done", text: "Done.\nRESULT: done — Built it" });
+      await flush();
+      await flush();
+      expect(db.getTask(a1.id)).toMatchObject({ state: "done", attempts: 1 });
+      expect(db.listTaskRuns(a1.id)[0]).toMatchObject({ state: "done", summary: "Built it", sessionId: "s-a1" });
+      expect(turns.started).toEqual(["a1", "b1", "a2"]);
+
+      turns.pending.get("b1")!({ kind: "done", text: "RESULT: failed — no access" });
+      turns.pending.get("a2")!({ kind: "error", error: "ACP process failed" });
+      await flush();
+      await flush();
+      expect(db.getTask(b1.id)).toMatchObject({ state: "failed", lastError: "no access" });
+      expect(db.getTask(a2.id)).toMatchObject({ state: "failed", lastError: "ACP process failed" });
+      turns.pending.get("c1")!({ kind: "done", text: "finished without a result line" });
+      await runner.idle();
+      expect(db.getTask(c1.id)!.state).toBe("done");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("unticking a queued task returns it to draft; tasks without a repo fail clearly", async () => {
+    const db = createDatabase(":memory:");
+    try {
+      const turns = fakeTurns();
+      const runner = createTaskRunner({ db, readBody: () => "x", startTaskTurn: turns.start, stopSession: async () => {}, maxConcurrent: 1 });
+      const busy = addTask(db, "busy", "alpha");
+      const waiting = addTask(db, "waiting", "beta");
+      runner.handleTaskChanged(busy);
+      runner.handleTaskChanged(waiting);
+      expect(db.getTask(waiting.id)!.state).toBe("queued");
+      runner.handleTaskChanged(db.setTaskAutoRun(waiting.id, false)!);
+      expect(db.getTask(waiting.id)!.state).toBe("draft");
+
+      turns.pending.get("busy")!({ kind: "done", text: "RESULT: done — ok" });
+      await runner.idle();
+      const noRepo = addTask(db, "norepo", null);
+      runner.handleTaskChanged(noRepo);
+      await runner.idle();
+      expect(db.getTask(noRepo.id)).toMatchObject({ state: "failed", lastError: expect.stringMatching(/Choose a repository/) });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("Stop cancels a running task; Run again re-queues; restart recovery re-queues running tasks", async () => {
+    const db = createDatabase(":memory:");
+    try {
+      const turns = fakeTurns();
+      const stopped: string[] = [];
+      const runner = createTaskRunner({
+        db,
+        readBody: () => "x",
+        startTaskTurn: turns.start,
+        stopSession: async (sessionId) => {
+          stopped.push(sessionId);
+          turns.pending.get("t1")!({ kind: "cancelled" });
+        }
+      });
+      const t1 = addTask(db, "t1", "alpha");
+      runner.handleTaskChanged(t1);
+      await flush();
+      expect((await runner.stop(t1.id))!.state).toBe("cancelled");
+      expect(stopped).toEqual(["s-t1"]);
+
+      runner.runAgain(t1.id);
+      await flush();
+      expect(db.getTask(t1.id)).toMatchObject({ state: "running", attempts: 2 });
+      turns.pending.get("t1")!({ kind: "done", text: "RESULT: done — ok" });
+      await runner.idle();
+
+      const orphan = addTask(db, "orphan", "beta");
+      db.updateTaskState(orphan.id, { state: "running" });
+      runner.recoverAfterRestart();
+      await flush();
+      expect(turns.started.at(-1)).toBe("orphan");
+      turns.pending.get("orphan")!({ kind: "done", text: "RESULT: done — ok" });
+      await runner.idle();
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("task runner in the relay (fake agent)", () => {
+  it("runs a ticked task in an auto session and shows it in the session list", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "relay-runner-"));
+    tempDirs.push(base);
+    const reposRoot = path.join(base, "repos");
+    const uploadedDocsRoot = path.join(base, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(base, "context"), { recursive: true });
+    const config: ServerConfig = {
+      host: "127.0.0.1",
+      port: 8787,
+      dbPath: ":memory:",
+      reposRoot,
+      auth: { allowedTailscaleUser: "owner@example.com", isProduction: false, devAuthBypass: false, devAuthUser: "dev@local.tailnet" },
+      runtimeMode: "fake-acp",
+      sandbox: { contextRoot: path.join(base, "context"), uploadedDocsRoot } as ServerConfig["sandbox"]
+    };
+    const db = createDatabase(":memory:");
+    const AUTH = { "Tailscale-User-Login": "owner@example.com" };
+    try {
+      const app = createRelayApp({ config, db, eventBus: createSessionEventBus() });
+      const created = await app.request("/api/tasks", {
+        method: "POST",
+        headers: { ...AUTH, "Content-Type": "application/json" },
+        body: JSON.stringify({ fields: FIELDS, body: "## Goal\nSay hello.\n" })
+      });
+      const { task } = (await created.json()) as GetTaskResponse;
+      await app.request(`/api/tasks/${task.id}`, {
+        method: "PATCH",
+        headers: { ...AUTH, "Content-Type": "application/json" },
+        body: JSON.stringify({ autoRun: true })
+      });
+
+      for (let i = 0; i < 100 && db.getTask(task.id)!.state !== "done"; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(db.getTask(task.id)!.state).toBe("done");
+
+      const sessions = (await (await app.request("/api/sessions", { headers: AUTH })).json()) as ListSessionsResponse;
+      const auto = sessions.sessions.find((session) => session.origin === "auto");
+      expect(auto).toMatchObject({ taskId: task.id, taskState: "done", repoName: "alpha", title: "Landing page" });
+
+      const detail = (await (await app.request(`/api/tasks/${task.id}`, { headers: AUTH })).json()) as GetTaskResponse;
+      expect(detail.runs?.[0]).toMatchObject({ state: "done", sessionId: auto!.id, attempt: 1 });
+    } finally {
+      db.close();
+    }
+  });
+});

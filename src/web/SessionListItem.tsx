@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import type { SessionFootprint, SessionRecord } from "../shared/chat.js";
+import type { SessionFootprint, SessionRecord, TaskState } from "../shared/chat.js";
 import { MoreVerticalIcon, PencilIcon, PinIcon, TrashIcon } from "./icons.js";
 import { useEscapeLayer } from "./keyboardLayers.js";
 
@@ -13,6 +13,8 @@ export interface SessionListItemProps {
   hasUnreadResult: boolean;
   /** Set while a turn runs in this session: delete is blocked by the server then. */
   isBusy?: boolean;
+  /** Auto sessions: state of the linked task. */
+  taskState?: TaskState | null;
   onSelect: () => void;
   onRename: (title: string) => Promise<void>;
   onTogglePin: () => Promise<void>;
@@ -21,6 +23,30 @@ export interface SessionListItemProps {
 }
 
 type Mode = "idle" | "menu" | "rename" | "confirm-delete";
+
+const TASK_STATE_LABELS: Record<TaskState, string> = {
+  draft: "Draft",
+  queued: "Queued",
+  running: "Running",
+  blocked: "Blocked",
+  retrying: "Retrying",
+  waiting_quota: "Waiting for quota",
+  done: "Done",
+  failed: "Failed",
+  cancelled: "Cancelled"
+};
+
+const TASK_STATE_DOT: Record<TaskState, string> = {
+  draft: "bg-zinc-500",
+  queued: "bg-sky-400",
+  running: "bg-emerald-400 motion-safe:animate-pulse",
+  blocked: "bg-amber-400 motion-safe:animate-pulse",
+  retrying: "bg-amber-300",
+  waiting_quota: "bg-violet-400",
+  done: "bg-emerald-500",
+  failed: "bg-rose-400",
+  cancelled: "bg-zinc-600"
+};
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) {
@@ -55,6 +81,7 @@ export function SessionListItem({
   hasPendingAlert,
   hasUnreadResult,
   isBusy = false,
+  taskState = null,
   onSelect,
   onRename,
   onTogglePin,
@@ -246,8 +273,14 @@ export function SessionListItem({
               </time>
             )}
           </div>
-          <span className="font-mono text-[10px] text-zinc-400">
-            {session.repoName ?? "read-only"} · {session.mode}
+          <span className="flex items-center gap-1.5 font-mono text-[10px] text-zinc-400">
+            {taskState && (
+              <span
+                aria-label={`Task ${TASK_STATE_LABELS[taskState]}`}
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${TASK_STATE_DOT[taskState]}`}
+              />
+            )}
+            {session.repoName ?? "read-only"} · {taskState ? TASK_STATE_LABELS[taskState].toLowerCase() : session.mode}
           </span>
         </button>
       )}

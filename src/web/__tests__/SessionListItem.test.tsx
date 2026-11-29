@@ -96,6 +96,12 @@ describe("SessionListItem", () => {
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
+  it("shows the linked task's state on auto sessions", () => {
+    renderItem({ session: { ...session, origin: "auto", taskId: "t1" }, taskState: "running" });
+    expect(screen.getByLabelText("Task Running")).toBeTruthy();
+    expect(screen.getByText(/intro-hub · running/)).toBeTruthy();
+  });
+
   it("formats singular counts", () => {
     expect(
       formatFootprint({ messageCount: 1, imageCount: 0, artifactCount: 1, totalBytes: 512 })

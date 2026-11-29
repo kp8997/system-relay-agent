@@ -300,6 +300,11 @@ export interface SessionRecord {
   updatedAt: string;
   /** ISO timestamp when the user pinned the session; null/absent when not pinned. */
   pinnedAt?: string | null;
+  /** "auto": created by the task runner for a PRD task. */
+  origin?: "manual" | "auto";
+  taskId?: string | null;
+  /** State of the linked task (auto sessions, in session lists). */
+  taskState?: TaskState | null;
 }
 
 /** What deleting a session frees: shown in the delete confirmation. */
@@ -532,10 +537,24 @@ export interface ListTasksResponse {
   tasks: TaskRecord[];
 }
 
+export interface TaskRunRecord {
+  id: string;
+  taskId: string;
+  sessionId: string | null;
+  attempt: number;
+  state: TaskState;
+  startedAt: string;
+  endedAt: string | null;
+  error: string | null;
+  /** The agent's one-line result summary. */
+  summary: string | null;
+}
+
 export interface GetTaskResponse {
   task: TaskRecord;
   /** Markdown body without front matter. */
   body: string;
+  runs?: TaskRunRecord[];
 }
 
 export interface SaveTaskRequest {

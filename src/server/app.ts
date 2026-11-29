@@ -164,6 +164,7 @@ import {
   listWorkspaceResources,
   ResourcePathError,
   validateAttachedResources,
+  isValidResourceZone,
   type ResolvedAttachedResource,
   type WorkspaceRoots
 } from "./resources.js";
@@ -176,8 +177,14 @@ import {
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
 import { createPushNotifier, type PushSendFn } from "./pushNotifier.js";
 import { createCredentialSeeder } from "./credentialSeeder.js";
-import { EventEmitter } from "node:events";
 import { buildPrdTemplate, PRD_TEMPLATE_BODY } from "./prdTasks.js";
+import {
+  createTaskRunner,
+  DEFAULT_TASK_MAX_CONCURRENT,
+  type StartedTaskTurn,
+  type TaskRunner,
+  type TurnOutcome
+} from "./taskRunner.js";
 import {
   createTaskFile,
   deleteTaskFile,
@@ -651,8 +658,15 @@ function createRelayAppWithResolvedRuntime(
   } catch (error) {
     console.warn("[tasks] tasks/ sync failed:", error);
   }
-  // Task changes (auto-run toggles, state transitions) for the task runner.
-  const taskEvents = new EventEmitter();
+  const taskSandboxCpus = process.env.TASK_SANDBOX_CPUS?.trim() || "1";
+  // Routes are registered before the runner exists; they reach it through this ref.
+  const taskRunnerRef: { current: TaskRunner | null } = { current: null };
+  const taskRunnerProxy = {
+    handleTaskChanged: (task: TaskRecord) => taskRunnerRef.current?.handleTaskChanged(task),
+    stop: async (taskId: string) => (taskRunnerRef.current ? taskRunnerRef.current.stop(taskId) : db.getTask(taskId)),
+    runAgain: (taskId: string) => taskRunnerRef.current?.runAgain(taskId) ?? db.getTask(taskId),
+    isRunning: (taskId: string) => Boolean(taskRunnerRef.current?.isRunning(taskId))
+  };
 
   // Safety net for blank "new chat" sessions left behind by a crash or a closed tab whose
   // discard request never arrived. Normal discards happen immediately from the client.
@@ -1860,7 +1874,8 @@ function createRelayAppWithResolvedRuntime(
 
   const taskResponse = (task: TaskRecord): GetTaskResponse => ({
     task,
-    body: readTask(workspaceRoots.uploadedDocsRoot, task).body
+    body: readTask(workspaceRoots.uploadedDocsRoot, task).body,
+    runs: db.listTaskRuns(task.id)
   });
 
   app.get("/api/tasks", (c) => {
@@ -1925,8 +1940,27 @@ function createRelayAppWithResolvedRuntime(
     if (!updated) {
       return c.json(errorBody("not_found", "Task not found"), 404);
     }
-    taskEvents.emit("changed", updated);
-    return c.json({ task: updated });
+    taskRunnerProxy.handleTaskChanged(updated);
+    return c.json({ task: db.getTask(updated.id) ?? updated });
+  });
+
+  app.post("/api/tasks/:id/stop", async (c) => {
+    if (!db.getTask(c.req.param("id"))) {
+      return c.json(errorBody("not_found", "Task not found"), 404);
+    }
+    const task = await taskRunnerProxy.stop(c.req.param("id"));
+    return c.json({ task });
+  });
+
+  app.post("/api/tasks/:id/run", (c) => {
+    const task = db.getTask(c.req.param("id"));
+    if (!task) {
+      return c.json(errorBody("not_found", "Task not found"), 404);
+    }
+    if (taskRunnerProxy.isRunning(task.id)) {
+      return c.json(errorBody("conflict", "This task is already running"), 409);
+    }
+    return c.json({ task: taskRunnerProxy.runAgain(task.id) });
   });
 
   app.delete("/api/tasks/:id", (c) => {
@@ -2135,7 +2169,9 @@ function createRelayAppWithResolvedRuntime(
     // Empty "new chat" sessions stay out of the list until their first prompt (Antigravity-style).
     const includeEmpty = c.req.query("includeEmpty") === "1";
     const payload: ListSessionsResponse = {
-      sessions: db.listSessions({ nonEmptyOnly: !includeEmpty })
+      sessions: db.listSessions({ nonEmptyOnly: !includeEmpty }).map((session) =>
+        session.taskId ? { ...session, taskState: db.getTask(session.taskId)?.state ?? null } : session
+      )
     };
     return c.json(payload);
   });
@@ -3091,6 +3127,8 @@ function createRelayAppWithResolvedRuntime(
           ...(turnImages.length > 0 ? { images: turnImages } : {}),
           priorMessages,
           signal: abortController.signal,
+          // Auto (task) sandboxes get less CPU so manual sessions stay responsive.
+          ...(detail.session.origin === "auto" ? { sandboxCpus: taskSandboxCpus } : {}),
           hasRunningBackgroundTasks: () => tracker.hasRunningTasks(),
           onLiveness(update) {
             if (abortController.signal.aborted) {
@@ -3444,6 +3482,84 @@ function createRelayAppWithResolvedRuntime(
 
     activeTurns.set(sessionId, { abortController, done });
   };
+
+  // ---- Task runner: PRD tasks run in auto sessions with no browser attached --------------
+  const startTaskTurn = async (task: TaskRecord, prompt: string): Promise<StartedTaskTurn> => {
+    if (!activeRuntime) {
+      throw new Error(`Runtime mode "${config.runtimeMode}" is not configured`);
+    }
+    const providerId = task.agent && providerRegistry.has(task.agent) ? task.agent : resolveDefaultProviderId();
+    const attachedResources = validateAttachedResources(
+      workspaceRoots,
+      task.context.map((entry) => {
+        const [zone, ...rest] = entry.replace(/^\/+/, "").split("/");
+        if (!zone || !isValidResourceZone(zone)) {
+          throw new Error(`Context "${entry}" must start with context/, repos/ or uploaded_documents/`);
+        }
+        const resource: AttachedResource = { zone, path: rest.join("/"), kind: "directory" };
+        return resource;
+      })
+    ).map((item) => item.resource);
+    resolveRepoPath(config.reposRoot, task.repo ?? "");
+    const session = db.createSession({
+      repoName: task.repo,
+      attachedResources,
+      providerId,
+      mode: "execute",
+      model: task.model ?? (db.getRelaySetting(defaultModelSetting(providerId)) || null),
+      title: task.title,
+      origin: "auto",
+      taskId: task.id
+    });
+    const detail = db.getSession(session.id)!;
+    const resolvedTargets = resolveSessionTurnTargets(detail.session);
+    if (!resolvedTargets.ok) {
+      throw new Error("The task's repository or context couldn't be opened");
+    }
+    // Watch for the turn's end before starting it.
+    const outcome = new Promise<TurnOutcome>((resolve) => {
+      const unsubscribe = eventBus.subscribe(session.id, (event) => {
+        if (event.type === "turn_done") {
+          unsubscribe();
+          resolve({ kind: "done", text: event.payload.message.content });
+        } else if (event.type === "turn_error") {
+          unsubscribe();
+          resolve({ kind: "error", error: event.payload.error });
+        } else if (event.type === "turn_cancelled") {
+          unsubscribe();
+          resolve({ kind: "cancelled" });
+        }
+      });
+    });
+    const userMessage = db.addMessage({ sessionId: session.id, role: "user", content: prompt });
+    safeAppendAndPublish(session.id, "user_message", { message: userMessage });
+    startTurnExecution({
+      sessionId: session.id,
+      detail,
+      resolvedRepoPath: resolvedTargets.resolvedRepoPath,
+      resolvedAttachments: resolvedTargets.resolvedAttachments,
+      runtimePromptText: prompt,
+      turnImages: [],
+      priorMessages: detail.messages
+    });
+    return { sessionId: session.id, outcome };
+  };
+
+  const taskRunner = createTaskRunner({
+    db,
+    maxConcurrent: Number.parseInt(process.env.TASK_MAX_CONCURRENT ?? "", 10) || DEFAULT_TASK_MAX_CONCURRENT,
+    readBody: (task) => readTask(workspaceRoots.uploadedDocsRoot, task).body,
+    startTaskTurn,
+    async stopSession(sessionId) {
+      const active = activeTurns.get(sessionId);
+      if (active) {
+        active.abortController.abort();
+        await active.done;
+      }
+    }
+  });
+  taskRunnerRef.current = taskRunner;
+  queueMicrotask(() => taskRunner.recoverAfterRestart());
 
   app.post("/api/sessions/:id/messages", async (c) => {
     const sessionId = c.req.param("id");

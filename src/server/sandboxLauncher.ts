@@ -486,6 +486,7 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
     const args = buildDockerSandboxArgs(
       {
         ...effectiveOptions,
+        ...(input.sandboxCpus ? { cpus: input.sandboxCpus } : {}),
         skillsRoot: resolvedSkillsRoot,
         provider,
         secretEnvNames: secretNames,

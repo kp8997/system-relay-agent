@@ -33,6 +33,8 @@ export interface DocumentLibraryProps {
   /** For the Tasks view (repository and agent pickers). */
   repos?: readonly RepoSummary[];
   providers?: readonly ProviderSummary[];
+  /** Open a session (e.g. a task's auto session) and close the Library. */
+  onOpenSession?: (sessionId: string) => void;
   onClose: () => void;
   onAttachToChat: (resource: AttachedResource) => void;
 }
@@ -59,6 +61,7 @@ export function DocumentLibrary({
   hasActiveSession,
   repos = [],
   providers = [],
+  onOpenSession,
   onClose,
   onAttachToChat
 }: DocumentLibraryProps) {
@@ -539,7 +542,7 @@ export function DocumentLibrary({
       </div>
 
       {zoneFilter === "tasks" ? (
-        <TasksPanel repos={repos} providers={providers} />
+        <TasksPanel repos={repos} providers={providers} onOpenSession={onOpenSession} />
       ) : (
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-2">
         <div className="flex min-h-0 flex-col gap-2 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950/60 p-2">

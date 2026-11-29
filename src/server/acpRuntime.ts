@@ -116,6 +116,8 @@ export interface RunTurnInput {
   onSessionInfoUpdate?: (title: string) => void | Promise<void>;
   onCapabilitiesObserved?: (snapshot: AcpCapabilitiesSnapshot) => void;
   hasRunningBackgroundTasks?: () => boolean;
+  /** CPU limit for this session's sandbox (auto task sessions get less). */
+  sandboxCpus?: string;
   /** Quiet / active / near-limit notices for the live timeline. */
   onLiveness?: (update: TurnLivenessPayload) => void;
   /** Receives controls (extend) for the duration of the turn. */

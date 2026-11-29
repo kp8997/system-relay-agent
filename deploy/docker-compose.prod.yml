@@ -123,6 +123,9 @@ services:
       # Turn limits (Phase 11): silence limit and total active-time limit per turn.
       RELAY_ACP_IDLE_TIMEOUT_MS: "${RELAY_ACP_IDLE_TIMEOUT_MS:-1200000}"
       RELAY_ACP_TURN_MAX_MS: "${RELAY_ACP_TURN_MAX_MS:-3600000}"
+      # Task queue (Phase 13): concurrent PRD tasks (1 per repo) and their sandbox CPU.
+      TASK_MAX_CONCURRENT: "${TASK_MAX_CONCURRENT:-2}"
+      TASK_SANDBOX_CPUS: "${TASK_SANDBOX_CPUS:-1}"
       # OS push notifications (Phase 12). Keys are generated and stored in the DB when unset.
       RELAY_VAPID_SUBJECT: ${RELAY_VAPID_SUBJECT:-}
       RELAY_VAPID_PUBLIC_KEY: ${RELAY_VAPID_PUBLIC_KEY:-}

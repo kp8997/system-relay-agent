@@ -181,6 +181,24 @@ export async function setTaskAutoRun(id: string, autoRun: boolean): Promise<Task
   return data.task;
 }
 
+export async function stopTask(id: string): Promise<TaskRecord> {
+  const data = await requestJson<{ task: TaskRecord }>(
+    `/api/tasks/${encodeURIComponent(id)}/stop`,
+    { method: "POST" },
+    "Failed to stop task"
+  );
+  return data.task;
+}
+
+export async function runTaskAgain(id: string): Promise<TaskRecord> {
+  const data = await requestJson<{ task: TaskRecord }>(
+    `/api/tasks/${encodeURIComponent(id)}/run`,
+    { method: "POST" },
+    "Failed to start task"
+  );
+  return data.task;
+}
+
 export async function deleteTask(id: string): Promise<void> {
   await requestJson<unknown>(`/api/tasks/${encodeURIComponent(id)}`, { method: "DELETE" }, "Failed to delete task");
 }

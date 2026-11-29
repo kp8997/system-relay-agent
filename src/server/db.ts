@@ -50,6 +50,7 @@ import {
   type TaskAutonomy,
   type TaskFields,
   type TaskRecord,
+  type TaskRunRecord,
   type TaskState,
   type TaskVerify,
   TASK_STATES,
@@ -66,6 +67,9 @@ export interface CreateSessionInput {
   model?: string | null;
   effort?: ReasoningEffort | null;
   title?: string;
+  /** "auto": created by the task runner for a PRD task. */
+  origin?: "manual" | "auto";
+  taskId?: string | null;
 }
 
 export interface UpsertPushSubscriptionInput {
@@ -287,6 +291,9 @@ export interface RelayDatabase {
   setTaskAutoRun(id: string, autoRun: boolean): TaskRecord | null;
   updateTaskState(id: string, patch: TaskStatePatch): TaskRecord | null;
   deleteTask(id: string): boolean;
+  startTaskRun(input: { taskId: string; sessionId: string | null; attempt: number }): TaskRunRecord;
+  finishTaskRun(id: string, patch: { state: TaskState; error?: string | null; summary?: string | null; sessionId?: string | null }): void;
+  listTaskRuns(taskId: string): TaskRunRecord[];
   /** Token totals for an agent's turns since a time (usage estimates). */
   sumTurnUsageSince(providerId: string, sinceIso: string): { totalTokens: number; turns: number };
   setRelaySetting(key: string, value: string): void;
@@ -363,6 +370,8 @@ interface SessionRow {
   created_at: string;
   updated_at: string;
   pinned_at?: string | null;
+  origin?: string | null;
+  task_id?: string | null;
 }
 
 interface TurnUsageRow {
@@ -474,7 +483,9 @@ const SESSIONS_TABLE_SQL = `
   updated_at TEXT NOT NULL,
   activity_seq INTEGER NOT NULL DEFAULT 0,
   pinned_at TEXT,
-  title_locked INTEGER NOT NULL DEFAULT 0
+  title_locked INTEGER NOT NULL DEFAULT 0,
+  origin TEXT NOT NULL DEFAULT 'manual',
+  task_id TEXT
 `;
 
 const EVENTS_TABLE_SQL = `
@@ -717,6 +728,20 @@ const AUXILIARY_TABLES_SQL = `
 
   CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state, updated_at);
 
+  CREATE TABLE IF NOT EXISTS task_runs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session_id TEXT,
+    attempt INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    error TEXT,
+    summary TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, started_at);
+
   CREATE TABLE IF NOT EXISTS relay_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -889,7 +914,9 @@ function mapSessionRow(row: SessionRow): SessionRecord {
     title: row.title,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-    pinnedAt: row.pinned_at ?? null
+    pinnedAt: row.pinned_at ?? null,
+    origin: row.origin === "auto" ? "auto" : "manual",
+    taskId: row.task_id ?? null
   };
 }
 
@@ -1511,6 +1538,13 @@ function ensureSessionV11Columns(db: Database.Database): void {
     if (!columns.has("title_locked")) {
       db.exec("ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0;");
     }
+    // Phase 13: auto sessions created by the task runner.
+    if (!columns.has("origin")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual';");
+    }
+    if (!columns.has("task_id")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN task_id TEXT;");
+    }
     db.exec(`
       INSERT INTO schema_meta (key, value) VALUES ('schema_version', '${CURRENT_SCHEMA_VERSION}')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
@@ -1594,17 +1628,19 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     const activityExpr = sessionColumns.has("activity_seq") ? "activity_seq" : "0";
     const pinnedExpr = sessionColumns.has("pinned_at") ? "pinned_at" : "NULL";
     const titleLockedExpr = sessionColumns.has("title_locked") ? "title_locked" : "0";
+    const originExpr = sessionColumns.has("origin") ? "origin" : "'manual'";
+    const taskIdExpr = sessionColumns.has("task_id") ? "task_id" : "NULL";
 
     db.exec(`
       INSERT INTO sessions_v6 (
         id, repo_name, attached_resources_json, provider_id, acp_config_json,
         mode, model, effort, title, created_at, updated_at, activity_seq,
-        pinned_at, title_locked
+        pinned_at, title_locked, origin, task_id
       )
       SELECT
         id, repo_name, ${attachedExpr}, ${providerExpr}, ${acpConfigExpr},
         ${modeExpr}, ${modelExpr}, ${effortExpr}, title, created_at, updated_at, ${activityExpr},
-        ${pinnedExpr}, ${titleLockedExpr}
+        ${pinnedExpr}, ${titleLockedExpr}, ${originExpr}, ${taskIdExpr}
       FROM sessions;
       DROP TABLE sessions;
       ALTER TABLE sessions_v6 RENAME TO sessions;
@@ -1661,26 +1697,26 @@ export function createDatabase(dbPath: string): RelayDatabase {
   const insertSessionStmt = db.prepare(`
     INSERT INTO sessions (
       id, repo_name, attached_resources_json, provider_id, acp_config_json,
-      mode, model, effort, title, created_at, updated_at, activity_seq
+      mode, model, effort, title, created_at, updated_at, origin, task_id, activity_seq
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1)
   `);
   const listSessionsStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id
     FROM sessions
     ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC, activity_seq DESC
   `);
   const listNonEmptySessionsStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id
     FROM sessions s
     WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)
     ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC, activity_seq DESC
   `);
   const getSessionStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id
     FROM sessions
     WHERE id = ?
   `);
@@ -2739,7 +2775,9 @@ export function createDatabase(dbPath: string): RelayDatabase {
         effort,
         title,
         now,
-        now
+        now,
+        input.origin === "auto" ? "auto" : "manual",
+        input.taskId ?? null
       );
 
       return {
@@ -2753,7 +2791,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
         effort,
         title,
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
+        pinnedAt: null,
+        origin: input.origin === "auto" ? "auto" : "manual",
+        taskId: input.taskId ?? null
       };
     },
     updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null {
@@ -3034,6 +3075,68 @@ export function createDatabase(dbPath: string): RelayDatabase {
         id
       );
       return fetchTask(id);
+    },
+    startTaskRun(input) {
+      const run = {
+        id: randomUUID(),
+        task_id: input.taskId,
+        session_id: input.sessionId,
+        attempt: input.attempt,
+        state: "running",
+        started_at: new Date().toISOString()
+      };
+      db.prepare(
+        "INSERT INTO task_runs (id, task_id, session_id, attempt, state, started_at) VALUES (@id, @task_id, @session_id, @attempt, @state, @started_at)"
+      ).run(run);
+      return {
+        id: run.id,
+        taskId: run.task_id,
+        sessionId: run.session_id,
+        attempt: run.attempt,
+        state: "running",
+        startedAt: run.started_at,
+        endedAt: null,
+        error: null,
+        summary: null
+      };
+    },
+    finishTaskRun(id, patch) {
+      db.prepare(
+        "UPDATE task_runs SET state = ?, ended_at = ?, error = ?, summary = ?, session_id = COALESCE(?, session_id) WHERE id = ?"
+      ).run(
+        patch.state,
+        patch.state === "running" ? null : new Date().toISOString(),
+        patch.error ?? null,
+        patch.summary ?? null,
+        patch.sessionId ?? null,
+        id
+      );
+    },
+    listTaskRuns(taskId) {
+      const rows = db
+        .prepare("SELECT * FROM task_runs WHERE task_id = ? ORDER BY started_at DESC")
+        .all(taskId) as Array<{
+        id: string;
+        task_id: string;
+        session_id: string | null;
+        attempt: number;
+        state: string;
+        started_at: string;
+        ended_at: string | null;
+        error: string | null;
+        summary: string | null;
+      }>;
+      return rows.map((row) => ({
+        id: row.id,
+        taskId: row.task_id,
+        sessionId: row.session_id,
+        attempt: row.attempt,
+        state: (TASK_STATES as readonly string[]).includes(row.state) ? (row.state as TaskState) : "failed",
+        startedAt: row.started_at,
+        endedAt: row.ended_at,
+        error: row.error,
+        summary: row.summary
+      }));
     },
     deleteTask(id: string): boolean {
       return db.prepare("DELETE FROM tasks WHERE id = ?").run(id).changes > 0;

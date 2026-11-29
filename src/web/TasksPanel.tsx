@@ -5,6 +5,7 @@ import type {
   TaskAutonomy,
   TaskFields,
   TaskRecord,
+  TaskRunRecord,
   TaskState,
   TaskVerify
 } from "../shared/chat.js";
@@ -15,13 +16,17 @@ import {
   fetchTask,
   fetchTaskTemplate,
   fetchTasks,
+  runTaskAgain,
   saveTask,
-  setTaskAutoRun
+  setTaskAutoRun,
+  stopTask
 } from "./chatClient.js";
 
 export interface TasksPanelProps {
   repos: readonly RepoSummary[];
   providers: readonly ProviderSummary[];
+  /** Open an auto session from a task's run history. */
+  onOpenSession?: (sessionId: string) => void;
 }
 
 export const TASK_STATE_LABELS: Record<TaskState, string> = {
@@ -93,10 +98,14 @@ interface Draft {
   body: string;
   autoRun: boolean;
   state: TaskState;
+  runs: TaskRunRecord[];
+  lastError: string | null;
 }
 
 /** Tasks view of the Library: PRDs listed by date, with an editor for fields and Markdown. */
-export function TasksPanel({ repos, providers }: TasksPanelProps) {
+const ACTIVE_STATES: readonly TaskState[] = ["queued", "running", "blocked", "retrying", "waiting_quota"];
+
+export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps) {
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [stateFilter, setStateFilter] = useState<TaskState | "all">("all");
   const [labelFilter, setLabelFilter] = useState<string>("all");
@@ -118,6 +127,30 @@ export function TasksPanel({ repos, providers }: TasksPanelProps) {
       setMessage({ tone: "error", text: error instanceof Error ? error.message : "Couldn't load tasks" })
     );
   }, [reload]);
+
+  // While tasks are queued or running, refresh their states (and the open task's run history).
+  const hasActive = tasks.some((task) => ACTIVE_STATES.includes(task.state));
+  const openId = draft?.id ?? null;
+  useEffect(() => {
+    if (!hasActive) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void reload().catch(() => {});
+      if (openId) {
+        void fetchTask(openId)
+          .then((loaded) =>
+            setDraft((prev) =>
+              prev && prev.id === openId
+                ? { ...prev, state: loaded.task.state, autoRun: loaded.task.autoRun, runs: loaded.runs ?? [], lastError: loaded.task.lastError }
+                : prev
+            )
+          )
+          .catch(() => {});
+      }
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [hasActive, openId, reload]);
 
   const allLabels = useMemo(() => Array.from(new Set(tasks.flatMap((task) => task.labels))).sort(), [tasks]);
   const filtered = tasks.filter(
@@ -154,7 +187,7 @@ export function TasksPanel({ repos, providers }: TasksPanelProps) {
   const openTask = (task: TaskRecord) =>
     guard(() => {
       void fetchTask(task.id)
-        .then((loaded) => loadDraft({ id: loaded.task.id, fields: loaded.task, body: loaded.body, autoRun: loaded.task.autoRun, state: loaded.task.state }))
+        .then((loaded) => loadDraft({ id: loaded.task.id, fields: loaded.task, body: loaded.body, autoRun: loaded.task.autoRun, state: loaded.task.state, runs: loaded.runs ?? [], lastError: loaded.task.lastError }))
         .catch((error: unknown) => setMessage({ tone: "error", text: error instanceof Error ? error.message : "Couldn't open task" }));
     });
 
@@ -163,10 +196,10 @@ export function TasksPanel({ repos, providers }: TasksPanelProps) {
       void fetchTaskTemplate()
         .then((template) => {
           const body = template.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").replace(/^\n+/, "");
-          loadDraft({ id: null, fields: { ...EMPTY_FIELDS }, body, autoRun: false, state: "draft" });
+          loadDraft({ id: null, fields: { ...EMPTY_FIELDS }, body, autoRun: false, state: "draft", runs: [], lastError: null });
           setDirty(true);
         })
-        .catch(() => loadDraft({ id: null, fields: { ...EMPTY_FIELDS }, body: "## Goal\n\n", autoRun: false, state: "draft" }));
+        .catch(() => loadDraft({ id: null, fields: { ...EMPTY_FIELDS }, body: "## Goal\n\n", autoRun: false, state: "draft", runs: [], lastError: null }));
     });
 
   const downloadTemplate = async () => {
@@ -199,6 +232,8 @@ export function TasksPanel({ repos, providers }: TasksPanelProps) {
       const updated = await setTaskAutoRun(task.id, autoRun);
       setTasks((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
       setDraft((prev) => (prev && prev.id === updated.id ? { ...prev, autoRun: updated.autoRun, state: updated.state } : prev));
+      // The runner may have started it already.
+      void reload().catch(() => {});
     } catch (error) {
       setMessage({ tone: "error", text: error instanceof Error ? error.message : "Couldn't update the task" });
     }
@@ -223,10 +258,28 @@ export function TasksPanel({ repos, providers }: TasksPanelProps) {
         await setTaskAutoRun(saved.task.id, true);
       }
       await reload();
-      loadDraft({ id: saved.task.id, fields: saved.task, body: saved.body, autoRun: draft.autoRun || saved.task.autoRun, state: saved.task.state });
+      loadDraft({ id: saved.task.id, fields: saved.task, body: saved.body, autoRun: draft.autoRun || saved.task.autoRun, state: saved.task.state, runs: saved.runs ?? [], lastError: saved.task.lastError });
       setMessage({ tone: "ok", text: `Saved to ${saved.task.path}` });
     } catch (error) {
       setMessage({ tone: "error", text: error instanceof Error ? error.message : "Couldn't save" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const control = async (action: "stop" | "run") => {
+    if (!draft?.id) {
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    try {
+      const updated = action === "stop" ? await stopTask(draft.id) : await runTaskAgain(draft.id);
+      const loaded = await fetchTask(updated.id);
+      setDraft((prev) => (prev ? { ...prev, state: loaded.task.state, autoRun: loaded.task.autoRun, runs: loaded.runs ?? [], lastError: loaded.task.lastError } : prev));
+      await reload();
+    } catch (error) {
+      setMessage({ tone: "error", text: error instanceof Error ? error.message : "Couldn't update the task" });
     } finally {
       setBusy(false);
     }
@@ -360,8 +413,25 @@ export function TasksPanel({ repos, providers }: TasksPanelProps) {
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] uppercase tracking-wider text-zinc-400">{draft.id ? "Edit task" : "New task"}</span>
-                <TaskStateChip state={draft.state} />
+                <div className="flex items-center gap-2">
+                  {draft.id && ACTIVE_STATES.includes(draft.state) && (
+                    <button type="button" disabled={busy} onClick={() => void control("stop")} className="min-h-8 rounded-lg border border-rose-500/40 px-2.5 text-[11px] text-rose-200 hover:bg-rose-500/10">
+                      Stop
+                    </button>
+                  )}
+                  {draft.id && (draft.state === "done" || draft.state === "failed" || draft.state === "cancelled") && (
+                    <button type="button" disabled={busy} onClick={() => void control("run")} className="min-h-8 rounded-lg border border-sky-500/40 px-2.5 text-[11px] text-sky-200 hover:bg-sky-500/10">
+                      {draft.state === "done" ? "Run again" : "Retry"}
+                    </button>
+                  )}
+                  <TaskStateChip state={draft.state} />
+                </div>
               </div>
+              {draft.lastError && (draft.state === "failed" || draft.state === "blocked") && (
+                <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/5 px-2.5 py-1.5 text-[11px] text-rose-200">
+                  {draft.lastError}
+                </p>
+              )}
               <label className="flex flex-col gap-1 text-[11px] text-zinc-400">
                 Title
                 <input aria-label="Task title" value={draft.fields.title} onChange={(e) => updateField("title", e.target.value)} placeholder="What should the agent build?" className={inputClass} />
@@ -470,6 +540,25 @@ export function TasksPanel({ repos, providers }: TasksPanelProps) {
                 <p role={message.tone === "error" ? "alert" : "status"} className={`text-[11px] ${message.tone === "error" ? "text-rose-300" : "text-emerald-300"}`}>
                   {message.text}
                 </p>
+              )}
+              {draft.runs.length > 0 && (
+                <section aria-label="Run history" className="flex flex-col gap-1.5 border-t border-zinc-800 pt-2.5">
+                  <h3 className="text-[11px] uppercase tracking-wider text-zinc-400">Run history</h3>
+                  {draft.runs.map((run) => (
+                    <div key={run.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-[#111113] px-2.5 py-1.5 text-[11px]">
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="font-mono text-zinc-500">#{run.attempt}</span>
+                        <TaskStateChip state={run.state} />
+                        <span className="min-w-0 truncate text-zinc-300">{run.summary ?? run.error ?? new Date(run.startedAt).toLocaleString()}</span>
+                      </span>
+                      {run.sessionId && onOpenSession && (
+                        <button type="button" onClick={() => onOpenSession(run.sessionId!)} className="shrink-0 text-sky-300 hover:underline">
+                          Open session
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </section>
               )}
             </form>
           )}
