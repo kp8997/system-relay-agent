@@ -370,6 +370,11 @@ export function WorkspaceFilesSidebar({
       const entries = repoTreeByDir[dirPath] ?? [];
       let addedAny = false;
       for (const entry of entries) {
+        // Dotfiles (.claude/, .github/…) can't be opened in the viewer, and Source Control
+        // already leaves them out: don't list what can't be inspected.
+        if (entry.name.startsWith(".")) {
+          continue;
+        }
         const matchesFilter =
           !normalizedFilter || entry.path.toLowerCase().includes(normalizedFilter);
         if (entry.kind === "directory") {
