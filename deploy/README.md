@@ -39,6 +39,24 @@ Merging PR #7 into `master` triggers **Deploy to Cloud Server**, which verifies 
    - `TS_AUTHKEY=tskey-auth-...`
    - `ALLOWED_TAILSCALE_USER=<your-tailscale-email>`
 
+## Step 3b: Agents, Tasks, Verification & Push Settings (Phase 13)
+
+From your Mac (it needs a browser and SSH access to the server), run:
+
+```bash
+bash scripts/setup-relay-env.sh
+```
+
+The wizard fills the new `.env` values on the server, makes a backup first, and can redeploy:
+
+- `AGY_OAUTH_TOKEN_B64`: read from the existing Antigravity login, so a new server never needs an SSH login.
+- `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`, plus `PROXY_PROVIDERS=agy,claude`.
+- `GOOGLE_DRIVE_*`: your own OAuth client, plus a refresh token captured through a local loopback sign-in.
+- `RELAY_VAPID_SUBJECT`: your Tailscale HTTPS address.
+- `TASK_MAX_CONCURRENT` / `TASK_SANDBOX_CPUS`, and optional `VERIFY_USER` / `VERIFY_PASS`.
+
+Re-run it any time; it remembers values in `~/.relay-server.env` (mode 600) on your Mac.
+
 ## Step 4: Start Stack & Run One-Time Antigravity CLI OAuth Login
 Start the stack by running `cd ~/system-relay-agent-deploy && bash ./deploy/deploy-compose.sh` on the server (or by triggering **Actions → Deploy to Cloud Server → Run workflow**). Then authenticate Antigravity CLI (`agy acp --login`) once into the persistent `system-relay-gemini-oauth` volume (`AGY_CLI_DISABLE_AUTO_UPDATE=true` is baked in, and credentials persist at `/home/relay-agent/.gemini/antigravity-cli/antigravity-oauth-token`):
 ```bash
