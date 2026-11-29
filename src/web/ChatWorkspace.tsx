@@ -372,6 +372,12 @@ function waitWithAbortAndWake(
   });
 }
 
+/** "Claude · sonnet", "Antigravity" (short agent name plus model, when set). */
+function formatAgentBadge(displayName: string, model: string | null): string {
+  const short = displayName.replace(/\s*\(.*\)\s*$/, "").replace(/\s+(CLI|Code)$/i, "").trim() || displayName;
+  return model ? `${short} · ${model}` : short;
+}
+
 export function ChatWorkspace() {
   const [repos, setRepos] = useState<RepoSummary[]>([]);
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
@@ -3039,6 +3045,19 @@ export function ChatWorkspace() {
                 <h2 className="min-w-0 max-w-[14rem] truncate text-sm font-semibold text-zinc-100 sm:max-w-[22rem]" title={activeSession.title}>
                   {activeSession.title}
                 </h2>
+                {providers.length > 1 && (
+                  <span
+                    data-testid="session-agent-badge"
+                    title="This session's agent"
+                    className="hidden shrink-0 rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-300 sm:inline"
+                  >
+                    {formatAgentBadge(
+                      providers.find((provider) => provider.id === activeSession.providerId)?.displayName ??
+                        activeSession.providerId,
+                      activeSession.model
+                    )}
+                  </span>
+                )}
                 <WorkspaceScopePopover
                   repoName={activeSession.repoName}
                   repos={repos}
@@ -4167,6 +4186,12 @@ export function ChatWorkspace() {
             contextUsage={contextUsage}
             turnUsages={turnUsages}
             onClose={() => setProviderInspectorOpen(false)}
+            onAgentDefaultsSaved={(defaultProviderId) => {
+              setSelectedProviderId(defaultProviderId);
+              setProviders((prev) =>
+                prev.map((provider) => ({ ...provider, isDefault: provider.id === defaultProviderId }))
+              );
+            }}
             onSkillsChanged={() => {
               void refreshSkills();
             }}

@@ -65,6 +65,8 @@ import type {
   UpdateSessionResponse,
   SessionFootprint,
   ExtendTurnResponse,
+  AgentSettingsResponse,
+  UpdateAgentSettingsRequest,
   PushConfigResponse,
   PushNotificationKind,
   UpsertPushSubscriptionRequest,
@@ -806,10 +808,65 @@ function createRelayAppWithResolvedRuntime(
     return c.json({ deleted: true, id: notificationId }, 200);
   });
 
+  // ---- Default agent and model (Settings → Agents) ---------------------------------------
+  const DEFAULT_AGENT_SETTING = "default_provider_id";
+  const defaultModelSetting = (providerId: string) => `default_model:${providerId}`;
+  const resolveDefaultProviderId = (): string => {
+    const stored = db.getRelaySetting(DEFAULT_AGENT_SETTING);
+    return stored && providerRegistry.has(stored) ? stored : providerRegistry.getDefaultId();
+  };
+  const readAgentSettings = (): AgentSettingsResponse => {
+    const defaultModels: Record<string, string> = {};
+    for (const provider of providerRegistry.list()) {
+      const model = db.getRelaySetting(defaultModelSetting(provider.id));
+      if (model) {
+        defaultModels[provider.id] = model;
+      }
+    }
+    return { defaultProviderId: resolveDefaultProviderId(), defaultModels };
+  };
+
+  app.get("/api/settings/agents", (c) => c.json(readAgentSettings()));
+
+  app.put("/api/settings/agents", async (c) => {
+    const body = await c.req.json<Partial<UpdateAgentSettingsRequest>>().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json(errorBody("bad_request", "Invalid JSON payload"), 400);
+    }
+    if (body.defaultProviderId !== undefined) {
+      if (typeof body.defaultProviderId !== "string" || !providerRegistry.has(body.defaultProviderId)) {
+        return c.json(errorBody("invalid_provider", `Unknown agent "${String(body.defaultProviderId)}"`), 400);
+      }
+      db.setRelaySetting(DEFAULT_AGENT_SETTING, body.defaultProviderId);
+    }
+    if (body.defaultModels !== undefined) {
+      if (!isPlainRecord(body.defaultModels)) {
+        return c.json(errorBody("bad_request", "defaultModels must be an object"), 400);
+      }
+      for (const [providerId, model] of Object.entries(body.defaultModels)) {
+        if (!providerRegistry.has(providerId)) {
+          return c.json(errorBody("invalid_provider", `Unknown agent "${providerId}"`), 400);
+        }
+        if (model === null || model === "") {
+          db.setRelaySetting(defaultModelSetting(providerId), "");
+          continue;
+        }
+        if (typeof model !== "string" || !MODEL_ID_REGEX.test(model)) {
+          return c.json(errorBody("bad_request", `Invalid model for "${providerId}"`), 400);
+        }
+        db.setRelaySetting(defaultModelSetting(providerId), model);
+      }
+    }
+    return c.json(readAgentSettings());
+  });
+
   app.get("/api/providers", (c) => {
     const payload: ListProvidersResponse = {
-      providers: providerRegistry.list(),
-      defaultProviderId: providerRegistry.getDefaultId()
+      providers: providerRegistry.list().map((provider) => ({
+        ...provider,
+        isDefault: provider.id === resolveDefaultProviderId()
+      })),
+      defaultProviderId: resolveDefaultProviderId()
     };
     return c.json(payload);
   });
@@ -1976,7 +2033,7 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("bad_request", parsedEffort.message), 400);
     }
 
-    let providerId = providerRegistry.getDefaultId();
+    let providerId = resolveDefaultProviderId();
     if (body.providerId !== undefined) {
       if (typeof body.providerId !== "string" || body.providerId.trim().length === 0) {
         return c.json(errorBody("invalid_provider", "providerId must be a non-empty string"), 400);
@@ -1991,12 +2048,13 @@ function createRelayAppWithResolvedRuntime(
       providerId = requestedProviderId;
     }
 
+    const defaultModel = db.getRelaySetting(defaultModelSetting(providerId)) || null;
     const session = db.createSession({
       repoName,
       attachedResources,
       providerId,
       mode,
-      model: parsedModel.value ?? null,
+      model: parsedModel.value ?? defaultModel,
       effort: parsedEffort.value ?? null,
       title: typeof body.title === "string" ? body.title : undefined
     });
@@ -2030,7 +2088,20 @@ function createRelayAppWithResolvedRuntime(
     if (body.pinned !== undefined && typeof body.pinned !== "boolean") {
       return c.json(errorBody("bad_request", "pinned must be a boolean"), 400);
     }
-    const presentationOnly = Object.keys(body).every((key) => key === "title" || key === "pinned");
+    // A session keeps its agent: the conversation lives inside that agent's own session.
+    const requestedProvider = (body as { providerId?: unknown }).providerId;
+    if (requestedProvider !== undefined && requestedProvider !== detail.session.providerId) {
+      return c.json(
+        errorBody(
+          "agent_locked",
+          "A session keeps its agent. Start a new session to use a different agent."
+        ),
+        409
+      );
+    }
+    const presentationOnly = Object.keys(body).every(
+      (key) => key === "title" || key === "pinned" || key === "providerId"
+    );
 
     if (!presentationOnly && activeTurns.has(sessionId)) {
       return c.json(errorBody("conflict", "Cannot update session while a turn is active"), 409);

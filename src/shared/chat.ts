@@ -448,6 +448,18 @@ export interface PushNotificationPayload {
   actions?: Array<{ action: "approve" | "approve_session" | "deny"; title: string }>;
 }
 
+/** Settings → Agents: the default agent for new sessions and a default model per agent. */
+export interface AgentSettingsResponse {
+  defaultProviderId: string;
+  defaultModels: Record<string, string>;
+}
+
+export interface UpdateAgentSettingsRequest {
+  defaultProviderId?: string;
+  /** Model id per agent; "" or null clears it. */
+  defaultModels?: Record<string, string | null>;
+}
+
 export interface ExtendTurnResponse {
   /** When the extended turn limit now ends. */
   limitAt: string;

@@ -14,6 +14,8 @@ import type {
   DeleteDocumentResponse,
   DeleteSessionAttachmentResponse,
   DeleteSessionResponse,
+  AgentSettingsResponse,
+  UpdateAgentSettingsRequest,
   ExtendTurnResponse,
   DeleteSkillResponse,
   DocumentZone,
@@ -138,6 +140,20 @@ export async function fetchProviders(signal?: AbortSignal): Promise<ListProvider
     "/api/providers",
     { signal },
     "Failed to load agent providers"
+  );
+}
+
+export async function fetchAgentSettings(signal?: AbortSignal): Promise<AgentSettingsResponse> {
+  return await requestJson<AgentSettingsResponse>("/api/settings/agents", { signal }, "Failed to load agent settings");
+}
+
+export async function updateAgentSettings(
+  input: UpdateAgentSettingsRequest
+): Promise<AgentSettingsResponse> {
+  return await requestJson<AgentSettingsResponse>(
+    "/api/settings/agents",
+    { method: "PUT", body: JSON.stringify(input) },
+    "Failed to save agent settings"
   );
 }
 

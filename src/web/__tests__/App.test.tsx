@@ -1689,7 +1689,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       // Switch to non-agy custom provider inside New conversation modal -> dynamic provider-defined selector ("Sandbox Profile") appears
       await user.click(await screen.findByRole("button", { name: "New conversation" }));
       const newDialog = await screen.findByRole("dialog", { name: "New conversation" });
-      await user.selectOptions(within(newDialog).getByLabelText("Provider"), "custom-cli");
+      await user.selectOptions(within(newDialog).getByLabelText("Agent"), "custom-cli");
       expect(await within(newDialog).findByRole("option", { name: "Custom Alpha" })).toBeInTheDocument();
       await user.click(within(newDialog).getByRole("button", { name: /new session/i }));
 
