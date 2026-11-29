@@ -915,7 +915,9 @@ export interface GitFetchResponse {
   remote: string;
   fetched: boolean;
   cached: boolean;
-  lastFetchedAt: string;
+  lastFetchedAt: string | null;
+  /** The repo has no such remote (a local-only repo): nothing to fetch, not an error. */
+  noRemote?: boolean;
   status: GitRepoStatusResponse;
 }
 
