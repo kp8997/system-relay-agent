@@ -1,6 +1,6 @@
 # Phase 13 Spec: Env-Based Agent Auth, Claude Provider, PRD Task Queue & Verification Media
 
-- **Status:** Approved 2026-11-30. Broken into GitHub issues (see the "Phase 13" parent issue).
+- **Status:** Implemented on `feat/phase-13-agents-tasks-verification` (issues #67–#78, parent #66). See "Implementation notes".
 - **Source:** user request on 2026-11-30 (Document Library screenshot plus three feature asks).
 - **Scope:** three tracks, built in order. A and B are ready to build once the decisions are made; C is an investigation with a recommended design.
 
@@ -310,3 +310,21 @@ Each step ships with tests. Steps 1 and 5 also need a real-server check (credent
    2. screenshots with Playwright's headless-shell Chromium, against a production build;
    3. video only when requested, capped at 60 s and 1280×720.
 9. **Drive folder:** `system-relay-agent/agent-media`.
+
+---
+
+## Implementation notes
+
+Where the build differs from the plan, or what still needs the real server:
+
+- **Claude adapter:** pinned `@agentclientprotocol/claude-agent-acp@0.107.0`. Its SDK brings the Claude binary itself, so no separate `@anthropic-ai/claude-code` install is needed.
+  - Wire protocol, probed inside the hardened arm64 container: no `authMethods`; `mode`/`model`/`effort` config options; default mode `auto`, which the relay switches to `default`; `AskUserQuestion` arrives through `elicitation/create` (form) when the client declares `elicitation.form`; extra folders go through `session/new` `additionalDirectories`.
+- **Claude usage:** taken from the adapter's `/usage` command in a throwaway sandbox, plus live `rate_limit_event`s. Falls back to the relay's own token totals, labelled as estimates. API-key accounts have no plan windows.
+- **Google Drive:** `drive.file` can't write into folders the user created by hand. The relay creates `system-relay-agent/agent-media` itself; `GOOGLE_DRIVE_FOLDER_ID` is optional and only for a folder the relay created.
+- **Verification:**
+  - npm registry access comes from a second proxy port (`VERIFY_PROXY_PORT=3129`) used only by verification containers.
+  - Playwright 1.65.1 uses the headless-shell Chromium. Both paths (agent spec, and the built-in desktop/phone capture) were checked in the real arm64 container.
+  - Apps that need a server name a `start` command in `.relay/verify.json`.
+- **Turn limit:** a task that hits the 60-minute limit fails, and Retry gives it a fresh run. A per-task "+30 min" was not added.
+- **Concurrency:** `TASK_MAX_CONCURRENT=2`, at most 1 per repo, `TASK_SANDBOX_CPUS=1`; verification is 1 job at a time with `--cpus 1 --cpu-shares 128`.
+- **Not verified against real services:** a real `CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_API_KEY` turn, seeding a real `AGY_OAUTH_TOKEN_B64` into the production volume, a real Google Drive upload, and push to a real phone. All are covered by tests with fakes and need a check on the server.
