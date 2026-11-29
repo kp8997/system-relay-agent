@@ -304,7 +304,7 @@ export function NotificationCenter({
       ref={panelRef}
       role="dialog"
       aria-label="Notification Center"
-      className="fixed inset-x-3 top-14 z-50 flex max-h-[min(36rem,calc(100vh-5rem))] flex-col rounded-2xl border border-zinc-700/80 bg-[#141418]/98 shadow-2xl backdrop-blur sm:inset-x-auto sm:right-4 sm:w-[26rem]"
+      className="fixed inset-x-3 top-[calc(3.5rem+env(safe-area-inset-top))] z-50 flex max-h-[min(36rem,calc(100dvh-5rem-env(safe-area-inset-top)-env(safe-area-inset-bottom)))] flex-col rounded-2xl border border-zinc-700/80 bg-[#141418]/98 shadow-2xl backdrop-blur sm:inset-x-auto sm:right-4 sm:w-[26rem]"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-3.5 py-2.5">
         <div className="flex items-center gap-2">

@@ -140,13 +140,21 @@ export function WorkspaceScopePopover({
         aria-expanded={isOpen}
         aria-haspopup="dialog"
         onClick={() => setOpen(!isOpen)}
-        className="inline-flex min-h-9 max-w-[18rem] cursor-pointer items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 transition hover:border-zinc-700 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
+        className="inline-flex min-h-9 min-w-0 max-w-[18rem] cursor-pointer items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 transition hover:border-zinc-700 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
       >
         <FolderGitIcon className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-        <span className="truncate font-mono text-[11px]">{summaryLabel}</span>
+        <span className="min-w-0 shrink truncate whitespace-nowrap font-mono text-[11px]">
+          {summaryLabel}
+        </span>
         {matchingSync && (
-          <span className="hidden items-center gap-1 font-mono text-[10px] text-zinc-400 sm:inline-flex">
-            <span>{matchingSync.branch ?? "detached"}</span>
+          <span className="hidden min-w-0 shrink items-center gap-1 whitespace-nowrap font-mono text-[10px] text-zinc-400 sm:inline-flex">
+            <span
+              data-testid="scope-branch-label"
+              title={matchingSync.branch ?? "detached"}
+              className="min-w-0 max-w-[11rem] truncate whitespace-nowrap"
+            >
+              {matchingSync.branch ?? "detached"}
+            </span>
             {matchingSync.ahead > 0 && (
               <span className="text-sky-300 tabular-nums">↑{matchingSync.ahead}</span>
             )}
@@ -168,7 +176,7 @@ export function WorkspaceScopePopover({
         <section
           role="dialog"
           aria-label="Workspace scope"
-          className="fixed inset-x-3 top-14 z-50 flex max-h-[80dvh] flex-col gap-3 overflow-y-auto rounded-2xl border border-zinc-700/80 bg-[#18181b] p-3.5 text-xs text-zinc-100 shadow-2xl sm:absolute sm:inset-x-auto sm:left-0 sm:top-full sm:mt-2 sm:w-[26rem]"
+          className="fixed inset-x-3 top-[calc(3.5rem+env(safe-area-inset-top))] z-50 flex max-h-[80dvh] flex-col gap-3 overflow-y-auto rounded-2xl border border-zinc-700/80 bg-[#18181b] p-3.5 text-xs text-zinc-100 shadow-2xl sm:absolute sm:inset-x-auto sm:left-0 sm:top-full sm:mt-2 sm:w-[26rem]"
         >
           <div className="flex items-center justify-between gap-2 border-b border-zinc-800 pb-2">
             <div>

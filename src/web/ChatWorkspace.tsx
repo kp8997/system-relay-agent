@@ -2488,7 +2488,7 @@ export function ChatWorkspace() {
       <div
         className={`${
           sidebarOpen
-            ? "fixed inset-y-0 left-0 z-40 flex w-[min(24rem,92vw)] shrink-0 shadow-2xl lg:static lg:z-auto lg:w-auto lg:shadow-none"
+            ? "fixed inset-y-0 left-0 z-40 flex w-[min(24rem,92vw)] shrink-0 bg-[#141416] pl-[env(safe-area-inset-left)] shadow-2xl lg:bg-transparent lg:pl-0 lg:static lg:z-auto lg:w-auto lg:shadow-none"
             : "hidden lg:flex lg:shrink-0"
         }`}
       >
@@ -2747,7 +2747,7 @@ export function ChatWorkspace() {
 
             {activeSession ? (
               <>
-                <h2 className="truncate text-sm font-semibold text-zinc-100">
+                <h2 className="min-w-0 max-w-[14rem] truncate text-sm font-semibold text-zinc-100 sm:max-w-[22rem]" title={activeSession.title}>
                   {activeSession.title}
                 </h2>
                 <WorkspaceScopePopover

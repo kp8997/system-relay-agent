@@ -322,12 +322,12 @@ export function MediaLightbox({
       role="dialog"
       aria-modal="true"
       aria-label={ariaLabel ?? title}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[1px] sm:p-8"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[1px] sm:p-8 cursor-zoom-out"
       onClick={onClose}
     >
       {/* Floating top chrome over translucent backdrop */}
       <div
-        className="pointer-events-none fixed inset-x-0 top-0 z-30 flex items-center justify-between gap-2 p-3 sm:p-5"
+        className="pointer-events-none fixed inset-x-0 top-0 z-30 flex items-center justify-between gap-2 p-3 pt-[max(0.75rem,env(safe-area-inset-top))] pr-[max(0.75rem,env(safe-area-inset-right))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:p-5 sm:pt-[max(1.25rem,env(safe-area-inset-top))]"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="pointer-events-auto max-w-[65%] truncate rounded-full border border-zinc-700/80 bg-zinc-900/90 px-3.5 py-1.5 font-mono text-xs text-zinc-200 shadow-lg backdrop-blur">
@@ -373,7 +373,7 @@ export function MediaLightbox({
       {/* Elevated fit-to-popup media card */}
       <div
         data-testid="media-lightbox-card"
-        className="relative flex max-h-[82vh] max-w-[92vw] items-center justify-center overflow-hidden rounded-2xl border border-zinc-700/75 bg-[#18181c]/95 shadow-2xl"
+        className="relative flex max-h-[82vh] max-w-[92vw] cursor-default items-center justify-center overflow-hidden rounded-2xl border border-zinc-700/75 bg-[#18181c]/95 shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
         <div
@@ -385,7 +385,7 @@ export function MediaLightbox({
           onWheel={handleWheel}
           onDoubleClick={handleDoubleClick}
           className={`flex select-none items-center justify-center overflow-hidden p-3 sm:p-5 touch-none ${
-            isPanning ? "cursor-grabbing" : "cursor-grab"
+            isPanning ? "cursor-grabbing" : zoom > 1.05 ? "cursor-grab" : "cursor-zoom-in"
           }`}
         >
           <div
@@ -420,7 +420,7 @@ export function MediaLightbox({
 
       {/* Floating bottom zoom pill */}
       <div
-        className="pointer-events-none fixed inset-x-0 bottom-5 z-30 flex justify-center"
+        className="pointer-events-none fixed inset-x-0 bottom-[calc(1.25rem+env(safe-area-inset-bottom))] z-30 flex justify-center"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-zinc-700/80 bg-zinc-900/90 px-2 py-1 text-xs text-zinc-200 shadow-xl backdrop-blur">

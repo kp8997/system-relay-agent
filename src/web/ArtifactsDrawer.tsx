@@ -184,7 +184,7 @@ export function ArtifactsDrawer({
       onClick={onClose}
     >
       <div
-        className="flex h-full w-full max-w-5xl flex-col border-l border-zinc-800 bg-[#141416] text-zinc-100 shadow-2xl"
+        className="flex h-full w-full max-w-5xl flex-col border-l border-zinc-800 bg-[#141416] pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] text-zinc-100 shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-4 py-3">

@@ -139,7 +139,7 @@ export function NotificationToastStack({
   return (
     <div
       aria-live="polite"
-      className="pointer-events-none fixed right-4 bottom-20 z-40 flex flex-col gap-2"
+      className="pointer-events-none fixed right-[max(1rem,env(safe-area-inset-right))] bottom-[calc(5rem+env(safe-area-inset-bottom))] z-40 flex flex-col gap-2"
     >
       {toasts.slice(0, 2).map((item) => (
         <ToastItem
