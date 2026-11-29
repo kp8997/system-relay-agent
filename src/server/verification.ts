@@ -263,10 +263,11 @@ export function formatVerificationMessage(job: VerificationJobRecord): string {
     lines.push("");
   }
   for (const media of job.media) {
+    const drive = media.driveUrl ? ` · [Drive](${media.driveUrl})` : "";
     if (media.kind === "screenshot") {
-      lines.push(`![${media.filename}](${media.url})`);
+      lines.push(`![${media.filename}](${media.url})${drive ? `\n${drive.slice(3)}` : ""}`);
     } else {
-      lines.push(`▶ [Screen recording: ${media.filename}](${media.url})`);
+      lines.push(`▶ [Screen recording: ${media.filename}](${media.url})${drive}`);
     }
   }
   const failed = job.steps.find((step) => step.status === "failed");

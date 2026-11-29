@@ -183,6 +183,7 @@ import { createPushNotifier, type PushSendFn } from "./pushNotifier.js";
 import { createCredentialSeeder } from "./credentialSeeder.js";
 import { buildPrdTemplate, PRD_TEMPLATE_BODY } from "./prdTasks.js";
 import { installBuiltinSkills } from "./builtinSkills.js";
+import { createDriveClient, driveFileName, loadDriveConfig } from "./googleDrive.js";
 import {
   createVerificationRunner,
   formatVerificationMessage,
@@ -240,6 +241,8 @@ export interface RelayAppDependencies {
   pushSend?: PushSendFn;
   /** Verification container runner override (tests). */
   verificationContainerRunner?: VerificationRunnerDeps["runContainer"];
+  /** fetch override for Google Drive (tests). */
+  driveFetch?: typeof fetch;
 }
 
 export interface RunningRelayServer {
@@ -591,7 +594,8 @@ function createRelayAppWithResolvedRuntime(
     githubTransport,
     skillsGitCloneImpl,
     pushSend,
-    verificationContainerRunner
+    verificationContainerRunner,
+    driveFetch
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -3617,15 +3621,60 @@ function createRelayAppWithResolvedRuntime(
     path.dirname(resolveSessionAttachmentsRoot(config)),
     "verification_media"
   );
+  const driveConfig = loadDriveConfig();
+  const driveClient = driveConfig ? createDriveClient(driveConfig, db, driveFetch ?? fetch) : null;
+
+  /** Upload a job's media to Google Drive; returns the folder link, or a note why not. */
+  const uploadVerificationMedia = async (job: VerificationJobRecord): Promise<string> => {
+    if (job.media.length === 0) {
+      return "";
+    }
+    if (!driveClient) {
+      return "_Media is kept on the relay for 14 days. Add the GOOGLE_DRIVE_* keys to .env to also save it to Google Drive._";
+    }
+    const subject = (job.taskId ? db.getTask(job.taskId)?.title : null) ?? db.getSession(job.sessionId)?.session.title ?? "session";
+    const day = (job.endedAt ?? new Date().toISOString()).slice(0, 10);
+    let folderLink = "";
+    try {
+      for (const media of job.media) {
+        const stored = db.getVerificationMedia(media.id);
+        if (!stored || !fs.existsSync(stored.localPath)) {
+          continue;
+        }
+        const uploaded = await driveClient.upload({
+          folderName: `${day} ${subject}`.slice(0, 120),
+          fileName: driveFileName(subject, job.commitSha, media.filename),
+          mimeType: media.kind === "video" ? "video/webm" : "image/png",
+          localPath: stored.localPath,
+          appProperties: {
+            relaySessionId: job.sessionId,
+            relayJobId: job.id,
+            ...(job.taskId ? { relayTaskId: job.taskId } : {}),
+            ...(job.commitSha ? { commit: job.commitSha } : {})
+          }
+        });
+        db.setVerificationMediaDrive(media.id, uploaded.fileId, uploaded.webViewLink);
+        folderLink = uploaded.folderLink;
+      }
+      return folderLink ? `Saved to [Google Drive](${folderLink}).` : "";
+    } catch (error) {
+      console.warn("[drive] upload failed:", error);
+      return `_Couldn't upload to Google Drive: ${error instanceof Error ? error.message : String(error)}. Media is kept on the relay for 14 days._`;
+    }
+  };
+
   /** Post a finished verification to its session (after any running turn there). */
   const postVerificationReport = async (job: VerificationJobRecord) => {
+    const driveNote = await uploadVerificationMedia(job);
+    job = db.getVerificationJob(job.id) ?? job;
     for (let waited = 0; activeTurns.has(job.sessionId) && waited < 10 * 60_000; waited += 2_000) {
       await new Promise((resolve) => setTimeout(resolve, 2_000));
     }
     if (!db.getSession(job.sessionId)) {
       return;
     }
-    const message = db.addMessage({ sessionId: job.sessionId, role: "assistant", content: formatVerificationMessage(job) });
+    const content = [formatVerificationMessage(job), driveNote].filter(Boolean).join("\n\n");
+    const message = db.addMessage({ sessionId: job.sessionId, role: "assistant", content });
     safeAppendAndPublish(job.sessionId, "turn_done", { message });
   };
   const verificationRunner = createVerificationRunner({

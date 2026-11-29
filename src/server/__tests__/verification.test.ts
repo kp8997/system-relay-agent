@@ -187,3 +187,85 @@ describe("verification jobs", () => {
     expect(fs.readFileSync(file, "utf8")).toContain("My own version");
   });
 });
+
+describe("Google Drive upload", () => {
+  it("uploads media into system-relay-agent/agent-media/<day> <subject> with traceable names", async () => {
+    const previous = { ...process.env };
+    process.env.GOOGLE_DRIVE_CLIENT_ID = "cid";
+    process.env.GOOGLE_DRIVE_CLIENT_SECRET = "secret";
+    process.env.GOOGLE_DRIVE_REFRESH_TOKEN = "1//refresh";
+    delete process.env.GOOGLE_DRIVE_FOLDER_ID;
+    const requests: Array<{ url: string; method: string; body?: string }> = [];
+    let folderSeq = 0;
+    const driveFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? init.body : init?.body instanceof URLSearchParams ? init.body.toString() : undefined;
+      requests.push({ url, method, body });
+      const json = (data: unknown, headers: Record<string, string> = {}) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json", ...headers } });
+      if (url === "https://oauth2.googleapis.com/token") return json({ access_token: "ya29.token", expires_in: 3600 });
+      if (url.startsWith("https://www.googleapis.com/drive/v3/files?q=")) return json({ files: [] });
+      if (url.startsWith("https://www.googleapis.com/drive/v3/files?fields")) {
+        folderSeq += 1;
+        return json({ id: `folder-${folderSeq}`, webViewLink: `https://drive.google.com/drive/folders/folder-${folderSeq}` });
+      }
+      if (url.startsWith("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable")) {
+        return new Response(null, { status: 200, headers: { location: "https://upload.example/session-1" } });
+      }
+      if (url === "https://upload.example/session-1") return json({ id: "file-1", webViewLink: "https://drive.google.com/file/d/file-1/view" });
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+
+    const container = fakeVerifyContainer(true);
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "relay-drive-"));
+    tempDirs.push(base);
+    const reposRoot = path.join(base, "repos");
+    fs.mkdirSync(path.join(reposRoot, "intro-hub", ".git", "info"), { recursive: true });
+    const db = createDatabase(":memory:");
+    try {
+      const app = createRelayApp({
+        config: {
+          host: "127.0.0.1",
+          port: 8787,
+          dbPath: ":memory:",
+          reposRoot,
+          auth: { allowedTailscaleUser: "owner@example.com", isProduction: false, devAuthBypass: false, devAuthUser: "dev@local.tailnet" },
+          runtimeMode: "fake-acp"
+        },
+        db,
+        eventBus: createSessionEventBus(),
+        verificationContainerRunner: container.run,
+        driveFetch
+      });
+      const session = db.createSession({ repoName: "intro-hub", title: "Landing page" });
+      db.addMessage({ sessionId: session.id, role: "user", content: "go" });
+      await app.request(`/api/sessions/${session.id}/verify`, { method: "POST", headers: JSON_AUTH, body: "{}" });
+      await waitForJob(db, session.id);
+      for (let i = 0; i < 100 && db.getSession(session.id)!.messages.length < 2; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+
+      const folders = requests.filter((r) => r.url.startsWith("https://www.googleapis.com/drive/v3/files?fields")).map((r) => JSON.parse(r.body!).name);
+      expect(folders[0]).toBe("system-relay-agent");
+      expect(folders[1]).toBe("agent-media");
+      expect(folders[2]).toMatch(/^\d{4}-\d{2}-\d{2} Landing page$/);
+      const start = requests.find((r) => r.url.includes("uploadType=resumable"))!;
+      const meta = JSON.parse(start.body!);
+      expect(meta.name).toMatch(/^landing-page__nocommit__1-home-desktop\.png$/);
+      expect(meta.appProperties).toMatchObject({ relaySessionId: session.id });
+
+      const job = db.listVerificationJobs({ sessionId: session.id })[0]!;
+      expect(job.media[0]!.driveUrl).toBe("https://drive.google.com/file/d/file-1/view");
+      const report = db.getSession(session.id)!.messages.at(-1)!.content;
+      expect(report).toContain("Saved to [Google Drive](https://drive.google.com/drive/folders/folder-3)");
+      // The Drive secrets never reach the verification container: only VERIFY_* names are forwarded.
+      const forwarded = container.calls[0]!.args.filter((_arg, i, all) => all[i - 1] === "-e");
+      expect(forwarded.some((name) => name.startsWith("GOOGLE_DRIVE"))).toBe(false);
+      expect(JSON.stringify(container.calls[0]!.args)).not.toContain("1//refresh");
+    } finally {
+      process.env = previous;
+      db.close();
+    }
+  });
+});
