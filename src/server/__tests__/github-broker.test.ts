@@ -377,6 +377,22 @@ describe("Host GitHub Action Broker", () => {
     }
   });
 
+  it("treats a repo without the remote as nothing to fetch, not an error", async () => {
+    clearGitFetchCache();
+    const baseDir = makeTempDir("relay-gh-noremote-");
+    const reposRoot = path.join(baseDir, "repos");
+    const repoDir = path.join(reposRoot, "sandbox-test");
+    fs.mkdirSync(repoDir, { recursive: true });
+    runGit(repoDir, ["init", "-b", "master"]);
+    fs.writeFileSync(path.join(repoDir, "throttle.js"), "export {};\n", "utf8");
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "init"]);
+
+    const res = await fetchRepoRemote(reposRoot, "sandbox-test", { force: true });
+    expect(res).toMatchObject({ fetched: false, noRemote: true, lastFetchedAt: null });
+    expect(res.status.clean).toBe(true);
+  });
+
   it("supports TTL-throttled host git fetch, coalesces concurrent fetches, fast-forward pulls clean branches, and blocks dirty/diverged/active-turn pulls with 409", async () => {
     clearGitFetchCache();
     const baseDir = makeTempDir("relay-gh-sync-");

@@ -476,12 +476,17 @@ export async function fetchRepoRemote(
   const runFetch = (async (): Promise<GitFetchResponse> => {
     const remoteUrl = await readRemoteUrl(repoReal, remote, options.pat);
     if (!remoteUrl) {
-      throw new GitHubBrokerError(
-        "invalid_remote",
-        `Remote "${remote}" is not configured for repository "${repoName}"`,
-        400,
-        options.pat
-      );
+      // A local-only repo has nothing to fetch: report its status instead of failing every
+      // background refresh. Push and pull still refuse a missing remote.
+      return {
+        repoName,
+        remote,
+        fetched: false,
+        cached: false,
+        lastFetchedAt: null,
+        noRemote: true,
+        status: await getGitStatus(reposRoot, repoName)
+      };
     }
 
     const isLocalBare = isLocalBareRemoteUrl(remoteUrl);
