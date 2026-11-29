@@ -150,7 +150,7 @@ afterEach(() => {
 });
 
 describe("Document Library uploads, text extraction, and SQLite FTS5", () => {
-  it("stores immutable 0644 originals, extracts Markdown/PDF/DOCX text, and supports FTS5 search and delete", () => {
+  it("stores 0644 task and note uploads, extracts Markdown/PDF/DOCX text, and supports FTS5 search and delete", () => {
     const uploadedDocsRoot = makeTempDir("relay-docs-lib-");
     const db = createDatabase(":memory:");
 
@@ -158,14 +158,16 @@ describe("Document Library uploads, text extraction, and SQLite FTS5", () => {
       const mdResult = uploadOriginalDocument({
         db,
         uploadedDocsRoot,
+        kind: "task",
         filename: "architecture.md",
         title: "Relay Architecture Notes",
         buffer: Buffer.from("# System Relay\nZero trust gateway over Tailscale Serve.\n", "utf8")
       });
-      expect(mdResult.document.relativePath).toBe("originals/architecture.md");
+      expect(mdResult.document.relativePath).toBe("tasks/architecture.md");
+      expect(mdResult.document.zone).toBe("tasks");
       expect(mdResult.document.extractionStatus).toBe("indexed");
 
-      const mdDiskPath = path.join(uploadedDocsRoot, "originals", "architecture.md");
+      const mdDiskPath = path.join(uploadedDocsRoot, "tasks", "architecture.md");
       expect(fs.statSync(mdDiskPath).mode & 0o777).toBe(0o644);
 
       const pdfBuffer = buildFlatePdf("Quarterly Revenue Forecast 2027");
@@ -177,7 +179,7 @@ describe("Document Library uploads, text extraction, and SQLite FTS5", () => {
         folder: "finance",
         buffer: pdfBuffer
       });
-      expect(pdfResult.document.relativePath).toBe("originals/finance/forecast.pdf");
+      expect(pdfResult.document.relativePath).toBe("notes/finance/forecast.pdf");
       expect(pdfResult.document.extractionStatus).toBe("indexed");
 
       const docxXml =
@@ -212,31 +214,37 @@ describe("Document Library uploads, text extraction, and SQLite FTS5", () => {
       const docxMatches = db.searchDocuments("SLA");
       expect(docxMatches.map((item) => item.id)).toEqual([docxResult.document.id]);
 
-      const tailscaleOriginalsOnly = db.searchDocuments("Tailscale", { zone: "originals" });
+      const tailscaleOriginalsOnly = db.searchDocuments("Tailscale", { zone: "tasks" });
       expect(tailscaleOriginalsOnly.map((item) => item.id)).toEqual([mdResult.document.id]);
 
       const tailscaleNotesOnly = db.searchDocuments("Tailscale", { zone: "notes" });
       expect(tailscaleNotesOnly.map((item) => item.id)).toEqual([noteRecord.id]);
 
-      // Immutable guard rejects overwriting existing original
+      // Uploads never overwrite an existing file
       expect(() =>
         uploadOriginalDocument({
           db,
           uploadedDocsRoot,
+          kind: "task",
           filename: "architecture.md",
           buffer: Buffer.from("# Overwrite attempt", "utf8")
         })
       ).toThrowError(DocumentLibraryError);
 
-      // Cannot delete non-original notes
+      // Tasks must be Markdown
+      expect(() =>
+        uploadOriginalDocument({ db, uploadedDocsRoot, kind: "task", filename: "plan.pdf", buffer: pdfBuffer })
+      ).toThrowError(/Tasks must be Markdown/);
+
+      // Cannot delete versioned Markdown notes
       expect(() => deleteOriginalDocument(db, uploadedDocsRoot, noteRecord.id)).toThrowError(
         DocumentLibraryError
       );
 
-      // Deleting original removes file on disk AND removes it from FTS5 index
+      // Deleting an uploaded note file removes it on disk AND from the FTS5 index
       const deleted = deleteOriginalDocument(db, uploadedDocsRoot, docxResult.document.id);
       expect(deleted.id).toBe(docxResult.document.id);
-      expect(fs.existsSync(path.join(uploadedDocsRoot, "originals", "contract.docx"))).toBe(false);
+      expect(fs.existsSync(path.join(uploadedDocsRoot, "notes", "contract.docx"))).toBe(false);
       expect(db.searchDocuments("SLA")).toEqual([]);
     } finally {
       db.close();
@@ -364,16 +372,18 @@ describe("Document Library uploads, text extraction, and SQLite FTS5", () => {
       const form = new FormData();
       form.set("file", new File(["# Runbook\nRestart proxy cleanly.\n"], "runbook.md", { type: "text/markdown" }));
       form.set("title", "Operations Runbook");
+      form.set("kind", "task");
 
-      const uploadRes = await app.request("/api/documents/originals", {
+      const uploadRes = await app.request("/api/documents/upload", {
         method: "POST",
         headers: AUTH_HEADERS,
         body: form
       });
       expect(uploadRes.status).toBe(201);
       const uploaded = (await uploadRes.json()) as UploadDocumentResponse;
-      expect(uploaded.document.relativePath).toBe("originals/runbook.md");
+      expect(uploaded.document.relativePath).toBe("tasks/runbook.md");
 
+      // "originals" is still accepted as the legacy name of the tasks zone
       const searchRes = await app.request("/api/documents?q=Runbook&zone=originals", {
         headers: AUTH_HEADERS
       });

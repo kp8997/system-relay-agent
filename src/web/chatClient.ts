@@ -437,9 +437,12 @@ export async function uploadOriginalDocumentFile(input: {
   file: File;
   folder?: string;
   title?: string;
+  /** "task": a PRD for an agent (tasks/); "note" (default): notes/. */
+  kind?: "task" | "note";
 }): Promise<UploadDocumentResponse> {
   const form = new FormData();
   form.set("file", input.file);
+  form.set("kind", input.kind ?? "note");
   if (input.folder?.trim()) {
     form.set("folder", input.folder.trim());
   }
@@ -447,7 +450,7 @@ export async function uploadOriginalDocumentFile(input: {
     form.set("title", input.title.trim());
   }
 
-  const response = await fetch("/api/documents/originals", {
+  const response = await fetch("/api/documents/upload", {
     method: "POST",
     headers: { Accept: "application/json" },
     body: form

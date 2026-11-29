@@ -100,6 +100,7 @@ import type { RelayDatabase } from "./db.js";
 import {
   buildDocumentPreview,
   deleteOriginalDocument,
+  migrateOriginalsFolder,
   DocumentLibraryError,
   parseMultipartBuffer,
   resolveStoredDocumentHostPath,
@@ -593,6 +594,20 @@ function createRelayAppWithResolvedRuntime(
     uploadedDocsRoot: config.sandbox?.uploadedDocsRoot ?? DEFAULT_UPLOADED_DOCS_ROOT
   };
   const attachmentStore = createSessionAttachmentStore(resolveSessionAttachmentsRoot(config));
+
+  // originals/ → tasks/ + notes/ (Phase 13). Idempotent; a no-op once originals/ is gone.
+  try {
+    const migration = migrateOriginalsFolder(db, workspaceRoots.uploadedDocsRoot);
+    if (migration.moved.length > 0 || migration.removedOriginalsDir) {
+      console.log(
+        `[documents] migrated originals/: ${migration.moved.length} file(s) moved${
+          migration.removedOriginalsDir ? ", folder removed" : ""
+        }`
+      );
+    }
+  } catch (error) {
+    console.warn("[documents] originals/ migration failed:", error);
+  }
 
   // Safety net for blank "new chat" sessions left behind by a crash or a closed tab whose
   // discard request never arrived. Normal discards happen immediately from the client.
@@ -1526,10 +1541,11 @@ function createRelayAppWithResolvedRuntime(
     const rawZone = c.req.query("zone")?.trim();
     let zone: DocumentZone | undefined;
     if (rawZone) {
-      if (rawZone !== "originals" && rawZone !== "notes") {
+      if (rawZone !== "originals" && rawZone !== "notes" && rawZone !== "tasks") {
         return c.json(errorBody("bad_request", `Invalid document zone "${rawZone}"`), 400);
       }
-      zone = rawZone;
+      // "originals" is the legacy name of tasks.
+      zone = rawZone === "originals" ? "tasks" : rawZone;
     }
 
     const documents = rawQuery
@@ -1545,7 +1561,9 @@ function createRelayAppWithResolvedRuntime(
     return c.json(payload);
   });
 
-  app.post("/api/documents/originals", async (c) => {
+  // Upload a task (PRD, Markdown, into tasks/) or a note (anything, into notes/).
+  // `/api/documents/originals` is kept as a legacy alias of `/api/documents/upload`.
+  const handleDocumentUpload = async (c: Context) => {
     const contentType = c.req.header("content-type") ?? "";
     const rawClone = c.req.raw.clone();
 
@@ -1554,6 +1572,7 @@ function createRelayAppWithResolvedRuntime(
     let buffer: Buffer | null = null;
     let folder: string | undefined;
     let title: string | undefined;
+    let kind: "task" | "note" = "note";
 
     try {
       const formData = await c.req.formData();
@@ -1574,6 +1593,7 @@ function createRelayAppWithResolvedRuntime(
       }
       const rawFolder = formData.get("folder");
       const rawTitle = formData.get("title");
+      kind = formData.get("kind") === "task" ? "task" : "note";
       folder = typeof rawFolder === "string" ? rawFolder : undefined;
       title = typeof rawTitle === "string" ? rawTitle : undefined;
       filename = typeof (fileEntry as File).name === "string" ? (fileEntry as File).name : "";
@@ -1595,6 +1615,7 @@ function createRelayAppWithResolvedRuntime(
         buffer = parsed.file.buffer;
         folder = parsed.fields.folder;
         title = parsed.fields.title;
+        kind = parsed.fields.kind === "task" ? "task" : "note";
       } catch (fallbackError) {
         return respondDocumentError(c, fallbackError);
       }
@@ -1605,9 +1626,34 @@ function createRelayAppWithResolvedRuntime(
     }
 
     try {
+      // Markdown notes go through the versioned notes repo, so they stay editable with history.
+      if (kind === "note" && filename.toLowerCase().endsWith(".md")) {
+        const notePath = [folder?.trim().replace(/^\/+|\/+$/g, ""), filename]
+          .filter((part) => part)
+          .join("/");
+        if (db.getDocumentByRelativePath(`notes/${notePath}`)) {
+          return c.json(errorBody("conflict", `A file already exists at "notes/${notePath}"`), 409);
+        }
+        if (buffer.length > maxFileBytes) {
+          return c.json(errorBody("payload_too_large", "File too large"), 413);
+        }
+        const saved = await saveLivingNote({
+          db,
+          uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+          notePath,
+          content: buffer.toString("utf8"),
+          title,
+          commitMessage: `Upload ${notePath}`
+        });
+        return c.json(
+          { document: saved.document, totalBytes: db.getTotalDocumentBytes(), maxFileBytes, maxTotalBytes },
+          201
+        );
+      }
       const { document, totalBytes } = uploadOriginalDocument({
         db,
         uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+        kind,
         filename,
         mimeType,
         folder,
@@ -1627,9 +1673,14 @@ function createRelayAppWithResolvedRuntime(
         201
       );
     } catch (error) {
+      if (error instanceof NoteError) {
+        return c.json(errorBody(error.code, error.message), error.status);
+      }
       return respondDocumentError(c, error);
     }
-  });
+  };
+  app.post("/api/documents/upload", handleDocumentUpload);
+  app.post("/api/documents/originals", handleDocumentUpload);
 
   app.get("/api/documents/:id/content", (c) => {
     const id = c.req.param("id");

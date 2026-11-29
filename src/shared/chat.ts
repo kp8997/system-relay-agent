@@ -818,7 +818,8 @@ export interface GitRevertAllResponse {
   status: GitRepoStatusResponse;
 }
 
-export type DocumentZone = "originals" | "notes";
+/** "tasks": PRDs for agents; "notes": everything else. "originals" is the legacy name of tasks. */
+export type DocumentZone = "tasks" | "notes" | "originals";
 
 export type DocumentExtractionStatus = "indexed" | "empty" | "binary" | "failed";
 

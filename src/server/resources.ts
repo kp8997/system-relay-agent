@@ -119,6 +119,34 @@ export function buildContainerResourcePath(zone: ResourceZone, normalizedPath: s
   return normalizedPath ? `/workspace/${zone}/${normalizedPath}` : `/workspace/${zone}`;
 }
 
+/**
+ * Backward compatibility for the originals/ → tasks/ rename: an `originals/...` path that no longer
+ * exists resolves to the same relative path under tasks/, then notes/ (where the migration moved it).
+ */
+export function resolveLegacyOriginalsPath(
+  zoneRootReal: string,
+  zone: ResourceZone,
+  normalizedPath: string
+): string {
+  if (zone !== "uploaded_documents") {
+    return normalizedPath;
+  }
+  if (normalizedPath !== "originals" && !normalizedPath.startsWith("originals/")) {
+    return normalizedPath;
+  }
+  if (fs.existsSync(path.join(zoneRootReal, normalizedPath))) {
+    return normalizedPath;
+  }
+  const rest = normalizedPath.slice("originals".length);
+  for (const zoneDir of ["tasks", "notes"]) {
+    const candidate = `${zoneDir}${rest}`;
+    if (fs.existsSync(path.join(zoneRootReal, candidate))) {
+      return candidate;
+    }
+  }
+  return normalizedPath;
+}
+
 export function resolveAttachedResource(
   roots: WorkspaceRoots,
   resource: AttachedResource
@@ -127,12 +155,13 @@ export function resolveAttachedResource(
     throw new ResourcePathError("Invalid resource zone");
   }
 
-  const normalizedPath = normalizeRelativeResourcePath(resource.path);
+  let normalizedPath = normalizeRelativeResourcePath(resource.path);
   if (resource.zone === "repos" && !normalizedPath) {
     throw new ResourcePathError("Repository attachments must specify a repository or subpath");
   }
 
   const rootReal = resolveZoneRootRealPath(roots, resource.zone);
+  normalizedPath = resolveLegacyOriginalsPath(rootReal, resource.zone, normalizedPath);
   const candidateHost = normalizedPath ? path.join(rootReal, normalizedPath) : rootReal;
 
   let targetReal: string;

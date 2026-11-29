@@ -358,9 +358,12 @@ describe("Living Markdown Notes (notes/), Git snapshots, and Tier-2 AI Diff Appr
       expect(fs.readFileSync(path.join(uploadedDocsRoot, "notes", "career-log.md"), "utf8")).toContain(
         "Shipped Phase 3 Living Notes"
       );
-      expect(fs.readFileSync(path.join(uploadedDocsRoot, "originals", "immutable.md"), "utf8")).toBe(
+      // The startup migration moved the legacy originals/ file into notes/ (no PRD front matter),
+      // the old attached path still resolved, and the agent's write was still refused.
+      expect(fs.readFileSync(path.join(uploadedDocsRoot, "notes", "immutable.md"), "utf8")).toBe(
         "# Immutable\n"
       );
+      expect(fs.existsSync(path.join(uploadedDocsRoot, "originals"))).toBe(false);
       expect(db.searchDocuments("Shipped", { zone: "notes" })).toHaveLength(1);
 
       const gitLog = execFileSync("git", ["log", "--oneline", "-n", "2"], {

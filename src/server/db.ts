@@ -259,6 +259,8 @@ export interface RelayDatabase {
   getSession(sessionId: string, options?: GetSessionOptions): GetSessionResponse | null;
   sessionExists(sessionId: string): boolean;
   deleteSession(sessionId: string): boolean;
+  /** Point index rows and session attachments at files moved out of legacy originals/. */
+  relocateLegacyDocuments(moves: ReadonlyArray<{ from: string; to: string }>): void;
   upsertPushSubscription(input: UpsertPushSubscriptionInput): PushSubscriptionRecord;
   listPushSubscriptions(): StoredPushSubscription[];
   deletePushSubscription(id: string): boolean;
@@ -538,7 +540,7 @@ const AUXILIARY_TABLES_SQL = `
 
   CREATE TABLE IF NOT EXISTS documents (
     id TEXT PRIMARY KEY,
-    zone TEXT NOT NULL CHECK (zone IN ('originals', 'notes')),
+    zone TEXT NOT NULL CHECK (zone IN ('tasks', 'notes', 'originals')),
     relative_path TEXT NOT NULL UNIQUE,
     title TEXT NOT NULL,
     filename TEXT NOT NULL,
@@ -1375,6 +1377,32 @@ function eventsTableAllows(db: Database.Database, eventType: string): boolean {
   return Boolean(row?.sql.includes(`'${eventType}'`));
 }
 
+/**
+ * Phase 13: the documents table gains the 'tasks' zone ('originals' stays allowed for legacy
+ * rows). SQLite can't alter a CHECK constraint, so rebuild the table once, losslessly.
+ */
+function ensureDocumentsTasksZone(db: Database.Database): void {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'documents'")
+    .get() as { sql: string } | undefined;
+  if (!row || row.sql.includes("'tasks'")) {
+    return;
+  }
+  const createSql = row.sql
+    .replace(/CREATE TABLE\s+"?documents"?/i, "CREATE TABLE documents_v13")
+    .replace(/zone IN \('originals',\s*'notes'\)/, "zone IN ('tasks', 'notes', 'originals')");
+  const rebuild = db.transaction(() => {
+    db.exec(createSql);
+    db.exec(`
+      INSERT INTO documents_v13 SELECT * FROM documents;
+      DROP TABLE documents;
+      ALTER TABLE documents_v13 RENAME TO documents;
+      CREATE INDEX IF NOT EXISTS idx_documents_zone_updated ON documents(zone, updated_at DESC);
+    `);
+  });
+  rebuild();
+}
+
 function ensureSessionV11Columns(db: Database.Database): void {
   const columns = getColumnNames(db, "sessions");
   const upgrade = db.transaction(() => {
@@ -1435,6 +1463,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     eventsTableAllows(db, "turn_liveness")
   ) {
     db.exec(AUXILIARY_TABLES_SQL);
+    ensureDocumentsTasksZone(db);
     ensureSessionV11Columns(db);
     db.pragma("foreign_keys = ON");
     return;
@@ -1497,6 +1526,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     }
 
     db.exec(`${AUXILIARY_TABLES_SQL}`);
+    ensureDocumentsTasksZone(db);
 
     const turnUsageColumns = getColumnNames(db, "turn_usage");
     if (!turnUsageColumns.has("message_id")) {
@@ -2764,6 +2794,54 @@ export function createDatabase(dbPath: string): RelayDatabase {
         pendingAttachments,
         ...(isPaginated ? { hasMoreMessages, totalMessageCount } : {})
       };
+    },
+    relocateLegacyDocuments(moves) {
+      const relocate = db.transaction(() => {
+        for (const move of moves) {
+          const zone = move.to.split("/")[0] === "tasks" ? "tasks" : "notes";
+          const doc = db
+            .prepare("SELECT id FROM documents WHERE relative_path = ?")
+            .get(move.from) as { id: string } | undefined;
+          if (doc) {
+            db.prepare("UPDATE documents SET zone = ?, relative_path = ? WHERE id = ?").run(
+              zone,
+              move.to,
+              doc.id
+            );
+            db.prepare(
+              "UPDATE documents_fts SET zone = ?, relative_path = ? WHERE document_id = ?"
+            ).run(zone, move.to, doc.id);
+          }
+        }
+        if (moves.length === 0) {
+          return;
+        }
+        const byFrom = new Map(moves.map((move) => [move.from, move.to]));
+        const rows = db
+          .prepare(
+            "SELECT id, attached_resources_json FROM sessions WHERE attached_resources_json LIKE '%originals%'"
+          )
+          .all() as Array<{ id: string; attached_resources_json: string }>;
+        for (const row of rows) {
+          const resources = parseAttachedResourcesJson(row.attached_resources_json);
+          let changed = false;
+          const next = resources.map((resource) => {
+            const moved = resource.zone === "uploaded_documents" ? byFrom.get(resource.path) : undefined;
+            if (moved) {
+              changed = true;
+              return { ...resource, path: moved };
+            }
+            return resource;
+          });
+          if (changed) {
+            db.prepare("UPDATE sessions SET attached_resources_json = ? WHERE id = ?").run(
+              JSON.stringify(next),
+              row.id
+            );
+          }
+        }
+      });
+      relocate();
     },
     upsertPushSubscription(input: UpsertPushSubscriptionInput): PushSubscriptionRecord {
       upsertPushSubscriptionStmt.run({
