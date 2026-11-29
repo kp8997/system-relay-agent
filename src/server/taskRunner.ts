@@ -273,9 +273,17 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
       } finally {
         running.delete(task.id);
         stopping.delete(task.id);
-        queueMicrotask(() => runner.tick());
+        queueMicrotask(() => {
+          try {
+            runner.tick();
+          } catch {
+            // Database closed during shutdown.
+          }
+        });
       }
-    })();
+    })().catch(() => {
+      // Recording the outcome failed (database closed during shutdown); nothing left to do.
+    });
   };
 
   const runner: TaskRunner = {

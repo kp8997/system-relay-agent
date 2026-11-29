@@ -3719,7 +3719,13 @@ function createRelayAppWithResolvedRuntime(
   });
   verificationRunnerRef.current = verificationRunner;
   verificationMediaRootRef.current = verificationMediaRoot;
-  queueMicrotask(() => verificationRunner.recover());
+  queueMicrotask(() => {
+    try {
+      verificationRunner.recover();
+    } catch {
+      // The database may already be closed (shutdown, or an app created only briefly).
+    }
+  });
   try {
     // Only for real sandboxes: the skills folder belongs to the user's agents.
     const installed =
@@ -3778,7 +3784,13 @@ function createRelayAppWithResolvedRuntime(
     }
   });
   taskRunnerRef.current = taskRunner;
-  queueMicrotask(() => taskRunner.recoverAfterRestart());
+  queueMicrotask(() => {
+    try {
+      taskRunner.recoverAfterRestart();
+    } catch {
+      // The database may already be closed (shutdown, or an app created only briefly).
+    }
+  });
 
   app.post("/api/sessions/:id/messages", async (c) => {
     const sessionId = c.req.param("id");

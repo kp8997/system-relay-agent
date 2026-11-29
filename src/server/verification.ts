@@ -226,9 +226,17 @@ export function createVerificationRunner(deps: VerificationRunnerDeps): Verifica
       if (!next) {
         return;
       }
-      current = processJob(next).finally(() => {
+      current = processJob(next)
+        .catch(() => {
+          // Database closed during shutdown.
+        })
+        .finally(() => {
         current = null;
-        runner.tick();
+        try {
+          runner.tick();
+        } catch {
+          // Database closed during shutdown.
+        }
       });
     },
     recover() {
