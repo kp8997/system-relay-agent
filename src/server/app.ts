@@ -2015,6 +2015,18 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("bad_request", parsed.ok ? "body must be Markdown text" : parsed.message), 400);
     }
     const saved = saveTaskFile(db, workspaceRoots.uploadedDocsRoot, task, parsed.fields, body.body, parseTaskImages(body.images));
+    // A task that failed on its settings (e.g. no repository) never reached the agent. Saving the fix
+    // with "Run automatically" on queues it again, instead of leaving the old error in place.
+    const lastRun = db.listTaskRuns(saved.id)[0];
+    if (
+      saved.autoRun &&
+      saved.state === "failed" &&
+      lastRun &&
+      lastRun.sessionId === null &&
+      !taskRunnerProxy.isRunning(saved.id)
+    ) {
+      return c.json(taskResponse(taskRunnerProxy.runAgain(saved.id) ?? saved));
+    }
     return c.json(taskResponse(saved));
   });
 
