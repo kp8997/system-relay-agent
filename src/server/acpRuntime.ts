@@ -22,6 +22,7 @@ import {
   type ProviderMeta,
   type QuestionAnswer,
   type TurnLivenessPayload,
+  type AgentRateLimitInfo,
   type ReasoningEffort,
   type SessionMode,
   type ToolCallKind,
@@ -549,10 +550,45 @@ export function parseUsageUpdate(updateObj: Record<string, unknown>): ContextUsa
   ) {
     return null;
   }
+  const rateLimit = parseAgentRateLimit(
+    isPlainRecord(updateObj._meta) ? updateObj._meta["_claude/rateLimit"] : undefined
+  );
   return {
     used: Math.trunc(used),
-    size: Math.trunc(size)
+    size: Math.trunc(size),
+    ...(rateLimit ? { rateLimit } : {})
   };
+}
+
+const RATE_LIMIT_WINDOWS: Record<string, { window: AgentRateLimitInfo["window"]; label: string }> = {
+  five_hour: { window: "5h", label: "5-hour limit" },
+  seven_day: { window: "weekly", label: "Weekly · all models" },
+  seven_day_opus: { window: "weekly", label: "Weekly · Opus" },
+  seven_day_sonnet: { window: "weekly", label: "Weekly · Sonnet" }
+};
+
+/** Parse Claude's `rate_limit_info` (SDKRateLimitInfo) forwarded in `_meta["_claude/rateLimit"]`. */
+export function parseAgentRateLimit(raw: unknown): AgentRateLimitInfo | null {
+  if (!isPlainRecord(raw) || typeof raw.rateLimitType !== "string") {
+    return null;
+  }
+  const known = RATE_LIMIT_WINDOWS[raw.rateLimitType];
+  if (!known) {
+    return null;
+  }
+  const utilization =
+    typeof raw.utilization === "number" && Number.isFinite(raw.utilization)
+      ? Math.max(0, Math.min(100, raw.utilization <= 1 ? raw.utilization * 100 : raw.utilization))
+      : null;
+  const resetsAt =
+    typeof raw.resetsAt === "number" && Number.isFinite(raw.resetsAt)
+      ? new Date(raw.resetsAt < 1e12 ? raw.resetsAt * 1000 : raw.resetsAt).toISOString()
+      : null;
+  const status =
+    raw.status === "allowed" || raw.status === "allowed_warning" || raw.status === "rejected"
+      ? raw.status
+      : "unknown";
+  return { window: known.window, label: known.label, utilization, resetsAt, status };
 }
 
 function readTokenCount(usageObj: Record<string, unknown> | null, key: string): number {

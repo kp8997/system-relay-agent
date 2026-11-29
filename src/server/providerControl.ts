@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import net from "node:net";
 import { promisify } from "node:util";
 import type {
+  AgentRateLimitInfo,
   ProviderAuthStatus,
   ProviderCapabilitiesResponse,
   ProviderImageStatus,
@@ -81,6 +82,8 @@ export interface CreateProviderControlOptions {
 
 export interface ProviderControl {
   recordCapabilities(providerId: string, snapshot: AcpCapabilitiesSnapshot): void;
+  /** Plan window status an agent reported during a live turn (used when no probe answer). */
+  noteRateLimit?(providerId: string, info: AgentRateLimitInfo): void;
   invalidateCapabilities?(providerId?: string): void;
   getCachedCapabilities(providerId: string): ProviderCapabilitiesResponse | null;
   getCapabilities(
@@ -228,6 +231,72 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
   const cache = new Map<string, Omit<ProviderCapabilitiesResponse, "cached">>();
   const quotaCache = new Map<string, { expiresAt: number; response: ProviderQuotaResponse }>();
   const inFlightQuotaByProvider = new Map<string, Promise<ProviderQuotaResponse>>();
+  const liveRateLimits = new Map<string, Map<string, AgentRateLimitInfo & { seenAt: number }>>();
+
+  /**
+   * When the agent's own usage source can't answer, show what we do know: plan windows the agent
+   * reported during recent turns, plus this relay's own token totals (clearly labelled estimates).
+   */
+  const withUsageFallback = (response: ProviderQuotaResponse): ProviderQuotaResponse => {
+    if (response.status === "available") {
+      return response;
+    }
+    const groups: ProviderQuotaResponse["groups"] = [];
+    const now = Date.now();
+    const live = [...(liveRateLimits.get(response.providerId)?.values() ?? [])].filter(
+      (info) => now - info.seenAt < 7 * 24 * 3_600_000 && (!info.resetsAt || Date.parse(info.resetsAt) > now)
+    );
+    if (live.length > 0) {
+      groups.push({
+        id: "live-rate-limits",
+        name: "Reported during recent turns",
+        models: [],
+        buckets: live.map((info) => ({
+          id: `live-${info.label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+          label: info.label,
+          window: info.window,
+          windowLabel: info.window === "5h" ? "5h" : "Weekly",
+          remainingFraction:
+            info.utilization === null ? null : Math.max(0, Math.round((100 - info.utilization) * 100) / 10_000),
+          usedValue: info.utilization,
+          limitValue: info.utilization === null ? null : 100,
+          unit: "%",
+          resetAt: info.resetsAt,
+          description: info.status === "rejected" ? "Limit reached" : undefined
+        }))
+      });
+    }
+    if (db) {
+      const iso = (ms: number) => new Date(now - ms).toISOString();
+      const fiveHours = db.sumTurnUsageSince(response.providerId, iso(5 * 3_600_000));
+      const week = db.sumTurnUsageSince(response.providerId, iso(7 * 24 * 3_600_000));
+      if (week.turns > 0) {
+        groups.push({
+          id: "relay-estimate",
+          name: "Estimate from this relay's turns",
+          description: "Tokens used by this relay only; not your plan's remaining quota.",
+          models: [],
+          buckets: [
+            { id: "estimate-5h", label: "Last 5 hours", window: "5h", windowLabel: "5h", remainingFraction: null, usedValue: fiveHours.totalTokens, unit: "tokens" },
+            { id: "estimate-7d", label: "Last 7 days", window: "weekly", windowLabel: "Weekly", remainingFraction: null, usedValue: week.totalTokens, unit: "tokens" }
+          ]
+        });
+      }
+    }
+    if (groups.length === 0) {
+      return response;
+    }
+    return {
+      ...response,
+      status: "available",
+      source: live.length > 0 ? "api" : "estimate",
+      groups,
+      summaryNote: `${response.error ? `${response.error} ` : ""}Showing ${
+        live.length > 0 ? "limits reported during recent turns" : "estimates"
+      } instead.`,
+      error: null
+    };
+  };
 
   const resolveSandbox = (): SandboxConfig => config.sandbox ?? loadSandboxConfig({});
 
@@ -618,6 +687,13 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
       }
     },
 
+    noteRateLimit(providerId: string, info: AgentRateLimitInfo) {
+      const byWindow = liveRateLimits.get(providerId) ?? new Map();
+      byWindow.set(info.label, { ...info, seenAt: Date.now() });
+      liveRateLimits.set(providerId, byWindow);
+      quotaCache.delete(providerId);
+    },
+
     async getQuota(
       providerId: string,
       quotaOptions: { refresh?: boolean } = {}
@@ -674,12 +750,12 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
             runtimeMode: config.runtimeMode,
             cachedTier: cachedCaps?.providerMeta?.tier ?? null
           });
-          const response: ProviderQuotaResponse = {
+          const response: ProviderQuotaResponse = withUsageFallback({
             ...snapshot,
             providerId: adapter.id,
             displayName: adapter.displayName,
             cached: false
-          };
+          });
           if (response.status === "available" && quotaCacheTtlMs > 0) {
             quotaCache.set(adapter.id, {
               expiresAt: Date.now() + quotaCacheTtlMs,

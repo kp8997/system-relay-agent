@@ -266,6 +266,8 @@ export interface RelayDatabase {
   deletePushSubscription(id: string): boolean;
   markPushSubscriptionSuccess(id: string, at: string): void;
   getRelaySetting(key: string): string | null;
+  /** Token totals for an agent's turns since a time (usage estimates). */
+  sumTurnUsageSince(providerId: string, sinceIso: string): { totalTokens: number; turns: number };
   setRelaySetting(key: string, value: string): void;
   addMessage(input: AddMessageInput): ChatMessage;
   createPendingAttachment(input: CreatePendingAttachmentInput): MessageAttachmentRecord;
@@ -2864,6 +2866,14 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     markPushSubscriptionSuccess(id: string, at: string): void {
       markPushSuccessStmt.run(at, id);
+    },
+    sumTurnUsageSince(providerId: string, sinceIso: string) {
+      const row = db
+        .prepare(
+          "SELECT COALESCE(SUM(total_tokens), 0) AS total, COUNT(*) AS turns FROM turn_usage WHERE provider_id = ? AND created_at >= ?"
+        )
+        .get(providerId, sinceIso) as { total: number; turns: number };
+      return { totalTokens: row.total, turns: row.turns };
     },
     getRelaySetting(key: string): string | null {
       const row = getRelaySettingStmt.get(key) as { value: string } | undefined;

@@ -2960,6 +2960,9 @@ function createRelayAppWithResolvedRuntime(
               return;
             }
             safeAppendAndPublish(sessionId, "usage_update", usageUpdate);
+            if (usageUpdate.rateLimit) {
+              providerControl.noteRateLimit?.(detail.session.providerId, usageUpdate.rateLimit);
+            }
           },
           onCapabilitiesObserved(snapshot) {
             providerControl.recordCapabilities(detail.session.providerId, snapshot);

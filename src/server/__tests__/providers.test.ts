@@ -131,7 +131,7 @@ describe("Modular AgentProviderAdapter & ProviderRegistry", () => {
         isDefault: false,
         supportsSettings: false,
         supportsSlashCommands: true,
-        supportsQuota: false
+        supportsQuota: true
       }
     ]);
 

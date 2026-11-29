@@ -1,9 +1,12 @@
 import { CLAUDE_ALLOWED_PROXY_HOSTS } from "../../proxy/allowlist.js";
+import { parseClaudeUsageMarkdown, runClaudeUsageProbe } from "./claudeUsage.js";
 import type {
   AgentProviderAdapter,
   ProviderCredentialResolution,
   ProviderLaunchContext,
   ProviderLaunchSpec,
+  ProviderQuotaContext,
+  ProviderQuotaSnapshot,
   ProviderStatusContext,
   ProviderStatusSnapshot
 } from "./types.js";
@@ -33,6 +36,8 @@ export const CLAUDE_API_KEY_ENV_KEY = "ANTHROPIC_API_KEY";
 export interface CreateClaudeProviderOptions {
   defaultImage?: string;
   configVolume?: string;
+  /** Override the `/usage` probe (tests). */
+  usageProbe?: typeof runClaudeUsageProbe;
 }
 
 export function createClaudeProviderAdapter(
@@ -46,7 +51,7 @@ export function createClaudeProviderAdapter(
     transport: "acp",
     supportsSettings: false,
     supportsSlashCommands: true,
-    supportsQuota: false,
+    supportsQuota: true,
     allowedEgressHosts: CLAUDE_ALLOWED_PROXY_HOSTS,
 
     credentials: {
@@ -100,6 +105,94 @@ export function createClaudeProviderAdapter(
     },
 
     extractProviderMeta: () => null,
+
+    async getQuotaSnapshot(ctx: ProviderQuotaContext): Promise<ProviderQuotaSnapshot> {
+      const fetchedAt = new Date().toISOString();
+      if (ctx.runtimeMode !== "docker-acp") {
+        return {
+          status: "unsupported",
+          groups: [],
+          source: "none",
+          fetchedAt,
+          summaryNote: "Claude usage is read from the sandbox in docker-acp mode."
+        };
+      }
+      const credentials = this.credentials?.resolve(process.env, {}) ?? null;
+      if (!credentials || Object.keys(credentials.containerSecrets).length === 0) {
+        return {
+          status: "unauthenticated",
+          groups: [],
+          source: "none",
+          fetchedAt,
+          error: `Add ${CLAUDE_OAUTH_TOKEN_ENV_KEY} or ${CLAUDE_API_KEY_ENV_KEY} to the relay's .env.`
+        };
+      }
+      if (!credentials.containerSecrets[CLAUDE_OAUTH_TOKEN_ENV_KEY]) {
+        return {
+          status: "unsupported",
+          groups: [],
+          source: "none",
+          fetchedAt,
+          summaryNote: "API keys bill per use: there are no 5-hour or weekly plan limits to show."
+        };
+      }
+      const image = ctx.image?.trim() || options.defaultImage?.trim() || "system-relay-sandbox:latest";
+      const secretNames = Object.keys(credentials.containerSecrets);
+      const args = [
+        "run", "--rm", "-i", "--init",
+        "--user", `${ctx.uid ?? 1001}:${ctx.gid ?? 1001}`,
+        "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+        "--memory", "512m", "--memory-swap", "512m", "--cpus", "1", "--pids-limit", "128",
+        "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
+        "--network", ctx.network ?? "system-relay-internal",
+        "-e", `HOME=/home/relay-agent`,
+        "-e", `CLAUDE_CONFIG_DIR=${CLAUDE_CONTAINER_CONFIG_DIR}`,
+        "-e", "CLAUDE_AGENT_ACP_PROTOCOL=v1",
+        "-e", "DISABLE_TELEMETRY=1", "-e", "DISABLE_ERROR_REPORTING=1", "-e", "DISABLE_AUTOUPDATER=1",
+        ...(ctx.proxyUrl
+          ? ["-e", `HTTP_PROXY=${ctx.proxyUrl}`, "-e", `HTTPS_PROXY=${ctx.proxyUrl}`, "-e", `https_proxy=${ctx.proxyUrl}`]
+          : []),
+        ...secretNames.flatMap((name) => ["-e", name]),
+        "-v", `${configVolume}:${CLAUDE_CONTAINER_CONFIG_DIR}:rw`,
+        "-w", "/tmp",
+        image,
+        "claude-agent-acp"
+      ];
+      try {
+        const markdown = await (options.usageProbe ?? runClaudeUsageProbe)({
+          command: ctx.dockerBin ?? "docker",
+          args,
+          env: { ...process.env, ...credentials.containerSecrets },
+          timeoutMs: 30_000
+        });
+        const parsed = parseClaudeUsageMarkdown(markdown);
+        if (parsed.groups.length === 0) {
+          return {
+            status: "error",
+            groups: [],
+            source: "cli_usage",
+            fetchedAt,
+            error: "Claude didn't report plan limits."
+          };
+        }
+        return {
+          status: "available",
+          tier: parsed.subscription ? { id: `claude-${parsed.subscription}`, name: `Claude ${parsed.subscription}` } : null,
+          groups: parsed.groups,
+          source: "cli_usage",
+          fetchedAt,
+          summaryNote: "From Claude Code's /usage (no model tokens used)."
+        };
+      } catch (error) {
+        return {
+          status: "error",
+          groups: [],
+          source: "cli_usage",
+          fetchedAt,
+          error: error instanceof Error ? error.message.slice(0, 300) : "Claude usage probe failed"
+        };
+      }
+    },
 
     async getStatusSnapshot(ctx: ProviderStatusContext): Promise<ProviderStatusSnapshot> {
       const hasCredential = Boolean(

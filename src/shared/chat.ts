@@ -102,6 +102,18 @@ export interface ProviderCapabilitiesResponse {
 export interface ContextUsageSnapshot {
   used: number;
   size: number;
+  /** Plan rate-limit status the agent reported with this update (Claude). */
+  rateLimit?: AgentRateLimitInfo;
+}
+
+/** One plan window as reported live by the agent (Claude's rate_limit_event). */
+export interface AgentRateLimitInfo {
+  window: "5h" | "weekly" | "custom";
+  label: string;
+  /** 0–100, when the agent reports it. */
+  utilization: number | null;
+  resetsAt: string | null;
+  status: "allowed" | "allowed_warning" | "rejected" | "unknown";
 }
 
 export interface TurnUsageSummary {
@@ -1304,7 +1316,7 @@ export interface ProviderQuotaResponse {
   tier?: ProviderMeta["tier"] | null;
   summaryNote?: string | null;
   groups: ProviderQuotaGroup[];
-  source: "cli_usage" | "api" | "mock" | "none";
+  source: "cli_usage" | "api" | "mock" | "none" | "estimate";
   fetchedAt: string;
   cached: boolean;
   error?: string | null;
