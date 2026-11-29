@@ -215,8 +215,25 @@ export function ProviderQuotaPanel({
 
   if (quota.status === "unsupported") {
     return (
-      <div className="rounded-xl border border-zinc-800 bg-[#111113]/80 p-3 text-xs text-zinc-400">
-        Provider {quota.displayName || providerId} does not publish external quota buckets.
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-[#111113]/80 p-3 text-xs text-zinc-400">
+        <span>
+          {quota.tier?.name && (
+            <span className="mr-2 rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-200">
+              {quota.tier.name}
+            </span>
+          )}
+          {quota.summaryNote || `Provider ${quota.displayName || providerId} does not publish external quota buckets.`}
+        </span>
+        {quota.summaryNote && (
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={onRefresh}
+            className="min-h-8 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-500 disabled:opacity-50"
+          >
+            {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
+        )}
       </div>
     );
   }
