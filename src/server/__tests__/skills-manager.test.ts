@@ -723,7 +723,8 @@ describe("Cloud Server Skills Manager (.relay-skills.json & per-provider views)"
         recycledCount: number;
       };
       expect(importJson.skill).toMatchObject({ name: "impeccable", sourceType: "local" });
-      expect(importJson.recycledCount).toBe(1);
+      // One warm-pool recycle per registered agent (agy and claude).
+      expect(importJson.recycledCount).toBe(2);
       expect(fs.existsSync(path.join(skillsRoot, "impeccable", "SKILL.md"))).toBe(true);
       expect(invalidatedProviders).toContain("agy");
 

@@ -19,6 +19,11 @@ export interface ProviderLaunchSpec {
   volumeMounts: string[];
   env?: Record<string, string>;
   skillsContainerDir?: string;
+  /**
+   * Extra folders to grant the agent via ACP `session/new` `additionalDirectories`, for agents
+   * that take them in the protocol rather than as CLI flags.
+   */
+  additionalDirectories?: string[];
 }
 
 export interface ProviderAuthFileStat {

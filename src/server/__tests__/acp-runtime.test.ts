@@ -83,7 +83,7 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
           "  const msg = JSON.parse(line);",
           "  seen.push(msg);",
           "  if (msg.method === 'initialize') {",
-          "    if (msg.params?.protocolVersion !== 1 || JSON.stringify(msg.params?.clientCapabilities) !== '{}') {",
+          "    if (msg.params?.protocolVersion !== 1 || JSON.stringify(msg.params?.clientCapabilities) !== JSON.stringify({ elicitation: { form: true } })) {",
           "      process.stderr.write('unexpected initialize params');",
           "      process.exit(1);",
           "    }",

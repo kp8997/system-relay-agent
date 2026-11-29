@@ -117,6 +117,9 @@ services:
       GITHUB_PAT: ${GITHUB_PAT:-}
       # Agent sign-in from .env (Phase 13): seeded into credential volumes on startup.
       AGY_OAUTH_TOKEN_B64: ${AGY_OAUTH_TOKEN_B64:-}
+      # Claude: subscription token (preferred) or API key; forwarded only to Claude sandboxes.
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       # Turn limits (Phase 11): silence limit and total active-time limit per turn.
       RELAY_ACP_IDLE_TIMEOUT_MS: "${RELAY_ACP_IDLE_TIMEOUT_MS:-1200000}"
       RELAY_ACP_TURN_MAX_MS: "${RELAY_ACP_TURN_MAX_MS:-3600000}"

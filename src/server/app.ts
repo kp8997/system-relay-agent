@@ -307,6 +307,23 @@ function formatApprovalTitle(
   return toolName;
 }
 
+/** Turn raw "not signed in" errors into the `.env` keys to add (no SSH login needed). */
+function explainSignInError(message: string, providerId: string): string {
+  if (!/authentication required|not logged in|unauthenticated|invalid (bearer token|api key|x-api-key)|\b401\b/i.test(message)) {
+    return message;
+  }
+  const keys =
+    providerId === "claude"
+      ? "CLAUDE_CODE_OAUTH_TOKEN (subscription) or ANTHROPIC_API_KEY"
+      : providerId === "agy"
+        ? "AGY_OAUTH_TOKEN_B64"
+        : null;
+  if (!keys) {
+    return message;
+  }
+  return `${providerId === "claude" ? "Claude" : "Antigravity"} isn't signed in. Add ${keys} to the relay's .env and restart. (${message.split("\n")[0]?.slice(0, 160)})`;
+}
+
 function parseQuestionRequestParams(params: Record<string, unknown> | undefined): {
   prompt: string;
   options: QuestionOption[];
@@ -3155,7 +3172,9 @@ function createRelayAppWithResolvedRuntime(
           return;
         }
         tracker.onTurnSettled("failed");
-        safeAppendAndPublish(sessionId, "turn_error", { error: err.message });
+        safeAppendAndPublish(sessionId, "turn_error", {
+          error: explainSignInError(err.message, detail.session.providerId)
+        });
       } finally {
         tracker.dispose();
         activeTurns.delete(sessionId);

@@ -42,3 +42,12 @@ export {
   type ProviderStatusContext,
   type ProviderStatusSnapshot
 } from "./types.js";
+export {
+  CLAUDE_API_KEY_ENV_KEY,
+  CLAUDE_CONTAINER_CONFIG_DIR,
+  CLAUDE_DEFAULT_CONFIG_VOLUME,
+  CLAUDE_OAUTH_TOKEN_ENV_KEY,
+  CLAUDE_PROVIDER_ID,
+  createClaudeProviderAdapter,
+  type CreateClaudeProviderOptions
+} from "./claudeProvider.js";

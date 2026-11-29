@@ -1,3 +1,4 @@
+import { createClaudeProviderAdapter } from "./claudeProvider.js";
 import { DEFAULT_PROVIDER_ID, type ProviderSummary } from "../../shared/chat.js";
 import { createAgyProviderAdapter, type CreateAgyProviderOptions } from "./agyProvider.js";
 import type { AgentProviderAdapter } from "./types.js";
@@ -114,6 +115,7 @@ export function createDefaultProviderRegistry(
 ): ProviderRegistry {
   const registry = new ProviderRegistry({ defaultProviderId: DEFAULT_PROVIDER_ID });
   registry.register(createAgyProviderAdapter(options));
+  registry.register(createClaudeProviderAdapter({ defaultImage: options.defaultImage }));
   return registry;
 }
 

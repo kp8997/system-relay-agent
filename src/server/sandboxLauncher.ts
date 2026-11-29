@@ -6,6 +6,7 @@ import {
   createAgyProviderAdapter,
   createDefaultProviderRegistry,
   type AgentProviderAdapter,
+  type ProviderLaunchSpec,
   type ProviderRegistry
 } from "./providers/index.js";
 import { assertValidRepoName } from "./repos.js";
@@ -59,6 +60,8 @@ export interface DockerSandboxOptions extends Partial<SandboxConfig> {
   reposRoot: string;
   /** Names of provider secrets to forward into the container (values come from the spawn env). */
   secretEnvNames?: readonly string[];
+  /** Receives the provider's launch spec (for ACP session parameters such as extra folders). */
+  onLaunchSpec?: (spec: ProviderLaunchSpec) => void;
   sessionAttachmentsRoot?: string;
   timeoutMs?: number;
   provider?: AgentProviderAdapter;
@@ -247,6 +250,7 @@ export function buildDockerSandboxArgs(
     addDirs
   });
 
+  options.onLaunchSpec?.(launchSpec);
   const image = assertNonFlagOption(launchSpec.image ?? requestedImage, "image");
   if (!Array.isArray(launchSpec.command) || launchSpec.command.length === 0) {
     throw new Error(`Provider "${adapter.id}" returned an empty launch command`);
@@ -478,12 +482,16 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
       provider.credentials?.resolve(process.env, { oauthVolume: options.oauthVolume })
         ?.containerSecrets ?? {};
     const secretNames = Object.keys(providerSecrets);
+    let additionalDirectories: string[] | undefined;
     const args = buildDockerSandboxArgs(
       {
         ...effectiveOptions,
         skillsRoot: resolvedSkillsRoot,
         provider,
-        secretEnvNames: secretNames
+        secretEnvNames: secretNames,
+        onLaunchSpec: (spec) => {
+          additionalDirectories = spec.additionalDirectories;
+        }
       },
       target
     );
@@ -500,7 +508,10 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
             }
           }
         : {}),
-      sessionCwd: resolveSandboxWorkdir(target)
+      sessionCwd: resolveSandboxWorkdir(target),
+      ...(additionalDirectories && additionalDirectories.length > 0
+        ? { sessionNewExtras: { additionalDirectories } }
+        : {})
     };
   };
 

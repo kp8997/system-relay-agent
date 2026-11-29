@@ -12,9 +12,16 @@ RUN curl -fsSL https://antigravity.google/cli/install.sh | bash \
   && chmod 0755 /usr/local/bin/agy \
   && rm -rf /root/.cache /root/.local
 
+# Claude Code over ACP (Phase 13). Pinned: the adapter moves fast. Its SDK pulls the matching
+# platform Claude binary (linux-arm64 on Ampere, linux-x64 elsewhere) as an optional dependency.
+ARG CLAUDE_AGENT_ACP_VERSION=0.107.0
+RUN npm install -g --no-audit --no-fund "@agentclientprotocol/claude-agent-acp@${CLAUDE_AGENT_ACP_VERSION}" \
+  && npm cache clean --force \
+  && command -v claude-agent-acp
+
 RUN groupadd --gid "${AGENT_GID}" relay-agent \
   && useradd --uid "${AGENT_UID}" --gid "${AGENT_GID}" --create-home --home-dir /home/relay-agent --shell /bin/bash relay-agent \
-  && mkdir -p /home/relay-agent/.gemini /home/relay-agent/.gemini/config/skills /workspace/repos /workspace/context /workspace/uploaded_documents \
+  && mkdir -p /home/relay-agent/.gemini /home/relay-agent/.gemini/config/skills /home/relay-agent/.claude/skills /workspace/repos /workspace/context /workspace/uploaded_documents \
   && chown -R "${AGENT_UID}:${AGENT_GID}" /home/relay-agent /workspace
 
 ENV HOME=/home/relay-agent

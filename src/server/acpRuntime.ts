@@ -151,6 +151,8 @@ export interface AcpProcessSpec {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   sessionCwd?: string;
+  /** Extra `session/new` params, e.g. `additionalDirectories` for agents that take them there. */
+  sessionNewExtras?: Record<string, unknown>;
 }
 
 export type AcpTurnProcessInput = Omit<
@@ -332,6 +334,128 @@ export const RELAY_QUESTION_PROTOCOL_NOTE = [
   "```",
   "Use 2-6 options with short labels. Only use the block for real choices, not for every reply."
 ].join("\n");
+
+const SELF_APPROVING_MODE_IDS = new Set(["auto", "bypassPermissions", "dontAsk"]);
+
+/**
+ * When the agent's current mode approves actions by itself and an asking "default" mode exists,
+ * return "default"; otherwise null (leave the mode alone).
+ */
+export function pickUserApprovalMode(configOptions: readonly AcpConfigOption[]): string | null {
+  const modeOption = configOptions.find(
+    (option) => option.id === "mode" || option.category === "mode"
+  );
+  if (!modeOption || !modeOption.currentValue || !SELF_APPROVING_MODE_IDS.has(modeOption.currentValue)) {
+    return null;
+  }
+  return modeOption.options.some((option) => option.value === "default") ? "default" : null;
+}
+
+/** One question extracted from an ACP form elicitation (Claude's AskUserQuestion). */
+export interface ElicitationQuestion {
+  fieldKey: string;
+  customKey: string | null;
+  prompt: string;
+  options: Array<{ id: string; label: string; description?: string }>;
+  multiSelect: boolean;
+}
+
+/**
+ * Parse an `elicitation/create` form request into questions the relay can show. Returns null for
+ * requests it can't represent (URL mode, no fields).
+ */
+export function parseFormElicitation(
+  params: Record<string, unknown> | undefined
+): { message: string; questions: ElicitationQuestion[] } | null {
+  if (!params || (params.mode !== undefined && params.mode !== "form")) {
+    return null;
+  }
+  const message = typeof params.message === "string" ? params.message.trim() : "";
+  const schema = isPlainRecord(params.requestedSchema) ? params.requestedSchema : null;
+  const properties = schema && isPlainRecord(schema.properties) ? schema.properties : null;
+  if (!properties) {
+    return null;
+  }
+  const keys = Object.keys(properties);
+  const questions: ElicitationQuestion[] = [];
+  for (const key of keys) {
+    if (key.endsWith("_custom") && keys.includes(key.slice(0, -"_custom".length))) {
+      continue;
+    }
+    const prop = properties[key];
+    if (!isPlainRecord(prop)) {
+      continue;
+    }
+    const isArray = prop.type === "array";
+    const items = isArray && isPlainRecord(prop.items) ? prop.items : null;
+    const rawOptions = Array.isArray(prop.oneOf)
+      ? prop.oneOf
+      : Array.isArray(prop.enum)
+        ? prop.enum.map((value) => ({ const: value }))
+        : items && Array.isArray(items.anyOf)
+          ? items.anyOf
+          : items && Array.isArray(items.enum)
+            ? items.enum.map((value) => ({ const: value }))
+            : [];
+    const options: ElicitationQuestion["options"] = [];
+    for (const raw of rawOptions) {
+      if (!isPlainRecord(raw) || (typeof raw.const !== "string" && typeof raw.const !== "number")) {
+        continue;
+      }
+      const value = String(raw.const);
+      const label = typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : value;
+      const description =
+        typeof raw.description === "string" && raw.description.trim() ? raw.description.trim() : undefined;
+      options.push(description ? { id: value, label, description } : { id: value, label });
+    }
+    const fieldPrompt =
+      (typeof prop.description === "string" && prop.description.trim()) ||
+      (keys.length <= 2 && message) ||
+      (typeof prop.title === "string" && prop.title.trim()) ||
+      message ||
+      "The agent has a question";
+    questions.push({
+      fieldKey: key,
+      customKey: keys.includes(`${key}_custom`) ? `${key}_custom` : null,
+      prompt: fieldPrompt,
+      options,
+      multiSelect: isArray
+    });
+  }
+  return questions.length > 0 ? { message, questions } : null;
+}
+
+/** Build the `elicitation/create` result from the user's answers (one per question, in order). */
+export function buildElicitationResult(
+  questions: readonly ElicitationQuestion[],
+  answers: readonly QuestionAnswer[]
+): { action: "accept"; content: Record<string, unknown> } {
+  const content: Record<string, unknown> = {};
+  questions.forEach((question, index) => {
+    const answer = answers[index] ?? {};
+    const selected = (answer.selectedOptionIds ?? []).filter((id) =>
+      question.options.some((option) => option.id === id)
+    );
+    const text = answer.text?.trim() ?? "";
+    if (question.options.length === 0) {
+      if (text) {
+        content[question.fieldKey] = text;
+      }
+      return;
+    }
+    if (selected.length > 0) {
+      content[question.fieldKey] = question.multiSelect ? selected : selected[0];
+    }
+    if (text) {
+      if (question.customKey) {
+        content[question.customKey] = text;
+      } else if (selected.length === 0) {
+        content[question.fieldKey] = question.multiSelect ? [text] : text;
+      }
+    }
+  });
+  return { action: "accept", content };
+}
 
 export function formatPromptWithContext(input: {
   prompt: string;
@@ -1630,6 +1754,40 @@ export class LiveAcpConnection {
         return;
       }
 
+      if (message.method === "elicitation/create" && turn?.input.onQuestionRequest && !turn.settled) {
+        const parsed = parseFormElicitation(message.params);
+        if (!parsed) {
+          this.writeJsonRpcPayload({ jsonrpc: "2.0", id: requestId, result: { action: "decline" } });
+          return;
+        }
+        turn.pauseTimeoutForHumanWait();
+        void (async () => {
+          const answers: QuestionAnswer[] = [];
+          for (const question of parsed.questions) {
+            answers.push(
+              await turn.input.onQuestionRequest!({
+                prompt: question.prompt,
+                options: question.options,
+                allowFreeText: true
+              })
+            );
+          }
+          return buildElicitationResult(parsed.questions, answers);
+        })().then(
+          (result) => {
+            turn.resumeTimeoutAfterHumanWait();
+            if (!turn.settled) {
+              this.writeJsonRpcPayload({ jsonrpc: "2.0", id: requestId, result });
+            }
+          },
+          () => {
+            turn.resumeTimeoutAfterHumanWait();
+            this.writeJsonRpcPayload({ jsonrpc: "2.0", id: requestId, result: { action: "cancel" } });
+          }
+        );
+        return;
+      }
+
       if (
         (message.method === "relay/ask_question" ||
           message.method === "session/ask_question" ||
@@ -1889,7 +2047,9 @@ export class LiveAcpConnection {
     this.initPromise = (async () => {
       const initResult = await this.sendRequest("initialize", {
         protocolVersion: 1,
-        clientCapabilities: {}
+        // Form elicitations let agents (Claude's AskUserQuestion) ask structured questions,
+        // which the relay shows in its question form.
+        clientCapabilities: { elicitation: { form: true } }
       });
       this.agentInfo = parseAgentInfo(initResult?.agentInfo);
       this.agentCapabilities = isPlainRecord(initResult?.agentCapabilities)
@@ -1898,6 +2058,7 @@ export class LiveAcpConnection {
       this.authMethods = parseAuthMethods(initResult?.authMethods);
 
       const newSessionResult = await this.sendRequest("session/new", {
+        ...(this.spec.sessionNewExtras ?? {}),
         cwd: this.spec.sessionCwd ?? this.spec.cwd ?? this.defaultRepoPath,
         mcpServers: []
       });
@@ -1942,6 +2103,13 @@ export class LiveAcpConnection {
         }
         if (wantPlanMode) {
           initialPatch.mode = "plan";
+        } else if (initialPatch.mode === undefined) {
+          // Never let an agent approve its own actions unless the user chose that: switch a
+          // self-approving default mode (e.g. Claude's "auto") to the asking "default" mode.
+          const safeMode = pickUserApprovalMode(this.configOptions);
+          if (safeMode) {
+            initialPatch.mode = safeMode;
+          }
         }
         if (this.initialModel) {
           initialPatch.model = this.initialModel;
