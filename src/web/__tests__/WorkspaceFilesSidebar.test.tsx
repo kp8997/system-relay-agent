@@ -93,6 +93,26 @@ describe("WorkspaceFilesSidebar", () => {
     expect(appDir.getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("leaves dotfiles and dot-folders out of the tree (the viewer can't open them)", async () => {
+    mockFetchRepoTree.mockImplementation(async (repoName, dirPath) => ({
+      repoName,
+      path: dirPath,
+      entries:
+        dirPath === ""
+          ? [
+              { name: ".claude", path: ".claude", kind: "directory" },
+              { name: ".gitignore", path: ".gitignore", kind: "file", sizeBytes: 10 },
+              { name: "throttle.js", path: "throttle.js", kind: "file", sizeBytes: 300 }
+            ]
+          : []
+    }));
+    render(<WorkspaceFilesSidebar repoName="alpha" attachedResources={[]} onSelectFile={vi.fn()} />);
+
+    expect(await screen.findByText("throttle.js")).toBeTruthy();
+    expect(screen.queryByText(".claude")).toBeNull();
+    expect(screen.queryByText(".gitignore")).toBeNull();
+  });
+
   it("auto-expands ancestors when activeFileKey changes and supports collapse & reveal", async () => {
     const onSelectFile = vi.fn();
     const { rerender } = render(
