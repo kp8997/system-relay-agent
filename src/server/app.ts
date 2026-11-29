@@ -63,6 +63,11 @@ import type {
   SyncSkillsRequest,
   UpdateSessionRequest,
   UpdateSessionResponse,
+  SessionFootprint,
+  ExtendTurnResponse,
+  PushConfigResponse,
+  PushNotificationKind,
+  UpsertPushSubscriptionRequest,
   UpdateSkillRequest,
   UpdateSkillResponse,
   UploadSessionAttachmentResponse,
@@ -70,14 +75,17 @@ import type {
   InitRepoRequest,
   UpsertPullRequestRequest
 } from "../shared/chat.js";
+import { PUSH_NOTIFICATION_KINDS } from "../shared/chat.js";
 import type { HealthResponse } from "../shared/health.js";
 import {
   AcpConfigError,
   createFakeAcpRuntime,
   findConfigOptionByRole,
+  TURN_EXTENSION_MS,
   TurnCancelledError,
   type AgentRuntime,
-  type PermissionRequestOutcome
+  type PermissionRequestOutcome,
+  type TurnControls
 } from "./acpRuntime.js";
 import { createTailscaleAuthMiddleware, type AuthVariables } from "./auth.js";
 import {
@@ -157,6 +165,7 @@ import {
   type ProviderControl
 } from "./providerControl.js";
 import { createDockerAcpRuntime } from "./sandboxLauncher.js";
+import { createPushNotifier, type PushSendFn } from "./pushNotifier.js";
 import {
   createSessionAttachmentStore,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -188,6 +197,8 @@ export interface RelayAppDependencies {
   skillsGitCloneImpl?: GitCloneImpl;
   terminalSpawner?: TerminalSpawner;
   terminalIdleMs?: number;
+  /** Web Push sender override (tests). */
+  pushSend?: PushSendFn;
 }
 
 export interface RunningRelayServer {
@@ -214,6 +225,8 @@ interface PendingQuestionWaiter {
 }
 
 const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
+const MAX_SESSION_TITLE_LENGTH = 120;
+const STALE_EMPTY_SESSION_MS = 10 * 60_000;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -518,7 +531,8 @@ function createRelayAppWithResolvedRuntime(
     providerControl: providedControl,
     eventBus: providedEventBus,
     githubTransport,
-    skillsGitCloneImpl
+    skillsGitCloneImpl,
+    pushSend
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -537,7 +551,17 @@ function createRelayAppWithResolvedRuntime(
     });
   const eventBus = providedEventBus ?? createSessionEventBus();
   const notificationHub = createNotificationHub({ db, eventBus });
+  const pushNotifier = createPushNotifier({ db, ...(pushSend ? { send: pushSend } : {}) });
+  const unsubscribePush = notificationHub.subscribe((event) => {
+    if (event.type === "notification_created") {
+      void pushNotifier.notify(event.notification).catch(() => {
+        // Push is best-effort; the in-app notification centre still has the record.
+      });
+    }
+  });
   const activeTurns = new Map<string, ActiveTurnState>();
+  // Runtime-provided controls ("Keep going") for running turns, keyed by session.
+  const turnControlsBySession = new Map<string, TurnControls>();
   const pendingApprovalWaiters = new Map<string, PendingApprovalWaiter>();
   const pendingQuestionWaiters = new Map<string, PendingQuestionWaiter>();
   const workspaceRoots: WorkspaceRoots = {
@@ -546,6 +570,19 @@ function createRelayAppWithResolvedRuntime(
     uploadedDocsRoot: config.sandbox?.uploadedDocsRoot ?? DEFAULT_UPLOADED_DOCS_ROOT
   };
   const attachmentStore = createSessionAttachmentStore(resolveSessionAttachmentsRoot(config));
+
+  // Safety net for blank "new chat" sessions left behind by a crash or a closed tab whose
+  // discard request never arrived. Normal discards happen immediately from the client.
+  try {
+    const cutoff = new Date(Date.now() - STALE_EMPTY_SESSION_MS).toISOString();
+    for (const staleId of db.listEmptySessionIdsCreatedBefore(cutoff)) {
+      if (db.deleteSession(staleId)) {
+        attachmentStore.deleteSessionDirectory(staleId);
+      }
+    }
+  } catch {
+    // Never block startup on housekeeping.
+  }
 
   app.use("/api/*", createTailscaleAuthMiddleware(config.auth));
 
@@ -1761,10 +1798,21 @@ function createRelayAppWithResolvedRuntime(
   });
 
   app.get("/api/sessions", (c) => {
+    // Empty "new chat" sessions stay out of the list until their first prompt (Antigravity-style).
+    const includeEmpty = c.req.query("includeEmpty") === "1";
     const payload: ListSessionsResponse = {
-      sessions: db.listSessions()
+      sessions: db.listSessions({ nonEmptyOnly: !includeEmpty })
     };
     return c.json(payload);
+  });
+
+  app.get("/api/sessions/:id/footprint", (c) => {
+    const sessionId = c.req.param("id");
+    if (!db.sessionExists(sessionId)) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    const footprint: SessionFootprint = db.getSessionFootprint(sessionId);
+    return c.json(footprint, 200);
   });
 
   app.post("/api/sessions", async (c) => {
@@ -1871,13 +1919,46 @@ function createRelayAppWithResolvedRuntime(
     if (!detail) {
       return c.json(errorBody("not_found", "Session not found"), 404);
     }
-    if (activeTurns.has(sessionId)) {
-      return c.json(errorBody("conflict", "Cannot update session while a turn is active"), 409);
-    }
-
     const body = await c.req.json<Partial<UpdateSessionRequest>>().catch(() => null);
     if (!body || typeof body !== "object") {
       return c.json(errorBody("bad_request", "Invalid JSON payload"), 400);
+    }
+
+    // Rename and pin are list-presentation changes: they are allowed while a turn runs.
+    let nextTitle: string | undefined;
+    if (body.title !== undefined) {
+      const trimmed = typeof body.title === "string" ? body.title.trim() : "";
+      if (trimmed.length === 0 || trimmed.length > MAX_SESSION_TITLE_LENGTH || trimmed.includes("\0")) {
+        return c.json(
+          errorBody("bad_request", `title must be 1–${MAX_SESSION_TITLE_LENGTH} characters`),
+          400
+        );
+      }
+      nextTitle = trimmed;
+    }
+    if (body.pinned !== undefined && typeof body.pinned !== "boolean") {
+      return c.json(errorBody("bad_request", "pinned must be a boolean"), 400);
+    }
+    const presentationOnly = Object.keys(body).every((key) => key === "title" || key === "pinned");
+
+    if (!presentationOnly && activeTurns.has(sessionId)) {
+      return c.json(errorBody("conflict", "Cannot update session while a turn is active"), 409);
+    }
+
+    if (nextTitle !== undefined) {
+      db.renameSession(sessionId, nextTitle);
+      safeAppendAndPublish(sessionId, "session_info_update", { title: nextTitle });
+    }
+    if (typeof body.pinned === "boolean") {
+      db.setSessionPinned(sessionId, body.pinned);
+    }
+    if (presentationOnly) {
+      const refreshed = db.getSession(sessionId, { limit: 1 });
+      if (!refreshed) {
+        return c.json(errorBody("not_found", "Session not found"), 404);
+      }
+      const payload: UpdateSessionResponse = { session: refreshed.session };
+      return c.json(payload, 200);
     }
 
     let nextRepoName: string | null | undefined;
@@ -2121,6 +2202,26 @@ function createRelayAppWithResolvedRuntime(
       activeTurn: activeTurns.has(sessionId),
       artifactCount: db.countSessionArtifacts(sessionId)
     });
+  });
+
+  /**
+   * Delete a session only if it never received a prompt. Used by the client when the user leaves
+   * a blank "new chat" (switching sessions or closing the tab), so empty sessions never pile up.
+   */
+  app.post("/api/sessions/:id/discard-if-empty", async (c) => {
+    const sessionId = c.req.param("id");
+    if (!db.sessionExists(sessionId)) {
+      return c.json({ discarded: false, id: sessionId }, 200);
+    }
+    if (activeTurns.has(sessionId) || db.sessionHasMessages(sessionId)) {
+      return c.json({ discarded: false, id: sessionId }, 200);
+    }
+    await activeRuntime?.invalidateSession?.(sessionId);
+    const discarded = db.deleteSession(sessionId);
+    if (discarded) {
+      attachmentStore.deleteSessionDirectory(sessionId);
+    }
+    return c.json({ discarded, id: sessionId }, 200);
   });
 
   app.delete("/api/sessions/:id", async (c) => {
@@ -2643,6 +2744,19 @@ function createRelayAppWithResolvedRuntime(
           priorMessages,
           signal: abortController.signal,
           hasRunningBackgroundTasks: () => tracker.hasRunningTasks(),
+          onLiveness(update) {
+            if (abortController.signal.aborted) {
+              return;
+            }
+            safeAppendAndPublish(sessionId, "turn_liveness", update);
+          },
+          registerTurnControls(controls) {
+            if (controls) {
+              turnControlsBySession.set(sessionId, controls);
+            } else {
+              turnControlsBySession.delete(sessionId);
+            }
+          },
           onDelta(delta) {
             if (!delta || abortController.signal.aborted) {
               return;
@@ -2736,9 +2850,13 @@ function createRelayAppWithResolvedRuntime(
               return;
             }
             try {
-              db.updateSession(sessionId, { title: title.trim() });
+              if (!db.applyAgentTitle(sessionId, title.trim())) {
+                // The user renamed this session: keep their title.
+                return;
+              }
             } catch {
               // Ignore DB errors if closed mid-shutdown.
+              return;
             }
             safeAppendAndPublish(sessionId, "session_info_update", { title: title.trim() });
           },
@@ -3307,6 +3425,80 @@ function createRelayAppWithResolvedRuntime(
     return c.json(payload, 200);
   });
 
+  // ---- OS push notifications -------------------------------------------------------------
+
+  app.get("/api/push/config", (c) => {
+    const payload: PushConfigResponse = {
+      publicKey: pushNotifier.publicKey,
+      subscriptions: db.listPushSubscriptions().map((item) => item.record)
+    };
+    return c.json(payload);
+  });
+
+  app.post("/api/push/subscriptions", async (c) => {
+    const body = await c.req.json<Partial<UpsertPushSubscriptionRequest>>().catch(() => null);
+    const sub = body?.subscription;
+    const endpoint = typeof sub?.endpoint === "string" ? sub.endpoint.trim() : "";
+    const p256dh = typeof sub?.keys?.p256dh === "string" ? sub.keys.p256dh.trim() : "";
+    const auth = typeof sub?.keys?.auth === "string" ? sub.keys.auth.trim() : "";
+    if (!/^https:\/\//.test(endpoint) || !p256dh || !auth) {
+      return c.json(errorBody("bad_request", "A push subscription with endpoint and keys is required"), 400);
+    }
+    const kinds =
+      Array.isArray(body?.kinds) && body.kinds.length > 0
+        ? body.kinds.filter((kind): kind is PushNotificationKind =>
+            (PUSH_NOTIFICATION_KINDS as readonly string[]).includes(kind)
+          )
+        : [...PUSH_NOTIFICATION_KINDS];
+    const deviceLabel =
+      typeof body?.deviceLabel === "string" && body.deviceLabel.trim()
+        ? body.deviceLabel.trim().slice(0, 80)
+        : "This device";
+    const record = db.upsertPushSubscription({ endpoint, p256dh, auth, deviceLabel, kinds });
+    return c.json(record, 201);
+  });
+
+  app.delete("/api/push/subscriptions/:id", (c) => {
+    const deleted = db.deletePushSubscription(c.req.param("id"));
+    return deleted
+      ? c.json({ deleted: true }, 200)
+      : c.json(errorBody("not_found", "Device not found"), 404);
+  });
+
+  app.post("/api/push/subscriptions/:id/test", async (c) => {
+    const delivered = await pushNotifier.sendTest(c.req.param("id"));
+    return delivered
+      ? c.json({ delivered: true }, 200)
+      : c.json(errorBody("push_failed", "The push service didn't accept the test notification"), 502);
+  });
+
+  /** Heartbeat from a device with the app on screen: its pushes are skipped meanwhile. */
+  app.post("/api/push/presence", async (c) => {
+    const body = await c.req
+      .json<{ subscriptionId?: unknown; visible?: unknown }>()
+      .catch(() => null);
+    if (!body || typeof body.subscriptionId !== "string") {
+      return c.json(errorBody("bad_request", "subscriptionId is required"), 400);
+    }
+    pushNotifier.notePresence(body.subscriptionId, body.visible !== false);
+    return c.body(null, 204);
+  });
+
+  /** "Keep going": push the running turn's total time limit out by 30 minutes. */
+  app.post("/api/sessions/:id/turn/extend", (c) => {
+    const sessionId = c.req.param("id");
+    if (!db.sessionExists(sessionId)) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    const controls = activeTurns.has(sessionId) ? turnControlsBySession.get(sessionId) : undefined;
+    const limitAt = controls?.extend(TURN_EXTENSION_MS) ?? null;
+    if (!limitAt) {
+      return c.json(errorBody("conflict", "No running turn to extend"), 409);
+    }
+    const payload: ExtendTurnResponse = { limitAt };
+    return c.json(payload, 200);
+  });
+
   app.post("/api/sessions/:id/cancel", async (c) => {
     const sessionId = c.req.param("id");
     const detail = db.getSession(sessionId);
@@ -3346,6 +3538,7 @@ function createRelayAppWithResolvedRuntime(
   return {
     app,
     dispose: () => {
+      unsubscribePush();
       notificationHub.dispose();
     }
   };

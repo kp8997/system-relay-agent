@@ -3,6 +3,7 @@ import type { ApprovalDecision, NotificationRecord } from "../shared/chat.js";
 import { ApprovalActionMenu } from "./ApprovalActionMenu.js";
 import { CheckCircleIcon, XIcon } from "./icons.js";
 import { useEscapeLayer } from "./keyboardLayers.js";
+import { PushSettings } from "./PushSettings.js";
 import { formatFullTimestamp, formatRelativeTimeShort } from "./relativeTime.js";
 
 type NotificationFilter = "all" | "approvals" | "results";
@@ -255,6 +256,7 @@ export function NotificationCenter({
   onToggleBrowserAlerts
 }: NotificationCenterProps) {
   const [filter, setFilter] = useState<NotificationFilter>("all");
+  const [pushSettingsOpen, setPushSettingsOpen] = useState(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
 
   useEscapeLayer(open, onClose, 200);
@@ -304,7 +306,7 @@ export function NotificationCenter({
       ref={panelRef}
       role="dialog"
       aria-label="Notification Center"
-      className="fixed inset-x-3 top-14 z-50 flex max-h-[min(36rem,calc(100vh-5rem))] flex-col rounded-2xl border border-zinc-700/80 bg-[#141418]/98 shadow-2xl backdrop-blur sm:inset-x-auto sm:right-4 sm:w-[26rem]"
+      className="fixed inset-x-3 top-[calc(3.5rem+env(safe-area-inset-top))] z-50 flex max-h-[min(36rem,calc(100dvh-5rem-env(safe-area-inset-top)-env(safe-area-inset-bottom)))] flex-col rounded-2xl border border-zinc-700/80 bg-[#141418]/98 shadow-2xl backdrop-blur sm:inset-x-auto sm:right-4 sm:w-[26rem]"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-3.5 py-2.5">
         <div className="flex items-center gap-2">
@@ -369,6 +371,19 @@ export function NotificationCenter({
           })}
         </div>
 
+        <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          aria-expanded={pushSettingsOpen}
+          onClick={() => setPushSettingsOpen((prev) => !prev)}
+          className={`min-h-7 rounded-lg border px-2 py-0.5 text-[10px] font-medium transition ${
+            pushSettingsOpen
+              ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+              : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+          }`}
+        >
+          Push notifications
+        </button>
         {browserSupported && (
           <button
             type="button"
@@ -383,7 +398,14 @@ export function NotificationCenter({
             {browserAlertsEnabled ? "Browser alerts: On" : "Browser alerts"}
           </button>
         )}
+        </div>
       </div>
+
+      {pushSettingsOpen && (
+        <div className="border-b border-zinc-800/80 px-3 py-2.5">
+          <PushSettings />
+        </div>
+      )}
 
       <div className="flex flex-1 flex-col gap-2 overflow-y-auto p-3">
         {filtered.length === 0 ? (

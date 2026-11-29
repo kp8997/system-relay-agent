@@ -270,7 +270,8 @@ afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
-      fs.rmSync(dir, { recursive: true, force: true });
+      // Retries cover git processes still finishing writes inside temp repos.
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   }
 });
@@ -384,13 +385,16 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       await user.type(screen.getByLabelText(/session title/i), "Gomoku Review");
       await user.click(screen.getByRole("button", { name: /new session/i }));
 
-      expect(await screen.findByRole("button", { name: /Gomoku Review/i })).toBeInTheDocument();
+      // A new chat opens in the header but stays out of the session list until its first prompt.
+      expect(await screen.findByRole("heading", { name: /Gomoku Review/i })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Gomoku Review/i })).not.toBeInTheDocument();
 
       const promptInput = screen.getByLabelText(/prompt/i);
       await user.type(promptInput, "Check win detector");
       await user.click(screen.getByRole("button", { name: /send/i }));
 
       expect(await screen.findByText("Check win detector")).toBeInTheDocument();
+      expect(await screen.findByRole("button", { name: /Gomoku Review/i })).toBeInTheDocument();
       await waitFor(() => {
         expect(screen.getByText(/\[gomoku\].*Check win detector/)).toBeInTheDocument();
         expect(screen.queryByText(/Assistant \(Streaming\)/i)).not.toBeInTheDocument();
@@ -719,7 +723,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       await user.type(screen.getByLabelText(/session title/i), "Read-Only Audit");
       await user.click(newSessionBtn);
 
-      expect(await screen.findByRole("button", { name: /Read-Only Audit/i })).toBeInTheDocument();
+      expect(await screen.findByRole("heading", { name: /Read-Only Audit/i })).toBeInTheDocument();
 
       // Mid-session attach context/team-b via PATCH /api/sessions/:id
       await user.click(screen.getByRole("button", { name: /^\+ Attach$/ }));
@@ -1003,7 +1007,8 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       await user.click(screen.getByRole("button", { name: /send/i }));
 
       // Thought collapsible + Tool call pill + Tier 1 permission card
-      expect(await screen.findByText(/Reasoning/)).toBeInTheDocument();
+      // The reasoning header reads "Reasoning", "Thinking · Ns" or "Thought for Ns" depending on timing.
+      expect(await screen.findByText(/^(Reasoning|Thinking · |Thought for )/)).toBeInTheDocument();
       expect(await screen.findByText("package.json")).toBeInTheDocument();
       expect(await screen.findByText("Tier 1 Approval")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Approve for Session" })).toBeInTheDocument();

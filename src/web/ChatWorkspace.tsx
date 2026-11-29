@@ -1,4 +1,4 @@
-import { type FormEvent, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { type FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AGY_MODEL_PRESETS,
   DEFAULT_PROVIDER_ID,
@@ -34,6 +34,10 @@ import {
   cancelSessionTurn,
   clearResolvedNotifications,
   createSession,
+  deleteSession,
+  discardSessionIfEmpty,
+  extendSessionTurn,
+  fetchSessionFootprint,
   deleteSessionAttachment,
   dismissNotification,
   fetchGitStatus,
@@ -83,6 +87,12 @@ import type { ProviderInspectorTab } from "./ProviderInspector.js";
 import { isSameResource } from "./ResourceChips.js";
 import { formatFullTimestamp, formatRelativeTimeShort } from "./relativeTime.js";
 import { getSkillPackInfo } from "./skillGroups.js";
+import { applySlashCompletion, findSlashTokenAtCaret } from "./slashToken.js";
+import { SessionListItem } from "./SessionListItem.js";
+import { QuestionDock } from "./QuestionDock.js";
+import { getStoredSubscriptionId, parseDeepLink, reportPresence } from "./pushClient.js";
+import { TurnLivenessBar, type TurnLivenessState } from "./TurnLivenessBar.js";
+import { detectAssistantQuestion } from "./questionDetection.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
 import { WorkspaceScopePopover } from "./WorkspaceScopePopover.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
@@ -384,6 +394,15 @@ export function ChatWorkspace() {
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  // Sessions that exist on the server but never received a prompt ("new chat"). They stay out of
+  // the session list (Antigravity-style) and are discarded as soon as the user leaves them.
+  const [blankSessionIds, setBlankSessionIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [turnLiveness, setTurnLiveness] = useState<TurnLivenessState | null>(null);
+  const [isExtendingTurn, setIsExtendingTurn] = useState(false);
+  // Assistant replies whose detected question form was answered or dismissed.
+  const [dismissedQuestionMessageIds, setDismissedQuestionMessageIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
   const [sessionTitleInput, setSessionTitleInput] = useState<string>("");
   const [workspaceScopeOpen, setWorkspaceScopeOpen] = useState<boolean>(false);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState<boolean>(false);
@@ -425,6 +444,8 @@ export function ChatWorkspace() {
 
   const [promptInput, setPromptInput] = useState<string>("");
   const [activeSlashIndex, setActiveSlashIndex] = useState<number>(0);
+  const [promptCaret, setPromptCaret] = useState<number>(0);
+  const [dismissedSlashStart, setDismissedSlashStart] = useState<number | null>(null);
   const [streamStatus, setStreamStatus] = useState<"idle" | "live" | "reconnecting">("idle");
   const [reconnectingAfterId, setReconnectingAfterId] = useState<number | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
@@ -464,6 +485,10 @@ export function ChatWorkspace() {
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const liveActivityRef = useRef<TurnActivityRecord>(EMPTY_TURN_ACTIVITY);
   activeSessionIdRef.current = activeSessionId;
+  const sessionsRef = useRef<SessionRecord[]>(sessions);
+  sessionsRef.current = sessions;
+  const blankSessionIdsRef = useRef<ReadonlySet<string>>(blankSessionIds);
+  blankSessionIdsRef.current = blankSessionIds;
   isSendingRef.current = isSending;
   promptInputRef.current = promptInput;
   mainViewRef.current = mainView;
@@ -566,7 +591,41 @@ export function ChatWorkspace() {
     []
   );
 
+  const markSessionBlank = useCallback((sessionId: string, blank: boolean) => {
+    setBlankSessionIds((prev) => {
+      if (prev.has(sessionId) === blank) {
+        return prev;
+      }
+      const next = new Set(prev);
+      if (blank) {
+        next.add(sessionId);
+      } else {
+        next.delete(sessionId);
+      }
+      return next;
+    });
+  }, []);
+
+  /** Drop a blank session the user is leaving: server-side delete plus local list cleanup. */
+  const discardBlankSession = useCallback(
+    (sessionId: string) => {
+      if (!blankSessionIdsRef.current.has(sessionId)) {
+        return;
+      }
+      markSessionBlank(sessionId, false);
+      setSessions((prev) => prev.filter((item) => item.id !== sessionId));
+      void discardSessionIfEmpty(sessionId).catch(() => {
+        // Server startup housekeeping removes any blank session this misses.
+      });
+    },
+    [markSessionBlank]
+  );
+
   const selectSession = useCallback((nextId: string | null) => {
+    const previousId = activeSessionIdRef.current;
+    if (previousId && previousId !== nextId) {
+      discardBlankSession(previousId);
+    }
     setActiveSessionId(nextId);
     setWorkspaceScopeOpen(false);
     setWorkspacePickerOpen(false);
@@ -578,7 +637,95 @@ export function ChatWorkspace() {
       setSidebarOpen(false);
     }
     void getCursorStore().setActiveSessionId(nextId);
+  }, [discardBlankSession]);
+  // Closing or reloading the tab on a blank chat discards it too (keepalive survives unload).
+  useEffect(() => {
+    const handlePageHide = () => {
+      const currentId = activeSessionIdRef.current;
+      if (currentId && blankSessionIdsRef.current.has(currentId)) {
+        void discardSessionIfEmpty(currentId, { keepalive: true }).catch(() => {});
+      }
+    };
+    window.addEventListener("pagehide", handlePageHide);
+    return () => window.removeEventListener("pagehide", handlePageHide);
   }, []);
+
+  // OS push: tell the relay while this device has the app on screen (so it skips pushing here),
+  // and open the session a tapped notification points at.
+  useEffect(() => {
+    const report = () => void reportPresence(document.visibilityState === "visible");
+    report();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        report();
+      }
+    }, 15_000);
+    document.addEventListener("visibilitychange", report);
+    window.addEventListener("pagehide", report);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", report);
+      window.removeEventListener("pagehide", report);
+    };
+  }, []);
+
+  const openDeepLink = useCallback((url: string) => {
+    const link = parseDeepLink(url);
+    if (!link) {
+      return;
+    }
+    selectSessionRef.current(link.sessionId);
+    setNotificationsOpen(false);
+    if (link.notificationId) {
+      void markNotificationRead(link.notificationId).catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    if (window.location.search.includes("session=")) {
+      openDeepLink(window.location.href);
+      // Drop the query so a reload doesn't jump back to this session.
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+    if (typeof navigator === "undefined" || !navigator.serviceWorker) {
+      return;
+    }
+    const handleMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; url?: string } | null;
+      if (data?.type === "relay-open" && typeof data.url === "string") {
+        openDeepLink(data.url);
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", handleMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", handleMessage);
+  }, [openDeepLink]);
+
+  const handleRenameSession = useCallback(async (sessionId: string, title: string) => {
+    const updated = await updateSession(sessionId, { title });
+    setSessions((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+  }, []);
+
+  const handleToggleSessionPin = useCallback(async (session: SessionRecord) => {
+    const updated = await updateSession(session.id, { pinned: !session.pinnedAt });
+    setSessions((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+  }, []);
+
+  const handleDeleteSession = useCallback(async (sessionId: string) => {
+    await deleteSession(sessionId);
+    writeSessionDraft(sessionId, "");
+    if (activeSessionIdRef.current === sessionId) {
+      const nextId =
+        sessionsRef.current.find(
+          (item) => item.id !== sessionId && !blankSessionIdsRef.current.has(item.id)
+        )?.id ?? null;
+      selectSessionRef.current(nextId);
+    }
+    setSessions((prev) => prev.filter((item) => item.id !== sessionId));
+  }, []);
+
   const selectSessionRef = useRef(selectSession);
   selectSessionRef.current = selectSession;
 
@@ -806,6 +953,8 @@ export function ChatWorkspace() {
 
             if (
               browserAlertsEnabledRef.current &&
+              // With OS push on, the service worker shows the notification instead.
+              !getStoredSubscriptionId() &&
               typeof Notification !== "undefined" &&
               Notification.permission === "granted" &&
               typeof document !== "undefined" &&
@@ -957,6 +1106,7 @@ export function ChatWorkspace() {
     const cursorStore = getCursorStore();
     const controller = new AbortController();
     const seenEventIds = new Set<number>();
+    setTurnLiveness(null);
     const resolvedApprovalIds = new Set<string>();
     const resolvedQuestionIds = new Set<string>();
 
@@ -1047,7 +1197,58 @@ export function ChatWorkspace() {
       const isHistoricalAlreadyLoaded =
         detailCompletedAssistantTurn && event.id <= detailLatestEventId;
 
-      if (event.type === "user_message") {
+      if (
+        event.type === "user_message" ||
+        event.type === "turn_done" ||
+        event.type === "turn_error" ||
+        event.type === "turn_cancelled"
+      ) {
+        setTurnLiveness(null);
+      }
+
+      // Reasoning timer: a thinking segment starts at the first thought_delta and ends at the
+      // next event of another kind (answer text, tool call, approval, turn end…).
+      if (!isHistoricalAlreadyLoaded && event.type !== "user_message") {
+        const current = liveActivityRef.current;
+        if (event.type === "thought_delta") {
+          if (current.thoughtSegmentStartedAt === undefined) {
+            updateLiveActivity((prev) => ({ ...prev, thoughtSegmentStartedAt: Date.now() }));
+          }
+        } else if (
+          current.thoughtSegmentStartedAt !== undefined &&
+          event.type !== "usage_update" &&
+          event.type !== "turn_liveness"
+        ) {
+          updateLiveActivity((prev) => {
+            if (prev.thoughtSegmentStartedAt === undefined) {
+              return prev;
+            }
+            const { thoughtSegmentStartedAt, ...rest } = prev;
+            return {
+              ...rest,
+              thoughtDurationMs:
+                (prev.thoughtDurationMs ?? 0) + Math.max(0, Date.now() - thoughtSegmentStartedAt)
+            };
+          });
+        }
+      }
+
+      if (event.type === "turn_liveness") {
+        if (!isHistoricalAlreadyLoaded) {
+          const payload = event.payload;
+          setTurnLiveness((prev) => {
+            const base: TurnLivenessState = prev ?? { quietSince: null, limitAt: null };
+            if (payload.state === "quiet") {
+              return { ...base, quietSince: payload.quietSince };
+            }
+            if (payload.state === "near_limit") {
+              return { ...base, limitAt: payload.limitAt };
+            }
+            return { quietSince: null, limitAt: base.limitAt };
+          });
+        }
+      } else if (event.type === "user_message") {
+        markSessionBlank(sessionId, false);
         pendingAssistantDelta = "";
         pendingThoughtDelta = "";
         cancelDeltaFrame();
@@ -1317,6 +1518,7 @@ export function ChatWorkspace() {
           !detail.activeTurn && detail.messages.at(-1)?.role === "assistant";
         recordCursor(detailLatestEventId);
 
+        const isListedSession = sessionsRef.current.some((item) => item.id === detail.session.id);
         setSessions((prev) => {
           const exists = prev.some((item) => item.id === detail.session.id);
           if (!exists) {
@@ -1324,6 +1526,12 @@ export function ChatWorkspace() {
           }
           return prev.map((item) => (item.id === detail.session.id ? detail.session : item));
         });
+        if (detail.messages.length > 0 || detail.activeTurn) {
+          markSessionBlank(detail.session.id, false);
+        } else if (!isListedSession) {
+          // Reopened (e.g. after a reload) a blank chat the server list doesn't include.
+          markSessionBlank(detail.session.id, true);
+        }
         setMessages((prev) => mergeMessages(prev, detail.messages));
         setHasMoreMessages(Boolean(detail.hasMoreMessages));
         setSessionArtifactCount(detail.artifactCount ?? 0);
@@ -1517,7 +1725,7 @@ export function ChatWorkspace() {
       window.removeEventListener("online", onOnline);
       controller.abort();
     };
-  }, [activeSessionId, pinToBottom, resetLiveActivity, updateLiveActivity]);
+  }, [activeSessionId, markSessionBlank, pinToBottom, resetLiveActivity, updateLiveActivity]);
 
   const effectiveDraftMode: SessionMode = selectedRepo === "" ? "plan" : draftMode;
   const canCreateSession =
@@ -1540,6 +1748,11 @@ export function ChatWorkspace() {
     setWorkspaceError(null);
     setIsCreatingSession(true);
     try {
+      // Reuse instead of piling up: a blank chat being replaced by a new one is discarded.
+      const previousId = activeSessionIdRef.current;
+      if (previousId) {
+        discardBlankSession(previousId);
+      }
       const created = await createSession({
         repoName: selectedRepo || null,
         providerId: selectedProviderId,
@@ -1553,6 +1766,7 @@ export function ChatWorkspace() {
       setDraftModel("");
       setDraftEffort("");
       setDraftAttachments([]);
+      markSessionBlank(created.id, true);
       setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
       selectSession(created.id);
       if (created.repoName) {
@@ -1783,6 +1997,7 @@ export function ChatWorkspace() {
         }
       }
       writeSessionDraft(targetSessionId, "");
+      markSessionBlank(targetSessionId, false);
       if (activeSessionIdRef.current !== targetSessionId) {
         return;
       }
@@ -1844,8 +2059,25 @@ export function ChatWorkspace() {
   };
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
-  const sessionsRef = useRef<SessionRecord[]>(sessions);
-  sessionsRef.current = sessions;
+
+  // A question the agent asked in plain text (or a relay-question block) in its latest reply.
+  const lastMessage = messages.at(-1) ?? null;
+  const latestAssistantMessage =
+    lastMessage && lastMessage.role === "assistant" ? lastMessage : null;
+  const latestAssistantContent = latestAssistantMessage?.content ?? "";
+  const detectedQuestionCandidate = useMemo(
+    () => (latestAssistantContent ? detectAssistantQuestion(latestAssistantContent) : null),
+    [latestAssistantContent]
+  );
+  const detectedQuestion =
+    detectedQuestionCandidate &&
+    latestAssistantMessage &&
+    !isSending &&
+    pendingQuestions.length === 0 &&
+    pendingApprovals.length === 0 &&
+    !dismissedQuestionMessageIds.has(latestAssistantMessage.id)
+      ? detectedQuestionCandidate
+      : null;
 
   const activeRepoName = activeSession?.repoName ?? null;
   useEffect(() => {
@@ -2032,10 +2264,12 @@ export function ChatWorkspace() {
     return items;
   })();
 
-  const slashPrefixMatch = /^\/([^\s]*)$/.exec(promptInput);
-  const slashQuery = slashPrefixMatch ? slashPrefixMatch[1]!.toLowerCase() : "";
+  const caretSlashToken = findSlashTokenAtCaret(promptInput, promptCaret);
+  const activeSlashToken =
+    caretSlashToken && caretSlashToken.start !== dismissedSlashStart ? caretSlashToken : null;
+  const slashQuery = activeSlashToken ? activeSlashToken.query : "";
   const isSlashMenuVisible =
-    mergedSlashItems.length > 0 && (slashMenuOpen || slashPrefixMatch !== null);
+    mergedSlashItems.length > 0 && (slashMenuOpen || activeSlashToken !== null);
   const filteredCommands = slashQuery
     ? mergedSlashItems.filter(
         (cmd) =>
@@ -2051,6 +2285,45 @@ export function ChatWorkspace() {
   useEffect(() => {
     setActiveSlashIndex(0);
   }, [slashQuery, isSlashMenuVisible]);
+
+  // A dismissed (Esc) slash token stays dismissed only while the caret remains in it.
+  useEffect(() => {
+    if (dismissedSlashStart !== null && caretSlashToken?.start !== dismissedSlashStart) {
+      setDismissedSlashStart(null);
+    }
+  }, [caretSlashToken?.start, dismissedSlashStart]);
+
+  const applySlashCommand = (name: string) => {
+    const textarea = promptTextareaRef.current;
+    const caret = textarea?.selectionStart ?? promptCaret;
+    const token = findSlashTokenAtCaret(promptInput, caret);
+    let baseText = promptInput;
+    let insertAt = caret;
+    if (!token && caret > 0 && !/\s/.test(promptInput[caret - 1]!)) {
+      // Opened from the "/" button mid-word: keep the new command as its own word.
+      baseText = `${promptInput.slice(0, caret)} ${promptInput.slice(caret)}`;
+      insertAt = caret + 1;
+    }
+    const completion = applySlashCompletion(
+      baseText,
+      token ?? { start: insertAt, end: insertAt },
+      name
+    );
+    setPromptInput(completion.value);
+    setPromptCaret(completion.caret);
+    if (activeSessionId) {
+      writeSessionDraft(activeSessionId, completion.value);
+    }
+    setSlashMenuOpen(false);
+    requestAnimationFrame(() => {
+      const el = promptTextareaRef.current;
+      if (!el) {
+        return;
+      }
+      el.focus();
+      el.setSelectionRange(completion.caret, completion.caret);
+    });
+  };
 
   useEffect(() => {
     if (!pendingJumpMessageId || !activeSessionId) {
@@ -2070,6 +2343,28 @@ export function ChatWorkspace() {
       setPendingJumpMessageId(null);
     }
   }, [pendingJumpMessageId, activeSessionId, messages, scrollContainerRef]);
+
+  /** Scroll to the closest user prompt above the current viewport (escapes long open sections). */
+  const jumpToPreviousUserMessage = () => {
+    const container = scrollContainerRef.current;
+    if (!container) {
+      return;
+    }
+    const containerTop = container.getBoundingClientRect().top;
+    const prompts = Array.from(container.querySelectorAll<HTMLElement>("[data-user-turn]"));
+    let target: HTMLElement | null = null;
+    for (const el of prompts) {
+      if (el.getBoundingClientRect().top < containerTop - 8) {
+        target = el;
+      } else {
+        break;
+      }
+    }
+    const destination = target ?? prompts[0] ?? null;
+    if (destination && typeof destination.scrollIntoView === "function") {
+      destination.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  };
 
   const handleUpdateActiveSession = async (patch: {
     repoName?: string | null;
@@ -2467,13 +2762,16 @@ export function ChatWorkspace() {
       ? repoSyncStatus.files.length
       : 0;
 
+  const listedSessions = sessions.filter((s) => !blankSessionIds.has(s.id));
   const filteredSessions = sessionSearch.trim()
-    ? sessions.filter(
+    ? listedSessions.filter(
         (s) =>
           s.title.toLowerCase().includes(sessionSearch.trim().toLowerCase()) ||
           (s.repoName ?? "read-only").toLowerCase().includes(sessionSearch.trim().toLowerCase())
       )
-    : sessions;
+    : listedSessions;
+  const pinnedSessions = filteredSessions.filter((s) => Boolean(s.pinnedAt));
+  const unpinnedSessions = filteredSessions.filter((s) => !s.pinnedAt);
 
   return (
     <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/60 lg:flex-row">
@@ -2488,7 +2786,7 @@ export function ChatWorkspace() {
       <div
         className={`${
           sidebarOpen
-            ? "fixed inset-y-0 left-0 z-40 flex w-[min(24rem,92vw)] shrink-0 shadow-2xl lg:static lg:z-auto lg:w-auto lg:shadow-none"
+            ? "fixed inset-y-0 left-0 z-40 flex w-[min(24rem,92vw)] shrink-0 bg-[#141416] pl-[env(safe-area-inset-left)] shadow-2xl lg:bg-transparent lg:pl-0 lg:static lg:z-auto lg:w-auto lg:shadow-none"
             : "hidden lg:flex lg:shrink-0"
         }`}
       >
@@ -2535,77 +2833,68 @@ export function ChatWorkspace() {
                 <div className="flex flex-1 flex-col gap-2 overflow-y-auto">
                   {filteredSessions.length === 0 ? (
                     <p className="px-1 text-xs text-zinc-400">
-                      {sessions.length === 0
+                      {listedSessions.length === 0
                         ? "No sessions yet. Click + to create a session."
                         : "No matching sessions."}
                     </p>
                   ) : (
                     <div className="flex flex-col gap-1">
-                      {filteredSessions.map((session) => {
-                        const isSelected = session.id === activeSessionId;
-                        const timestamp = session.updatedAt || session.createdAt;
-                        const relativeLabel = formatRelativeTimeShort(timestamp, nowMs);
-                        const hasPendingSessionAlert = notifications.some(
-                          (item) =>
-                            item.sessionId === session.id &&
-                            ((item.kind === "approval_required" &&
-                              item.approval?.status === "pending") ||
-                              (item.kind === "question_required" &&
-                                item.question?.status === "pending"))
-                        );
-                        const hasUnreadResult =
-                          !isSelected &&
-                          notifications.some(
-                            (item) =>
-                              item.sessionId === session.id &&
-                              item.kind === "turn_done" &&
-                              item.status === "unread"
-                          );
-                        return (
-                          <button
-                            key={session.id}
-                            type="button"
-                            aria-pressed={isSelected}
-                            onClick={() => selectSession(session.id)}
-                            className={`flex min-h-11 w-full flex-col gap-0.5 rounded-xl border px-3 py-2 text-left text-xs transition focus-visible:ring-2 focus-visible:ring-sky-400 ${
-                              isSelected
-                                ? "border-zinc-700 bg-zinc-800/85 text-zinc-50"
-                                : "border-transparent bg-transparent text-zinc-400 hover:bg-zinc-900/80 hover:text-zinc-200"
-                            }`}
-                          >
-                            <div className="flex w-full items-center justify-between gap-2">
-                              <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                                {hasPendingSessionAlert ? (
-                                  <span
-                                    aria-label="Session awaiting approval"
-                                    className="h-2 w-2 shrink-0 rounded-full bg-amber-400 motion-safe:animate-pulse"
-                                  />
-                                ) : hasUnreadResult ? (
-                                  <span
-                                    aria-label="Session has unread result"
-                                    className="h-2 w-2 shrink-0 rounded-full bg-emerald-400"
-                                  />
-                                ) : null}
-                                <span className="min-w-0 flex-1 truncate font-medium">
-                                  {session.title}
-                                </span>
-                              </span>
-                              {relativeLabel && (
-                                <time
-                                  dateTime={timestamp}
-                                  title={formatFullTimestamp(timestamp)}
-                                  className="shrink-0 font-mono text-[10px] tabular-nums text-zinc-400"
-                                >
-                                  {relativeLabel}
-                                </time>
-                              )}
-                            </div>
-                            <span className="font-mono text-[10px] text-zinc-400">
-                              {session.repoName ?? "read-only"} · {session.mode}
-                            </span>
-                          </button>
-                        );
-                      })}
+                      {[
+                        { key: "pinned", label: "Pinned", items: pinnedSessions },
+                        {
+                          key: "recent",
+                          label: pinnedSessions.length > 0 ? "Recent" : null,
+                          items: unpinnedSessions
+                        }
+                      ].map((group) =>
+                        group.items.length === 0 ? null : (
+                          <div key={group.key} className="flex flex-col gap-1">
+                            {group.label && (
+                              <h3 className="px-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                                {group.label}
+                              </h3>
+                            )}
+                            {group.items.map((session) => {
+                              const isSelected = session.id === activeSessionId;
+                              const timestamp = session.updatedAt || session.createdAt;
+                              const hasPendingSessionAlert = notifications.some(
+                                (item) =>
+                                  item.sessionId === session.id &&
+                                  ((item.kind === "approval_required" &&
+                                    item.approval?.status === "pending") ||
+                                    (item.kind === "question_required" &&
+                                      item.question?.status === "pending"))
+                              );
+                              const hasUnreadResult =
+                                !isSelected &&
+                                notifications.some(
+                                  (item) =>
+                                    item.sessionId === session.id &&
+                                    item.kind === "turn_done" &&
+                                    item.status === "unread"
+                                );
+                              return (
+                                <SessionListItem
+                                  key={session.id}
+                                  session={session}
+                                  isSelected={isSelected}
+                                  relativeLabel={formatRelativeTimeShort(timestamp, nowMs) || null}
+                                  timestamp={timestamp}
+                                  fullTimestamp={formatFullTimestamp(timestamp)}
+                                  hasPendingAlert={hasPendingSessionAlert}
+                                  hasUnreadResult={hasUnreadResult}
+                                  isBusy={isSelected && isSending}
+                                  onSelect={() => selectSession(session.id)}
+                                  onRename={(title) => handleRenameSession(session.id, title)}
+                                  onTogglePin={() => handleToggleSessionPin(session)}
+                                  onDelete={() => handleDeleteSession(session.id)}
+                                  loadFootprint={() => fetchSessionFootprint(session.id)}
+                                />
+                              );
+                            })}
+                          </div>
+                        )
+                      )}
                     </div>
                   )}
                 </div>
@@ -2747,7 +3036,7 @@ export function ChatWorkspace() {
 
             {activeSession ? (
               <>
-                <h2 className="truncate text-sm font-semibold text-zinc-100">
+                <h2 className="min-w-0 max-w-[14rem] truncate text-sm font-semibold text-zinc-100 sm:max-w-[22rem]" title={activeSession.title}>
                   {activeSession.title}
                 </h2>
                 <WorkspaceScopePopover
@@ -3085,7 +3374,15 @@ export function ChatWorkspace() {
             </div>
 
             {showJumpToLatest && (
-              <div className="pointer-events-none mx-auto flex w-full max-w-3xl justify-end">
+              <div className="pointer-events-none mx-auto flex w-full max-w-3xl justify-end gap-2">
+                <button
+                  type="button"
+                  aria-label="Jump to previous message"
+                  onClick={jumpToPreviousUserMessage}
+                  className="pointer-events-auto min-h-9 rounded-full border border-zinc-700 bg-[#1a1a1f]/95 px-3 py-1 text-xs font-medium text-zinc-200 shadow-lg transition hover:border-zinc-500 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400"
+                >
+                  ↑ Previous message
+                </button>
                 <button
                   type="button"
                   aria-label="Jump to latest"
@@ -3159,6 +3456,48 @@ export function ChatWorkspace() {
                     />
                   ))}
                 </div>
+              )}
+
+              {isSending && turnLiveness && activeSessionId && (
+                <TurnLivenessBar
+                  liveness={turnLiveness}
+                  extending={isExtendingTurn}
+                  onKeepGoing={() => {
+                    const targetId = activeSessionId;
+                    setIsExtendingTurn(true);
+                    void extendSessionTurn(targetId)
+                      .then(() => {
+                        if (activeSessionIdRef.current === targetId) {
+                          setTurnLiveness((prev) => (prev ? { ...prev, limitAt: null } : prev));
+                        }
+                      })
+                      .catch((error: unknown) => {
+                        setWorkspaceError(
+                          error instanceof Error ? error.message : "Couldn't extend the turn"
+                        );
+                      })
+                      .finally(() => setIsExtendingTurn(false));
+                  }}
+                />
+              )}
+
+              {detectedQuestion && latestAssistantMessage && (
+                <QuestionDock
+                  question={detectedQuestion}
+                  busy={isSending}
+                  onSubmit={(answer) => {
+                    setDismissedQuestionMessageIds((prev) =>
+                      new Set(prev).add(latestAssistantMessage.id)
+                    );
+                    void sendPromptText(answer);
+                  }}
+                  onDismiss={() => {
+                    setDismissedQuestionMessageIds((prev) =>
+                      new Set(prev).add(latestAssistantMessage.id)
+                    );
+                    promptTextareaRef.current?.focus();
+                  }}
+                />
               )}
 
               {showApprovePlanCta && (
@@ -3245,15 +3584,8 @@ export function ChatWorkspace() {
                           type="button"
                           role="option"
                           aria-selected={isOptionActive}
-                          onClick={() => {
-                            const nextVal = `/${cmd.name} `;
-                            setPromptInput(nextVal);
-                            if (activeSessionId) {
-                              writeSessionDraft(activeSessionId, nextVal);
-                            }
-                            setSlashMenuOpen(false);
-                            promptTextareaRef.current?.focus();
-                          }}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => applySlashCommand(cmd.name)}
                           className={`flex min-h-11 items-center justify-between gap-3 rounded-lg px-3 py-1.5 text-left text-xs text-zinc-200 transition hover:bg-zinc-800 sm:min-h-9 ${
                             isOptionActive ? "bg-zinc-800 text-zinc-50" : ""
                           }`}
@@ -3421,8 +3753,10 @@ export function ChatWorkspace() {
                         ? `slash-option-${filteredCommands[safeSlashIndex]!.name}`
                         : undefined
                     }
+                    onSelect={(e) => setPromptCaret(e.currentTarget.selectionStart ?? 0)}
                     onChange={(e) => {
                       const next = e.target.value;
+                      setPromptCaret(e.target.selectionStart ?? next.length);
                       setPromptInput(next);
                       if (activeSessionId) {
                         writeSessionDraft(activeSessionId, next);
@@ -3449,18 +3783,16 @@ export function ChatWorkspace() {
                           const chosen = filteredCommands[safeSlashIndex];
                           if (chosen) {
                             e.preventDefault();
-                            const nextVal = `/${chosen.name} `;
-                            setPromptInput(nextVal);
-                            if (activeSessionId) {
-                              writeSessionDraft(activeSessionId, nextVal);
-                            }
-                            setSlashMenuOpen(false);
+                            applySlashCommand(chosen.name);
                             return;
                           }
                         }
                         if (e.key === "Escape") {
                           e.preventDefault();
                           setSlashMenuOpen(false);
+                          if (caretSlashToken) {
+                            setDismissedSlashStart(caretSlashToken.start);
+                          }
                           return;
                         }
                       }

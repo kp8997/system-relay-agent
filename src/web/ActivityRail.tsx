@@ -37,7 +37,7 @@ export function ActivityRail({
   return (
     <nav
       aria-label="Activity rail"
-      className="flex w-12 shrink-0 flex-col items-center gap-1.5 border-r border-zinc-800/80 bg-[#141416] py-2.5"
+      className="flex w-12 shrink-0 flex-col items-center gap-1.5 border-r border-zinc-800/80 bg-[#141416] pt-[max(0.625rem,env(safe-area-inset-top))] pb-[max(0.625rem,env(safe-area-inset-bottom))] lg:py-2.5"
     >
       <IconButton
         label="Sessions"

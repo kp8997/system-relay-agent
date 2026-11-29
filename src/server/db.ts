@@ -44,7 +44,11 @@ import {
   type TurnApprovalReceipt,
   type TurnToolCallRecord,
   type TurnUsageRecord,
-  type TurnUsageSummary
+  type TurnUsageSummary,
+  type SessionFootprint,
+  type PushNotificationKind,
+  type PushSubscriptionRecord,
+  PUSH_NOTIFICATION_KINDS
 } from "../shared/chat.js";
 
 export interface CreateSessionInput {
@@ -56,6 +60,27 @@ export interface CreateSessionInput {
   model?: string | null;
   effort?: ReasoningEffort | null;
   title?: string;
+}
+
+export interface UpsertPushSubscriptionInput {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  deviceLabel: string;
+  kinds: PushNotificationKind[];
+}
+
+/** A push subscription including its encryption keys (server-side only). */
+export interface StoredPushSubscription {
+  record: PushSubscriptionRecord;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+}
+
+export interface ListSessionsOptions {
+  /** Only sessions with at least one message (empty "new chat" sessions are hidden). */
+  nonEmptyOnly?: boolean;
 }
 
 export interface UpdateSessionInput {
@@ -222,10 +247,24 @@ export interface RelayDatabase {
   close(): void;
   createSession(input: CreateSessionInput): SessionRecord;
   updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null;
-  listSessions(): SessionRecord[];
+  listSessions(options?: ListSessionsOptions): SessionRecord[];
+  /** User rename: sets the title and locks it against agent-provided titles. */
+  renameSession(sessionId: string, title: string): SessionRecord | null;
+  /** Agent-provided title; ignored once the user has renamed the session. */
+  applyAgentTitle(sessionId: string, title: string): boolean;
+  setSessionPinned(sessionId: string, pinned: boolean): SessionRecord | null;
+  getSessionFootprint(sessionId: string): SessionFootprint;
+  sessionHasMessages(sessionId: string): boolean;
+  listEmptySessionIdsCreatedBefore(isoTimestamp: string): string[];
   getSession(sessionId: string, options?: GetSessionOptions): GetSessionResponse | null;
   sessionExists(sessionId: string): boolean;
   deleteSession(sessionId: string): boolean;
+  upsertPushSubscription(input: UpsertPushSubscriptionInput): PushSubscriptionRecord;
+  listPushSubscriptions(): StoredPushSubscription[];
+  deletePushSubscription(id: string): boolean;
+  markPushSubscriptionSuccess(id: string, at: string): void;
+  getRelaySetting(key: string): string | null;
+  setRelaySetting(key: string, value: string): void;
   addMessage(input: AddMessageInput): ChatMessage;
   createPendingAttachment(input: CreatePendingAttachmentInput): MessageAttachmentRecord;
   getAttachment(sessionId: string, attachmentId: string): StoredMessageAttachment | null;
@@ -298,6 +337,7 @@ interface SessionRow {
   title: string;
   created_at: string;
   updated_at: string;
+  pinned_at?: string | null;
 }
 
 interface TurnUsageRow {
@@ -407,7 +447,9 @@ const SESSIONS_TABLE_SQL = `
   title TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  activity_seq INTEGER NOT NULL DEFAULT 0
+  activity_seq INTEGER NOT NULL DEFAULT 0,
+  pinned_at TEXT,
+  title_locked INTEGER NOT NULL DEFAULT 0
 `;
 
 const EVENTS_TABLE_SQL = `
@@ -433,7 +475,8 @@ const EVENTS_TABLE_SQL = `
       'session_reverted',
       'turn_done',
       'turn_error',
-      'turn_cancelled'
+      'turn_cancelled',
+      'turn_liveness'
     )
   ),
   payload_json TEXT NOT NULL,
@@ -614,6 +657,22 @@ const AUXILIARY_TABLES_SQL = `
 
   CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_question_id
     ON notifications(question_id) WHERE question_id IS NOT NULL;
+
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id TEXT PRIMARY KEY,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    device_label TEXT NOT NULL,
+    kinds_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_success_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS relay_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
 `;
 
 interface MessageAttachmentRow {
@@ -676,6 +735,46 @@ function parseAcpConfigJson(raw: string): Record<string, string> {
   }
 }
 
+interface PushSubscriptionRow {
+  id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  device_label: string;
+  kinds_json: string;
+  created_at: string;
+  last_success_at: string | null;
+}
+
+function parsePushKinds(raw: string): PushNotificationKind[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.filter((kind): kind is PushNotificationKind =>
+        (PUSH_NOTIFICATION_KINDS as readonly string[]).includes(kind as string)
+      );
+    }
+  } catch {
+    // Fall through to defaults.
+  }
+  return [...PUSH_NOTIFICATION_KINDS];
+}
+
+function mapPushSubscriptionRow(row: PushSubscriptionRow): StoredPushSubscription {
+  return {
+    record: {
+      id: row.id,
+      deviceLabel: row.device_label,
+      kinds: parsePushKinds(row.kinds_json),
+      createdAt: row.created_at,
+      lastSuccessAt: row.last_success_at
+    },
+    endpoint: row.endpoint,
+    p256dh: row.p256dh,
+    auth: row.auth
+  };
+}
+
 function mapSessionRow(row: SessionRow): SessionRecord {
   return {
     id: row.id,
@@ -688,7 +787,8 @@ function mapSessionRow(row: SessionRow): SessionRecord {
     effort: row.effort ?? null,
     title: row.title,
     createdAt: row.created_at,
-    updatedAt: row.updated_at
+    updatedAt: row.updated_at,
+    pinnedAt: row.pinned_at ?? null
   };
 }
 
@@ -1056,11 +1156,38 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
   const turnActivities: Record<string, TurnActivityRecord> = {};
   let current = createEmptyTurnActivity();
   let lastTurnError: string | null = null;
+  // Thinking time: a segment runs from a thought_delta to the next event of another kind.
+  let thoughtSegmentStart: number | null = null;
+  let thoughtTotalMs = 0;
+  const closeThoughtSegment = (endIso: string) => {
+    if (thoughtSegmentStart === null) {
+      return;
+    }
+    const end = Date.parse(endIso);
+    if (Number.isFinite(end)) {
+      thoughtTotalMs += Math.max(0, end - thoughtSegmentStart);
+    }
+    thoughtSegmentStart = null;
+  };
+  const resetThoughtTiming = () => {
+    thoughtSegmentStart = null;
+    thoughtTotalMs = 0;
+  };
 
   for (const event of events) {
+    if (event.type === "thought_delta") {
+      if (thoughtSegmentStart === null) {
+        const start = Date.parse(event.createdAt);
+        thoughtSegmentStart = Number.isFinite(start) ? start : null;
+      }
+    } else if (event.type !== "usage_update" && event.type !== "turn_liveness") {
+      closeThoughtSegment(event.createdAt);
+    }
+
     switch (event.type) {
       case "user_message": {
         current = createEmptyTurnActivity();
+        resetThoughtTiming();
         lastTurnError = null;
         break;
       }
@@ -1118,6 +1245,7 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
         for (const removedId of event.payload.removedMessageIds ?? []) {
           delete turnActivities[removedId];
         }
+        resetThoughtTiming();
         current = createEmptyTurnActivity();
         lastTurnError = null;
         break;
@@ -1136,6 +1264,9 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
           turnActivities[messageId] = {
             toolCalls: [...current.toolCalls],
             thoughtText: current.thoughtText,
+            ...(current.thoughtText && thoughtTotalMs > 0
+              ? { thoughtDurationMs: thoughtTotalMs }
+              : {}),
             receipts: [...current.receipts],
             ...(current.planSteps ? { planSteps: [...current.planSteps] } : {}),
             ...(current.focusText ? { focusText: current.focusText } : {}),
@@ -1145,15 +1276,18 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
           };
         }
         current = createEmptyTurnActivity();
+        resetThoughtTiming();
         lastTurnError = null;
         break;
       }
       case "turn_error": {
+        resetThoughtTiming();
         current = createEmptyTurnActivity();
         lastTurnError = typeof event.payload.error === "string" ? event.payload.error : "Turn error";
         break;
       }
       case "turn_cancelled": {
+        resetThoughtTiming();
         current = createEmptyTurnActivity();
         lastTurnError = null;
         break;
@@ -1163,9 +1297,18 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
     }
   }
 
+  // A live turn carries its timing so a reconnecting client can keep the timer running.
+  const activeTurnActivity: TurnActivityRecord | null = isTurnActivityNonEmpty(current)
+    ? {
+        ...current,
+        ...(thoughtTotalMs > 0 ? { thoughtDurationMs: thoughtTotalMs } : {}),
+        ...(thoughtSegmentStart !== null ? { thoughtSegmentStartedAt: thoughtSegmentStart } : {})
+      }
+    : null;
+
   return {
     turnActivities,
-    activeTurnActivity: isTurnActivityNonEmpty(current) ? current : null,
+    activeTurnActivity,
     lastTurnError
   };
 }
@@ -1218,6 +1361,37 @@ function getSchemaVersion(db: Database.Database): string | null {
   return row?.value ?? null;
 }
 
+/**
+ * v11: session pinning and user-locked titles. Additive columns, so existing v10 databases
+ * are upgraded in place without a table rebuild.
+ */
+const CURRENT_SCHEMA_VERSION = "11";
+
+/** Whether the events table's type CHECK constraint already lists `eventType`. */
+function eventsTableAllows(db: Database.Database, eventType: string): boolean {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'events'")
+    .get() as { sql: string } | undefined;
+  return Boolean(row?.sql.includes(`'${eventType}'`));
+}
+
+function ensureSessionV11Columns(db: Database.Database): void {
+  const columns = getColumnNames(db, "sessions");
+  const upgrade = db.transaction(() => {
+    if (!columns.has("pinned_at")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN pinned_at TEXT;");
+    }
+    if (!columns.has("title_locked")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0;");
+    }
+    db.exec(`
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '${CURRENT_SCHEMA_VERSION}')
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+    `);
+  });
+  upgrade();
+}
+
 function initializeOrMigrateSchema(db: Database.Database): void {
   const hasSessions = tableExists(db, "sessions");
   const version = getSchemaVersion(db);
@@ -1231,7 +1405,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
       CREATE TABLE sessions (${SESSIONS_TABLE_SQL});
       CREATE TABLE events (${EVENTS_TABLE_SQL});
       ${AUXILIARY_TABLES_SQL}
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '10')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '${CURRENT_SCHEMA_VERSION}')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
     db.pragma("foreign_keys = ON");
@@ -1248,7 +1422,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     sessionColumns.has("effort");
 
   if (
-    version === "10" &&
+    (version === "10" || version === CURRENT_SCHEMA_VERSION) &&
     hasLatestColumns &&
     tableExists(db, "turn_usage") &&
     getColumnNames(db, "turn_usage").has("message_id") &&
@@ -1257,9 +1431,11 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     tableExists(db, "artifacts") &&
     tableExists(db, "artifacts_fts") &&
     tableExists(db, "message_attachments") &&
-    tableExists(db, "notifications")
+    tableExists(db, "notifications") &&
+    eventsTableAllows(db, "turn_liveness")
   ) {
     db.exec(AUXILIARY_TABLES_SQL);
+    ensureSessionV11Columns(db);
     db.pragma("foreign_keys = ON");
     return;
   }
@@ -1288,15 +1464,19 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     const modelExpr = sessionColumns.has("model") ? "model" : "NULL";
     const effortExpr = sessionColumns.has("effort") ? "effort" : "NULL";
     const activityExpr = sessionColumns.has("activity_seq") ? "activity_seq" : "0";
+    const pinnedExpr = sessionColumns.has("pinned_at") ? "pinned_at" : "NULL";
+    const titleLockedExpr = sessionColumns.has("title_locked") ? "title_locked" : "0";
 
     db.exec(`
       INSERT INTO sessions_v6 (
         id, repo_name, attached_resources_json, provider_id, acp_config_json,
-        mode, model, effort, title, created_at, updated_at, activity_seq
+        mode, model, effort, title, created_at, updated_at, activity_seq,
+        pinned_at, title_locked
       )
       SELECT
         id, repo_name, ${attachedExpr}, ${providerExpr}, ${acpConfigExpr},
-        ${modeExpr}, ${modelExpr}, ${effortExpr}, title, created_at, updated_at, ${activityExpr}
+        ${modeExpr}, ${modelExpr}, ${effortExpr}, title, created_at, updated_at, ${activityExpr},
+        ${pinnedExpr}, ${titleLockedExpr}
       FROM sessions;
       DROP TABLE sessions;
       ALTER TABLE sessions_v6 RENAME TO sessions;
@@ -1326,7 +1506,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     }
 
     db.exec(`
-      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '10')
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '${CURRENT_SCHEMA_VERSION}')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
   });
@@ -1358,15 +1538,71 @@ export function createDatabase(dbPath: string): RelayDatabase {
   `);
   const listSessionsStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at
+           mode, model, effort, title, created_at, updated_at, pinned_at
     FROM sessions
-    ORDER BY updated_at DESC, activity_seq DESC
+    ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC, activity_seq DESC
+  `);
+  const listNonEmptySessionsStmt = db.prepare(`
+    SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
+           mode, model, effort, title, created_at, updated_at, pinned_at
+    FROM sessions s
+    WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)
+    ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC, activity_seq DESC
   `);
   const getSessionStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at
+           mode, model, effort, title, created_at, updated_at, pinned_at
     FROM sessions
     WHERE id = ?
+  `);
+  const upsertPushSubscriptionStmt = db.prepare(`
+    INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, device_label, kinds_json, created_at)
+    VALUES (@id, @endpoint, @p256dh, @auth, @device_label, @kinds_json, @created_at)
+    ON CONFLICT(endpoint) DO UPDATE SET
+      p256dh = excluded.p256dh,
+      auth = excluded.auth,
+      device_label = excluded.device_label,
+      kinds_json = excluded.kinds_json
+  `);
+  const getPushSubscriptionByEndpointStmt = db.prepare(`
+    SELECT * FROM push_subscriptions WHERE endpoint = ?
+  `);
+  const listPushSubscriptionsStmt = db.prepare(`
+    SELECT * FROM push_subscriptions ORDER BY created_at ASC
+  `);
+  const deletePushSubscriptionStmt = db.prepare(`DELETE FROM push_subscriptions WHERE id = ?`);
+  const markPushSuccessStmt = db.prepare(
+    `UPDATE push_subscriptions SET last_success_at = ? WHERE id = ?`
+  );
+  const getRelaySettingStmt = db.prepare(`SELECT value FROM relay_settings WHERE key = ?`);
+  const setRelaySettingStmt = db.prepare(`
+    INSERT INTO relay_settings (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `);
+  const renameSessionStmt = db.prepare(`
+    UPDATE sessions SET title = ?, title_locked = 1 WHERE id = ?
+  `);
+  const applyAgentTitleStmt = db.prepare(`
+    UPDATE sessions SET title = ?, updated_at = ? WHERE id = ? AND title_locked = 0
+  `);
+  const setSessionPinnedStmt = db.prepare(`
+    UPDATE sessions SET pinned_at = ? WHERE id = ?
+  `);
+  const sessionFootprintStmt = db.prepare(`
+    SELECT
+      (SELECT COUNT(*) FROM messages WHERE session_id = @id) AS message_count,
+      (SELECT COUNT(*) FROM message_attachments WHERE session_id = @id) AS image_count,
+      (SELECT COALESCE(SUM(size_bytes), 0) FROM message_attachments WHERE session_id = @id) AS image_bytes,
+      (SELECT COUNT(*) FROM artifacts WHERE session_id = @id) AS artifact_count,
+      (SELECT COALESCE(SUM(LENGTH(content)), 0) FROM artifacts WHERE session_id = @id) AS artifact_bytes
+  `);
+  const listEmptySessionIdsStmt = db.prepare(`
+    SELECT id FROM sessions s
+    WHERE s.created_at < ?
+      AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)
+  `);
+  const sessionHasMessagesStmt = db.prepare(`
+    SELECT EXISTS (SELECT 1 FROM messages WHERE session_id = ?) AS has_messages
   `);
   const updateSessionStmt = db.prepare(`
     UPDATE sessions
@@ -2390,9 +2626,51 @@ export function createDatabase(dbPath: string): RelayDatabase {
     updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null {
       return updateSessionTx(sessionId, input);
     },
-    listSessions(): SessionRecord[] {
-      const rows = listSessionsStmt.all() as SessionRow[];
+    listSessions(options?: ListSessionsOptions): SessionRecord[] {
+      const stmt = options?.nonEmptyOnly ? listNonEmptySessionsStmt : listSessionsStmt;
+      const rows = stmt.all() as SessionRow[];
       return rows.map(mapSessionRow);
+    },
+    renameSession(sessionId: string, title: string): SessionRecord | null {
+      const result = renameSessionStmt.run(title, sessionId);
+      if (result.changes === 0) {
+        return null;
+      }
+      const row = getSessionStmt.get(sessionId) as SessionRow | undefined;
+      return row ? mapSessionRow(row) : null;
+    },
+    applyAgentTitle(sessionId: string, title: string): boolean {
+      return applyAgentTitleStmt.run(title, new Date().toISOString(), sessionId).changes > 0;
+    },
+    setSessionPinned(sessionId: string, pinned: boolean): SessionRecord | null {
+      const result = setSessionPinnedStmt.run(pinned ? new Date().toISOString() : null, sessionId);
+      if (result.changes === 0) {
+        return null;
+      }
+      const row = getSessionStmt.get(sessionId) as SessionRow | undefined;
+      return row ? mapSessionRow(row) : null;
+    },
+    getSessionFootprint(sessionId: string): SessionFootprint {
+      const row = sessionFootprintStmt.get({ id: sessionId }) as {
+        message_count: number;
+        image_count: number;
+        image_bytes: number;
+        artifact_count: number;
+        artifact_bytes: number;
+      };
+      return {
+        messageCount: row.message_count,
+        imageCount: row.image_count,
+        artifactCount: row.artifact_count,
+        totalBytes: row.image_bytes + row.artifact_bytes
+      };
+    },
+    sessionHasMessages(sessionId: string): boolean {
+      const row = sessionHasMessagesStmt.get(sessionId) as { has_messages: number } | undefined;
+      return Boolean(row?.has_messages);
+    },
+    listEmptySessionIdsCreatedBefore(isoTimestamp: string): string[] {
+      return (listEmptySessionIdsStmt.all(isoTimestamp) as Array<{ id: string }>).map((r) => r.id);
     },
     getSession(sessionId: string, options?: GetSessionOptions): GetSessionResponse | null {
       const row = getSessionStmt.get(sessionId) as SessionRow | undefined;
@@ -2486,6 +2764,35 @@ export function createDatabase(dbPath: string): RelayDatabase {
         pendingAttachments,
         ...(isPaginated ? { hasMoreMessages, totalMessageCount } : {})
       };
+    },
+    upsertPushSubscription(input: UpsertPushSubscriptionInput): PushSubscriptionRecord {
+      upsertPushSubscriptionStmt.run({
+        id: randomUUID(),
+        endpoint: input.endpoint,
+        p256dh: input.p256dh,
+        auth: input.auth,
+        device_label: input.deviceLabel,
+        kinds_json: JSON.stringify(input.kinds),
+        created_at: new Date().toISOString()
+      });
+      const row = getPushSubscriptionByEndpointStmt.get(input.endpoint) as PushSubscriptionRow;
+      return mapPushSubscriptionRow(row).record;
+    },
+    listPushSubscriptions(): StoredPushSubscription[] {
+      return (listPushSubscriptionsStmt.all() as PushSubscriptionRow[]).map(mapPushSubscriptionRow);
+    },
+    deletePushSubscription(id: string): boolean {
+      return deletePushSubscriptionStmt.run(id).changes > 0;
+    },
+    markPushSubscriptionSuccess(id: string, at: string): void {
+      markPushSuccessStmt.run(at, id);
+    },
+    getRelaySetting(key: string): string | null {
+      const row = getRelaySettingStmt.get(key) as { value: string } | undefined;
+      return row?.value ?? null;
+    },
+    setRelaySetting(key: string, value: string): void {
+      setRelaySettingStmt.run(key, value);
     },
     deleteSession(sessionId: string): boolean {
       return deleteSessionTx(sessionId);

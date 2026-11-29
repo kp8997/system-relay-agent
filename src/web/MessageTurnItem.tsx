@@ -119,7 +119,7 @@ export const MessageTurnItem = memo(function MessageTurnItem({
 
     return (
       <>
-        <div className="group flex flex-col items-end gap-1.5">
+        <div data-user-turn="true" className="group flex scroll-mt-2 flex-col items-end gap-1.5">
           <article className="ml-auto flex max-w-[88%] flex-col gap-2 rounded-2xl border border-zinc-800 bg-[#1a1a1f] px-4 py-2.5 text-sm text-zinc-100">
             {attachments.length > 0 && (
               <div className="flex flex-wrap gap-2" aria-label="Attached images">
@@ -268,7 +268,11 @@ export const MessageTurnItem = memo(function MessageTurnItem({
         </Suspense>
       )}
       {turnActivity?.thoughtText && (
-        <ThoughtBlock thoughtText={turnActivity.thoughtText} isStreaming={false} />
+        <ThoughtBlock
+          thoughtText={turnActivity.thoughtText}
+          isStreaming={false}
+          durationMs={turnActivity.thoughtDurationMs}
+        />
       )}
       <article className="w-full py-1 text-sm text-zinc-200">
         <MarkdownContent
@@ -402,7 +406,12 @@ export function LiveTurnView({
           />
         </Suspense>
       )}
-      <ThoughtBlock thoughtText={liveActivity.thoughtText} isStreaming={isSending} />
+      <ThoughtBlock
+        thoughtText={liveActivity.thoughtText}
+        isStreaming={isSending}
+        durationMs={liveActivity.thoughtDurationMs}
+        segmentStartedAt={liveActivity.thoughtSegmentStartedAt}
+      />
       {streamingText && (
         <article
           aria-live="polite"

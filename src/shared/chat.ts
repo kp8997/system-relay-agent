@@ -286,6 +286,17 @@ export interface SessionRecord {
   title: string;
   createdAt: string;
   updatedAt: string;
+  /** ISO timestamp when the user pinned the session; null/absent when not pinned. */
+  pinnedAt?: string | null;
+}
+
+/** What deleting a session frees: shown in the delete confirmation. */
+export interface SessionFootprint {
+  messageCount: number;
+  imageCount: number;
+  artifactCount: number;
+  /** Image bytes on disk plus artifact content bytes. */
+  totalBytes: number;
 }
 
 export type ChatRole = "user" | "assistant";
@@ -382,7 +393,68 @@ export interface BackgroundTaskRecord {
   parentCallId?: string;
 }
 
+/**
+ * Live-turn liveness notice. "quiet": the agent has sent nothing since `quietSince` (it may be
+ * writing a large file); "active": activity resumed; "near_limit": the turn reaches its total
+ * time limit at `limitAt` unless extended.
+ */
+export type TurnLivenessPayload =
+  | { state: "quiet"; quietSince: string }
+  | { state: "active" }
+  | { state: "near_limit"; limitAt: string };
+
+/** Notification kinds a device can receive as OS push notifications. */
+export const PUSH_NOTIFICATION_KINDS = [
+  "approval_required",
+  "question_required",
+  "turn_done",
+  "turn_error"
+] as const;
+export type PushNotificationKind = (typeof PUSH_NOTIFICATION_KINDS)[number];
+
+export interface PushSubscriptionRecord {
+  id: string;
+  deviceLabel: string;
+  kinds: PushNotificationKind[];
+  createdAt: string;
+  lastSuccessAt: string | null;
+}
+
+export interface PushConfigResponse {
+  /** VAPID public key (base64url) for PushManager.subscribe. */
+  publicKey: string;
+  subscriptions: PushSubscriptionRecord[];
+}
+
+export interface UpsertPushSubscriptionRequest {
+  subscription: { endpoint: string; keys: { p256dh: string; auth: string } };
+  deviceLabel: string;
+  kinds?: PushNotificationKind[];
+}
+
+/** Payload delivered to the service worker (encrypted by Web Push). */
+export interface PushNotificationPayload {
+  title: string;
+  body: string;
+  /** Same tag replaces the previous notification for that session and kind. */
+  tag: string;
+  /** Deep link opened when the notification is tapped. */
+  url: string;
+  notificationId: string | null;
+  sessionId: string | null;
+  kind: PushNotificationKind | "test";
+  approvalId?: string;
+  /** Approve / Always approve / Deny, in priority order (the OS may show fewer). */
+  actions?: Array<{ action: "approve" | "approve_session" | "deny"; title: string }>;
+}
+
+export interface ExtendTurnResponse {
+  /** When the extended turn limit now ends. */
+  limitAt: string;
+}
+
 export type SessionEventType =
+  | "turn_liveness"
   | "user_message"
   | "assistant_delta"
   | "thought_delta"
@@ -454,6 +526,7 @@ export interface SessionEventPayloadMap {
   };
   turn_done: { message: ChatMessage; usage?: TurnUsageRecord };
   turn_error: { error: string };
+  turn_liveness: TurnLivenessPayload;
   turn_cancelled: { reason: string };
 }
 
@@ -490,6 +563,10 @@ export interface CreateSessionResponse {
 }
 
 export interface UpdateSessionRequest {
+  /** User rename (1–120 chars). Locks the title against agent-provided titles. */
+  title?: string;
+  /** Pin or unpin the session in the session list. */
+  pinned?: boolean;
   repoName?: string | null;
   mode?: SessionMode;
   attachedResources?: AttachedResource[];
@@ -531,6 +608,10 @@ export interface TurnApprovalReceipt {
 export interface TurnActivityRecord {
   toolCalls: TurnToolCallRecord[];
   thoughtText: string;
+  /** Total time spent in finished thinking segments (ms). */
+  thoughtDurationMs?: number;
+  /** Epoch ms when the current, still-open thinking segment started (live turns only). */
+  thoughtSegmentStartedAt?: number;
   receipts: TurnApprovalReceipt[];
   planSteps?: PlanStepEntry[];
   focusText?: string;

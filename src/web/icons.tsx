@@ -394,3 +394,32 @@ export function BellIcon(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function MoreVerticalIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <circle cx="8" cy="3.5" r="0.9" fill="currentColor" stroke="none" />
+      <circle cx="8" cy="8" r="0.9" fill="currentColor" stroke="none" />
+      <circle cx="8" cy="12.5" r="0.9" fill="currentColor" stroke="none" />
+    </BaseIcon>
+  );
+}
+
+export function PinIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M9.8 2.5 13.5 6.2l-2.1.7-2.3 2.3.3 2.6-1 1-2.1-2.1-3 3" />
+      <path d="M4.3 8.6 7.4 11.7" />
+      <path d="M6.4 6.5l2.3-2.3.7-2.1" />
+    </BaseIcon>
+  );
+}
+
+export function PencilIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M10.8 2.7a1.5 1.5 0 0 1 2.1 2.1L5.6 12.1 2.8 13l.9-2.8 7.1-7.5Z" />
+      <path d="M9.6 3.9l2.5 2.5" />
+    </BaseIcon>
+  );
+}

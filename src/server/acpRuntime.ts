@@ -21,6 +21,7 @@ import {
   type PlanStepStatus,
   type ProviderMeta,
   type QuestionAnswer,
+  type TurnLivenessPayload,
   type ReasoningEffort,
   type SessionMode,
   type ToolCallKind,
@@ -114,6 +115,10 @@ export interface RunTurnInput {
   onSessionInfoUpdate?: (title: string) => void | Promise<void>;
   onCapabilitiesObserved?: (snapshot: AcpCapabilitiesSnapshot) => void;
   hasRunningBackgroundTasks?: () => boolean;
+  /** Quiet / active / near-limit notices for the live timeline. */
+  onLiveness?: (update: TurnLivenessPayload) => void;
+  /** Receives controls (extend) for the duration of the turn. */
+  registerTurnControls?: (controls: TurnControls | null) => void;
   onPermissionRequest?: (
     params: Record<string, unknown> | undefined
   ) => Promise<PermissionRequestOutcome>;
@@ -160,6 +165,8 @@ export type AcpTurnProcessInput = Omit<
   | "onSessionInfoUpdate"
   | "onCapabilitiesObserved"
   | "hasRunningBackgroundTasks"
+  | "onLiveness"
+  | "registerTurnControls"
   | "onPermissionRequest"
   | "onQuestionRequest"
   | "signal"
@@ -167,13 +174,20 @@ export type AcpTurnProcessInput = Omit<
 
 export type BuildAcpProcessSpec = (input: AcpTurnProcessInput) => AcpProcessSpec;
 
-export interface StdioAcpRuntimeOptions {
-  buildProcessSpec: BuildAcpProcessSpec;
+export interface TurnLimitOptions {
+  /** Silence limit (ms). Kept as `timeoutMs` for compatibility. */
   timeoutMs?: number;
+  /** Total active-time limit per turn (ms). */
+  turnMaxMs?: number;
+  /** Quiet time before the client is told the agent is still working (ms). */
+  quietNoticeMs?: number;
 }
 
-export interface FakeAcpRuntimeOptions {
-  timeoutMs?: number;
+export interface StdioAcpRuntimeOptions extends TurnLimitOptions {
+  buildProcessSpec: BuildAcpProcessSpec;
+}
+
+export interface FakeAcpRuntimeOptions extends TurnLimitOptions {
   warmIdleMs?: number;
   maxWarmSessions?: number;
 }
@@ -201,16 +215,62 @@ interface ActiveTurnExecution {
   fullTextParts: string[];
   lastContextUsage: ContextUsageSnapshot | null;
   waitingForHumanCount: number;
-  timeoutHandle?: NodeJS.Timeout;
+  /** Tool calls reported pending/in_progress and not yet completed or failed. */
+  openToolCallIds: Set<string>;
+  watchdogHandle?: NodeJS.Timeout;
   cleanup: () => void;
   fail: (error: Error) => void;
-  scheduleInactivityTimer: () => void;
+  /** Any sign of life from the agent: a JSON-RPC frame, stdout or stderr bytes. */
+  noteActivity: () => void;
+  noteToolCall: (callId: string, status: string) => void;
   pauseTimeoutForHumanWait: () => void;
   resumeTimeoutAfterHumanWait: () => void;
 }
 
-export const DEFAULT_ACP_TIMEOUT_MS = 180_000;
-export const BACKGROUND_TASK_TIMEOUT_MS = 900_000;
+function readPositiveMsEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/**
+ * Turn liveness limits (Phase 11). Silence is normal (an agent writing a large file sends no
+ * frames until the tool call is complete), so the relay no longer kills a turn after a short quiet
+ * spell:
+ *  - after QUIET_NOTICE the client is told the agent is "still working, quiet for N";
+ *  - the IDLE limit stops a turn only after that long with no activity at all and nothing open
+ *    (no running tool call or background task);
+ *  - the TURN_MAX limit stops runaway turns, counting active time only (time waiting on the user
+ *    is excluded); a warning goes out NEAR_LIMIT before it and the user can extend it.
+ */
+export const DEFAULT_ACP_TIMEOUT_MS = readPositiveMsEnv("RELAY_ACP_IDLE_TIMEOUT_MS", 20 * 60_000);
+export const DEFAULT_TURN_MAX_MS = readPositiveMsEnv("RELAY_ACP_TURN_MAX_MS", 60 * 60_000);
+export const DEFAULT_QUIET_NOTICE_MS = 60_000;
+export const TURN_NEAR_LIMIT_WARNING_MS = 10 * 60_000;
+export const TURN_EXTENSION_MS = 30 * 60_000;
+/** Grace between session/cancel and a forced kill when a limit stops a turn. */
+const LIMIT_STOP_GRACE_MS = 5_000;
+
+export class TurnLimitError extends Error {
+  readonly limit: "idle" | "max";
+  constructor(limit: "idle" | "max", message: string) {
+    super(message);
+    this.name = "TurnLimitError";
+    this.limit = limit;
+  }
+}
+
+export interface TurnControls {
+  /** Push the total turn limit out by `ms` (the "Keep going" button). Returns the new limit time. */
+  extend: (ms: number) => string | null;
+}
+
+function formatMinutes(ms: number): string {
+  if (ms < 60_000) {
+    return `${Math.max(1, Math.round(ms / 1000))}s`;
+  }
+  return `${Math.round(ms / 60_000)} min`;
+}
 const MAX_STDERR_BYTES = 16_384;
 const MAX_PRIOR_MESSAGES = 20;
 const MAX_PRIOR_MESSAGE_CHARS = 2_000;
@@ -260,7 +320,33 @@ export function extractSupportsImagePrompt(
   return (promptCaps as Record<string, unknown>).image === true;
 }
 
+/**
+ * Sent once per ACP connection (first turn): teaches the agent to ask multiple-choice questions
+ * in a fenced `relay-question` block, which the web client renders as a clickable question form.
+ */
+export const RELAY_QUESTION_PROTOCOL_NOTE = [
+  "---",
+  "Relay app note (applies to this whole conversation): when you need the user to choose between options before you continue, end your reply with exactly one fenced block so the app can show a clickable form, then stop and wait for the answer:",
+  "```relay-question",
+  '{"question":"Which identity should I use for the commit?","options":[{"label":"Short label","description":"One-line detail"}],"multiSelect":false,"allowFreeText":true}',
+  "```",
+  "Use 2-6 options with short labels. Only use the block for real choices, not for every reply."
+].join("\n");
+
 export function formatPromptWithContext(input: {
+  prompt: string;
+  repoName: string | null;
+  attachedScopePaths?: readonly string[];
+  priorMessages?: readonly ChatMessage[];
+  fallbackImages?: readonly TurnImageAttachment[];
+  /** Append the one-time relay-question protocol note after the request. */
+  includeQuestionProtocol?: boolean;
+}): string {
+  const body = formatPromptBody(input);
+  return input.includeQuestionProtocol ? `${body}\n\n${RELAY_QUESTION_PROTOCOL_NOTE}` : body;
+}
+
+function formatPromptBody(input: {
   prompt: string;
   repoName: string | null;
   attachedScopePaths?: readonly string[];
@@ -1240,6 +1326,8 @@ export interface LiveAcpConnectionOptions {
   initialRepoName: string | null;
   extractProviderMeta?: (initResult: unknown, newSessionResult: unknown) => ProviderMeta | null;
   timeoutMs?: number;
+  turnMaxMs?: number;
+  quietNoticeMs?: number;
 }
 
 /**
@@ -1262,6 +1350,8 @@ export class LiveAcpConnection {
     newSessionResult: unknown
   ) => ProviderMeta | null;
   private readonly timeoutMs: number;
+  private readonly turnMaxMs: number;
+  private readonly quietNoticeMs: number;
 
   private activeAcpSessionId: string | undefined;
   private agentInfo: AcpAgentInfo | null = null;
@@ -1280,6 +1370,8 @@ export class LiveAcpConnection {
   private broken = false;
   private stdoutBuffer = "";
   private stderrText = "";
+  /** The relay-question protocol note goes out with the first prompt of each connection. */
+  private questionProtocolSent = false;
   private nextRequestId = 1;
   private termTimer: NodeJS.Timeout | undefined;
   private killTimer: NodeJS.Timeout | undefined;
@@ -1303,6 +1395,11 @@ export class LiveAcpConnection {
     this.initialRepoName = options.initialRepoName;
     this.extractProviderMeta = options.extractProviderMeta;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_ACP_TIMEOUT_MS;
+    this.turnMaxMs = options.turnMaxMs ?? DEFAULT_TURN_MAX_MS;
+    this.quietNoticeMs = Math.min(
+      options.quietNoticeMs ?? DEFAULT_QUIET_NOTICE_MS,
+      Math.max(1, Math.floor(this.timeoutMs / 2))
+    );
 
     this.child = spawn(options.spec.command, options.spec.args, {
       cwd: options.spec.cwd,
@@ -1315,12 +1412,15 @@ export class LiveAcpConnection {
     });
 
     this.child.stderr.on("data", (chunk: Buffer) => {
+      this.activeTurn?.noteActivity();
       if (this.stderrText.length < MAX_STDERR_BYTES) {
         this.stderrText += chunk.toString("utf8").slice(0, MAX_STDERR_BYTES - this.stderrText.length);
       }
     });
 
     this.child.stdout.on("data", (chunk: Buffer) => {
+      // Partial lines count too: a large frame streaming in is activity.
+      this.activeTurn?.noteActivity();
       this.stdoutBuffer += chunk.toString("utf8");
       let newlineIdx = this.stdoutBuffer.indexOf("\n");
       while (newlineIdx !== -1) {
@@ -1593,7 +1693,7 @@ export class LiveAcpConnection {
       if (!turn || turn.settled) {
         return;
       }
-      turn.scheduleInactivityTimer();
+      turn.noteActivity();
 
       if (parsedUpdate.kind === "message" && parsedUpdate.delta.length > 0) {
         turn.fullTextParts.push(parsedUpdate.delta);
@@ -1609,6 +1709,7 @@ export class LiveAcpConnection {
           });
         }
       } else if (parsedUpdate.kind === "tool_call") {
+        turn.noteToolCall(parsedUpdate.update.callId, parsedUpdate.update.status);
         if (turn.input.onToolCall) {
           turn.deltaChain = turn.deltaChain.then(() =>
             turn.input.onToolCall!(parsedUpdate.update, parsedUpdate.rawMeta)
@@ -1896,6 +1997,96 @@ export class LiveAcpConnection {
 
     return await new Promise<RunTurnResult>((resolve, reject) => {
       const turnStartedAt = Date.now();
+      let lastActivityAt = turnStartedAt;
+      let humanWaitStartedAt: number | null = null;
+      let humanWaitTotalMs = 0;
+      let turnMaxMs = this.turnMaxMs;
+      let quietNotified = false;
+      let nearLimitNotified = false;
+      const tickMs = Math.max(20, Math.min(5_000, Math.floor(Math.min(this.timeoutMs, this.quietNoticeMs) / 4)));
+
+      const emitLiveness = (update: TurnLivenessPayload) => {
+        try {
+          input.onLiveness?.(update);
+        } catch {
+          // Liveness notices are best-effort.
+        }
+      };
+      const activeElapsedMs = (now: number) =>
+        now -
+        turnStartedAt -
+        humanWaitTotalMs -
+        (humanWaitStartedAt !== null ? now - humanWaitStartedAt : 0);
+      const hasOpenWork = () =>
+        turn.openToolCallIds.size > 0 || Boolean(input.hasRunningBackgroundTasks?.());
+
+      const stopForLimit = (limit: "idle" | "max", message: string) => {
+        if (turn.settled) {
+          return;
+        }
+        console.warn(
+          `[acp] stopping turn (${limit}): ${message}; quiet ${Date.now() - lastActivityAt}ms, ` +
+            `open tool calls [${[...turn.openToolCallIds].join(", ")}]`
+        );
+        this.broken = true;
+        // Ask the agent to stop first; force-kill only if it doesn't exit in time.
+        if (this.activeAcpSessionId && !this.child.stdin.destroyed && this.child.stdin.writable) {
+          this.child.stdin.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/cancel",
+              params: { sessionId: this.activeAcpSessionId }
+            })}\n`
+          );
+          const graceTimer = setTimeout(() => this.terminateChild(true), LIMIT_STOP_GRACE_MS);
+          graceTimer.unref();
+        } else {
+          this.terminateChild(true);
+        }
+        turn.fail(new TurnLimitError(limit, message));
+      };
+
+      const watchdogTick = () => {
+        if (turn.settled) {
+          return;
+        }
+        const now = Date.now();
+        if (turn.waitingForHumanCount > 0) {
+          // Waiting on the user is neither silence nor active time.
+          return;
+        }
+        if (hasOpenWork()) {
+          // A running tool call or background task keeps the silence clock at zero.
+          lastActivityAt = now;
+        }
+        const quietMs = now - lastActivityAt;
+        if (!quietNotified && quietMs >= this.quietNoticeMs) {
+          quietNotified = true;
+          emitLiveness({ state: "quiet", quietSince: new Date(lastActivityAt).toISOString() });
+        }
+        if (quietMs >= this.timeoutMs) {
+          stopForLimit(
+            "idle",
+            `ACP turn timed out: no activity from the agent for ${formatMinutes(this.timeoutMs)} (after ${this.timeoutMs}ms)`
+          );
+          return;
+        }
+        const activeMs = activeElapsedMs(now);
+        // Warn before stopping, even if one tick crosses both points.
+        const warnAtMs = turnMaxMs - Math.min(TURN_NEAR_LIMIT_WARNING_MS, Math.floor(turnMaxMs / 6));
+        if (!nearLimitNotified && activeMs >= warnAtMs) {
+          nearLimitNotified = true;
+          emitLiveness({
+            state: "near_limit",
+            limitAt: new Date(now + Math.max(0, turnMaxMs - activeMs)).toISOString()
+          });
+        }
+        if (activeMs >= turnMaxMs) {
+          stopForLimit("max", `ACP turn stopped: reached the ${formatMinutes(turnMaxMs)} turn limit`);
+          return;
+        }
+      };
+
       const turn: ActiveTurnExecution = {
         input,
         settled: false,
@@ -1903,12 +2094,18 @@ export class LiveAcpConnection {
         fullTextParts: [],
         lastContextUsage: null,
         waitingForHumanCount: 0,
+        openToolCallIds: new Set<string>(),
         cleanup: () => {
-          if (turn.timeoutHandle) {
-            clearTimeout(turn.timeoutHandle);
-            turn.timeoutHandle = undefined;
+          if (turn.watchdogHandle) {
+            clearInterval(turn.watchdogHandle);
+            turn.watchdogHandle = undefined;
           }
           input.signal?.removeEventListener("abort", onAbort);
+          try {
+            input.registerTurnControls?.(null);
+          } catch {
+            // Ignore consumer errors during cleanup.
+          }
           if (this.activeTurn === turn) {
             this.activeTurn = null;
           }
@@ -1921,43 +2118,53 @@ export class LiveAcpConnection {
           turn.cleanup();
           reject(error);
         },
-        scheduleInactivityTimer: () => {
-          if (turn.timeoutHandle) {
-            clearTimeout(turn.timeoutHandle);
-            turn.timeoutHandle = undefined;
+        noteActivity: () => {
+          lastActivityAt = Date.now();
+          if (quietNotified) {
+            quietNotified = false;
+            emitLiveness({ state: "active" });
           }
-          if (turn.settled || turn.waitingForHumanCount > 0) {
-            return;
+        },
+        noteToolCall: (callId: string, status: string) => {
+          const normalized = status.toLowerCase();
+          if (normalized === "pending" || normalized === "in_progress" || normalized === "running") {
+            turn.openToolCallIds.add(callId);
+          } else {
+            turn.openToolCallIds.delete(callId);
           }
-          turn.timeoutHandle = setTimeout(() => {
-            const elapsedMs = Date.now() - turnStartedAt;
-            if (
-              !turn.settled &&
-              turn.waitingForHumanCount === 0 &&
-              input.hasRunningBackgroundTasks?.() &&
-              elapsedMs < BACKGROUND_TASK_TIMEOUT_MS
-            ) {
-              turn.scheduleInactivityTimer();
-              return;
-            }
-            this.broken = true;
-            this.terminateChild(true);
-            turn.fail(new Error(`ACP turn timed out after ${this.timeoutMs}ms`));
-          }, this.timeoutMs);
-          turn.timeoutHandle.unref();
         },
         pauseTimeoutForHumanWait: () => {
           turn.waitingForHumanCount += 1;
-          if (turn.timeoutHandle) {
-            clearTimeout(turn.timeoutHandle);
-            turn.timeoutHandle = undefined;
+          if (humanWaitStartedAt === null) {
+            humanWaitStartedAt = Date.now();
           }
         },
         resumeTimeoutAfterHumanWait: () => {
           turn.waitingForHumanCount = Math.max(0, turn.waitingForHumanCount - 1);
-          turn.scheduleInactivityTimer();
+          if (turn.waitingForHumanCount === 0 && humanWaitStartedAt !== null) {
+            humanWaitTotalMs += Date.now() - humanWaitStartedAt;
+            humanWaitStartedAt = null;
+          }
+          turn.noteActivity();
         }
       };
+
+      try {
+        input.registerTurnControls?.({
+          extend: (ms: number) => {
+            if (turn.settled || !(ms > 0)) {
+              return null;
+            }
+            turnMaxMs += ms;
+            nearLimitNotified = false;
+            emitLiveness({ state: "active" });
+            const now = Date.now();
+            return new Date(now + (turnMaxMs - activeElapsedMs(now))).toISOString();
+          }
+        });
+      } catch {
+        // Controls are optional.
+      }
 
       const onAbort = () => {
         if (turn.settled) {
@@ -1980,7 +2187,8 @@ export class LiveAcpConnection {
       };
 
       this.activeTurn = turn;
-      turn.scheduleInactivityTimer();
+      turn.watchdogHandle = setInterval(watchdogTick, tickMs);
+      turn.watchdogHandle.unref();
       input.signal?.addEventListener("abort", onAbort, { once: true });
 
       void (async () => {
@@ -1998,8 +2206,10 @@ export class LiveAcpConnection {
             attachedScopePaths: input.attachedScopePaths,
             priorMessages: options.includePriorHistory ? input.priorMessages : undefined,
             fallbackImages:
-              turnImages.length > 0 && !supportsImagePrompt ? turnImages : undefined
+              turnImages.length > 0 && !supportsImagePrompt ? turnImages : undefined,
+            includeQuestionProtocol: !this.questionProtocolSent
           });
+          this.questionProtocolSent = true;
           const promptBlocks: Array<Record<string, unknown>> = [{ type: "text", text: promptText }];
           if (turnImages.length > 0 && supportsImagePrompt) {
             for (const image of turnImages) {
@@ -2066,10 +2276,14 @@ export class LiveAcpConnection {
 export class StdioAcpRuntime implements AgentRuntime {
   private readonly buildProcessSpec: BuildAcpProcessSpec;
   private readonly timeoutMs: number;
+  private readonly turnMaxMs: number | undefined;
+  private readonly quietNoticeMs: number | undefined;
 
   constructor(options: StdioAcpRuntimeOptions) {
     this.buildProcessSpec = options.buildProcessSpec;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_ACP_TIMEOUT_MS;
+    this.turnMaxMs = options.turnMaxMs;
+    this.quietNoticeMs = options.quietNoticeMs;
   }
 
   async runTurn(input: RunTurnInput): Promise<RunTurnResult> {
@@ -2101,7 +2315,9 @@ export class StdioAcpRuntime implements AgentRuntime {
       initialEffort: input.effort,
       initialAcpConfig: input.acpConfig,
       initialRepoName: input.repoName,
-      timeoutMs: this.timeoutMs
+      timeoutMs: this.timeoutMs,
+      turnMaxMs: this.turnMaxMs,
+      quietNoticeMs: this.quietNoticeMs
     });
 
     try {
@@ -2130,6 +2346,8 @@ export function createFakeAcpRuntime(options: FakeAcpRuntimeOptions = {}): Agent
   }
   return new StdioAcpRuntime({
     timeoutMs: options.timeoutMs,
+    turnMaxMs: options.turnMaxMs,
+    quietNoticeMs: options.quietNoticeMs,
     buildProcessSpec
   });
 }

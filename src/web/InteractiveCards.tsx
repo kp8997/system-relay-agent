@@ -6,6 +6,11 @@ import type {
   QuestionRecord
 } from "../shared/chat.js";
 import { isEditableTarget, useEscapeLayer, useHasBlockingOverlay } from "./keyboardLayers.js";
+import {
+  revealSectionHeader,
+  SectionCollapseFooter,
+  STICKY_SECTION_HEADER_CLASS
+} from "./sectionCollapse.js";
 
 export interface ToolCallItem {
   callId: string;
@@ -17,16 +22,92 @@ export interface ToolCallItem {
 export interface ThoughtBlockProps {
   thoughtText: string;
   isStreaming?: boolean;
+  /** Finished thinking time (ms) across segments. */
+  durationMs?: number;
+  /** Epoch ms when the current thinking segment started; set while the agent is thinking. */
+  segmentStartedAt?: number;
 }
 
-export function ThoughtBlock({ thoughtText, isStreaming = false }: ThoughtBlockProps) {
+/** "12s", "1m 05s", or "<1s". */
+export function formatThinkingDuration(ms: number): string {
+  if (ms < 1_000) {
+    return "<1s";
+  }
+  const totalSeconds = Math.round(ms / 1_000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return minutes === 0 ? `${seconds}s` : `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+}
+
+/** Live "Thinking · 12s" (ticking) or finished "Thought for 14s", Antigravity-style. */
+function useThinkingLabel(
+  isStreaming: boolean,
+  durationMs: number | undefined,
+  segmentStartedAt: number | undefined
+): string {
+  const isThinkingNow = isStreaming && segmentStartedAt !== undefined;
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isThinkingNow) {
+      return;
+    }
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [isThinkingNow]);
+
+  const openMs = segmentStartedAt !== undefined ? Math.max(0, now - segmentStartedAt) : 0;
+  const totalMs = (durationMs ?? 0) + openMs;
+  if (isThinkingNow) {
+    return `Thinking · ${formatThinkingDuration(totalMs)}`;
+  }
+  if (totalMs > 0) {
+    return `Thought for ${formatThinkingDuration(totalMs)}`;
+  }
+  return isStreaming ? "Reasoning…" : "Reasoning";
+}
+
+export function ThoughtBlock({
+  thoughtText,
+  isStreaming = false,
+  durationMs,
+  segmentStartedAt
+}: ThoughtBlockProps) {
+  const detailsRef = useRef<HTMLDetailsElement | null>(null);
+  const summaryRef = useRef<HTMLElement | null>(null);
+  const [isOpen, setIsOpen] = useState<boolean>(false);
+  const label = useThinkingLabel(isStreaming, durationMs, segmentStartedAt);
+
   if (!thoughtText) {
     return null;
   }
 
+  const collapse = () => {
+    if (detailsRef.current) {
+      detailsRef.current.open = false;
+    }
+    setIsOpen(false);
+    revealSectionHeader(summaryRef.current);
+  };
+
   return (
-    <details className="group text-xs text-zinc-400">
-      <summary className="flex min-h-8 cursor-pointer select-none items-center gap-2 rounded-lg px-2 py-1 font-medium text-zinc-400 transition hover:bg-zinc-900/60 hover:text-zinc-200 list-none [&::-webkit-details-marker]:hidden">
+    <details
+      ref={detailsRef}
+      className="group text-xs text-zinc-400"
+      onToggle={(event) => {
+        const nextOpen = event.currentTarget.open;
+        setIsOpen(nextOpen);
+        if (!nextOpen) {
+          revealSectionHeader(summaryRef.current);
+        }
+      }}
+    >
+      <summary
+        ref={summaryRef}
+        className={`flex min-h-8 cursor-pointer select-none items-center gap-2 rounded-lg px-2 py-1 font-medium text-zinc-400 transition hover:bg-zinc-900/60 hover:text-zinc-200 list-none [&::-webkit-details-marker]:hidden ${
+          isOpen ? STICKY_SECTION_HEADER_CLASS : ""
+        }`}
+      >
         {isStreaming ? (
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-400 motion-safe:animate-pulse" />
         ) : (
@@ -43,11 +124,16 @@ export function ThoughtBlock({ thoughtText, isStreaming = false }: ThoughtBlockP
             <path d="M6 3.5 10.5 8 6 12.5" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
         )}
-        <span>{isStreaming ? "Reasoning…" : "Reasoning"}</span>
+        <span className="tabular-nums">{label}</span>
       </summary>
       <pre className="ml-2.5 mt-1 whitespace-pre-wrap break-words border-l border-zinc-800 pl-3 font-mono text-xs leading-relaxed text-zinc-400">
         {thoughtText}
       </pre>
+      {isOpen && (
+        <div className="ml-2.5 pl-1">
+          <SectionCollapseFooter label="Collapse reasoning" onCollapse={collapse} />
+        </div>
+      )}
     </details>
   );
 }

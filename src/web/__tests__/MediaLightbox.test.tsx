@@ -46,13 +46,16 @@ describe("MediaLightbox", () => {
 
     const stage = screen.getByTestId("media-lightbox-stage");
     const transformEl = screen.getByTestId("media-lightbox-transform");
-    expect(stage.className).toContain("cursor-grab");
+    // At fit (100%) the stage advertises zoom-in; once zoomed it advertises grab-to-pan.
+    expect(stage.className).toContain("cursor-zoom-in");
+    expect(stage.className).not.toContain("cursor-grab");
     expect(transformEl.style.transform).toContain("translate3d(0px, 0px, 0) scale(1)");
 
     // Zoom in via floating pill button.
     fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
     expect(screen.getByText("screenshot.png (125%)")).toBeTruthy();
     expect(transformEl.style.transform).toContain("scale(1.25)");
+    expect(stage.className).toContain("cursor-grab");
 
     // Wheel zoom in further.
     fireEvent.wheel(stage, { deltaY: -120 });
