@@ -6,6 +6,11 @@ import type {
   QuestionRecord
 } from "../shared/chat.js";
 import { isEditableTarget, useEscapeLayer, useHasBlockingOverlay } from "./keyboardLayers.js";
+import {
+  revealSectionHeader,
+  SectionCollapseFooter,
+  STICKY_SECTION_HEADER_CLASS
+} from "./sectionCollapse.js";
 
 export interface ToolCallItem {
   callId: string;
@@ -20,13 +25,40 @@ export interface ThoughtBlockProps {
 }
 
 export function ThoughtBlock({ thoughtText, isStreaming = false }: ThoughtBlockProps) {
+  const detailsRef = useRef<HTMLDetailsElement | null>(null);
+  const summaryRef = useRef<HTMLElement | null>(null);
+  const [isOpen, setIsOpen] = useState<boolean>(false);
+
   if (!thoughtText) {
     return null;
   }
 
+  const collapse = () => {
+    if (detailsRef.current) {
+      detailsRef.current.open = false;
+    }
+    setIsOpen(false);
+    revealSectionHeader(summaryRef.current);
+  };
+
   return (
-    <details className="group text-xs text-zinc-400">
-      <summary className="flex min-h-8 cursor-pointer select-none items-center gap-2 rounded-lg px-2 py-1 font-medium text-zinc-400 transition hover:bg-zinc-900/60 hover:text-zinc-200 list-none [&::-webkit-details-marker]:hidden">
+    <details
+      ref={detailsRef}
+      className="group text-xs text-zinc-400"
+      onToggle={(event) => {
+        const nextOpen = event.currentTarget.open;
+        setIsOpen(nextOpen);
+        if (!nextOpen) {
+          revealSectionHeader(summaryRef.current);
+        }
+      }}
+    >
+      <summary
+        ref={summaryRef}
+        className={`flex min-h-8 cursor-pointer select-none items-center gap-2 rounded-lg px-2 py-1 font-medium text-zinc-400 transition hover:bg-zinc-900/60 hover:text-zinc-200 list-none [&::-webkit-details-marker]:hidden ${
+          isOpen ? STICKY_SECTION_HEADER_CLASS : ""
+        }`}
+      >
         {isStreaming ? (
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-400 motion-safe:animate-pulse" />
         ) : (
@@ -48,6 +80,11 @@ export function ThoughtBlock({ thoughtText, isStreaming = false }: ThoughtBlockP
       <pre className="ml-2.5 mt-1 whitespace-pre-wrap break-words border-l border-zinc-800 pl-3 font-mono text-xs leading-relaxed text-zinc-400">
         {thoughtText}
       </pre>
+      {isOpen && (
+        <div className="ml-2.5 pl-1">
+          <SectionCollapseFooter label="Collapse reasoning" onCollapse={collapse} />
+        </div>
+      )}
     </details>
   );
 }

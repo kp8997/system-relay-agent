@@ -2115,6 +2115,28 @@ export function ChatWorkspace() {
     }
   }, [pendingJumpMessageId, activeSessionId, messages, scrollContainerRef]);
 
+  /** Scroll to the closest user prompt above the current viewport (escapes long open sections). */
+  const jumpToPreviousUserMessage = () => {
+    const container = scrollContainerRef.current;
+    if (!container) {
+      return;
+    }
+    const containerTop = container.getBoundingClientRect().top;
+    const prompts = Array.from(container.querySelectorAll<HTMLElement>("[data-user-turn]"));
+    let target: HTMLElement | null = null;
+    for (const el of prompts) {
+      if (el.getBoundingClientRect().top < containerTop - 8) {
+        target = el;
+      } else {
+        break;
+      }
+    }
+    const destination = target ?? prompts[0] ?? null;
+    if (destination && typeof destination.scrollIntoView === "function") {
+      destination.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  };
+
   const handleUpdateActiveSession = async (patch: {
     repoName?: string | null;
     mode?: SessionMode;
@@ -3129,7 +3151,15 @@ export function ChatWorkspace() {
             </div>
 
             {showJumpToLatest && (
-              <div className="pointer-events-none mx-auto flex w-full max-w-3xl justify-end">
+              <div className="pointer-events-none mx-auto flex w-full max-w-3xl justify-end gap-2">
+                <button
+                  type="button"
+                  aria-label="Jump to previous message"
+                  onClick={jumpToPreviousUserMessage}
+                  className="pointer-events-auto min-h-9 rounded-full border border-zinc-700 bg-[#1a1a1f]/95 px-3 py-1 text-xs font-medium text-zinc-200 shadow-lg transition hover:border-zinc-500 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400"
+                >
+                  ↑ Previous message
+                </button>
                 <button
                   type="button"
                   aria-label="Jump to latest"

@@ -1,7 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import type { TurnApprovalReceipt, TurnToolCallRecord } from "../shared/chat.js";
 import { ChevronDownIcon, ChevronRightIcon, SubagentIcon } from "./icons.js";
+import {
+  revealSectionHeader,
+  SectionCollapseFooter,
+  STICKY_SECTION_HEADER_CLASS
+} from "./sectionCollapse.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
+
+/** Short sections don't need an end-of-section collapse control. */
+const COLLAPSE_FOOTER_MIN_ROWS = 4;
 
 const LIVE_VISIBLE_STEP_WINDOW = 4;
 
@@ -520,6 +528,7 @@ export function ActivityTimeline({
   const [showAllSteps, setShowAllSteps] = useState<boolean>(false);
   const [expandedStepIds, setExpandedStepIds] = useState<Record<string, boolean>>({});
   const prevIsLiveRef = useRef<boolean>(isLive);
+  const headerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (prevIsLiveRef.current && !isLive) {
@@ -562,13 +571,22 @@ export function ActivityTimeline({
           }`
       : `${receipts.length} decision${receipts.length === 1 ? "" : "s"}`;
 
+  const collapse = () => {
+    setExpanded(false);
+    setShowAllSteps(false);
+    revealSectionHeader(headerRef.current);
+  };
+
   return (
     <div className="flex flex-col gap-1" aria-label="Turn activity">
       <button
+        ref={headerRef}
         type="button"
         aria-expanded={expanded}
-        onClick={() => setExpanded((prev) => !prev)}
-        className="flex min-h-8 w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-xs text-zinc-400 transition hover:bg-zinc-900/70 hover:text-zinc-200 focus-visible:ring-2 focus-visible:ring-zinc-400"
+        onClick={() => (expanded ? collapse() : setExpanded(true))}
+        className={`flex min-h-8 w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-xs text-zinc-400 transition hover:bg-zinc-900/70 hover:text-zinc-200 focus-visible:ring-2 focus-visible:ring-zinc-400 ${
+          expanded ? STICKY_SECTION_HEADER_CLASS : ""
+        }`}
       >
         <span className="flex min-w-0 items-center gap-2">
           {isLive ? (
@@ -752,6 +770,10 @@ export function ActivityTimeline({
               <span className="truncate">{receipt.label}</span>
             </div>
           ))}
+
+          {visibleSteps.length + receipts.length >= COLLAPSE_FOOTER_MIN_ROWS && (
+            <SectionCollapseFooter label="Collapse activity" onCollapse={collapse} />
+          )}
         </div>
       )}
     </div>
