@@ -294,7 +294,15 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
       }
       await reload();
       loadDraft({ id: saved.task.id, fields: saved.task, body: saved.body, autoRun: draft.autoRun || saved.task.autoRun, state: saved.task.state, runs: saved.runs ?? [], lastError: saved.task.lastError, verifications: saved.verifications ?? [], images: saved.images ?? [] });
-      setMessage({ tone: "ok", text: `Saved to ${saved.task.path}` });
+      setMessage({
+        tone: "ok",
+        text:
+          draft.state === "failed" && saved.task.state === "queued"
+            ? `Saved to ${saved.task.path} and queued to run again.`
+            : saved.task.state === "failed"
+              ? `Saved to ${saved.task.path}. Press Retry to run it with these changes.`
+              : `Saved to ${saved.task.path}`
+      });
     } catch (error) {
       setMessage({ tone: "error", text: error instanceof Error ? error.message : "Couldn't save" });
     } finally {
@@ -510,7 +518,7 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
               </div>
               {draft.lastError && draft.state === "failed" && (
                 <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/5 px-2.5 py-1.5 text-[11px] text-rose-200">
-                  {draft.lastError}
+                  <span className="font-semibold">Last run failed:</span> {draft.lastError}
                 </p>
               )}
               {draft.lastError && (draft.state === "retrying" || draft.state === "waiting_quota") && (

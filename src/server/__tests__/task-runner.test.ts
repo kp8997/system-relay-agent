@@ -286,6 +286,33 @@ describe("task autonomy and the blocked state (fake agent)", () => {
     throw new Error(`Task stuck in ${db.getTask(taskId)!.state}`);
   }
 
+  it("saving the missing repository re-queues a task that failed on its settings", async () => {
+    const { app, db } = setup();
+    try {
+      const created = await app.request("/api/tasks", {
+        method: "POST",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ fields: { ...FIELDS, repo: null }, body: "## Goal\nSay hello.\n" })
+      });
+      const { task } = (await created.json()) as GetTaskResponse;
+      await app.request(`/api/tasks/${task.id}`, { method: "PATCH", headers: JSON_AUTH, body: JSON.stringify({ autoRun: true }) });
+      expect(await waitFor(db, task.id, ["failed"])).toBe("failed");
+      expect(db.getTask(task.id)!.lastError).toMatch(/Choose a repository/);
+
+      const saved = await app.request(`/api/tasks/${task.id}`, {
+        method: "PUT",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ fields: FIELDS, body: "## Goal\nSay hello.\n" })
+      });
+      const savedJson = (await saved.json()) as GetTaskResponse;
+      expect(["queued", "running", "done"]).toContain(savedJson.task.state);
+      expect(savedJson.task.lastError).toBeNull();
+      expect(await waitFor(db, task.id, ["done", "failed"])).toBe("done");
+    } finally {
+      db.close();
+    }
+  });
+
   it("Ask: a permission request blocks the task until the user answers", async () => {
     const { app, db } = setup();
     try {
