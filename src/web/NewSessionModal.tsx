@@ -1,4 +1,5 @@
 import { lazy, Suspense, useState } from "react";
+import { defaultChoiceLabel, selectValue, withoutAgentDefault } from "./modelLabels.js";
 import type {
   AcpConfigOptionChoice,
   AttachedResource,
@@ -180,12 +181,12 @@ export function NewSessionModal({
             </label>
             <select
               id="new-model-select"
-              value={draftModel}
+              value={selectValue(draftModel)}
               onChange={(e) => onChangeDraftModel(e.target.value)}
               className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
             >
-              <option value="">Default Model</option>
-              {modelChoices.map((choice) => (
+              <option value="">{defaultChoiceLabel(modelChoices, "Default model")}</option>
+              {withoutAgentDefault(modelChoices).map((choice) => (
                 <option key={choice.value} value={choice.value}>
                   {choice.name}
                 </option>
@@ -199,12 +200,12 @@ export function NewSessionModal({
             </label>
             <select
               id="new-effort-select"
-              value={draftEffort}
+              value={selectValue(draftEffort)}
               onChange={(e) => onChangeDraftEffort(e.target.value as ReasoningEffort | "")}
               className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
             >
-              <option value="">Default Effort</option>
-              {effortChoices.map((choice) => (
+              <option value="">{defaultChoiceLabel(effortChoices, "Default effort")}</option>
+              {withoutAgentDefault(effortChoices).map((choice) => (
                 <option key={choice.value} value={choice.value}>
                   {choice.name}
                 </option>

@@ -22,6 +22,24 @@
   list. A model set in an uploaded PRD stays selectable even if the agent doesn't list it. With no list
   (capabilities unavailable) the field falls back to free text.
 
+## Follow-up: say which model "Default" is (2026-11-30)
+
+**Problem:** the composer's model menu had two defaults, the relay's "Default Model" (no override) and
+Claude's "Default (recommended)", and neither said which model runs. Claude Code's own picker shows
+"Default (recommended) — Opus 5.5". Effort had the same duplicate ("Default Effort" + Claude's "Default").
+
+**Finding:** `claude-agent-acp` 0.107.0 already sends the resolved model as the `description` of its
+`default` option (`buildModelConfigOption`: `named?.displayName ?? defaultInfo.resolvedModel`); the relay
+dropped it.
+
+**Decision:**
+- One default entry, named with what it resolves to: **"Default (recommended) · Opus 5.5"**. The relay's empty
+  value (no override) stands for it, and the agent's own `default` entry is hidden. A stored `"default"` is
+  treated as no override. Same in the composer, the New session dialog and the task editor's model menu.
+- Effort: one "Default" entry. Claude doesn't report which level its default effort is unless the client
+  declares the recommended-value capability, so effort keeps the plain label rather than a guess.
+- Agents without a `default` option (Antigravity) keep "Default model" / "Default effort".
+
 ## Not done
 
 - Images inline in the Markdown body (`![](…)`): the strip is the single place images are managed.
