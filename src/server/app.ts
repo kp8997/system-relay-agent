@@ -3502,7 +3502,10 @@ function createRelayAppWithResolvedRuntime(
         reposRoot: config.reposRoot,
         baseImage: config.sandbox?.image ?? "system-relay-sandbox:latest",
         docker: repoImageDocker,
-        getApproval: (repoName) => db.getRepoImageApproval(repoName),
+        getApproval: (repoName) => {
+          const approval = db.getRepoSandboxApproval(repoName, "image");
+          return approval ? { hash: approval.hash, dockerfile: approval.content } : null;
+        },
         requestApproval({ sessionId, repoName, hash, dockerfile, previous }) {
           const key = `${repoName}\n${hash}`;
           if (deniedImages.has(key)) {
@@ -4838,7 +4841,7 @@ function createRelayAppWithResolvedRuntime(
       const imageKey = `${resolvedDetail.repoName}\n${resolvedDetail.hash}`;
       openImagePrompts.delete(imageKey);
       if (body.decision === "approve") {
-        db.setRepoImageApproval(resolvedDetail.repoName, resolvedDetail.hash, resolvedDetail.command);
+        db.setRepoSandboxApproval(resolvedDetail.repoName, "image", resolvedDetail.hash, resolvedDetail.command);
         void repoImageService?.approved(resolvedDetail.repoName);
       } else {
         deniedImages.add(imageKey);

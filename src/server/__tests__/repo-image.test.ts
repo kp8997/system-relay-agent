@@ -265,7 +265,7 @@ describe("repo images in the relay (plan 23 C)", () => {
         body: JSON.stringify({ decision: "approve" })
       });
       expect(resolved.status).toBe(200);
-      expect(db.getRepoImageApproval("alpha")?.dockerfile).toBe(GOOD);
+      expect(db.getRepoSandboxApproval("alpha", "image")?.content).toBe(GOOD);
       let state = "";
       for (let i = 0; i < 100 && state !== "ready"; i += 1) {
         const response = (await (await app.request("/api/repo-images", { headers: AUTH })).json()) as {
