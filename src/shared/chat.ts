@@ -459,7 +459,8 @@ export interface PushNotificationPayload {
   url: string;
   notificationId: string | null;
   sessionId: string | null;
-  kind: PushNotificationKind | "test";
+  /** `system`: relay-level alerts such as a backup that keeps failing. */
+  kind: PushNotificationKind | "test" | "system";
   approvalId?: string;
   /** Approve / Always approve / Deny, in priority order (the OS may show fewer). */
   actions?: Array<{ action: "approve" | "approve_session" | "deny"; title: string }>;

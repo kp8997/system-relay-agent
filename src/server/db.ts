@@ -61,6 +61,7 @@ import {
   type PushSubscriptionRecord,
   PUSH_NOTIFICATION_KINDS
 } from "../shared/chat.js";
+import { createStorageJobStore, STORAGE_JOBS_TABLE_SQL, type StorageJobStore } from "./storage/jobStore.js";
 
 export interface CreateSessionInput {
   repoName?: string | null;
@@ -266,6 +267,10 @@ export interface ListArtifactsOptions {
 export interface RelayDatabase {
   isHealthy(): boolean;
   close(): void;
+  /** Plan 21: a consistent snapshot of the live database (SQLite online backup API). */
+  backupTo(destinationPath: string): Promise<void>;
+  /** Plan 21: the storage worker's job outbox. */
+  storageJobs: StorageJobStore;
   createSession(input: CreateSessionInput): SessionRecord;
   updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null;
   listSessions(options?: ListSessionsOptions): SessionRecord[];
@@ -814,6 +819,7 @@ const AUXILIARY_TABLES_SQL = `
     message_id TEXT,
     created_at TEXT NOT NULL
   );
+${STORAGE_JOBS_TABLE_SQL}
 `;
 
 export type PendingTurnKind = "resume" | "message";
@@ -2916,6 +2922,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
         db.close();
       }
     },
+    async backupTo(destinationPath: string): Promise<void> {
+      await db.backup(destinationPath);
+    },
+    storageJobs: createStorageJobStore(db),
     createSession(input: CreateSessionInput): SessionRecord {
       const id = randomUUID();
       const now = new Date().toISOString();

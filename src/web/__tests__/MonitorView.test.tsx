@@ -6,7 +6,8 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRelayApp } from "../../server/app.js";
-import type { ServerConfig } from "../../server/config.js";
+import { loadStorageConfig, type ServerConfig } from "../../server/config.js";
+import { createFsObjectStore, type ObjectStore } from "../../server/storage/objectStore.js";
 import { createDatabase } from "../../server/db.js";
 import type { ServerMetricsResponse } from "../../shared/serverMetrics.js";
 import { App } from "../App";
@@ -45,7 +46,7 @@ afterEach(() => {
   }
 });
 
-function wire() {
+function wire(objectStore: ObjectStore | null = null) {
   const reposRoot = fs.mkdtempSync(path.join(os.tmpdir(), "relay-monitor-"));
   tempDirs.push(reposRoot);
   fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
@@ -58,7 +59,12 @@ function wire() {
     auth: { allowedTailscaleUser: "owner@example.com", isProduction: false, devAuthBypass: false, devAuthUser: "dev@local" },
     runtimeMode: "fake-acp"
   } as ServerConfig;
-  const app = createRelayApp({ config, db, serverMetrics: { snapshot: async () => snapshot } });
+  const app = createRelayApp({
+    config: objectStore ? { ...config, storage: { ...loadStorageConfig({}), backend: "fs" } } : config,
+    db,
+    serverMetrics: { snapshot: async () => snapshot },
+    objectStore
+  });
   const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const headers = new Headers(init?.headers);
@@ -105,6 +111,48 @@ describe("Monitor tab", () => {
       expect(screen.getByRole("button", { name: "New conversation" })).toBeVisible();
       expect(screen.queryByRole("region", { name: "Services" })).not.toBeInTheDocument();
       expect(window.localStorage.getItem("relay.appTab")).toBe("agent");
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("Backups card", () => {
+  it("says backups are off when no storage is configured", async () => {
+    const { db } = wire();
+    try {
+      window.localStorage.setItem("relay.appTab", "monitor");
+      render(<App />);
+      const card = await screen.findByRole("region", { name: "Backups" });
+      expect(await within(card).findByText(/Backups are off/)).toBeInTheDocument();
+      expect(within(card).queryByRole("button", { name: "Back up now" })).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("shows the last backup and runs another one on Back up now", async () => {
+    const bucket = fs.mkdtempSync(path.join(os.tmpdir(), "relay-bucket-"));
+    tempDirs.push(bucket);
+    const { db, fetchSpy } = wire(createFsObjectStore(bucket));
+    try {
+      const user = userEvent.setup();
+      window.localStorage.setItem("relay.appTab", "monitor");
+      render(<App />);
+      const card = await screen.findByRole("region", { name: "Backups" });
+      // The relay catches up on a missing backup at start.
+      expect(await within(card).findByText(bucket)).toBeInTheDocument();
+      const button = await within(card).findByRole("button", { name: "Back up now" }, { timeout: 5000 });
+      expect(within(card).queryByText("None yet")).toBeNull();
+
+      await user.click(button);
+      expect(
+        fetchSpy.mock.calls.some(
+          ([input, init]) => String(input).includes("/api/storage/backup-now") && init?.method === "POST"
+        )
+      ).toBe(true);
+      // Finished: the button is back once the fast poll sees the job done.
+      expect(await within(card).findByRole("button", { name: "Back up now" }, { timeout: 5000 })).toBeEnabled();
     } finally {
       db.close();
     }

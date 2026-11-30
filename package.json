@@ -38,6 +38,8 @@
     "katex": "^0.19.1",
     "mermaid": "^12.3.0",
     "node-pty": "^1.1.0",
+    "oci-common": "2.148.0",
+    "oci-objectstorage": "2.148.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^10.1.0",

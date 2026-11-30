@@ -149,6 +149,13 @@ services:
       GOOGLE_DRIVE_CLIENT_SECRET: ${GOOGLE_DRIVE_CLIENT_SECRET:-}
       GOOGLE_DRIVE_REFRESH_TOKEN: ${GOOGLE_DRIVE_REFRESH_TOKEN:-}
       GOOGLE_DRIVE_FOLDER_ID: ${GOOGLE_DRIVE_FOLDER_ID:-}
+      # Plan 21: nightly backups to OCI Object Storage (instance-principal auth, no keys).
+      # off (default) | oci | fs. See deploy/README.md "Step 6: Backups".
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-off}
+      OCI_BUCKET: ${OCI_BUCKET:-relay-backups}
+      OCI_NAMESPACE: ${OCI_NAMESPACE:-}
+      OCI_REGION: ${OCI_REGION:-}
+      STORAGE_BACKUP_HOUR: ${STORAGE_BACKUP_HOUR:-3}
       # OS push notifications (Phase 12). Keys are generated and stored in the DB when unset.
       RELAY_VAPID_SUBJECT: ${RELAY_VAPID_SUBJECT:-}
       RELAY_VAPID_PUBLIC_KEY: ${RELAY_VAPID_PUBLIC_KEY:-}
