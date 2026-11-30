@@ -9,7 +9,8 @@ import {
   LiveAcpConnection,
   resolveFakeAcpScriptPath,
   StdioAcpRuntime,
-  TurnCancelledError
+  TurnCancelledError,
+  pickAgentSessionReopenMethod
 } from "../acpRuntime.js";
 import { extractAgyProviderMeta } from "../providers/index.js";
 
@@ -909,5 +910,14 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
     } finally {
       await runtime.close?.();
     }
+  });
+});
+
+describe("pickAgentSessionReopenMethod", () => {
+  it("prefers session/resume, then session/load, else none", () => {
+    expect(pickAgentSessionReopenMethod({ loadSession: true, sessionCapabilities: { resume: {} } })).toBe("session/resume");
+    expect(pickAgentSessionReopenMethod({ loadSession: true, sessionCapabilities: {} })).toBe("session/load");
+    expect(pickAgentSessionReopenMethod({ loadSession: false })).toBeNull();
+    expect(pickAgentSessionReopenMethod({})).toBeNull();
   });
 });

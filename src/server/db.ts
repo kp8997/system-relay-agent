@@ -271,6 +271,10 @@ export interface RelayDatabase {
   listSessions(options?: ListSessionsOptions): SessionRecord[];
   /** User rename: sets the title and locks it against agent-provided titles. */
   renameSession(sessionId: string, title: string): SessionRecord | null;
+  /** The agent's own session ID for this relay session (server-only, never sent to clients). */
+  getAgentSessionId(sessionId: string): string | null;
+  /** Store or (null) forget it, e.g. after a revert so the agent doesn't keep removed turns. */
+  setAgentSessionId(sessionId: string, agentSessionId: string | null): void;
   /** Agent-provided title; ignored once the user has renamed the session. */
   applyAgentTitle(sessionId: string, title: string): boolean;
   setSessionPinned(sessionId: string, pinned: boolean): SessionRecord | null;
@@ -496,7 +500,8 @@ const SESSIONS_TABLE_SQL = `
   pinned_at TEXT,
   title_locked INTEGER NOT NULL DEFAULT 0,
   origin TEXT NOT NULL DEFAULT 'manual',
-  task_id TEXT
+  task_id TEXT,
+  agent_session_id TEXT
 `;
 
 const EVENTS_TABLE_SQL = `
@@ -1614,6 +1619,10 @@ function ensureSessionV11Columns(db: Database.Database): void {
     if (!columns.has("task_id")) {
       db.exec("ALTER TABLE sessions ADD COLUMN task_id TEXT;");
     }
+    // Plan 20: the agent's own session ID, so a cold start reopens it instead of starting fresh.
+    if (!columns.has("agent_session_id")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN agent_session_id TEXT;");
+    }
     db.exec(`
       INSERT INTO schema_meta (key, value) VALUES ('schema_version', '${CURRENT_SCHEMA_VERSION}')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
@@ -1863,6 +1872,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
     const row = db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRow | undefined;
     return row ? mapTaskRow(row) : null;
   };
+  const getAgentSessionIdStmt = db.prepare(`SELECT agent_session_id FROM sessions WHERE id = ?`);
+  const setAgentSessionIdStmt = db.prepare(`UPDATE sessions SET agent_session_id = ? WHERE id = ?`);
   const renameSessionStmt = db.prepare(`
     UPDATE sessions SET title = ?, title_locked = 1 WHERE id = ?
   `);
@@ -2919,6 +2930,13 @@ export function createDatabase(dbPath: string): RelayDatabase {
       const stmt = options?.nonEmptyOnly ? listNonEmptySessionsStmt : listSessionsStmt;
       const rows = stmt.all() as SessionRow[];
       return rows.map(mapSessionRow);
+    },
+    getAgentSessionId(sessionId: string): string | null {
+      const row = getAgentSessionIdStmt.get(sessionId) as { agent_session_id: string | null } | undefined;
+      return row?.agent_session_id ?? null;
+    },
+    setAgentSessionId(sessionId: string, agentSessionId: string | null): void {
+      setAgentSessionIdStmt.run(agentSessionId, sessionId);
     },
     renameSession(sessionId: string, title: string): SessionRecord | null {
       const result = renameSessionStmt.run(title, sessionId);

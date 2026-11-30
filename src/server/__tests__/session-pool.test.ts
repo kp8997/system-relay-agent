@@ -51,7 +51,9 @@ function parsePoolInfo(text: string): PoolInfo {
   };
 }
 
-function createFakePool(options: { warmIdleMs?: number; maxWarmSessions?: number } = {}) {
+function createFakePool(
+  options: { warmIdleMs?: number; maxWarmSessions?: number; env?: Record<string, string> } = {}
+) {
   const scriptPath = resolveFakeAcpScriptPath();
   return new WarmAcpSessionPool({
     warmIdleMs: options.warmIdleMs ?? 10_000,
@@ -60,7 +62,8 @@ function createFakePool(options: { warmIdleMs?: number; maxWarmSessions?: number
       return {
         command: process.execPath,
         args: [scriptPath],
-        cwd: input.repoPath
+        cwd: input.repoPath,
+        ...(options.env ? { env: { ...process.env, ...options.env } } : {})
       };
     }
   });
@@ -548,7 +551,8 @@ describe("WarmAcpSessionPool and Warm Runtime Lifecycle", () => {
       expect(patchModeRes.status).toBe(200);
       expect(pool.getPoolSize()).toBe(0);
 
-      // Turn 2: spawns new process in plan mode AND injects Turn 1 priorMessages
+      // Turn 2: spawns a new process in plan mode and reopens the same agent session, so the
+      // agent keeps its own full history and nothing is pasted in (plan 20)
       const sse2 = pollAppSseUntilType(app, session.id, done1.id, "turn_done");
       await app.request(`/api/sessions/${session.id}/messages`, {
         method: "POST",
@@ -562,7 +566,9 @@ describe("WarmAcpSessionPool and Warm Runtime Lifecycle", () => {
       expect(info2.pid).not.toBe(info1.pid);
       expect(info2.mode).toBe("plan");
       expect(info2.turns).toBe(1);
-      expect(msg2Content).toContain("Turn 1 keyword PLATYPUS");
+      expect(info2.news).toBe(0);
+      expect(info2.sessionId).toBe(info1.sessionId);
+      expect(msg2Content).not.toContain("Previous conversation context");
 
       // PATCH attachedResources -> recycles again
       const patchAttachRes = await app.request(`/api/sessions/${session.id}`, {
@@ -587,6 +593,9 @@ describe("WarmAcpSessionPool and Warm Runtime Lifecycle", () => {
       const info3 = parsePoolInfo(msg3Content);
       expect(info3.pid).not.toBe(info2.pid);
       expect(msg3Content).toContain("Workspace scope:");
+      // New folders mean a new working directory: a fresh agent session with the history summary.
+      expect(info3.news).toBe(1);
+      expect(msg3Content).toContain("Turn 1 keyword PLATYPUS");
 
       // POST /api/sessions/:id/cancel disposes warm process cleanly
       const sse4 = pollAppSseUntilType(app, session.id, done3.id, "turn_cancelled");
@@ -763,5 +772,68 @@ describe("WarmAcpSessionPool and Warm Runtime Lifecycle", () => {
     } finally {
       await pool.close();
     }
+  });
+
+  describe("reopening the agent's own session after a cold start (plan 20)", () => {
+    const history: ChatMessage[] = [
+      { id: "m1", sessionId: "s", role: "user", content: "Secret keyword PINEAPPLE", createdAt: "2026-01-01T00:00:00.000Z" }
+    ];
+
+    async function coldTwice(env?: Record<string, string>) {
+      const repoDir = path.join(makeTempDir("relay-reopen-"), "alpha");
+      fs.mkdirSync(repoDir, { recursive: true });
+      const pool = createFakePool({ warmIdleMs: 0, env });
+      const seen: Array<{ agentSessionId: string; how: string }> = [];
+      try {
+        const turn1 = await pool.runTurn({
+          sessionId: "sess-reopen",
+          repoName: "alpha",
+          repoPath: repoDir,
+          prompt: "[POOL_INFO] first",
+          onAgentSession: (info) => seen.push(info),
+          onDelta() {}
+        });
+        const stored = seen[0]!.agentSessionId;
+        const turn2 = await pool.runTurn({
+          sessionId: "sess-reopen",
+          repoName: "alpha",
+          repoPath: repoDir,
+          prompt: "[POOL_INFO] second",
+          priorMessages: history,
+          agentSessionId: stored,
+          onAgentSession: (info) => seen.push(info),
+          onDelta() {}
+        });
+        return { turn1, turn2, seen, stored };
+      } finally {
+        await pool.close();
+      }
+    }
+
+    it("resumes the stored session without pasting history", async () => {
+      const { turn2, seen, stored } = await coldTwice();
+      expect(seen).toEqual([
+        { agentSessionId: stored, how: "new" },
+        { agentSessionId: stored, how: "resumed" }
+      ]);
+      const info = parsePoolInfo(turn2.fullText);
+      expect(info.news).toBe(0);
+      expect(info.sessionId).toBe(stored);
+      expect(turn2.fullText).not.toContain("Previous conversation context");
+    });
+
+    it("falls back to session/load and drops the replayed history", async () => {
+      const { turn2, seen } = await coldTwice({ FAKE_ACP_REOPEN: "load-only" });
+      expect(seen[1]!.how).toBe("loaded");
+      expect(turn2.fullText).not.toContain("[REPLAYED_HISTORY]");
+      expect(turn2.fullText).not.toContain("Previous conversation context");
+    });
+
+    it("starts a new session with the history summary when reopening fails", async () => {
+      const { turn2, seen } = await coldTwice({ FAKE_ACP_REOPEN: "fail" });
+      expect(seen[1]!.how).toBe("new");
+      expect(parsePoolInfo(turn2.fullText).news).toBe(1);
+      expect(turn2.fullText).toContain("Secret keyword PINEAPPLE");
+    });
   });
 });

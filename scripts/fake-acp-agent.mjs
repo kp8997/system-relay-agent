@@ -251,8 +251,9 @@ async function handleMessage(msg) {
             audio: false,
             embeddedContext: true
           },
+          // FAKE_ACP_REOPEN=load-only: no session/resume, only session/load.
           sessionCapabilities: {
-            resume: {},
+            ...(process.env.FAKE_ACP_REOPEN === "load-only" ? {} : { resume: {} }),
             close: {},
             load: {},
             list: {},
@@ -324,6 +325,35 @@ async function handleMessage(msg) {
     emitSessionUpdate(activeSessionId, {
       sessionUpdate: "available_commands_update",
       availableCommands: AVAILABLE_COMMANDS
+    });
+    return;
+  }
+
+  // Reopen a stored session (plan 20). FAKE_ACP_REOPEN=fail: the transcript is gone.
+  if (msg.method === "session/resume" || msg.method === "session/load") {
+    const requestedId = typeof msg.params?.sessionId === "string" ? msg.params.sessionId : "";
+    if (process.env.FAKE_ACP_REOPEN === "fail" || !requestedId) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: `Session not found: ${requestedId}` } });
+      return;
+    }
+    activeSessionId = requestedId;
+    if (typeof msg.params?.cwd === "string" && msg.params.cwd.length > 0) {
+      sessionCwd = msg.params.cwd;
+    }
+    if (msg.method === "session/load") {
+      // session/load replays history as updates before answering; the relay must drop these.
+      emitTextChunk(activeSessionId, "[REPLAYED_HISTORY] ");
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        modes: {
+          currentModeId: "default",
+          availableModes: MODE_OPTIONS.map((item) => ({ id: item.value, name: item.name, description: item.description }))
+        },
+        configOptions: buildConfigOptions()
+      }
     });
     return;
   }

@@ -217,6 +217,7 @@ describe("session list controls (Phase 11)", () => {
     raw.exec(`
       ALTER TABLE sessions DROP COLUMN pinned_at;
       ALTER TABLE sessions DROP COLUMN title_locked;
+      ALTER TABLE sessions DROP COLUMN agent_session_id;
       UPDATE schema_meta SET value = '10' WHERE key = 'schema_version';
     `);
     raw.close();
@@ -226,6 +227,12 @@ describe("session list controls (Phase 11)", () => {
       expect(upgraded.setSessionPinned(session.id, true)?.pinnedAt).toEqual(expect.any(String));
       expect(upgraded.renameSession(session.id, "Renamed")?.title).toBe("Renamed");
       expect(upgraded.applyAgentTitle(session.id, "Agent")).toBe(false);
+      // Plan 20: the agent session ID column is added on upgrade and round-trips.
+      expect(upgraded.getAgentSessionId(session.id)).toBeNull();
+      upgraded.setAgentSessionId(session.id, "agent-123");
+      expect(upgraded.getAgentSessionId(session.id)).toBe("agent-123");
+      upgraded.setAgentSessionId(session.id, null);
+      expect(upgraded.getAgentSessionId(session.id)).toBeNull();
     } finally {
       upgraded.close();
     }

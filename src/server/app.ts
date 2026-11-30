@@ -2681,6 +2681,11 @@ function createRelayAppWithResolvedRuntime(
     ) {
       await activeRuntime?.invalidateSession?.(sessionId);
     }
+    // Another repo or folders means another working directory: the old agent session can't
+    // be reopened there (Claude files transcripts by directory).
+    if (nextRepoName !== undefined || nextAttachedResources !== undefined) {
+      db.setAgentSessionId(sessionId, null);
+    }
 
     const payload: UpdateSessionResponse = { session: updated };
     return c.json(payload);
@@ -3280,6 +3285,15 @@ function createRelayAppWithResolvedRuntime(
           signal: abortController.signal,
           // Auto (task) sandboxes get less CPU so manual sessions stay responsive.
           ...(detail.session.origin === "auto" ? { sandboxCpus: taskSandboxCpus } : {}),
+          // Reopen the agent's own session after a restart or recycle (plan 20).
+          agentSessionId: db.getAgentSessionId(sessionId),
+          onAgentSession(info) {
+            try {
+              db.setAgentSessionId(sessionId, info.agentSessionId);
+            } catch {
+              // Database may already be closed during shutdown.
+            }
+          },
           hasRunningBackgroundTasks: () => tracker.hasRunningTasks(),
           onLiveness(update) {
             if (abortController.signal.aborted) {
@@ -4084,6 +4098,8 @@ function createRelayAppWithResolvedRuntime(
     }
 
     await activeRuntime?.invalidateSession?.(sessionId);
+    // The agent's transcript still has the removed turns: start fresh with the summary.
+    db.setAgentSessionId(sessionId, null);
     safeAppendAndPublish(sessionId, "session_reverted", {
       removedMessageIds: outcome.removedMessageIds,
       reason: "retry",
@@ -4145,6 +4161,8 @@ function createRelayAppWithResolvedRuntime(
     }
 
     await activeRuntime?.invalidateSession?.(sessionId);
+    // The agent's transcript still has the removed turns: start fresh with the summary.
+    db.setAgentSessionId(sessionId, null);
     safeAppendAndPublish(sessionId, "session_reverted", {
       removedMessageIds: outcome.removedMessageIds,
       reason: "revert"

@@ -119,6 +119,10 @@ export interface RunTurnInput {
   hasRunningBackgroundTasks?: () => boolean;
   /** CPU limit for this session's sandbox (auto task sessions get less). */
   sandboxCpus?: string;
+  /** The agent's own session ID from an earlier connection, to reopen instead of starting fresh. */
+  agentSessionId?: string | null;
+  /** Called once a connection has its agent session: reopened, or new (then store the ID). */
+  onAgentSession?: (info: AgentSessionInfo) => void;
   /** Quiet / active / near-limit notices for the live timeline. */
   onLiveness?: (update: TurnLivenessPayload) => void;
   /** Receives controls (extend) for the duration of the turn. */
@@ -129,6 +133,32 @@ export interface RunTurnInput {
   onQuestionRequest?: (
     params: Record<string, unknown> | undefined
   ) => Promise<QuestionAnswer>;
+}
+
+/** How a connection got its agent session. `new` also covers a failed reopen. */
+export type AgentSessionOpenMode = "resumed" | "loaded" | "new";
+
+export interface AgentSessionInfo {
+  agentSessionId: string;
+  how: AgentSessionOpenMode;
+}
+
+/**
+ * Picks how to reopen a stored agent session from the agent's `initialize` capabilities:
+ * `session/resume` (no history replay) first, then `session/load` (replays history), else none.
+ * Standard ACP only, so any agent that implements either gets reopening.
+ */
+export function pickAgentSessionReopenMethod(
+  agentCapabilities: Record<string, unknown>
+): "session/resume" | "session/load" | null {
+  const sessionCaps = agentCapabilities.sessionCapabilities;
+  if (isPlainRecord(sessionCaps) && isPlainRecord(sessionCaps.resume)) {
+    return "session/resume";
+  }
+  if (agentCapabilities.loadSession === true) {
+    return "session/load";
+  }
+  return null;
 }
 
 export interface RunTurnResult {
@@ -175,6 +205,7 @@ export type AcpTurnProcessInput = Omit<
   | "registerTurnControls"
   | "onPermissionRequest"
   | "onQuestionRequest"
+  | "onAgentSession"
   | "signal"
 >;
 
@@ -1499,6 +1530,9 @@ export interface LiveAcpConnectionOptions {
   initialEffort?: ReasoningEffort | null;
   initialAcpConfig?: Record<string, string>;
   initialRepoName: string | null;
+  /** Agent session to reopen (see `RunTurnInput.agentSessionId`). */
+  resumeAgentSessionId?: string | null;
+  onAgentSession?: (info: AgentSessionInfo) => void;
   extractProviderMeta?: (initResult: unknown, newSessionResult: unknown) => ProviderMeta | null;
   timeoutMs?: number;
   turnMaxMs?: number;
@@ -1520,6 +1554,12 @@ export class LiveAcpConnection {
   private readonly initialEffort?: ReasoningEffort | null;
   private readonly initialAcpConfig?: Record<string, string>;
   private readonly initialRepoName: string | null;
+  private readonly resumeAgentSessionId: string | null;
+  private readonly onAgentSession?: (info: AgentSessionInfo) => void;
+  /** How this connection got its agent session; history is only pasted in for "new". */
+  private agentSessionOpenMode: AgentSessionOpenMode = "new";
+  /** True while `session/load` replays history: those updates are already in the relay. */
+  private replayingHistory = false;
   private readonly extractProviderMeta?: (
     initResult: unknown,
     newSessionResult: unknown
@@ -1568,6 +1608,8 @@ export class LiveAcpConnection {
     this.initialEffort = options.initialEffort;
     this.initialAcpConfig = options.initialAcpConfig;
     this.initialRepoName = options.initialRepoName;
+    this.resumeAgentSessionId = options.resumeAgentSessionId?.trim() || null;
+    this.onAgentSession = options.onAgentSession;
     this.extractProviderMeta = options.extractProviderMeta;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_ACP_TIMEOUT_MS;
     this.turnMaxMs = options.turnMaxMs ?? DEFAULT_TURN_MAX_MS;
@@ -1899,7 +1941,7 @@ export class LiveAcpConnection {
       }
 
       const turn = this.activeTurn;
-      if (!turn || turn.settled) {
+      if (!turn || turn.settled || this.replayingHistory) {
         return;
       }
       turn.noteActivity();
@@ -2091,6 +2133,38 @@ export class LiveAcpConnection {
     };
   }
 
+  /**
+   * Reopens the stored agent session when the agent supports it. Returns null (start a new
+   * session) when there is nothing to reopen, the agent can't, or reopening fails.
+   */
+  private async reopenAgentSession(
+    sessionParams: Record<string, unknown>
+  ): Promise<{ agentSessionId: string; how: AgentSessionOpenMode; result: Record<string, unknown> | undefined } | null> {
+    const agentSessionId = this.resumeAgentSessionId;
+    if (!agentSessionId) {
+      return null;
+    }
+    const method = pickAgentSessionReopenMethod(this.agentCapabilities);
+    if (!method) {
+      return null;
+    }
+    this.replayingHistory = method === "session/load";
+    try {
+      const result = await this.sendRequest(method, { ...sessionParams, sessionId: agentSessionId });
+      return { agentSessionId, how: method === "session/resume" ? "resumed" : "loaded", result };
+    } catch {
+      // Missing transcript, unknown ID, agent error: fall back to a new session.
+      return null;
+    } finally {
+      this.replayingHistory = false;
+    }
+  }
+
+  /** How this connection's agent session was opened. */
+  getAgentSessionOpenMode(): AgentSessionOpenMode {
+    return this.agentSessionOpenMode;
+  }
+
   private async ensureInitialized(): Promise<void> {
     if (this.initPromise) {
       return await this.initPromise;
@@ -2108,16 +2182,30 @@ export class LiveAcpConnection {
         : {};
       this.authMethods = parseAuthMethods(initResult?.authMethods);
 
-      const newSessionResult = await this.sendRequest("session/new", {
+      const sessionParams = {
         ...(this.spec.sessionNewExtras ?? {}),
         cwd: this.spec.sessionCwd ?? this.spec.cwd ?? this.defaultRepoPath,
         mcpServers: []
-      });
-      const acpSessionId =
-        typeof newSessionResult?.sessionId === "string"
-          ? newSessionResult.sessionId
-          : this.defaultSessionId;
+      };
+      const reopened = await this.reopenAgentSession(sessionParams);
+      let newSessionResult: Record<string, unknown> | undefined;
+      let acpSessionId: string;
+      if (reopened) {
+        newSessionResult = reopened.result;
+        acpSessionId = reopened.agentSessionId;
+        this.agentSessionOpenMode = reopened.how;
+      } else {
+        newSessionResult = await this.sendRequest("session/new", sessionParams);
+        acpSessionId =
+          typeof newSessionResult?.sessionId === "string"
+            ? newSessionResult.sessionId
+            : this.defaultSessionId;
+        this.agentSessionOpenMode = "new";
+      }
       this.activeAcpSessionId = acpSessionId;
+      if (typeof newSessionResult?.sessionId === "string" || reopened) {
+        this.onAgentSession?.({ agentSessionId: acpSessionId, how: this.agentSessionOpenMode });
+      }
 
       this.configOptions = parseConfigOptions(newSessionResult?.configOptions);
       const parsedModes = parseModes(newSessionResult?.modes);
@@ -2423,7 +2511,11 @@ export class LiveAcpConnection {
             prompt: input.prompt,
             repoName: input.repoName,
             attachedScopePaths: input.attachedScopePaths,
-            priorMessages: options.includePriorHistory ? input.priorMessages : undefined,
+            // A reopened agent session already has its full history.
+            priorMessages:
+              options.includePriorHistory && this.agentSessionOpenMode === "new"
+                ? input.priorMessages
+                : undefined,
             fallbackImages:
               turnImages.length > 0 && !supportsImagePrompt ? turnImages : undefined,
             includeQuestionProtocol: !this.questionProtocolSent
@@ -2534,6 +2626,8 @@ export class StdioAcpRuntime implements AgentRuntime {
       initialEffort: input.effort,
       initialAcpConfig: input.acpConfig,
       initialRepoName: input.repoName,
+      resumeAgentSessionId: input.agentSessionId,
+      onAgentSession: input.onAgentSession,
       timeoutMs: this.timeoutMs,
       turnMaxMs: this.turnMaxMs,
       quietNoticeMs: this.quietNoticeMs
