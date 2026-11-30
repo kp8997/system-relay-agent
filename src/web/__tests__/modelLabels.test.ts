@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { defaultChoiceLabel, selectValue, withoutAgentDefault } from "../modelLabels.js";
+import {
+  defaultChoiceLabel,
+  groupModelChoices,
+  modelFamily,
+  selectValue,
+  withoutAgentDefault
+} from "../modelLabels.js";
 
 const claude = [
   { value: "default", name: "Default (recommended)", description: "Opus 5.5" },
@@ -22,5 +28,28 @@ describe("default model labels", () => {
     expect(selectValue("default")).toBe("");
     expect(selectValue(null)).toBe("");
     expect(selectValue("opus")).toBe("opus");
+  });
+});
+
+describe("model family groups", () => {
+  it("groups an Antigravity model list under Gemini, Claude and OpenAI headers", () => {
+    const groups = groupModelChoices([
+      { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+      { value: "claude-opus-5.5", name: "Claude Opus 5.5" },
+      { value: "gemini-3.8-flash", name: "Gemini 3.8 Flash" },
+      { value: "claude-sonnet-5.5", name: "Claude Sonnet 5.5" },
+      { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" }
+    ]);
+    expect(groups.map((group) => [group.label, group.choices.map((choice) => choice.value)])).toEqual([
+      ["Gemini", ["gemini-4-neon", "gemini-pro-orchestrator-neon", "gemini-3.8-flash"]],
+      ["Claude", ["claude-opus-5.5", "claude-sonnet-5.5"]],
+      ["OpenAI", ["gpt-oss-120b-medium"]]
+    ]);
+  });
+
+  it("recognises Claude aliases and puts unknown models under Other", () => {
+    expect(modelFamily({ value: "opus", name: "Opus 5.5" })).toBe("Claude");
+    expect(modelFamily({ value: "mystery-1", name: "Mystery" })).toBe("Other");
   });
 });

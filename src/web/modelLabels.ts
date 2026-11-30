@@ -30,3 +30,39 @@ export function withoutAgentDefault<T extends LabelledChoice>(choices: readonly 
 export function selectValue(value: string | null | undefined): string {
   return !value || value === AGENT_DEFAULT_VALUE ? "" : value;
 }
+
+export interface ModelGroup<T extends LabelledChoice> {
+  /** Short family header, e.g. "Claude". */
+  label: string;
+  choices: T[];
+}
+
+const MODEL_FAMILIES: ReadonlyArray<{ label: string; pattern: RegExp }> = [
+  { label: "Claude", pattern: /claude|opus|sonnet|haiku|fable/i },
+  { label: "Gemini", pattern: /gemini/i },
+  { label: "OpenAI", pattern: /gpt|\bo\d/i }
+];
+
+/** Which LLM family a model belongs to, from its id or display name; "Other" when unknown. */
+export function modelFamily(choice: LabelledChoice): string {
+  const haystack = `${choice.value} ${choice.name}`;
+  return MODEL_FAMILIES.find((family) => family.pattern.test(haystack))?.label ?? "Other";
+}
+
+/**
+ * Models under small family headers (Claude, Gemini, OpenAI, Other), for `<optgroup>`s.
+ * Groups appear in the order the agent first lists them; models keep their order inside a group.
+ */
+export function groupModelChoices<T extends LabelledChoice>(choices: readonly T[]): ModelGroup<T>[] {
+  const groups = new Map<string, T[]>();
+  for (const choice of choices) {
+    const label = modelFamily(choice);
+    const bucket = groups.get(label);
+    if (bucket) {
+      bucket.push(choice);
+    } else {
+      groups.set(label, [choice]);
+    }
+  }
+  return [...groups].map(([label, grouped]) => ({ label, choices: grouped }));
+}

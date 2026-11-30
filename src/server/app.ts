@@ -112,6 +112,12 @@ import {
 } from "./config.js";
 import type { RelayDatabase } from "./db.js";
 import {
+  createDockerSocketGet,
+  createServerMetricsCollector,
+  type DiskTarget,
+  type ServerMetricsCollector
+} from "./serverMetrics.js";
+import {
   buildDocumentPreview,
   deleteOriginalDocument,
   migrateOriginalsFolder,
@@ -247,6 +253,8 @@ export interface RelayAppDependencies {
   verificationContainerRunner?: VerificationRunnerDeps["runContainer"];
   /** fetch override for Google Drive (tests). */
   driveFetch?: typeof fetch;
+  /** Host/container metrics for the Monitor tab (tests inject a fake). */
+  serverMetrics?: ServerMetricsCollector;
 }
 
 export interface RunningRelayServer {
@@ -573,6 +581,16 @@ async function readBoundedRequestBuffer(req: Request, maxBytes: number): Promise
   return Buffer.concat(chunks, totalBytes);
 }
 
+/** Disks worth watching: where the repos live, where the relay keeps its data, and Docker's own. */
+function serverDiskTargets(config: ServerConfig): DiskTarget[] {
+  const targets: DiskTarget[] = [{ label: "Workspace", path: path.dirname(path.resolve(config.reposRoot)) }];
+  if (config.dbPath !== ":memory:") {
+    targets.push({ label: "Relay data", path: path.dirname(path.resolve(config.dbPath)) });
+  }
+  targets.push({ label: "System", path: "/" });
+  return targets;
+}
+
 export function createRelayApp(dependencies: RelayAppDependencies): Hono<{
   Variables: AuthVariables;
 }> {
@@ -599,7 +617,8 @@ function createRelayAppWithResolvedRuntime(
     skillsGitCloneImpl,
     pushSend,
     verificationContainerRunner,
-    driveFetch
+    driveFetch,
+    serverMetrics: providedServerMetrics
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -719,6 +738,18 @@ function createRelayAppWithResolvedRuntime(
       user
     };
     return c.json(payload, healthy ? 200 : 503);
+  });
+
+  const serverMetrics =
+    providedServerMetrics ??
+    createServerMetricsCollector({
+      disks: serverDiskTargets(config),
+      dockerGet: createDockerSocketGet(process.env.DOCKER_SOCKET?.trim() || "/var/run/docker.sock")
+    });
+
+  app.get("/api/server-metrics", async (c) => {
+    c.header("Cache-Control", "no-store");
+    return c.json(await serverMetrics.snapshot());
   });
 
   app.get("/api/repos", (c) => {

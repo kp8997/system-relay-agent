@@ -3,6 +3,49 @@ import { ChatWorkspace } from "./ChatWorkspace";
 import { fetchHealth, type HealthState } from "./healthClient";
 import { IconButton } from "./IconButton";
 import { RefreshCwIcon } from "./icons";
+import { MonitorView } from "./MonitorView";
+
+/** Top-level areas of the app. "agent" is everything chat/task related; more can join later. */
+export type AppTab = "agent" | "monitor";
+
+const APP_TABS: ReadonlyArray<{ id: AppTab; label: string }> = [
+  { id: "agent", label: "Agent" },
+  { id: "monitor", label: "Monitor" }
+];
+
+const APP_TAB_STORAGE_KEY = "relay.appTab";
+
+function readStoredTab(): AppTab {
+  try {
+    const stored = window.localStorage.getItem(APP_TAB_STORAGE_KEY);
+    return APP_TABS.some((tab) => tab.id === stored) ? (stored as AppTab) : "agent";
+  } catch {
+    return "agent";
+  }
+}
+
+function AppTabs({ value, onChange }: { value: AppTab; onChange: (tab: AppTab) => void }) {
+  return (
+    <nav aria-label="App sections" className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950/60 p-0.5">
+      {APP_TABS.map((tab) => {
+        const selected = tab.id === value;
+        return (
+          <button
+            key={tab.id}
+            type="button"
+            aria-current={selected ? "page" : undefined}
+            onClick={() => onChange(tab.id)}
+            className={`min-h-9 rounded-md px-3 text-xs font-medium focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-7 ${
+              selected ? "bg-zinc-800 text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            {tab.label}
+          </button>
+        );
+      })}
+    </nav>
+  );
+}
 
 const STATUS_BADGE: Record<HealthState["kind"], { label: string; className: string }> = {
   loading: {
@@ -79,6 +122,15 @@ function StatusAlert({ tone, title, message, hint, onRetry }: StatusAlertProps) 
 
 export function App() {
   const [state, setState] = useState<HealthState>({ kind: "loading" });
+  const [tab, setTab] = useState<AppTab>(readStoredTab);
+  const selectTab = useCallback((next: AppTab) => {
+    setTab(next);
+    try {
+      window.localStorage.setItem(APP_TAB_STORAGE_KEY, next);
+    } catch {
+      // Private mode: the tab just won't be remembered.
+    }
+  }, []);
   const activeControllerRef = useRef<AbortController | null>(null);
 
   const loadHealth = useCallback(async () => {
@@ -116,6 +168,8 @@ export function App() {
               {badge.label}
             </span>
           </div>
+
+          {state.kind === "connected" && <AppTabs value={tab} onChange={selectTab} />}
 
           {state.kind === "connected" && (
             <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
@@ -179,7 +233,18 @@ export function App() {
           />
         )}
 
-        {state.kind === "connected" && <ChatWorkspace />}
+        {state.kind === "connected" && (
+          <>
+            {/* The agent workspace stays mounted while Monitor is open so live streams and drafts survive. */}
+            <div
+              hidden={tab !== "agent"}
+              className={tab === "agent" ? "flex min-h-0 flex-1 flex-col" : undefined}
+            >
+              <ChatWorkspace />
+            </div>
+            {tab === "monitor" && <MonitorView />}
+          </>
+        )}
       </main>
     </div>
   );
