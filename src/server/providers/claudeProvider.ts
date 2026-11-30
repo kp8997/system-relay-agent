@@ -1,5 +1,10 @@
 import { CLAUDE_ALLOWED_PROXY_HOSTS } from "../../proxy/allowlist.js";
-import { parseClaudeUsageMarkdown, runClaudeUsageProbe } from "./claudeUsage.js";
+import {
+  ClaudeUsageApiError,
+  fetchClaudeOAuthUsage,
+  parseClaudeUsageMarkdown,
+  runClaudeUsageProbe
+} from "./claudeUsage.js";
 import type {
   AgentProviderAdapter,
   ProviderCredentialResolution,
@@ -40,6 +45,8 @@ export interface CreateClaudeProviderOptions {
   configVolume?: string;
   /** Override the `/usage` probe (tests). */
   usageProbe?: typeof runClaudeUsageProbe;
+  /** Override the OAuth usage endpoint call (tests). */
+  usageApi?: typeof fetchClaudeOAuthUsage;
 }
 
 export function createClaudeProviderAdapter(
@@ -147,6 +154,34 @@ export function createClaudeProviderAdapter(
           summaryNote: "API keys bill per use: there are no 5-hour or weekly plan limits to show."
         };
       }
+      // Preferred: Anthropic's usage endpoint answers the 5-hour and weekly windows together,
+      // without a sandbox or model tokens. Live turns only report the window nearest its limit.
+      const oauthToken = credentials.containerSecrets[CLAUDE_OAUTH_TOKEN_ENV_KEY];
+      let apiFailure: string | null = null;
+      try {
+        const buckets = await (options.usageApi ?? fetchClaudeOAuthUsage)({
+          token: oauthToken,
+          ...(ctx.signal ? { signal: ctx.signal } : {})
+        });
+        if (buckets.length > 0) {
+          return {
+            status: "available",
+            tier: ctx.cachedTier ?? null,
+            groups: [{ id: "claude-plan", name: "Claude plan", models: [], buckets }],
+            source: "api",
+            fetchedAt,
+            summaryNote: "From Anthropic's plan usage endpoint (no model tokens used)."
+          };
+        }
+        apiFailure = "Anthropic's usage endpoint returned no plan windows.";
+      } catch (error) {
+        apiFailure =
+          error instanceof ClaudeUsageApiError && (error.httpStatus === 401 || error.httpStatus === 403)
+            ? `Anthropic's usage endpoint refused this token (${error.httpStatus}).`
+            : error instanceof Error
+              ? error.message.slice(0, 200)
+              : "Anthropic's usage endpoint failed.";
+      }
       const image = ctx.image?.trim() || options.defaultImage?.trim() || "system-relay-sandbox:latest";
       const secretNames = Object.keys(credentials.containerSecrets);
       const args = [
@@ -187,7 +222,7 @@ export function createClaudeProviderAdapter(
             groups: [],
             source: "cli_usage",
             fetchedAt,
-            summaryNote: CLAUDE_LIMITS_PENDING_NOTE
+            summaryNote: apiFailure ? `${CLAUDE_LIMITS_PENDING_NOTE} (${apiFailure})` : CLAUDE_LIMITS_PENDING_NOTE
           };
         }
         return {
@@ -204,7 +239,9 @@ export function createClaudeProviderAdapter(
           groups: [],
           source: "cli_usage",
           fetchedAt,
-          error: error instanceof Error ? error.message.slice(0, 300) : "Claude usage probe failed"
+          error: `${apiFailure ? `${apiFailure} ` : ""}${
+            error instanceof Error ? error.message.slice(0, 300) : "Claude usage probe failed"
+          }`
         };
       }
     },

@@ -94,6 +94,109 @@ export function parseClaudeUsageMarkdown(
   };
 }
 
+/**
+ * Claude plan usage from Anthropic's OAuth usage endpoint — the same source Claude Code's own
+ * `/usage` reads. It answers every window at once (5-hour and weekly) without spending model
+ * tokens, unlike the live `rate_limit_event`, which only carries the window closest to its limit.
+ *
+ *   GET https://api.anthropic.com/api/oauth/usage
+ *   { "five_hour": { "utilization": 42.0, "resets_at": "2026-11-29T15:00:00Z" },
+ *     "seven_day": { "utilization": 18.0, "resets_at": "2026-12-03T09:00:00Z" },
+ *     "seven_day_opus": null, ... }
+ */
+export const CLAUDE_OAUTH_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
+
+const OAUTH_USAGE_WINDOWS: Array<{ key: string; label: string; window: "5h" | "weekly" }> = [
+  { key: "five_hour", label: "5-hour limit", window: "5h" },
+  { key: "seven_day", label: "Weekly · all models", window: "weekly" },
+  { key: "seven_day_opus", label: "Weekly · Opus", window: "weekly" },
+  { key: "seven_day_sonnet", label: "Weekly · Sonnet", window: "weekly" }
+];
+
+/** Parse the OAuth usage JSON into quota buckets (unknown or empty windows are skipped). */
+export function parseClaudeOAuthUsage(body: unknown): ProviderQuotaBucket[] {
+  if (!body || typeof body !== "object") {
+    return [];
+  }
+  const record = body as Record<string, unknown>;
+  const buckets: ProviderQuotaBucket[] = [];
+  for (const { key, label, window } of OAUTH_USAGE_WINDOWS) {
+    const entry = record[key];
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const { utilization, resets_at: resetsAt } = entry as { utilization?: unknown; resets_at?: unknown };
+    if (typeof utilization !== "number" || !Number.isFinite(utilization)) {
+      continue;
+    }
+    const used = Math.max(0, Math.min(100, utilization));
+    const resetMs = typeof resetsAt === "string" ? Date.parse(resetsAt) : Number.NaN;
+    buckets.push({
+      id: `claude-${key.replace(/_/g, "-")}`,
+      label,
+      window,
+      windowLabel: window === "5h" ? "5h" : "Weekly",
+      remainingFraction: Math.round((100 - used) * 100) / 10_000,
+      usedValue: used,
+      limitValue: 100,
+      unit: "%",
+      resetAt: Number.isFinite(resetMs) ? new Date(resetMs).toISOString() : null
+    });
+  }
+  return buckets;
+}
+
+export class ClaudeUsageApiError extends Error {
+  constructor(
+    message: string,
+    readonly httpStatus: number | null
+  ) {
+    super(message);
+    this.name = "ClaudeUsageApiError";
+  }
+}
+
+export interface ClaudeUsageApiOptions {
+  token: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/** Read the plan windows for a subscription token. Throws {@link ClaudeUsageApiError}. */
+export async function fetchClaudeOAuthUsage(options: ClaudeUsageApiOptions): Promise<ProviderQuotaBucket[]> {
+  const timeout = AbortSignal.timeout(options.timeoutMs ?? 10_000);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  let response: Response;
+  try {
+    response = await (options.fetchImpl ?? fetch)(CLAUDE_OAUTH_USAGE_URL, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${options.token}`,
+        "anthropic-beta": "oauth-2025-04-20",
+        Accept: "application/json"
+      },
+      signal
+    });
+  } catch (error) {
+    throw new ClaudeUsageApiError(
+      `Claude usage request failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 300),
+      null
+    );
+  }
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => "")).replace(/\s+/g, " ").trim().slice(0, 200);
+    throw new ClaudeUsageApiError(`Claude usage request returned ${response.status}${detail ? `: ${detail}` : ""}`, response.status);
+  }
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    throw new ClaudeUsageApiError("Claude usage response was not JSON", response.status);
+  }
+  return parseClaudeOAuthUsage(body);
+}
+
 export interface ClaudeUsageProbeOptions {
   command: string;
   args: string[];
