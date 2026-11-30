@@ -63,6 +63,20 @@ afterEach(() => {
 });
 
 describe("Docker Sandbox Launcher", () => {
+  it("mounts the shared pnpm store and points pnpm at it, or leaves it out when off (plan 22)", () => {
+    const base = {
+      image: "system-relay-sandbox:v1",
+      reposRoot: "/srv/agent-workspace/repos",
+      contextRoot: "/srv/agent-workspace/context",
+      uploadedDocsRoot: "/srv/agent-workspace/uploaded_documents"
+    };
+    const withStore = buildDockerSandboxArgs({ ...base, packageStoreVolume: "system-relay-pnpm-store" }, "alpha").join(" ");
+    expect(withStore).toContain("-v system-relay-pnpm-store:/pnpm-store");
+    expect(withStore).toContain("-e npm_config_store_dir=/pnpm-store");
+    expect(buildDockerSandboxArgs(base, "alpha").join(" ")).not.toContain("pnpm-store");
+    expect(loadServerConfig({ SANDBOX_PACKAGE_STORE_VOLUME: "off" }).sandbox?.packageStoreVolume).toBeUndefined();
+  });
+
   it("builds hardened docker run args with cgroup limits, internal network, proxy/XDG envs, oauth volume, and workspace mounts", () => {
     const args = buildDockerSandboxArgs(
       {
@@ -368,6 +382,7 @@ describe("Docker Sandbox Launcher", () => {
       proxyUrl: "http://relay-proxy:3128",
       verifyProxyUrl: "http://relay-proxy:3129",
       oauthVolume: "system-relay-gemini-oauth",
+      packageStoreVolume: "system-relay-pnpm-store",
       contextRoot: "./workspace/context",
       uploadedDocsRoot: "./workspace/uploaded_documents",
       uid: 1001,
@@ -406,6 +421,7 @@ describe("Docker Sandbox Launcher", () => {
       proxyUrl: "http://172.30.0.2:3128",
       verifyProxyUrl: "http://172.30.0.2:3129",
       oauthVolume: "/var/lib/relay/gemini-oauth",
+      packageStoreVolume: "system-relay-pnpm-store",
       contextRoot: "/srv/agent-workspace/context",
       uploadedDocsRoot: "/srv/agent-workspace/uploaded_documents",
       uid: 1002,

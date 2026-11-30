@@ -89,7 +89,7 @@ import type {
   InitRepoRequest,
   UpsertPullRequestRequest
 } from "../shared/chat.js";
-import { PUSH_NOTIFICATION_KINDS } from "../shared/chat.js";
+import { PUSH_NOTIFICATION_KINDS, SESSION_AUTONOMY_LEVELS, type SessionAutonomy } from "../shared/chat.js";
 import type { HealthResponse } from "../shared/health.js";
 import {
   AcpConfigError,
@@ -150,6 +150,7 @@ import {
 } from "./documents.js";
 import { createSessionEventBus, type SessionEventBus } from "./eventBus.js";
 import { createNotificationHub } from "./notificationHub.js";
+import { autoApproves } from "./autonomy.js";
 import { createBackgroundTaskTracker } from "./backgroundTaskTracker.js";
 import {
   createDockerAgentStorageRunner,
@@ -2734,8 +2735,17 @@ function createRelayAppWithResolvedRuntime(
         409
       );
     }
+    if (body.autonomy !== undefined) {
+      if (!SESSION_AUTONOMY_LEVELS.includes(body.autonomy)) {
+        return c.json(errorBody("bad_request", 'autonomy must be "ask", "auto" or "full"'), 400);
+      }
+      if (detail.session.origin === "auto") {
+        return c.json(errorBody("bad_request", "Task sessions follow their task's autonomy"), 400);
+      }
+    }
+    // Autonomy may change mid-turn too: switching to Auto is how you stop the prompts.
     const presentationOnly = Object.keys(body).every(
-      (key) => key === "title" || key === "pinned" || key === "providerId"
+      (key) => key === "title" || key === "pinned" || key === "providerId" || key === "autonomy"
     );
 
     if (!presentationOnly && activeTurns.has(sessionId)) {
@@ -2748,6 +2758,10 @@ function createRelayAppWithResolvedRuntime(
     }
     if (typeof body.pinned === "boolean") {
       db.setSessionPinned(sessionId, body.pinned);
+    }
+    if (body.autonomy !== undefined) {
+      db.setSessionAutonomy(sessionId, body.autonomy);
+      approvePendingByAutonomy(sessionId, body.autonomy);
     }
     if (presentationOnly) {
       const refreshed = db.getSession(sessionId, { limit: 1 });
@@ -3772,14 +3786,16 @@ function createRelayAppWithResolvedRuntime(
               }
             }
 
-            // Auto (task) sessions: the task's autonomy may answer without a human.
+            // Task sessions follow the task's autonomy; chat sessions their own (plan 22).
+            // Both are read fresh, so changing them mid-turn applies to the next request.
             const taskAutonomy = currentTaskAutonomy();
-            const autoApproved =
-              taskAutonomy === "full" ||
-              (taskAutonomy === "auto_edits" &&
-                classification.accessMode === "write" &&
-                !classification.command &&
-                !classification.noteProposal);
+            const autoApproved = autoApproves(
+              {
+                task: taskAutonomy,
+                session: taskAutonomy === null ? db.getSessionAutonomy(sessionId) : null
+              },
+              classification
+            );
 
             let decision: ApprovalDecision;
             if (autoApproved) {
@@ -4582,6 +4598,27 @@ function createRelayAppWithResolvedRuntime(
     };
     return c.json(payload, 200);
   });
+
+  /** Plan 22: after autonomy is raised, answer the waiting prompts it now covers. */
+  function approvePendingByAutonomy(sessionId: string, autonomy: SessionAutonomy): void {
+    for (const approval of db.getSession(sessionId, { limit: 1 })?.pendingApprovals ?? []) {
+      const detail = approval.detail ?? {};
+      const request = {
+        tier: approval.tier,
+        accessMode: detail.accessMode === "read" ? ("read" as const) : ("write" as const),
+        ...(typeof detail.command === "string" ? { command: detail.command } : {}),
+        ...(detail.noteProposal ? { noteProposal: detail.noteProposal } : {})
+      };
+      if (!autoApproves({ task: null, session: autonomy }, request)) {
+        continue;
+      }
+      const outcome = db.resolveApproval(sessionId, approval.id, "approve");
+      if (outcome.outcome === "resolved") {
+        safeAppendAndPublish(sessionId, "approval_resolved", { approval: outcome.approval });
+        pendingApprovalWaiters.get(approval.id)?.resolve("approve");
+      }
+    }
+  }
 
   app.post("/api/sessions/:id/approvals/:approvalId", async (c) => {
     const sessionId = c.req.param("id");

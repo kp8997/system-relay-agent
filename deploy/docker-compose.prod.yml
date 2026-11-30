@@ -116,6 +116,8 @@ services:
       SANDBOX_NETWORK: ${SANDBOX_NETWORK:-system-relay-internal}
       SANDBOX_PROXY_URL: ${SANDBOX_PROXY_URL:-http://relay-proxy:3128}
       SANDBOX_OAUTH_VOLUME: ${SANDBOX_OAUTH_VOLUME:-system-relay-gemini-oauth}
+      # Plan 22: shared pnpm store for agent installs ("off" = none).
+      SANDBOX_PACKAGE_STORE_VOLUME: ${SANDBOX_PACKAGE_STORE_VOLUME:-system-relay-pnpm-store}
       SANDBOX_UID: "${SANDBOX_UID:-1001}"
       SANDBOX_GID: "${SANDBOX_GID:-1001}"
       SANDBOX_MEMORY: ${SANDBOX_MEMORY:-2g}

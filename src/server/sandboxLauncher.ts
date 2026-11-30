@@ -56,7 +56,15 @@ export interface SandboxConfig {
   pidsLimit: number;
   warmIdleMs: number;
   maxWarmSessions: number;
+  /**
+   * Plan 22: Docker volume for the shared pnpm store at /pnpm-store (the root filesystem is
+   * read-only), so installs in any session reuse downloaded packages. Unset = no store volume.
+   */
+  packageStoreVolume?: string;
 }
+
+export const CONTAINER_PACKAGE_STORE_DIR = "/pnpm-store";
+export const DEFAULT_SANDBOX_PACKAGE_STORE_VOLUME = "system-relay-pnpm-store";
 
 export interface DockerSandboxOptions extends Partial<SandboxConfig> {
   reposRoot: string;
@@ -227,6 +235,17 @@ export function buildDockerSandboxArgs(
   const memoryLimit = assertValidMemoryLimit(options.memoryLimit ?? DEFAULT_SANDBOX_MEMORY);
   const cpus = assertValidCpus(options.cpus ?? DEFAULT_SANDBOX_CPUS);
   const pidsLimit = assertPositiveInt(options.pidsLimit ?? DEFAULT_SANDBOX_PIDS_LIMIT, "pidsLimit");
+  const packageStoreVolume = options.packageStoreVolume
+    ? assertNonFlagOption(options.packageStoreVolume, "packageStoreVolume")
+    : null;
+  const packageStoreArgs = packageStoreVolume
+    ? [
+        "-v",
+        `${packageStoreVolume}:${CONTAINER_PACKAGE_STORE_DIR}`,
+        "-e",
+        `npm_config_store_dir=${CONTAINER_PACKAGE_STORE_DIR}`
+      ]
+    : [];
 
   const adapter =
     options.provider ??
@@ -424,6 +443,7 @@ export function buildDockerSandboxArgs(
     "XDG_STATE_HOME=/tmp/.local/state",
     "-e",
     "npm_config_cache=/tmp/.npm",
+    ...packageStoreArgs,
     ...ghEnvArgs,
     ...secretEnvArgs,
     ...adapterEnvArgs,

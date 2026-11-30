@@ -8,6 +8,7 @@ import {
   type ApprovalRecord,
   type ApprovalStatus,
   type ApprovalTier,
+  type SessionAutonomy,
   type ArtifactKind,
   type ArtifactRecord,
   type AttachedResource,
@@ -290,6 +291,9 @@ export interface RelayDatabase {
   /** Agent-provided title; ignored once the user has renamed the session. */
   applyAgentTitle(sessionId: string, title: string): boolean;
   setSessionPinned(sessionId: string, pinned: boolean): SessionRecord | null;
+  /** Plan 22: not activity, so `updated_at` stays (it would also reset the archive clock). */
+  setSessionAutonomy(sessionId: string, autonomy: SessionAutonomy): SessionRecord | null;
+  getSessionAutonomy(sessionId: string): SessionAutonomy | null;
   getSessionFootprint(sessionId: string): SessionFootprint;
   sessionHasMessages(sessionId: string): boolean;
   listEmptySessionIdsCreatedBefore(isoTimestamp: string): string[];
@@ -404,6 +408,7 @@ interface SessionRow {
   pinned_at?: string | null;
   origin?: string | null;
   task_id?: string | null;
+  autonomy?: string | null;
 }
 
 interface TurnUsageRow {
@@ -521,7 +526,9 @@ const SESSIONS_TABLE_SQL = `
   agent_session_id TEXT,
   -- Plan 21: set while the session's events and agent files live in the archive bucket.
   archived_at TEXT,
-  archive_key TEXT
+  archive_key TEXT,
+  -- Plan 22: ask | auto | full
+  autonomy TEXT NOT NULL DEFAULT 'ask'
 `;
 
 const EVENTS_TABLE_SQL = `
@@ -1029,7 +1036,8 @@ function mapSessionRow(row: SessionRow): SessionRecord {
     updatedAt: row.updated_at,
     pinnedAt: row.pinned_at ?? null,
     origin: row.origin === "auto" ? "auto" : "manual",
-    taskId: row.task_id ?? null
+    taskId: row.task_id ?? null,
+    autonomy: row.autonomy === "auto" || row.autonomy === "full" ? row.autonomy : "ask"
   };
 }
 
@@ -1669,6 +1677,10 @@ function ensureSessionV11Columns(db: Database.Database): void {
     if (!columns.has("archive_key")) {
       db.exec("ALTER TABLE sessions ADD COLUMN archive_key TEXT;");
     }
+    // Plan 22: chat session autonomy.
+    if (!columns.has("autonomy")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN autonomy TEXT NOT NULL DEFAULT 'ask';");
+    }
     db.exec(`
       INSERT INTO schema_meta (key, value) VALUES ('schema_version', '${CURRENT_SCHEMA_VERSION}')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
@@ -1827,20 +1839,20 @@ export function createDatabase(dbPath: string): RelayDatabase {
   `);
   const listSessionsStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy
     FROM sessions
     ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC, activity_seq DESC
   `);
   const listNonEmptySessionsStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy
     FROM sessions s
     WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)
     ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC, activity_seq DESC
   `);
   const getSessionStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy
     FROM sessions
     WHERE id = ?
   `);
@@ -2986,7 +2998,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
         updatedAt: now,
         pinnedAt: null,
         origin: input.origin === "auto" ? "auto" : "manual",
-        taskId: input.taskId ?? null
+        taskId: input.taskId ?? null,
+        autonomy: "ask"
       };
     },
     updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null {
@@ -3019,6 +3032,20 @@ export function createDatabase(dbPath: string): RelayDatabase {
         providerId: row.provider_id || DEFAULT_PROVIDER_ID,
         agentSessionId: row.agent_session_id
       }));
+    },
+    setSessionAutonomy(sessionId: string, autonomy: SessionAutonomy): SessionRecord | null {
+      if (db.prepare("UPDATE sessions SET autonomy = ? WHERE id = ?").run(autonomy, sessionId).changes === 0) {
+        return null;
+      }
+      const row = getSessionStmt.get(sessionId) as SessionRow | undefined;
+      return row ? mapSessionRow(row) : null;
+    },
+    getSessionAutonomy(sessionId: string): SessionAutonomy | null {
+      const row = db.prepare("SELECT autonomy FROM sessions WHERE id = ?").get(sessionId) as
+        | { autonomy: string }
+        | undefined;
+      if (!row) return null;
+      return row.autonomy === "auto" || row.autonomy === "full" ? row.autonomy : "ask";
     },
     renameSession(sessionId: string, title: string): SessionRecord | null {
       const result = renameSessionStmt.run(title, sessionId);

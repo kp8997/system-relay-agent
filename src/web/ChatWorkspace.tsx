@@ -21,6 +21,7 @@ import {
   type ReasoningEffort,
   type RepoSummary,
   type SessionEvent,
+  type SessionAutonomy,
   type SessionMode,
   type SessionRecord,
   type SessionUsageContext,
@@ -30,6 +31,13 @@ import {
   type TurnToolCallRecord,
   type TurnUsageRecord
 } from "../shared/chat.js";
+
+/** Plan 22: what each autonomy level lets the agent do in a chat session without asking. */
+const AUTONOMY_HINTS: Record<SessionAutonomy, string> = {
+  ask: "Ask first: approve edits and commands yourself",
+  auto: "Auto: edits, commands, package installs and commits run without asking; deletes, pushes and PRs still ask",
+  full: "Full auto: everything runs without asking (still inside the sandbox)"
+};
 import {
   answerSessionQuestion,
   cancelSessionTurn,
@@ -2463,6 +2471,20 @@ export function ChatWorkspace() {
     }
   };
 
+  /** Plan 22: allowed mid-turn, since switching to Auto is how you stop the prompts. */
+  const handleSetAutonomy = async (autonomy: SessionAutonomy) => {
+    if (!activeSession) {
+      return;
+    }
+    setWorkspaceError(null);
+    try {
+      const updated = await updateSession(activeSession.id, { autonomy });
+      setSessions((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : "Failed to change autonomy");
+    }
+  };
+
   const handleAttachActive = (resource: AttachedResource) => {
     if (!activeSession) {
       return;
@@ -4051,6 +4073,20 @@ export function ChatWorkspace() {
                           Execute
                         </button>
                       </div>
+
+                      {activeSession.origin !== "auto" && (
+                        <select
+                          aria-label="Autonomy"
+                          value={activeSession.autonomy ?? "ask"}
+                          onChange={(e) => void handleSetAutonomy(e.target.value as SessionAutonomy)}
+                          title={AUTONOMY_HINTS[activeSession.autonomy ?? "ask"]}
+                          className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-base text-zinc-200 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8 sm:text-xs"
+                        >
+                          <option value="ask">Ask first</option>
+                          <option value="auto">Auto</option>
+                          <option value="full">Full auto</option>
+                        </select>
+                      )}
 
                       <select
                         aria-label="Session model"

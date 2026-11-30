@@ -19,6 +19,13 @@ RUN npm install -g --no-audit --no-fund "@agentclientprotocol/claude-agent-acp@$
   && npm cache clean --force \
   && command -v claude-agent-acp
 
+# Plan 22: pnpm for the agents' own installs and checks (corepack can't download through the
+# proxy). The store lives on a shared volume at /pnpm-store (see SANDBOX_PACKAGE_STORE_VOLUME).
+ARG PNPM_VERSION=12.25.0
+RUN npm install -g --no-audit --no-fund "pnpm@${PNPM_VERSION}" \
+  && npm cache clean --force \
+  && command -v pnpm
+
 # Verification jobs (Phase 13): Playwright with the slim headless-only Chromium, plus the
 # relay-verify runner. Browsers live in a shared, read-only path the agent user can use.
 ARG PLAYWRIGHT_VERSION=1.65.1
@@ -35,8 +42,9 @@ ENV NODE_PATH=/usr/local/lib/node_modules
 
 RUN groupadd --gid "${AGENT_GID}" relay-agent \
   && useradd --uid "${AGENT_UID}" --gid "${AGENT_GID}" --create-home --home-dir /home/relay-agent --shell /bin/bash relay-agent \
-  && mkdir -p /home/relay-agent/.gemini /home/relay-agent/.gemini/config/skills /home/relay-agent/.claude/skills /workspace/repos /workspace/context /workspace/uploaded_documents \
-  && chown -R "${AGENT_UID}:${AGENT_GID}" /home/relay-agent /workspace
+  && mkdir -p /home/relay-agent/.gemini /home/relay-agent/.gemini/config/skills /home/relay-agent/.claude/skills /workspace/repos /workspace/context /workspace/uploaded_documents /pnpm-store \
+  && touch /pnpm-store/.relay-store \
+  && chown -R "${AGENT_UID}:${AGENT_GID}" /home/relay-agent /workspace /pnpm-store
 
 ENV HOME=/home/relay-agent
 ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
