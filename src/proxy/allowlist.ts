@@ -107,6 +107,8 @@ export interface ValidateProxyDestinationOptions {
   allowedHosts?: ReadonlySet<string> | readonly string[];
   allowedPorts?: ReadonlySet<number> | readonly number[];
   lookupAll?: LookupAll;
+  /** Plan 23 B2: asked about hosts outside the list (the relay may prompt the user). */
+  askHost?: (hostname: string) => Promise<boolean>;
 }
 
 export interface ValidatedProxyDestination {
@@ -417,13 +419,18 @@ export async function validateProxyDestinations(
   }
 
   const allowedHostSet = toNormalizedHostSet(options.allowedHosts);
-  if (!isAllowedHost(hostname, allowedHostSet)) {
+  const listed = isAllowedHost(hostname, allowedHostSet);
+  if (!listed && !options.askHost) {
     throw new ProxyDeniedError(`Target host "${hostname}" is not in the outbound allowlist`);
   }
 
   const allowedPortSet = toAllowedPortSet(options.allowedPorts);
   if (!Number.isInteger(options.port) || !allowedPortSet.has(options.port)) {
     throw new ProxyDeniedError(`Target port "${options.port}" is not allowed`);
+  }
+
+  if (!listed && !(await options.askHost!(hostname).catch(() => false))) {
+    throw new ProxyDeniedError(`Target host "${hostname}" was not approved for this session`);
   }
 
   const lookupAll = options.lookupAll ?? defaultLookupAll;
