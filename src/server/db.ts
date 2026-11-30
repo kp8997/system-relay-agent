@@ -62,6 +62,7 @@ import {
   PUSH_NOTIFICATION_KINDS
 } from "../shared/chat.js";
 import { createStorageJobStore, STORAGE_JOBS_TABLE_SQL, type StorageJobStore } from "./storage/jobStore.js";
+import { createSessionArchiveStore, type SessionArchiveStore } from "./storage/sessionArchiveStore.js";
 
 export interface CreateSessionInput {
   repoName?: string | null;
@@ -271,6 +272,8 @@ export interface RelayDatabase {
   backupTo(destinationPath: string): Promise<void>;
   /** Plan 21: the storage worker's job outbox. */
   storageJobs: StorageJobStore;
+  /** Plan 21: archiving sessions' events (and, through the worker, their agent files). */
+  sessionArchive: SessionArchiveStore;
   createSession(input: CreateSessionInput): SessionRecord;
   updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null;
   listSessions(options?: ListSessionsOptions): SessionRecord[];
@@ -515,7 +518,10 @@ const SESSIONS_TABLE_SQL = `
   title_locked INTEGER NOT NULL DEFAULT 0,
   origin TEXT NOT NULL DEFAULT 'manual',
   task_id TEXT,
-  agent_session_id TEXT
+  agent_session_id TEXT,
+  -- Plan 21: set while the session's events and agent files live in the archive bucket.
+  archived_at TEXT,
+  archive_key TEXT
 `;
 
 const EVENTS_TABLE_SQL = `
@@ -1655,6 +1661,13 @@ function ensureSessionV11Columns(db: Database.Database): void {
     // Plan 20: the agent's own session ID, so a cold start reopens it instead of starting fresh.
     if (!columns.has("agent_session_id")) {
       db.exec("ALTER TABLE sessions ADD COLUMN agent_session_id TEXT;");
+    }
+    // Plan 21: archived sessions.
+    if (!columns.has("archived_at")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN archived_at TEXT;");
+    }
+    if (!columns.has("archive_key")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN archive_key TEXT;");
     }
     db.exec(`
       INSERT INTO schema_meta (key, value) VALUES ('schema_version', '${CURRENT_SCHEMA_VERSION}')
@@ -2926,6 +2939,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
       await db.backup(destinationPath);
     },
     storageJobs: createStorageJobStore(db),
+    sessionArchive: createSessionArchiveStore(db),
     createSession(input: CreateSessionInput): SessionRecord {
       const id = randomUUID();
       const now = new Date().toISOString();
