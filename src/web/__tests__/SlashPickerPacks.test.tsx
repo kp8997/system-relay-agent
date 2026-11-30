@@ -187,6 +187,29 @@ describe("ChatWorkspace Pack-Aware Slash Command Picker (#44)", () => {
     });
   });
 
+  it("sends the prompt on Enter and keeps Shift+Enter for a newline", async () => {
+    render(<ChatWorkspace />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /UI cleanup/ }));
+    const promptInput = (await screen.findByLabelText("Prompt")) as HTMLTextAreaElement;
+    const fetchMock = vi.mocked(fetch);
+    const sentMessages = () =>
+      fetchMock.mock.calls.filter(
+        ([input, init]) =>
+          String(input).endsWith("/api/sessions/sess-1/messages") && init?.method === "POST"
+      );
+
+    fireEvent.change(promptInput, { target: { value: "first line" } });
+    fireEvent.keyDown(promptInput, { key: "Enter", shiftKey: true });
+    expect(sentMessages()).toHaveLength(0);
+
+    fireEvent.keyDown(promptInput, { key: "Enter" });
+    await waitFor(() => {
+      expect(sentMessages()).toHaveLength(1);
+    });
+    expect(JSON.parse(String(sentMessages()[0]![1]!.body))).toEqual({ content: "first line" });
+  });
+
   it("suggests commands for a second /token and replaces only that token", async () => {
     render(<ChatWorkspace />);
 
