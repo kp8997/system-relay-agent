@@ -20,6 +20,8 @@ export const hostGrantKey = (host: string) => `host:${host}`;
 export const HOST_PROMPT_TIMEOUT_MS = 120_000;
 /** "Allow once" covers the command that asked: connections in the next few minutes. */
 export const ONCE_GRANT_MS = 10 * 60_000;
+/** Open host prompts per session; more are refused without asking (a tricked agent can't flood you). */
+export const MAX_OPEN_HOST_PROMPTS = 3;
 
 export type HostDecision = "approve" | "approve_session" | "approve_repo" | "deny" | "timeout";
 
@@ -128,6 +130,10 @@ export function createEgressGate(deps: EgressGateDeps): EgressGate {
     }
     let pending = inflight.get(key);
     if (!pending) {
+      const open = [...inflight.keys()].filter((k) => k.startsWith(`${sessionId}\n`)).length;
+      if (open >= MAX_OPEN_HOST_PROMPTS) {
+        return false;
+      }
       pending = deps.prompt({ sessionId, host, repoName }).then((decision) => {
         record(sessionId, host, decision);
         return decision;

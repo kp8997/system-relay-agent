@@ -116,6 +116,17 @@ describe("egress gate", () => {
     expect(await gate.check(ask("s1", "y.example.dev"))).toBe(true);
   });
 
+  it("refuses without asking once a session has 3 prompts open", async () => {
+    const answers: Array<(d: HostDecision) => void> = [];
+    const { base } = deps({ prompt: () => new Promise<HostDecision>((resolve) => answers.push(resolve)) });
+    const gate = createEgressGate(base);
+    const open = ["a", "b", "c"].map((name) => gate.check(ask("s1", `${name}.example.dev`)));
+    expect(await gate.check(ask("s1", "d.example.dev"))).toBe(false);
+    expect(answers).toHaveLength(3);
+    for (const answer of answers) answer("deny");
+    expect(await Promise.all(open)).toEqual([false, false, false]);
+  });
+
   it("a late answer to a timed-out prompt still counts", async () => {
     const { base, setDecision } = deps();
     const gate = createEgressGate(base);
