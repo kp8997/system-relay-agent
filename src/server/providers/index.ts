@@ -28,6 +28,7 @@ export {
 export {
   ProviderSettingsError,
   type AgentProviderAdapter,
+  type AgentSessionStorage,
   type ProviderAuthFileStat,
   type ProviderAuthHealth,
   type ProviderCredentialResolution,

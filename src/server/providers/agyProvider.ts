@@ -616,6 +616,19 @@ export function createAgyProviderAdapter(
       }
     },
 
+    // Antigravity keeps one SQLite file per conversation plus a "brain" folder (plans, generated
+    // files, screenshots) under the same ID.
+    sessionStorage: (ctx) => ({
+      volume: ctx.oauthVolume?.trim() || fallbackOAuthVolume,
+      sessionPaths: [
+        "antigravity-cli/conversations/{id}.db",
+        "antigravity-cli/conversations/{id}.db-*",
+        "antigravity-cli/brain/{id}"
+      ],
+      indexGlob: "antigravity-cli/conversations/*.db",
+      indexSuffix: ".db"
+    }),
+
     buildLaunchSpec(ctx: ProviderLaunchContext): ProviderLaunchSpec {
       const oauthVolume = ctx.oauthVolume?.trim() || fallbackOAuthVolume;
       const image = ctx.image?.trim() || options.defaultImage?.trim();

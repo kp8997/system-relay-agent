@@ -110,8 +110,13 @@ sessions?: {
 - **One-time orphan sweep:** delete agent sessions not referenced by any `agent_session_id` and
   not modified in the last 24 h (so nothing in use is touched). Existing sessions have no stored ID
   yet, so their old conversations go too; they fall back to the summary, as they do today.
-- **Probes:** the Claude usage probe deletes its throwaway session afterwards (`session/delete`,
-  supported by the adapter). agy probe: see open questions.
+- **Probes:** no special handling. Their throwaway sessions are unreferenced, so the daily sweep
+  removes them after 24 h (decided while building PR C: one mechanism for both agents).
+- **As built (PR C):** adapters declare `sessionStorage` (volume, per-session paths, index glob);
+  `agentStorage.ts` does the file work in a helper container (sandbox image, `--network none`).
+  Maintenance runs a minute after startup, then daily. Settings: `AGENT_SESSION_RETENTION_DAYS`
+  (default 30, `0` = never) and `AGENT_SESSION_SWEEP` (`on` | `dry-run` | `off`, default `on`).
+  The one-time orphan cleanup is simply the first daily sweep.
 
 ### 5. Later
 
