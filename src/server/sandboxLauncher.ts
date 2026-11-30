@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { AttachedResource, SessionMode } from "../shared/chat.js";
@@ -24,9 +25,12 @@ export const DEFAULT_SANDBOX_PROXY_URL = "http://relay-proxy:3128";
 export const DEFAULT_SANDBOX_OAUTH_VOLUME = "system-relay-gemini-oauth";
 export const DEFAULT_SANDBOX_UID = 1001;
 export const DEFAULT_SANDBOX_GID = 1001;
-export const DEFAULT_SANDBOX_MEMORY = "2g";
-export const DEFAULT_SANDBOX_CPUS = "1.5";
-export const DEFAULT_SANDBOX_PIDS_LIMIT = 256;
+// Plan 23: room for real builds and test runners (Playwright, vitest workers, native compiles).
+export const DEFAULT_SANDBOX_MEMORY = "4g";
+export const DEFAULT_SANDBOX_CPUS = "2";
+export const DEFAULT_SANDBOX_PIDS_LIMIT = 1024;
+/** Plan 23: /tmp may run programs (npx, build tools, native compiles); it counts toward memory. */
+export const DEFAULT_SANDBOX_TMP_SIZE = "1g";
 export const DEFAULT_SANDBOX_WARM_IDLE_MS = 600_000;
 export const DEFAULT_SANDBOX_MAX_WARM_SESSIONS = 4;
 export const DEFAULT_DOCKER_BIN = "docker";
@@ -56,6 +60,10 @@ export interface SandboxConfig {
   pidsLimit: number;
   warmIdleMs: number;
   maxWarmSessions: number;
+  /** Plan 23: size of the /tmp RAM disk (e.g. "1g"). */
+  tmpSize?: string;
+  /** Plan 23: false = no per-repo toolbox volume (caches go to /tmp, as before). */
+  toolbox?: boolean;
   /**
    * Plan 22: Docker volume for the shared pnpm store at /pnpm-store (the root filesystem is
    * read-only), so installs in any session reuse downloaded packages. Unset = no store volume.
@@ -64,6 +72,45 @@ export interface SandboxConfig {
 }
 
 export const CONTAINER_PACKAGE_STORE_DIR = "/pnpm-store";
+export const CONTAINER_TOOLBOX_DIR = "/toolbox";
+export const TOOLBOX_VOLUME_PREFIX = "system-relay-toolbox-";
+const SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/**
+ * Plan 23: one persistent tools-and-cache volume per repo. Per repo (not shared) so a session
+ * tricked into planting a tool can't affect other repos; the volume name is derived, never taken
+ * from user input as-is.
+ */
+export function toolboxVolumeName(repoName: string | null): string {
+  const key = repoName ?? "_no-repo";
+  const slug = key.toLowerCase().replace(/[^a-z0-9_.-]+/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 40) || "repo";
+  const hash = createHash("sha256").update(key).digest("hex").slice(0, 8);
+  return `${TOOLBOX_VOLUME_PREFIX}${slug}-${hash}`;
+}
+
+/**
+ * Caches and user-level installs live on the toolbox volume, so they survive the container and
+ * agents can install tools without root (`npm -g`, `uv tool`, `pip --user`, `go install`, …).
+ * System directories come first on PATH: nothing installed here can replace git, node or sh.
+ */
+export function toolboxEnv(dir: string): string[] {
+  return [
+    `XDG_CACHE_HOME=${dir}/cache`,
+    `npm_config_cache=${dir}/cache/npm`,
+    `npm_config_prefix=${dir}/npm-global`,
+    `PIP_CACHE_DIR=${dir}/cache/pip`,
+    `PYTHONUSERBASE=${dir}/local`,
+    `UV_CACHE_DIR=${dir}/cache/uv`,
+    `UV_TOOL_DIR=${dir}/uv-tools`,
+    `UV_TOOL_BIN_DIR=${dir}/local/bin`,
+    `GOPATH=${dir}/go`,
+    `GOCACHE=${dir}/cache/go-build`,
+    `CARGO_HOME=${dir}/cargo`,
+    `RUSTUP_HOME=${dir}/rustup`,
+    `GEM_HOME=${dir}/gems`,
+    `PATH=${SYSTEM_PATH}:${dir}/local/bin:${dir}/npm-global/bin:${dir}/go/bin:${dir}/cargo/bin:${dir}/gems/bin`
+  ];
+}
 export const DEFAULT_SANDBOX_PACKAGE_STORE_VOLUME = "system-relay-pnpm-store";
 
 export interface DockerSandboxOptions extends Partial<SandboxConfig> {
@@ -235,6 +282,15 @@ export function buildDockerSandboxArgs(
   const memoryLimit = assertValidMemoryLimit(options.memoryLimit ?? DEFAULT_SANDBOX_MEMORY);
   const cpus = assertValidCpus(options.cpus ?? DEFAULT_SANDBOX_CPUS);
   const pidsLimit = assertPositiveInt(options.pidsLimit ?? DEFAULT_SANDBOX_PIDS_LIMIT, "pidsLimit");
+  const tmpSize = assertValidMemoryLimit(options.tmpSize ?? DEFAULT_SANDBOX_TMP_SIZE);
+  const cacheArgs =
+    options.toolbox === false
+      ? ["-e", "XDG_CACHE_HOME=/tmp/.cache", "-e", "npm_config_cache=/tmp/.npm"]
+      : [
+          "-v",
+          `${toolboxVolumeName(repoName)}:${CONTAINER_TOOLBOX_DIR}`,
+          ...toolboxEnv(CONTAINER_TOOLBOX_DIR).flatMap((entry) => ["-e", entry])
+        ];
   const packageStoreVolume = options.packageStoreVolume
     ? assertNonFlagOption(options.packageStoreVolume, "packageStoreVolume")
     : null;
@@ -415,7 +471,7 @@ export function buildDockerSandboxArgs(
     `${uid}:${gid}`,
     "--read-only",
     "--tmpfs",
-    "/tmp:rw,noexec,nosuid,size=256m",
+    `/tmp:rw,exec,nosuid,size=${tmpSize}`,
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges:true",
     `--memory=${memoryLimit}`,
@@ -438,11 +494,8 @@ export function buildDockerSandboxArgs(
     "-e",
     "XDG_CONFIG_HOME=/tmp/.config",
     "-e",
-    "XDG_CACHE_HOME=/tmp/.cache",
-    "-e",
     "XDG_STATE_HOME=/tmp/.local/state",
-    "-e",
-    "npm_config_cache=/tmp/.npm",
+    ...cacheArgs,
     ...packageStoreArgs,
     ...ghEnvArgs,
     ...secretEnvArgs,
