@@ -191,7 +191,8 @@ describe("Claude /usage probe", () => {
         runtimeMode: "docker-acp"
       });
       expect(snapshot.status).toBe("unsupported");
-      expect(snapshot.error ?? null).toBeNull();
+      // Not a red error in the panel (status stays unsupported), but kept for the fallback card.
+      expect(snapshot.error).toBe("Anthropic's usage endpoint refused this token (403).")
       expect(snapshot.summaryNote).toContain(CLAUDE_LIMITS_PENDING_NOTE);
       expect(snapshot.summaryNote).toContain("refused this token (403)");
     } finally {
@@ -261,6 +262,21 @@ describe("live rate limits and estimates", () => {
       expect(withLive.source).toBe("api");
       expect(withLive.groups[0]!.buckets[0]).toMatchObject({ label: "5-hour limit", remainingFraction: 0.36 });
       expect(withLive.groups[0]!.description).toMatch(/weekly window shows here once Claude reports it/);
+      // The reason the full plan view is missing is visible on the card itself.
+      expect(withLive.groups[0]!.description).toMatch(/^Full plan usage unavailable: probe failed /);
+
+      control.noteRateLimit!("claude", {
+        window: "5h",
+        label: "5-hour limit",
+        utilization: null,
+        resetsAt: new Date(Date.now() + 3_600_000).toISOString(),
+        status: "allowed"
+      });
+      const noPercent = await control.getQuota("claude", { refresh: true });
+      expect(noPercent.groups[0]!.buckets[0]).toMatchObject({
+        remainingFraction: null,
+        description: "Within the limit (no percentage reported)"
+      });
     } finally {
       db.close();
     }
