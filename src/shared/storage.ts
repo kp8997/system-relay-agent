@@ -44,6 +44,8 @@ export interface StorageStatusResponse {
   failed: Array<Pick<StorageJobRecord, "id" | "kind" | "target" | "attempts" | "lastError" | "finishedAt">>;
   /** Set when the last attempt of a still-retrying job failed. */
   lastError: string | null;
+  /** Bucket total from the last upload's size check, against the cap. Null until measured. */
+  usage: { bytes: number; capBytes: number; measuredAt: string } | null;
 }
 
 export interface StorageBackupNowResponse {

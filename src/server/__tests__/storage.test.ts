@@ -9,14 +9,8 @@ import { createRelayApp } from "../app.js";
 import { loadStorageConfig, type ServerConfig } from "../config.js";
 import { createDatabase, type RelayDatabase } from "../db.js";
 import { createFsObjectStore, putFileVerified, type ObjectStore } from "../storage/objectStore.js";
-import {
-  createDatabaseBackupHandler,
-  createStorageService,
-  databaseBackupKey,
-  MAX_ATTEMPTS,
-  nextRunAt,
-  retryDelayMs
-} from "../storage/storageService.js";
+import { createStorageService, MAX_ATTEMPTS, nextRunAt, retryDelayMs } from "../storage/storageService.js";
+import { createDatabaseBackupHandler, databaseBackupKey } from "../storage/backupJobs.js";
 import type { StorageStatusResponse } from "../../shared/storage.js";
 
 const tempDirs: string[] = [];
@@ -293,11 +287,20 @@ describe("storage API", () => {
 
     const readStatus = async () =>
       (await (await app.request("/api/storage/status", { headers: auth })).json()) as StorageStatusResponse;
-    await vi.waitFor(async () => expect((await readStatus()).lastBackup).not.toBeNull());
+    const idle = async () => {
+      const status = await readStatus();
+      expect(status.counts.queued + status.counts.running).toBe(0);
+      return status;
+    };
+    await vi.waitFor(async () => expect((await idle()).lastBackup).not.toBeNull());
+    const doneAfterStart = (await readStatus()).counts.done;
 
     const backup = await app.request("/api/storage/backup-now", { method: "POST", headers: auth });
     expect(backup.status).toBe(202);
-    await vi.waitFor(async () => expect((await readStatus()).counts.done).toBe(2));
-    expect((await readStatus()).backend).toBe("fs");
+    await vi.waitFor(async () => expect((await idle()).counts.done).toBeGreaterThan(doneAfterStart));
+    const status = await readStatus();
+    expect(status.backend).toBe("fs");
+    expect(status.counts.failed).toBe(0);
+    expect(status.usage?.bytes).toBeGreaterThan(0);
   });
 });

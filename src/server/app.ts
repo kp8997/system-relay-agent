@@ -122,7 +122,16 @@ import {
 } from "./serverMetrics.js";
 import { createFsObjectStore, type ObjectStore } from "./storage/objectStore.js";
 import { createOciObjectStore } from "./storage/ociObjectStore.js";
-import { createDatabaseBackupHandler, createStorageService } from "./storage/storageService.js";
+import { createStorageService, DEFAULT_STORAGE_MAX_BYTES } from "./storage/storageService.js";
+import {
+  createDatabaseBackupHandler,
+  createDockerVolumeTar,
+  createPruneHandler,
+  createRestoreTestHandler,
+  createVolumeBackupHandler,
+  createWorkspaceBackupHandler,
+  type TarRunner
+} from "./storage/backupJobs.js";
 import type { StorageBackupNowResponse, StorageStatusResponse } from "../shared/storage.js";
 import {
   buildDocumentPreview,
@@ -272,6 +281,8 @@ export interface RelayAppDependencies {
   agentStorageRunner?: AgentStorageRunner | null;
   /** Plan 21: backup/archive store override (tests); null = storage off. */
   objectStore?: ObjectStore | null;
+  /** Plan 21: how agent volumes are tarred (tests); null = no volume backups. */
+  volumeTar?: TarRunner | null;
 }
 
 export interface RunningRelayServer {
@@ -665,7 +676,8 @@ function createRelayAppWithResolvedRuntime(
     driveFetch,
     serverMetrics: providedServerMetrics,
     agentStorageRunner: providedAgentStorageRunner,
-    objectStore: providedObjectStore
+    objectStore: providedObjectStore,
+    volumeTar: providedVolumeTar
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -884,6 +896,38 @@ function createRelayAppWithResolvedRuntime(
 
   // ---- Plan 21: backups to object storage ------------------------------------------------
   const storageConfig = config.storage;
+  // Agent volumes are read through a helper container (docker mode only).
+  const volumeTar: TarRunner | null =
+    providedVolumeTar !== undefined
+      ? providedVolumeTar
+      : config.runtimeMode === "docker-acp" && config.sandbox
+        ? createDockerVolumeTar(config.sandbox)
+        : null;
+  /** Every agent home volume, once each (plan 20's adapter storage convention). */
+  const backupVolumes = (): string[] =>
+    volumeTar
+      ? [
+          ...new Set(
+            providerRegistry
+              .list()
+              .map((summary) => agentStorageFor(summary.id)?.volume)
+              .filter((volume): volume is string => Boolean(volume))
+          )
+        ]
+      : [];
+  /** Workspace folders worth keeping. Repos are left out: they live on GitHub. */
+  const workspaceBackupParts = (): Record<string, string> => {
+    const parts: Record<string, string> = {
+      uploaded_documents: workspaceRoots.uploadedDocsRoot,
+      session_attachments: resolveSessionAttachmentsRoot(config),
+      context: workspaceRoots.contextRoot
+    };
+    const skillsRoot = config.sandbox?.skillsRoot?.trim();
+    if (skillsRoot) {
+      parts.skills = skillsRoot;
+    }
+    return parts;
+  };
   const objectStore =
     providedObjectStore !== undefined ? providedObjectStore : createConfiguredObjectStore(storageConfig);
   const storageService = createStorageService({
@@ -891,8 +935,17 @@ function createRelayAppWithResolvedRuntime(
     store: objectStore,
     jobs: db.storageJobs,
     backupHour: storageConfig?.backupHour ?? DEFAULT_STORAGE_BACKUP_HOUR,
+    maxBytes: storageConfig?.maxBytes ?? DEFAULT_STORAGE_MAX_BYTES,
+    nightlyTargets: () => [
+      ...backupVolumes().map((target) => ({ kind: "backup_volume" as const, target })),
+      ...Object.keys(workspaceBackupParts()).map((target) => ({ kind: "backup_workspace" as const, target }))
+    ],
     handlers: {
-      backup_db: createDatabaseBackupHandler({ backupTo: (destination) => db.backupTo(destination) })
+      backup_db: createDatabaseBackupHandler({ backupTo: (destination) => db.backupTo(destination) }),
+      ...(volumeTar ? { backup_volume: createVolumeBackupHandler({ tar: volumeTar }) } : {}),
+      backup_workspace: createWorkspaceBackupHandler({ parts: workspaceBackupParts }),
+      prune: createPruneHandler(),
+      restore_test: createRestoreTestHandler()
     },
     onGiveUp: (job) => {
       void pushNotifier
@@ -915,7 +968,7 @@ function createRelayAppWithResolvedRuntime(
   });
 
   app.post("/api/storage/backup-now", (c) => {
-    const job = storageService.enqueue("backup_db");
+    const job = storageService.backupNow();
     if (!job) {
       return c.json({ error: "Backups are off (STORAGE_BACKEND=off)" }, 409);
     }

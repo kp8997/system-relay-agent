@@ -111,7 +111,7 @@ export function createStorageJobStore(db: Database.Database): StorageJobStore {
   const nextDueStmt = db.prepare(`
     SELECT * FROM storage_jobs
     WHERE lane = ? AND state = 'queued' AND next_attempt_at <= ?
-    ORDER BY next_attempt_at ASC, created_at ASC LIMIT 1
+    ORDER BY next_attempt_at ASC, created_at ASC, rowid ASC LIMIT 1
   `);
   const markRunningStmt = db.prepare("UPDATE storage_jobs SET state = 'running' WHERE id = ?");
   const completeStmt = db.prepare(`
