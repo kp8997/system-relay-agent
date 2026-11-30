@@ -617,7 +617,8 @@ function createRelayAppWithResolvedRuntime(
     skillsGitCloneImpl,
     pushSend,
     verificationContainerRunner,
-    driveFetch
+    driveFetch,
+    serverMetrics: providedServerMetrics
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -740,7 +741,7 @@ function createRelayAppWithResolvedRuntime(
   });
 
   const serverMetrics =
-    dependencies.serverMetrics ??
+    providedServerMetrics ??
     createServerMetricsCollector({
       disks: serverDiskTargets(config),
       dockerGet: createDockerSocketGet(process.env.DOCKER_SOCKET?.trim() || "/var/run/docker.sock")
