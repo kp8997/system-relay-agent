@@ -117,6 +117,26 @@ function collectMedia(dir) {
   }
 }
 
+/**
+ * Let agent specs `import "@playwright/test"` from the global install. NODE_PATH covers CommonJS
+ * only; in a `"type": "module"` repo Playwright loads specs as ES modules, which ignore it. Node
+ * looks for node_modules next to the spec first, so link the global folder there for this run
+ * (it also wins over a different Playwright version in the repo's own node_modules).
+ */
+function linkGlobalModules() {
+  const link = path.join(specDir, "node_modules");
+  if (fs.existsSync(link)) return () => {};
+  const globalRoot = (process.env.NODE_PATH || "/usr/local/lib/node_modules").split(path.delimiter)[0];
+  try {
+    fs.symlinkSync(globalRoot, link, "dir");
+  } catch {
+    return () => {};
+  }
+  return () => {
+    try { fs.unlinkSync(link); } catch { /* already gone */ }
+  };
+}
+
 function findServeDir() {
   for (const dir of ["dist", "build", "out", "public", "."]) {
     if (fs.existsSync(path.join(dir, "index.html"))) return path.resolve(dir);
@@ -213,6 +233,7 @@ if (typecheck === "failed" || tests === "failed") {
 `
     );
     const app = await startApp();
+    const unlinkGlobalModules = linkGlobalModules();
     try {
       const result = await run("playwright", ["test", "--config", config], {
         timeoutMs: 600_000,
@@ -221,6 +242,7 @@ if (typecheck === "failed" || tests === "failed") {
       collectMedia(path.join(outDir, "pw"));
       return fromRun(result);
     } finally {
+      unlinkGlobalModules();
       app?.stop();
     }
   });

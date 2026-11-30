@@ -276,6 +276,13 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
       groups.push({
         id: "live-rate-limits",
         name: "Reported during recent turns",
+        // Each turn carries only the window closest to its limit, so one may be missing.
+        ...(live.some((info) => info.window === "weekly")
+          ? {}
+          : {
+              description:
+                "Claude reports only the window closest to its limit during a turn; the weekly window shows here once Claude reports it."
+            }),
         models: [],
         buckets: live.map((info) => ({
           id: `live-${info.label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,

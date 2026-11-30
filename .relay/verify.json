@@ -1,0 +1,4 @@
+{
+  "start": "mkdir -p /tmp/relay-verify/repos && pnpm build:web && DEV_AUTH_BYPASS=true RUNTIME_MODE=fake-acp STATIC_DIR=dist/web HOST=127.0.0.1 PORT=4173 DB_PATH=/tmp/relay-verify/relay.db REPOS_ROOT=/tmp/relay-verify/repos SESSION_ATTACHMENTS_ROOT=/tmp/relay-verify/attachments CONTEXT_ROOT=/tmp/relay-verify/context UPLOADED_DOCS_ROOT=/tmp/relay-verify/docs pnpm exec tsx src/server/index.ts",
+  "url": "http://localhost:4173"
+}

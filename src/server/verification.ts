@@ -103,8 +103,12 @@ function excludeVerifyOutput(repoHostPath: string): void {
       return;
     }
     const current = fs.existsSync(exclude) ? fs.readFileSync(exclude, "utf8") : "";
-    if (!current.includes(".relay/verify/out-")) {
-      fs.appendFileSync(exclude, `${current.endsWith("\n") || !current ? "" : "\n"}.relay/verify/out-*/\n`);
+    // out-*: generated media; node_modules: relay-verify's link to the global Playwright.
+    const missing = [".relay/verify/out-*/", ".relay/verify/node_modules"].filter(
+      (pattern) => !current.split(/\r?\n/).includes(pattern)
+    );
+    if (missing.length > 0) {
+      fs.appendFileSync(exclude, `${current.endsWith("\n") || !current ? "" : "\n"}${missing.join("\n")}\n`);
     }
   } catch {
     // Best effort.

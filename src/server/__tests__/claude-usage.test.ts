@@ -3,6 +3,9 @@ import { parseAgentRateLimit, parseUsageUpdate } from "../acpRuntime.js";
 import { createDatabase } from "../db.js";
 import { createProviderControl } from "../providerControl.js";
 import {
+  ClaudeUsageApiError,
+  fetchClaudeOAuthUsage,
+  parseClaudeOAuthUsage,
   parseClaudeResetText,
   parseClaudeUsageMarkdown,
   runClaudeUsageProbe
@@ -32,6 +35,79 @@ const USAGE_MARKDOWN = [
 ].join("\n");
 
 const NOW = new Date("2026-11-29T10:00:00.000Z");
+
+const refusedApi = async (): Promise<never> => {
+  throw new ClaudeUsageApiError("Claude usage request returned 403", 403);
+};
+
+// Shape of GET https://api.anthropic.com/api/oauth/usage.
+const OAUTH_USAGE = {
+  five_hour: { utilization: 95, resets_at: "2026-11-29T11:00:00.000Z" },
+  seven_day: { utilization: 31.5, resets_at: "2026-12-03T09:00:00+00:00" },
+  seven_day_opus: null,
+  seven_day_oauth_apps: null
+};
+
+async function withOAuthToken<T>(run: () => Promise<T>): Promise<T> {
+  const previous = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = "sk-ant-oat01-secret";
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) {
+      delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    } else {
+      process.env.CLAUDE_CODE_OAUTH_TOKEN = previous;
+    }
+  }
+}
+
+describe("Claude plan usage endpoint", () => {
+  it("reads both the 5-hour and the weekly window", () => {
+    expect(parseClaudeOAuthUsage(OAUTH_USAGE)).toEqual([
+      expect.objectContaining({ id: "claude-five-hour", window: "5h", usedValue: 95, remainingFraction: 0.05, resetAt: "2026-11-29T11:00:00.000Z" }),
+      expect.objectContaining({ id: "claude-seven-day", label: "Weekly · all models", window: "weekly", windowLabel: "Weekly", remainingFraction: 0.685, resetAt: "2026-12-03T09:00:00.000Z" })
+    ]);
+    expect(parseClaudeOAuthUsage({ five_hour: null })).toEqual([]);
+    expect(parseClaudeOAuthUsage("nope")).toEqual([]);
+  });
+
+  it("sends the token as a bearer with the OAuth beta header and reports HTTP failures", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(JSON.stringify(OAUTH_USAGE), { status: 200 }));
+    const buckets = await fetchClaudeOAuthUsage({ token: "sk-ant-oat01-secret", fetchImpl });
+    expect(buckets).toHaveLength(2);
+    const [url, init] = fetchImpl.mock.calls[0]!;
+    expect(url).toBe("https://api.anthropic.com/api/oauth/usage");
+    expect(init?.headers).toMatchObject({ Authorization: "Bearer sk-ant-oat01-secret", "anthropic-beta": "oauth-2025-04-20" });
+
+    const denied = fetchClaudeOAuthUsage({
+      token: "t",
+      fetchImpl: async () => new Response("{\"error\":\"scope\"}", { status: 403 })
+    });
+    await expect(denied).rejects.toMatchObject({ httpStatus: 403 });
+  });
+
+  it("is the provider's first choice, so the weekly window shows without a sandbox probe", async () => {
+    const probe = vi.fn(async () => USAGE_MARKDOWN);
+    const snapshot = await withOAuthToken(() =>
+      createClaudeProviderAdapter({ usageProbe: probe, usageApi: async () => parseClaudeOAuthUsage(OAUTH_USAGE) }).getQuotaSnapshot!({
+        runtimeMode: "docker-acp"
+      })
+    );
+    expect(snapshot).toMatchObject({ status: "available", source: "api" });
+    expect(snapshot.groups[0]!.buckets.map((b) => b.window)).toEqual(["5h", "weekly"]);
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the /usage probe when the endpoint refuses the token", async () => {
+    const probe = vi.fn(async () => USAGE_MARKDOWN);
+    const snapshot = await withOAuthToken(() =>
+      createClaudeProviderAdapter({ usageProbe: probe, usageApi: refusedApi }).getQuotaSnapshot!({ runtimeMode: "docker-acp" })
+    );
+    expect(snapshot).toMatchObject({ status: "available", source: "cli_usage" });
+    expect(probe).toHaveBeenCalledOnce();
+  });
+});
 
 describe("Claude /usage parsing", () => {
   it("reads the 5-hour and weekly windows with reset times", () => {
@@ -81,7 +157,7 @@ describe("Claude /usage probe", () => {
     const previous = process.env.CLAUDE_CODE_OAUTH_TOKEN;
     process.env.CLAUDE_CODE_OAUTH_TOKEN = "sk-ant-oat01-secret";
     try {
-      const snapshot = await createClaudeProviderAdapter({ usageProbe: probe }).getQuotaSnapshot!({
+      const snapshot = await createClaudeProviderAdapter({ usageProbe: probe, usageApi: refusedApi }).getQuotaSnapshot!({
         runtimeMode: "docker-acp",
         dockerBin: "docker",
         image: "system-relay-sandbox:latest",
@@ -111,12 +187,13 @@ describe("Claude /usage probe", () => {
     const previous = process.env.CLAUDE_CODE_OAUTH_TOKEN;
     process.env.CLAUDE_CODE_OAUTH_TOKEN = "sk-ant-oat01-secret";
     try {
-      const snapshot = await createClaudeProviderAdapter({ usageProbe: async () => freshSession }).getQuotaSnapshot!({
+      const snapshot = await createClaudeProviderAdapter({ usageProbe: async () => freshSession, usageApi: refusedApi }).getQuotaSnapshot!({
         runtimeMode: "docker-acp"
       });
       expect(snapshot.status).toBe("unsupported");
       expect(snapshot.error ?? null).toBeNull();
-      expect(snapshot.summaryNote).toBe(CLAUDE_LIMITS_PENDING_NOTE);
+      expect(snapshot.summaryNote).toContain(CLAUDE_LIMITS_PENDING_NOTE);
+      expect(snapshot.summaryNote).toContain("refused this token (403)");
     } finally {
       if (previous === undefined) {
         delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
@@ -183,6 +260,7 @@ describe("live rate limits and estimates", () => {
       const withLive = await control.getQuota("claude", { refresh: true });
       expect(withLive.source).toBe("api");
       expect(withLive.groups[0]!.buckets[0]).toMatchObject({ label: "5-hour limit", remainingFraction: 0.36 });
+      expect(withLive.groups[0]!.description).toMatch(/weekly window shows here once Claude reports it/);
     } finally {
       db.close();
     }
@@ -211,6 +289,7 @@ describe("live rate limits and estimates", () => {
       const quota = await after.getQuota("claude", { refresh: true });
       expect(quota).toMatchObject({ status: "available", source: "api" });
       expect(quota.groups[0]!.buckets[0]).toMatchObject({ label: "Weekly · all models", remainingFraction: 0.8 });
+      expect(quota.groups[0]!.description).toBeUndefined();
     } finally {
       db.close();
     }
