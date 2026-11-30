@@ -1628,7 +1628,11 @@ export function ChatWorkspace() {
           setIsSending(detail.activeTurn);
           if (!detail.activeTurn) {
             setStreamingText("");
-            setTurnError(detail.lastTurnError ?? null);
+            setTurnError(
+              detail.archived
+                ? `This session is archived and couldn't be restored yet (${detail.archived.error}). Its messages are shown; tool history and the agent's memory return once it's restored.`
+                : (detail.lastTurnError ?? null)
+            );
           }
         }
         if (

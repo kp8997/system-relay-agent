@@ -194,46 +194,62 @@ WHERE archived_at IS NULL
 "Activity" means messages and turns. Opening or reading a session does not reset the clock
 (decided 2026-11-30). This matches how `updated_at` already behaves.
 
+What an archive holds (decided while building PR C): only the heavy, rarely read parts. The
+session's `events` rows (tool calls, streamed deltas: ≈ 40 KB per turn) and the agent's own files
+for that session (found from `agent_session_id` via the adapter's `sessionPaths`). Messages,
+`turn_usage`, approvals, questions and attachments stay local, so the session list, chat text,
+usage totals and images keep working. Attachments are in the nightly workspace backup anyway.
+
 For each session, `archive_session`:
 
-1. Packs its `events`, approvals, questions and `turn_usage` rows (JSON lines), its attachment
-   files, and its agent files (found from `agent_session_id` via the adapter's
-   `sessions.pathsFor`) into `archive/sessions/<id>.tar.gz`:
+1. Re-checks it is still eligible (not pinned, not busy, no activity since the cutoff).
+2. Writes `archive/sessions/<id>.tar.gz`:
    ```
-   session.json  events.jsonl  approvals.jsonl  questions.jsonl  turn_usage.jsonl
-   message_attachments.jsonl  attachments/…  agent/…
+   manifest.json   { version, sessionId, providerId, agentSessionId, archivedAt, eventCount }
+   events.jsonl    the session's events rows
+   agent.tar.gz    the agent's files, packed in a helper container (volume read-only)
    ```
-2. Uploads it and checks it (size + SHA-256).
-3. Only then, in one transaction: sets `sessions.archived_at` and `archive_key` and deletes the
-   local rows. After the commit it deletes the local files. The session row and its `messages`
-   stay, so the list and chat text still show.
-4. If anything fails before step 3, nothing local is touched and the job retries.
+3. Uploads it through the size cap and checks it (size + SHA-256).
+4. Only then, in one transaction that also checks `updated_at` hasn't changed: sets
+   `sessions.archived_at` and `archive_key` and deletes the session's events. If a message arrived
+   during the upload, nothing local changes and the uploaded object is deleted.
+5. After the commit, deletes the agent's files from its volume (a failure here is only logged:
+   the files stay, and a restore overwrites them).
 
-Schema: `sessions.archived_at TEXT NULL`, `sessions.archive_key TEXT NULL`.
+`archived_at` is not activity: archiving doesn't touch `updated_at`.
+
+Schema: `sessions.archived_at TEXT NULL`, `sessions.archive_key TEXT NULL` (added in place).
 
 ### `restore_session` (job 8)
 
 ```
-open session in the PWA
-  → relay reads SQLite
-      archived_at IS NULL → open as usual
-      archived_at set     → queue restore_session (interactive lane); PWA shows "Restoring…"
-                            (chat text is visible at once: messages are never archived)
-  → download archive_key → put back rows and files → archived_at = NULL
-  → reopen the agent with agent_session_id (plan 20: resume → load → text replay)
+GET /api/sessions/:id (opening the session in the PWA)
+  archived_at IS NULL → as usual
+  archived_at set     → restore_session on the interactive lane; the request waits for it (≤ 60 s)
+                        → download → agent files back into the volume (helper container)
+                        → events back + archived_at = NULL in one transaction
+                        → delete the archive object (the session is local again)
+                      → respond with the full session, as if it had never left
+  still archived      → respond with the chat text and `archived.error`; the chat shows it
+send / retry / revert on an archived session → same restore first; 409 if it can't be restored
 ```
 
-After a restore the session counts as active, so it isn't archived again until it has had no
-activity for another 30 days. Sending a message while "Restoring…" is shown waits for the restore.
+Waiting in the request keeps the PWA simple: opening an old session takes a few seconds longer
+and there is no half-restored state or event-cursor mismatch. If the archive object is missing,
+the session is reopened without its tool history (its chat text is local) instead of staying
+stuck. Deleting a session also deletes its archive object.
 
-Expected time (estimates from plan 20's sizes, to be measured in PR C):
+Opening doesn't count as activity, so a session that is opened but not used is archived again the
+next night (re-uploaded under the same key). Sending a message makes it active.
+
+Expected time (estimates from plan 20's sizes; measure in production):
 
 | Step | Typical (few MB) | Largest today (≈ 50 MB agy) |
 | --- | --- | --- |
 | Download (same region) | < 1 s | 1–3 s |
-| Unpack, restore rows and files | < 1 s | 1–2 s |
-| Reopen the agent | 2–5 s | 2–5 s |
-| **Total** | **≈ 3–6 s** | **≈ 5–10 s** |
+| Unpack, restore events and files | < 1 s | 1–2 s |
+| **Until the session opens** | **≈ 1–2 s** | **≈ 3–5 s** |
+| Reopen the agent on the first message (plan 20) | 2–5 s | 2–5 s |
 
 Archives stay on the Standard tier. A lifecycle rule moving them to the Archive tier would make a
 restore take about an hour; not worth it at this size.
@@ -299,8 +315,8 @@ the tenancy emails on any charge.
 | PR | Scope |
 | --- | --- |
 | A (#97, merged) | `ObjectStore` port (OCI + fs), `storage_jobs` table, worker with lanes and retries, scheduler, `backup_db`, Monitor card. |
-| B | Volume and workspace backups, `prune`, size cap, `restore_test`, restore script. |
-| C | `archived_at`/`archive_key`, archive sweep, `archive_session`, `restore_session`, "Restoring…" UI, wired into plan 20's retention step. |
+| B (#98, merged) | Volume and workspace backups, `prune`, size cap, `restore_test`, restore script. |
+| C | `archived_at`/`archive_key`, archive sweep, `archive_session`, `restore_session` (restore on open), wired into plan 20's retention step (archive instead of delete while backups are on). |
 
 ## Decisions (2026-11-30)
 

@@ -1,10 +1,10 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
 import Database from "better-sqlite3";
+import { runStreaming } from "./processes.js";
 import type { JobHandler } from "./storageService.js";
 import { StoragePermanentError } from "./storageService.js";
 
@@ -73,42 +73,17 @@ export function createDatabaseBackupHandler(options: {
 export type TarRunner = (source: string, destination: string) => Promise<void>;
 
 /** GNU tar exits 1 when a file changed while being read: the archive is still usable. */
-function tarExitIsOk(code: number | null): boolean {
-  return code === 0 || code === 1;
-}
-
-function runToFile(command: string, args: string[], destination: string | null): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ["ignore", destination ? "pipe" : "ignore", "pipe"] });
-    let stderr = "";
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr = (stderr + chunk.toString()).slice(-2000);
-    });
-    const written = destination && child.stdout
-      ? pipeline(child.stdout, fs.createWriteStream(destination))
-      : Promise.resolve();
-    child.on("error", reject);
-    child.on("close", (code) => {
-      written.then(
-        () =>
-          tarExitIsOk(code)
-            ? resolve()
-            : reject(new Error(`${command} exited ${code}: ${stderr.trim() || "no output"}`)),
-        reject
-      );
-    });
-  });
-}
+const TAR_OK_CODES = [0, 1] as const;
 
 /**
  * Agent volumes aren't mounted in the relay: tar them in a short-lived helper container (the
  * sandbox image, no network, volume read-only), streaming the archive back over stdout.
  */
 export function createDockerVolumeTar(options: { dockerBin: string; image: string; uid: number; gid: number }): TarRunner {
-  return (volume, destination) =>
-    runToFile(
-      options.dockerBin,
-      [
+  return async (volume, destination) => {
+    await runStreaming({
+      command: options.dockerBin,
+      args: [
         "run",
         "--rm",
         "--network",
@@ -123,13 +98,20 @@ export function createDockerVolumeTar(options: { dockerBin: string; image: strin
         "-c",
         "nice -n 10 tar -czf - -C /h ."
       ],
-      destination
-    );
+      stdoutTo: destination,
+      okCodes: TAR_OK_CODES
+    });
+  };
 }
 
 /** Folders the relay mounts itself: plain `tar` at low priority. */
-export const localDirectoryTar: TarRunner = (directory, destination) =>
-  runToFile("nice", ["-n", "10", "tar", "-czf", destination, "-C", directory, "."], null);
+export const localDirectoryTar: TarRunner = async (directory, destination) => {
+  await runStreaming({
+    command: "nice",
+    args: ["-n", "10", "tar", "-czf", destination, "-C", directory, "."],
+    okCodes: TAR_OK_CODES
+  });
+};
 
 // ---- backup_volume / backup_workspace -------------------------------------------------------
 

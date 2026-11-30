@@ -819,6 +819,11 @@ export interface GetSessionResponse {
   pendingAttachments?: MessageAttachmentRecord[];
   hasMoreMessages?: boolean;
   totalMessageCount?: number;
+  /**
+   * Plan 21: set only when the session is archived and couldn't be restored yet. Its chat text
+   * still shows; tool history and the agent's memory come back once it's restored.
+   */
+  archived?: { archivedAt: string; error: string };
   artifactCount?: number;
 }
 

@@ -53,6 +53,8 @@ export interface StorageServiceOptions {
   maxBytes?: number;
   /** The nightly set after `backup_db`: volumes, workspace parts. `prune` is always queued last. */
   nightlyTargets?: () => Array<{ kind: StorageJobKind; target: string }>;
+  /** Sessions to archive tonight (queued after `prune`). */
+  archiveCandidates?: () => string[];
   onGiveUp?: (job: StorageJobRecord) => void;
   now?: () => Date;
 }
@@ -67,6 +69,11 @@ export interface StorageService {
   enqueue(kind: StorageJobKind, options?: { target?: string | null; lane?: StorageJobLane }): StorageJobRecord | null;
   /** "Back up now": queue the nightly set (without the restore test). Returns the database job. */
   backupNow(): StorageJobRecord | null;
+  /**
+   * Restore an archived session ahead of everything else (interactive lane) and wait for it.
+   * Resolves with the finished job, or null when off or after `timeoutMs`.
+   */
+  restoreSession(sessionId: string, timeoutMs: number): Promise<StorageJobRecord | null>;
   /** Run due jobs now instead of waiting for the next poll. Resolves when both lanes are idle. */
   kick(): Promise<void>;
   status(): StorageStatusResponse;
@@ -208,8 +215,35 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
   const runNightly = () => {
     jobs.pruneFinished(new Date(now().getTime() - FINISHED_JOB_RETENTION_MS));
     queueBackupSet();
+    for (const sessionId of options.archiveCandidates?.() ?? []) {
+      enqueue("archive_session", { target: sessionId });
+    }
     if (now().getDay() === 0) {
       enqueue("restore_test");
+    }
+  };
+
+  const restoreSession: StorageService["restoreSession"] = async (sessionId, timeoutMs) => {
+    const queued = enqueue("restore_session", { target: sessionId, lane: "interactive" });
+    if (!queued) {
+      return null;
+    }
+    // Wall-clock wait (not the injectable clock): this is how long the caller is willing to block.
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const job = jobs.get(queued.id);
+      if (!job || job.state === "done" || job.state === "failed") {
+        return job;
+      }
+      if (job.state === "queued" && job.attempts > 0) {
+        // Failed once and waiting for a retry: report it now rather than block for minutes.
+        return job;
+      }
+      if (Date.now() >= deadline) {
+        return null;
+      }
+      void kick();
+      await new Promise((resolve) => setTimeout(resolve, 100));
     }
   };
 
@@ -256,6 +290,7 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
 
     enqueue,
     backupNow: () => (enabled ? queueBackupSet() : null),
+    restoreSession,
     kick,
 
     status() {

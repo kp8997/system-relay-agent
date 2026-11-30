@@ -132,6 +132,12 @@ import {
   createWorkspaceBackupHandler,
   type TarRunner
 } from "./storage/backupJobs.js";
+import {
+  createArchiveSessionHandler,
+  createDockerAgentFilesArchiver,
+  createRestoreSessionHandler,
+  type AgentFilesArchiver
+} from "./storage/sessionArchive.js";
 import type { StorageBackupNowResponse, StorageStatusResponse } from "../shared/storage.js";
 import {
   buildDocumentPreview,
@@ -283,6 +289,8 @@ export interface RelayAppDependencies {
   objectStore?: ObjectStore | null;
   /** Plan 21: how agent volumes are tarred (tests); null = no volume backups. */
   volumeTar?: TarRunner | null;
+  /** Plan 21 PR C: moves an agent session's files to/from an archive (tests); null = events only. */
+  agentFilesArchiver?: AgentFilesArchiver | null;
 }
 
 export interface RunningRelayServer {
@@ -677,7 +685,8 @@ function createRelayAppWithResolvedRuntime(
     serverMetrics: providedServerMetrics,
     agentStorageRunner: providedAgentStorageRunner,
     objectStore: providedObjectStore,
-    volumeTar: providedVolumeTar
+    volumeTar: providedVolumeTar,
+    agentFilesArchiver: providedAgentFilesArchiver
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -759,7 +768,8 @@ function createRelayAppWithResolvedRuntime(
       return;
     }
     const retentionDays = config.agentStorage?.retentionDays ?? DEFAULT_AGENT_SESSION_RETENTION_DAYS;
-    if (retentionDays > 0) {
+    // Plan 21: with backups on, idle sessions are archived (and restorable) instead of deleted.
+    if (retentionDays > 0 && !storageService.enabled) {
       const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
       for (const idle of db.listIdleAgentSessions(cutoff)) {
         const storage = agentStorageFor(idle.providerId);
@@ -928,6 +938,18 @@ function createRelayAppWithResolvedRuntime(
     }
     return parts;
   };
+  // PR C: sessions idle this long are archived (plan 20's retention period).
+  const archiveRetentionDays = config.agentStorage?.retentionDays ?? DEFAULT_AGENT_SESSION_RETENTION_DAYS;
+  const archiveCutoff = () => new Date(Date.now() - archiveRetentionDays * 24 * 60 * 60 * 1000);
+  const agentFilesArchiver: AgentFilesArchiver | null =
+    providedAgentFilesArchiver !== undefined
+      ? providedAgentFilesArchiver
+      : agentStorageRunner && config.sandbox
+        ? createDockerAgentFilesArchiver({
+            ...config.sandbox,
+            remove: (storage, agentSessionId) => deleteAgentSessions(agentStorageRunner, storage, [agentSessionId])
+          })
+        : null;
   const objectStore =
     providedObjectStore !== undefined ? providedObjectStore : createConfiguredObjectStore(storageConfig);
   const storageService = createStorageService({
@@ -945,8 +967,22 @@ function createRelayAppWithResolvedRuntime(
       ...(volumeTar ? { backup_volume: createVolumeBackupHandler({ tar: volumeTar }) } : {}),
       backup_workspace: createWorkspaceBackupHandler({ parts: workspaceBackupParts }),
       prune: createPruneHandler(),
-      restore_test: createRestoreTestHandler()
+      restore_test: createRestoreTestHandler(),
+      archive_session: createArchiveSessionHandler({
+        archive: db.sessionArchive,
+        agentStorageFor,
+        agentFiles: agentFilesArchiver,
+        cutoff: archiveCutoff,
+        isBusy: (sessionId) => activeTurns.has(sessionId) || db.hasPendingTurn(sessionId)
+      }),
+      restore_session: createRestoreSessionHandler({
+        archive: db.sessionArchive,
+        agentStorageFor,
+        agentFiles: agentFilesArchiver
+      })
     },
+    archiveCandidates: () =>
+      archiveRetentionDays > 0 ? db.sessionArchive.listCandidates(archiveCutoff().toISOString()) : [],
     onGiveUp: (job) => {
       void pushNotifier
         .sendSystemAlert({
@@ -966,6 +1002,29 @@ function createRelayAppWithResolvedRuntime(
     const payload: StorageStatusResponse = storageService.status();
     return c.json(payload);
   });
+
+  /** How long opening an archived session may wait for its restore. */
+  const RESTORE_WAIT_MS = 60_000;
+
+  /**
+   * Plan 21 PR C: bring an archived session back before it's used. Returns null when it's local,
+   * or what's still wrong (the session stays readable as plain chat text meanwhile).
+   */
+  const ensureRestored = async (sessionId: string): Promise<{ archivedAt: string; error: string } | null> => {
+    const info = db.sessionArchive.info(sessionId);
+    if (!info?.archivedAt) {
+      return null;
+    }
+    const job = await storageService.restoreSession(sessionId, RESTORE_WAIT_MS);
+    const after = db.sessionArchive.info(sessionId);
+    if (!after?.archivedAt) {
+      return null;
+    }
+    const error = !storageService.enabled
+      ? "Backups are off (STORAGE_BACKEND=off), so the archive can't be read"
+      : job?.lastError ?? "Still restoring from the archive; try again in a moment";
+    return { archivedAt: after.archivedAt, error };
+  };
 
   app.post("/api/storage/backup-now", (c) => {
     const job = storageService.backupNow();
@@ -2915,7 +2974,7 @@ function createRelayAppWithResolvedRuntime(
     return c.json(payload);
   });
 
-  app.get("/api/sessions/:id", (c) => {
+  app.get("/api/sessions/:id", async (c) => {
     const sessionId = c.req.param("id");
     const rawLimit = c.req.query("limit");
     const rawBefore = c.req.query("beforeMessageId");
@@ -2933,6 +2992,7 @@ function createRelayAppWithResolvedRuntime(
     }
 
     const beforeMessageId = rawBefore?.trim() || undefined;
+    const archived = await ensureRestored(sessionId);
     const detail = db.getSession(
       sessionId,
       limit !== undefined ? { limit, ...(beforeMessageId ? { beforeMessageId } : {}) } : undefined
@@ -2943,7 +3003,8 @@ function createRelayAppWithResolvedRuntime(
     return c.json({
       ...detail,
       activeTurn: activeTurns.has(sessionId),
-      artifactCount: db.countSessionArtifacts(sessionId)
+      artifactCount: db.countSessionArtifacts(sessionId),
+      ...(archived ? { archived } : {})
     });
   });
 
@@ -2979,6 +3040,7 @@ function createRelayAppWithResolvedRuntime(
 
     await activeRuntime?.invalidateSession?.(sessionId);
     const agentSessionId = db.getAgentSessionId(sessionId);
+    const archiveKey = db.sessionArchive.archiveKey(sessionId);
     const deleted = db.deleteSession(sessionId);
     if (!deleted) {
       return c.json(errorBody("not_found", "Session not found"), 404);
@@ -2986,6 +3048,11 @@ function createRelayAppWithResolvedRuntime(
     attachmentStore.deleteSessionDirectory(sessionId);
     if (agentSessionId) {
       forgetAgentSession(detail.session.providerId, agentSessionId);
+    }
+    if (archiveKey && objectStore) {
+      void objectStore.delete(archiveKey).catch((error: unknown) => {
+        console.warn(`Couldn't delete archive ${archiveKey}:`, error);
+      });
     }
     const payload: DeleteSessionResponse = { deleted: true, id: sessionId };
     return c.json(payload, 200);
@@ -4282,6 +4349,10 @@ function createRelayAppWithResolvedRuntime(
 
   app.post("/api/sessions/:id/messages", async (c) => {
     const sessionId = c.req.param("id");
+    const stillArchived = await ensureRestored(sessionId);
+    if (stillArchived) {
+      return c.json(errorBody("conflict", `This session is archived: ${stillArchived.error}`), 409);
+    }
     const detail = db.getSession(sessionId);
     if (!detail) {
       return c.json(errorBody("not_found", "Session not found"), 404);
@@ -4389,6 +4460,10 @@ function createRelayAppWithResolvedRuntime(
 
   app.post("/api/sessions/:id/messages/:messageId/retry", async (c) => {
     const sessionId = c.req.param("id");
+    const stillArchived = await ensureRestored(sessionId);
+    if (stillArchived) {
+      return c.json(errorBody("conflict", `This session is archived: ${stillArchived.error}`), 409);
+    }
     const messageId = c.req.param("messageId");
     const detail = db.getSession(sessionId);
     if (!detail) {
@@ -4468,6 +4543,10 @@ function createRelayAppWithResolvedRuntime(
 
   app.post("/api/sessions/:id/messages/:messageId/revert", async (c) => {
     const sessionId = c.req.param("id");
+    const stillArchived = await ensureRestored(sessionId);
+    if (stillArchived) {
+      return c.json(errorBody("conflict", `This session is archived: ${stillArchived.error}`), 409);
+    }
     const messageId = c.req.param("messageId");
     if (!db.sessionExists(sessionId)) {
       return c.json(errorBody("not_found", "Session not found"), 404);
