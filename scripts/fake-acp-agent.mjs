@@ -777,6 +777,20 @@ async function handleMessage(msg) {
         extraChunks.push(`Tier1=${formatPermissionOutcome(res)} `);
       }
 
+      if (currentPromptText.includes("[NEED_APPROVAL_INSTALL]")) {
+        const res = await sendClientRequest("session/request_permission", {
+          sessionId: targetSessionId,
+          toolCall: {
+            toolCallId: "perm-install-1",
+            toolName: "run_command",
+            kind: "execute",
+            title: "pnpm install && git commit -m fix",
+            rawInput: { command: "pnpm install && pnpm test && git add -A && git commit -m fix" }
+          },
+          options: DEFAULT_PERMISSION_OPTIONS
+        });
+        extraChunks.push(`Install=${formatPermissionOutcome(res)} `);
+      }
       if (currentPromptText.includes("[NEED_APPROVAL_TIER2]")) {
         const res = await sendClientRequest("session/request_permission", {
           sessionId: targetSessionId,

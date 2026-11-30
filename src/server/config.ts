@@ -22,6 +22,7 @@ import {
   DEFAULT_SANDBOX_MEMORY,
   DEFAULT_SANDBOX_NETWORK,
   DEFAULT_SANDBOX_OAUTH_VOLUME,
+  DEFAULT_SANDBOX_PACKAGE_STORE_VOLUME,
   DEFAULT_SANDBOX_PIDS_LIMIT,
   DEFAULT_SANDBOX_PROXY_URL,
   DEFAULT_SANDBOX_UID,
@@ -215,6 +216,15 @@ function parseNonNegativeIntEnv(
 }
 
 /** Builds default sandbox settings merged with any provided environment overrides. */
+/** SANDBOX_PACKAGE_STORE_VOLUME: a volume name, "off" for none, unset for the default. */
+function packageStoreVolumeFrom(env: NodeJS.ProcessEnv): { packageStoreVolume?: string } {
+  const raw = env.SANDBOX_PACKAGE_STORE_VOLUME?.trim();
+  if (raw?.toLowerCase() === "off") {
+    return {};
+  }
+  return { packageStoreVolume: raw || DEFAULT_SANDBOX_PACKAGE_STORE_VOLUME };
+}
+
 export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): SandboxConfig {
   const configuredSkillsRoot = env.SANDBOX_SKILLS_ROOT?.trim();
   const localSkillsFallback =
@@ -252,6 +262,7 @@ export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): Sandbox
       "SANDBOX_VERIFY_PROXY_URL"
     ),
     oauthVolume: env.SANDBOX_OAUTH_VOLUME?.trim() || DEFAULT_SANDBOX_OAUTH_VOLUME,
+    ...packageStoreVolumeFrom(env),
     contextRoot: env.CONTEXT_ROOT?.trim() || DEFAULT_CONTEXT_ROOT,
     uploadedDocsRoot: env.UPLOADED_DOCS_ROOT?.trim() || DEFAULT_UPLOADED_DOCS_ROOT,
     ...(skillsRoot ? { skillsRoot } : {}),

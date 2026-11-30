@@ -305,6 +305,8 @@ export interface SessionRecord {
   taskId?: string | null;
   /** State of the linked task (auto sessions, in session lists). */
   taskState?: TaskState | null;
+  /** Plan 22: what runs without asking in this chat session (task sessions use the task's). */
+  autonomy?: SessionAutonomy;
 }
 
 /** What deleting a session frees: shown in the delete confirmation. */
@@ -507,6 +509,13 @@ export const TASK_STATES: readonly TaskState[] = [
 export type TaskVerify = "none" | "screenshots" | "video";
 /** Approvals in unattended runs: ask (push), auto-approve in-repo edits, or approve everything. */
 export type TaskAutonomy = "ask" | "auto_edits" | "full";
+
+/**
+ * Plan 22: how much a chat session may do without asking. `auto` runs edits, commands, package
+ * installs and commits, but still asks before deleting, rewriting history or pushing.
+ */
+export type SessionAutonomy = "ask" | "auto" | "full";
+export const SESSION_AUTONOMY_LEVELS: readonly SessionAutonomy[] = ["ask", "auto", "full"];
 
 /** Fields kept in the PRD's front matter. */
 export interface TaskFields {
@@ -758,6 +767,8 @@ export interface UpdateSessionRequest {
   model?: string | null;
   effort?: ReasoningEffort | null;
   acpConfig?: Record<string, string>;
+  /** Plan 22: what runs without asking. Not activity: doesn't move the session up the list. */
+  autonomy?: SessionAutonomy;
 }
 
 export interface UpdateSessionResponse {
