@@ -106,6 +106,24 @@ describe("Docker Sandbox Launcher", () => {
     expect(loadServerConfig({ SANDBOX_PACKAGE_STORE_VOLUME: "off" }).sandbox?.packageStoreVolume).toBeUndefined();
   });
 
+  it("joins the session's services network next to the proxy network (plan 23 D)", () => {
+    const base = {
+      image: "system-relay-sandbox:v1",
+      reposRoot: "/srv/agent-workspace/repos",
+      contextRoot: "/srv/agent-workspace/context",
+      uploadedDocsRoot: "/srv/agent-workspace/uploaded_documents",
+      network: "system-relay-internal",
+      extraNetworksFor: (sessionId: string) => (sessionId === "s1" ? ["system-relay-svc-abc"] : [])
+    };
+    const args = buildDockerSandboxArgs(base, { sessionId: "s1", repoName: "alpha" });
+    expect(args).toContain("--network=system-relay-internal");
+    expect(args).toContain("--network=system-relay-svc-abc");
+    expect(buildDockerSandboxArgs(base, { sessionId: "s2", repoName: "alpha" }).filter((a) => a.startsWith("--network="))).toEqual([
+      "--network=system-relay-internal"
+    ]);
+    expect(loadServerConfig({ SANDBOX_REPO_SERVICES: "off" }).sandbox?.repoServices).toBe(false);
+  });
+
   it("runs a repo's approved image instead of the base, with the same hardening (plan 23 C)", () => {
     const base = {
       image: "system-relay-sandbox:v1",
@@ -543,7 +561,8 @@ describe("Docker Sandbox Launcher", () => {
     });
     const dockerDb = createDatabase(":memory:");
     try {
-      const dockerApp = createRelayApp({ config: dockerConfig, db: dockerDb });
+      // Repo image/services docker calls would land in the same args log; this test is about the runtime.
+      const dockerApp = createRelayApp({ config: dockerConfig, db: dockerDb, repoImageDocker: null, repoServicesDocker: null });
 
       const healthRes = await dockerApp.request("/api/health", { headers: authHeaders });
       expect(healthRes.status).toBe(200);

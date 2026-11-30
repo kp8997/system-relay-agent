@@ -113,7 +113,7 @@ import {
   DEFAULT_AGENT_SESSION_RETENTION_DAYS,
   DEFAULT_STORAGE_BACKUP_HOUR
 } from "./config.js";
-import type { RelayDatabase } from "./db.js";
+import type { RelayDatabase, RepoSandboxKind } from "./db.js";
 import {
   createDockerSocketGet,
   createServerMetricsCollector,
@@ -166,6 +166,12 @@ import {
   type DockerImageOps,
   type RepoImageService
 } from "./repoImage.js";
+import {
+  createRepoServicesManager,
+  createServiceDockerOps,
+  type RepoServicesManager,
+  type ServiceDockerOps
+} from "./repoServices.js";
 import { createBackgroundTaskTracker } from "./backgroundTaskTracker.js";
 import {
   createDockerAgentStorageRunner,
@@ -309,10 +315,14 @@ export interface RelayAppDependencies {
   agentFilesArchiver?: AgentFilesArchiver | null;
   /** Plan 23 C: docker image operations for repo images (tests); default in docker-acp mode. */
   repoImageDocker?: DockerImageOps | null;
+  /** Plan 23 D: docker operations for repo services (tests); default in docker-acp mode. */
+  repoServicesDocker?: ServiceDockerOps | null;
 }
 
 /** Plan 23 C: each app's repo image service, read by its runtime's launcher at spawn time. */
 const repoImageServices = new WeakMap<ServerConfig, RepoImageService>();
+/** Plan 23 D: each app's services manager, read by its launcher for the sandbox's extra network. */
+const repoServicesManagers = new WeakMap<ServerConfig, RepoServicesManager>();
 
 export interface RunningRelayServer {
   server: ServerType;
@@ -602,6 +612,7 @@ function resolveActiveRuntime(
       ...sandbox,
       ...(config.egress ? { proxyIdentity: createProxyIdentity(config.egress.secret) } : {}),
       imageForRepo: (repoName) => repoImageServices.get(config)?.imageFor(repoName) ?? null,
+      extraNetworksFor: (sessionId) => repoServicesManagers.get(config)?.networksFor(sessionId) ?? [],
       reposRoot: config.reposRoot,
       sessionAttachmentsRoot: resolveSessionAttachmentsRoot(config),
       providerRegistry
@@ -711,7 +722,8 @@ function createRelayAppWithResolvedRuntime(
     objectStore: providedObjectStore,
     volumeTar: providedVolumeTar,
     agentFilesArchiver: providedAgentFilesArchiver,
-    repoImageDocker: providedRepoImageDocker
+    repoImageDocker: providedRepoImageDocker,
+    repoServicesDocker: providedRepoServicesDocker
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -3489,14 +3501,63 @@ function createRelayAppWithResolvedRuntime(
     : null;
 
   /** Plan 23 C: repos' `.relay/sandbox.Dockerfile`, approved per content and built in the background. */
+  const repoServicesDocker =
+    providedRepoServicesDocker !== undefined
+      ? providedRepoServicesDocker
+      : config.runtimeMode === "docker-acp" && config.sandbox?.repoServices !== false
+        ? createServiceDockerOps(config.sandbox?.dockerBin)
+        : null;
   const repoImageDocker =
     providedRepoImageDocker !== undefined
       ? providedRepoImageDocker
       : config.runtimeMode === "docker-acp" && config.sandbox?.repoImages !== false
         ? createDockerImageOps(config.sandbox?.dockerBin)
         : null;
-  const openImagePrompts = new Map<string, { approvalId: string; sessionId: string }>();
-  const deniedImages = new Set<string>();
+  /**
+   * Plan 23 C/D: one tier 2 prompt per `.relay/` file content (image or services), never answered
+   * by autonomy. A denied content isn't asked about again until the file changes.
+   */
+  const openSandboxPrompts = new Map<string, { approvalId: string; sessionId: string }>();
+  const deniedSandboxFiles = new Set<string>();
+  const SANDBOX_FILE_PROMPTS = {
+    image: { toolName: "sandbox_image", detailKind: "repo_image", what: "a custom sandbox image", verb: "Build and use it?" },
+    services: { toolName: "sandbox_services", detailKind: "repo_services", what: "services", verb: "Run them for its sessions?" }
+  } as const;
+  function requestSandboxFileApproval(
+    kind: RepoSandboxKind,
+    input: { sessionId: string; repoName: string; hash: string; content: string; previous: string | null; summary?: string }
+  ): "asked" | "denied" {
+    const key = `${kind}\n${input.repoName}\n${input.hash}`;
+    if (deniedSandboxFiles.has(key)) {
+      return "denied";
+    }
+    const open = openSandboxPrompts.get(key);
+    if (open && db.listPendingApprovals(open.sessionId).some((a) => a.id === open.approvalId)) {
+      return "asked";
+    }
+    const prompt = SANDBOX_FILE_PROMPTS[kind];
+    const what = input.summary ? `${prompt.what}: ${input.summary}` : prompt.what;
+    const approval = db.createApproval({
+      sessionId: input.sessionId,
+      toolName: prompt.toolName,
+      tier: 2,
+      title: input.previous
+        ? `${input.repoName} changed its ${what}. ${prompt.verb}`
+        : `${input.repoName} asks for ${what}. ${prompt.verb}`,
+      detail: {
+        kind: prompt.detailKind,
+        repoName: input.repoName,
+        hash: input.hash,
+        // Shown as the command, so the card displays the whole file.
+        command: input.content,
+        ...(input.previous ? { previousContent: input.previous } : {})
+      }
+    });
+    openSandboxPrompts.set(key, { approvalId: approval.id, sessionId: input.sessionId });
+    safeAppendAndPublish(input.sessionId, "approval_required", { approval });
+    return "asked";
+  }
+
   const repoImageService: RepoImageService | null = repoImageDocker
     ? createRepoImageService({
         reposRoot: config.reposRoot,
@@ -3506,42 +3567,44 @@ function createRelayAppWithResolvedRuntime(
           const approval = db.getRepoSandboxApproval(repoName, "image");
           return approval ? { hash: approval.hash, dockerfile: approval.content } : null;
         },
-        requestApproval({ sessionId, repoName, hash, dockerfile, previous }) {
-          const key = `${repoName}\n${hash}`;
-          if (deniedImages.has(key)) {
-            return "denied";
-          }
-          const open = openImagePrompts.get(key);
-          if (open && db.listPendingApprovals(open.sessionId).some((a) => a.id === open.approvalId)) {
-            return "asked";
-          }
-          const approval = db.createApproval({
-            sessionId,
-            toolName: "sandbox_image",
-            tier: 2,
-            title: previous
-              ? `${repoName} changed its sandbox image. Build and use it?`
-              : `${repoName} asks for a custom sandbox image. Build and use it?`,
-            detail: {
-              kind: "repo_image",
-              repoName,
-              hash,
-              // Shown as the command, so the card displays the whole Dockerfile.
-              command: dockerfile,
-              ...(previous ? { previousDockerfile: previous } : {})
-            }
-          });
-          openImagePrompts.set(key, { approvalId: approval.id, sessionId });
-          safeAppendAndPublish(sessionId, "approval_required", { approval });
-          return "asked";
+        requestApproval: ({ dockerfile, ...rest }) =>
+          requestSandboxFileApproval("image", { ...rest, content: dockerfile })
+      })
+    : null;
+  let servicesSweepTimer: NodeJS.Timeout | null = null;
+  const repoServices: RepoServicesManager | null = repoServicesDocker
+    ? createRepoServicesManager({
+        reposRoot: config.reposRoot,
+        docker: repoServicesDocker,
+        getApproval: (repoName) => db.getRepoSandboxApproval(repoName, "services"),
+        requestApproval: (input) => requestSandboxFileApproval("services", input),
+        restartSandbox: async (sessionId) => {
+          await activeRuntime?.invalidateSession?.(sessionId);
         }
       })
     : null;
+  if (repoServices) {
+    repoServicesManagers.set(config, repoServices);
+    // Leftovers from before a restart: their sandboxes are gone too.
+    void repoServices.removeAll().catch(() => {});
+    const liveSessions = () => new Set([
+      ...activeTurns.keys(),
+      ...(activeRuntime?.getPoolSnapshot?.() ?? []).map((entry) => entry.sessionId)
+    ]);
+    const servicesSweep = setInterval(() => {
+      const live = liveSessions();
+      void repoServices.sweep((sessionId) => live.has(sessionId)).catch(() => {});
+    }, 60_000);
+    servicesSweep.unref?.();
+    servicesSweepTimer = servicesSweep;
+  }
   if (repoImageService) {
     repoImageServices.set(config, repoImageService);
   }
 
-  app.get("/api/repo-images", (c) => c.json({ images: repoImageService?.statuses() ?? [] }, 200));
+  app.get("/api/repo-images", (c) =>
+    c.json({ images: repoImageService?.statuses() ?? [], services: repoServices?.statuses() ?? [] }, 200)
+  );
 
   app.get("/api/egress-hosts", (c) => c.json({ grants: db.listEgressHostGrants() }, 200));
 
@@ -3724,6 +3787,12 @@ function createRelayAppWithResolvedRuntime(
           await repoImageService
             .prepare({ repoName: detail.session.repoName, sessionId })
             .catch((error: unknown) => console.warn("Repo image check failed", error));
+        }
+        // Plan 23 D: start or update this session's services before its sandbox starts.
+        if (repoServices && detail.session.repoName) {
+          await repoServices
+            .prepare({ repoName: detail.session.repoName, sessionId })
+            .catch((error: unknown) => console.warn("Repo services check failed", error));
         }
         const { fullText, usage } = await activeRuntime.runTurn({
           sessionId,
@@ -4762,7 +4831,7 @@ function createRelayAppWithResolvedRuntime(
   function approvePendingByAutonomy(sessionId: string, autonomy: SessionAutonomy): void {
     for (const approval of db.getSession(sessionId, { limit: 1 })?.pendingApprovals ?? []) {
       const detail = approval.detail ?? {};
-      if (detail.kind === "network_host" || detail.kind === "repo_image") {
+      if (detail.kind === "network_host" || detail.kind === "repo_image" || detail.kind === "repo_services") {
         continue; // Hosts and sandbox images are always the user's call (plan 23).
       }
       const request = {
@@ -4833,18 +4902,20 @@ function createRelayAppWithResolvedRuntime(
       egressGate?.record(sessionId, resolvedDetail.host, body.decision);
     }
     if (
-      resolvedDetail.kind === "repo_image" &&
+      (resolvedDetail.kind === "repo_image" || resolvedDetail.kind === "repo_services") &&
       typeof resolvedDetail.repoName === "string" &&
       typeof resolvedDetail.hash === "string" &&
       typeof resolvedDetail.command === "string"
     ) {
-      const imageKey = `${resolvedDetail.repoName}\n${resolvedDetail.hash}`;
-      openImagePrompts.delete(imageKey);
+      const kind: RepoSandboxKind = resolvedDetail.kind === "repo_image" ? "image" : "services";
+      const fileKey = `${kind}\n${resolvedDetail.repoName}\n${resolvedDetail.hash}`;
+      openSandboxPrompts.delete(fileKey);
       if (body.decision === "approve") {
-        db.setRepoSandboxApproval(resolvedDetail.repoName, "image", resolvedDetail.hash, resolvedDetail.command);
-        void repoImageService?.approved(resolvedDetail.repoName);
+        db.setRepoSandboxApproval(resolvedDetail.repoName, kind, resolvedDetail.hash, resolvedDetail.command);
+        // Images build now; services start at the session's next message (never mid-turn).
+        if (kind === "image") void repoImageService?.approved(resolvedDetail.repoName);
       } else {
-        deniedImages.add(imageKey);
+        deniedSandboxFiles.add(fileKey);
       }
     }
     pendingApprovalWaiters.get(approvalId)?.resolve(body.decision);
@@ -5099,6 +5170,7 @@ function createRelayAppWithResolvedRuntime(
         clearTimeout(timer);
       }
       storageService.stop();
+      if (servicesSweepTimer) clearInterval(servicesSweepTimer);
       taskRunnerRef.current?.dispose();
       unsubscribePush();
       notificationHub.dispose();

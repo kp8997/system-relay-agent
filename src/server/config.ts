@@ -274,6 +274,7 @@ export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): Sandbox
       : {}),
     ...(env.SANDBOX_TOOLBOX?.trim().toLowerCase() === "off" ? { toolbox: false } : {}),
     ...(env.SANDBOX_REPO_IMAGES?.trim().toLowerCase() === "off" ? { repoImages: false } : {}),
+    ...(env.SANDBOX_REPO_SERVICES?.trim().toLowerCase() === "off" ? { repoServices: false } : {}),
     contextRoot: env.CONTEXT_ROOT?.trim() || DEFAULT_CONTEXT_ROOT,
     uploadedDocsRoot: env.UPLOADED_DOCS_ROOT?.trim() || DEFAULT_UPLOADED_DOCS_ROOT,
     ...(skillsRoot ? { skillsRoot } : {}),
