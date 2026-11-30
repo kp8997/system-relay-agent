@@ -41,7 +41,7 @@ function tail(text, max = 4000) {
 function run(command, commandArgs, { timeoutMs = 600_000, env = {} } = {}) {
   return new Promise((resolve) => {
     const child = spawn(command, commandArgs, {
-      env: { ...process.env, CI: "1", FORCE_COLOR: "0", ...env },
+      env: { ...process.env, CI: "1", FORCE_COLOR: "0", NO_COLOR: "1", ...env },
       stdio: ["ignore", "pipe", "pipe"]
     });
     let output = "";

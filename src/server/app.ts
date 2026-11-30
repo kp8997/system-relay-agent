@@ -4411,7 +4411,9 @@ function createRelayAppWithResolvedRuntime(
         args: [
           "run", "--rm", "--init",
           "--user", `${sandbox.uid}:${sandbox.gid}`,
-          "--read-only", "--tmpfs", "/tmp:rw,nosuid,size=1g", "--shm-size=256m",
+          // exec: Docker mounts tmpfs noexec unless told otherwise, and test suites run scripts
+          // they write to the temp folder (as in agent sandboxes since plan 23 A).
+          "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,size=1g", "--shm-size=256m",
           "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
           // Low priority: one CPU at most, and the lowest CPU share when the host is busy.
           "--memory", "3g", "--memory-swap", "3g", "--cpus", "1", "--cpu-shares", "128", "--pids-limit", "512",
