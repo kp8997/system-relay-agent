@@ -79,6 +79,10 @@ export interface SandboxConfig {
   proxyIdentity?: { tokenFor(sessionId: string): string };
   /** Plan 23 C: the repo's approved, built image (`.relay/sandbox.Dockerfile`), or null for the base. */
   imageForRepo?: (repoName: string | null) => string | null;
+  /** Plan 23 D: the session's services network(s), joined in addition to the proxy network. */
+  extraNetworksFor?: (sessionId: string) => string[];
+  /** Plan 23 D: false = ignore repos' `.relay/services.json` (SANDBOX_REPO_SERVICES=off). */
+  repoServices?: boolean;
 }
 
 export const CONTAINER_PACKAGE_STORE_DIR = "/pnpm-store";
@@ -276,6 +280,7 @@ export function buildDockerSandboxArgs(
   const network = assertNonFlagOption(options.network ?? DEFAULT_SANDBOX_NETWORK, "network");
   const baseProxyUrl = assertValidProxyUrl(options.proxyUrl ?? DEFAULT_SANDBOX_PROXY_URL);
   const sessionId = typeof targetOrRepoName === "string" ? undefined : targetOrRepoName.sessionId;
+  const extraNetworks = sessionId ? options.extraNetworksFor?.(sessionId) ?? [] : [];
   const proxyUrl =
     options.proxyIdentity && sessionId
       ? proxyUrlWithIdentity(baseProxyUrl, sessionId, options.proxyIdentity.tokenFor(sessionId))
@@ -494,6 +499,7 @@ export function buildDockerSandboxArgs(
     `--cpus=${cpus}`,
     `--pids-limit=${pidsLimit}`,
     `--network=${network}`,
+    ...extraNetworks.map((name) => `--network=${assertNonFlagOption(name, "network")}`),
     "-e",
     `HTTP_PROXY=${proxyUrl}`,
     "-e",

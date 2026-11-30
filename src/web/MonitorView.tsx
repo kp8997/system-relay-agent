@@ -285,6 +285,8 @@ function AllowedHostsCard() {
 
 const REPO_IMAGE_STATE_LABELS: Record<string, string> = {
   ready: "In use",
+  running: "Running",
+  starting: "Starting…",
   building: "Building…",
   failed: "Build failed",
   invalid: "Not allowed",
@@ -292,36 +294,54 @@ const REPO_IMAGE_STATE_LABELS: Record<string, string> = {
   denied: "Denied"
 };
 
-/** Plan 23 C: repos that extend the sandbox with `.relay/sandbox.Dockerfile`. Hidden when none do. */
+interface RepoSandboxRow {
+  repoName: string;
+  state: string;
+  reason?: string;
+  services?: string[];
+}
+
+/** Plan 23 C/D: repos' `.relay/` sandbox image and services. Hidden when no repo has either. */
 function RepoImagesCard() {
-  const [images, setImages] = useState<Array<{ repoName: string; state: string; reason?: string }>>([]);
+  const [rows, setRows] = useState<Array<RepoSandboxRow & { kind: "Image" | "Services" }>>([]);
 
   useEffect(() => {
     let cancelled = false;
     void fetch("/api/repo-images", { headers: { Accept: "application/json" } })
-      .then(async (response) => (response.ok ? ((await response.json()) as { images: typeof images }).images : []))
-      .catch(() => [])
-      .then((list) => {
-        if (!cancelled) setImages(list);
+      .then(async (response) =>
+        response.ok ? ((await response.json()) as { images?: RepoSandboxRow[]; services?: RepoSandboxRow[] }) : {}
+      )
+      .catch(() => ({}) as { images?: RepoSandboxRow[]; services?: RepoSandboxRow[] })
+      .then((data) => {
+        if (cancelled) return;
+        setRows([
+          ...(data.images ?? []).map((row) => ({ ...row, kind: "Image" as const })),
+          ...(data.services ?? []).map((row) => ({ ...row, kind: "Services" as const }))
+        ]);
       });
     return () => {
       cancelled = true;
     };
   }, []);
 
-  if (images.length === 0) {
+  if (rows.length === 0) {
     return null;
   }
   return (
     <Card title="Sandbox images">
       <ul className="flex flex-col gap-1.5 text-xs">
-        {images.map((image) => (
-          <li key={image.repoName} className="flex flex-col gap-0.5">
+        {rows.map((row) => (
+          <li key={`${row.kind}/${row.repoName}`} className="flex flex-col gap-0.5">
             <span>
-              <span className="font-mono text-zinc-200">{image.repoName}</span>
-              <span className="text-zinc-500"> · {REPO_IMAGE_STATE_LABELS[image.state] ?? image.state}</span>
+              <span className="font-mono text-zinc-200">{row.repoName}</span>
+              <span className="text-zinc-500">
+                {" "}
+                · {row.kind}
+                {row.services?.length ? ` (${row.services.join(", ")})` : ""} ·{" "}
+                {REPO_IMAGE_STATE_LABELS[row.state] ?? row.state}
+              </span>
             </span>
-            {image.reason && <span className="break-words text-zinc-500">{image.reason}</span>}
+            {row.reason && <span className="break-words text-zinc-500">{row.reason}</span>}
           </li>
         ))}
       </ul>
