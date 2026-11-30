@@ -168,3 +168,31 @@ describe("monitor formatting", () => {
     expect(formatUptime(5 * 3600 + 60)).toBe("5h 1m");
   });
 });
+
+describe("Allowed hosts card (plan 23 B2)", () => {
+  it("lists hosts allowed for a repo and removes one", async () => {
+    const { db } = wire();
+    try {
+      const session = db.createSession({ title: "t", repoName: "alpha", mode: "execute" });
+      const approval = db.createApproval({
+        sessionId: session.id,
+        toolName: "network",
+        tier: 1,
+        title: "Allow network access to docs.example.dev?",
+        detail: { kind: "network_host", host: "docs.example.dev", repoGrant: { repoName: "alpha", host: "docs.example.dev" } }
+      });
+      db.resolveApproval(session.id, approval.id, "approve_repo");
+
+      const user = userEvent.setup();
+      window.localStorage.setItem("relay.appTab", "monitor");
+      render(<App />);
+      const card = await screen.findByRole("region", { name: "Allowed hosts" });
+      expect(await within(card).findByText("docs.example.dev")).toBeInTheDocument();
+      await user.click(within(card).getByRole("button", { name: "Remove docs.example.dev for alpha" }));
+      expect(await within(card).findByText(/None yet/)).toBeInTheDocument();
+      expect(db.hasEgressHostGrant("alpha", "docs.example.dev")).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+});

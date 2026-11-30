@@ -207,6 +207,9 @@ function writeSessionDraft(sessionId: string, content: string): void {
 }
 
 function formatApprovalReceiptLabel(approval: ApprovalRecord): string {
+  if (approval.detail.resolvedScope === "repo") {
+    return `Allowed for repo · ${String(approval.detail.host ?? approval.toolName)}`;
+  }
   if (approval.decision === "approve_session") {
     return `Approved for session · ${approval.toolName}`;
   }

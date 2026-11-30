@@ -344,7 +344,8 @@ export interface ChatMessage {
 
 export type ApprovalTier = 0 | 1 | 2;
 export type ApprovalStatus = "pending" | "approved" | "approved_session" | "denied" | "expired";
-export type ApprovalDecision = "approve" | "approve_session" | "deny";
+/** `approve_repo`: plan 23 host prompts only ("Always for this repo"); stored as `approve`. */
+export type ApprovalDecision = "approve" | "approve_session" | "approve_repo" | "deny";
 
 export interface ApprovalRecord {
   id: string;
@@ -357,6 +358,13 @@ export interface ApprovalRecord {
   decision: ApprovalDecision | null;
   createdAt: string;
   resolvedAt: string | null;
+}
+
+/** Plan 23 B2: a host the user allowed for every session of a repo. */
+export interface EgressHostGrant {
+  repoName: string;
+  host: string;
+  grantedAt: string;
 }
 
 export type QuestionStatus = "pending" | "answered" | "expired";
