@@ -24,6 +24,12 @@ RUN ./node_modules/.bin/tsc \
 
 FROM node:22-alpine AS runtime
 
+# Plan 23 B2: mount point of the relay's socket volume. Whichever container starts first seeds the
+# named volume from its image, so it must be owned by the relay's user here too.
+ARG AGENT_UID=1001
+ARG AGENT_GID=1001
+RUN mkdir -p /run/relay-egress && chown "${AGENT_UID}:${AGENT_GID}" /run/relay-egress
+
 WORKDIR /app
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/dist ./dist
