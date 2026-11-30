@@ -3,11 +3,13 @@ import { parseAgentRateLimit, parseUsageUpdate } from "../acpRuntime.js";
 import { createDatabase } from "../db.js";
 import { createProviderControl } from "../providerControl.js";
 import {
+  CLAUDE_WARM_UP_PROMPT,
   ClaudeUsageApiError,
   fetchClaudeOAuthUsage,
   parseClaudeOAuthUsage,
   parseClaudeResetText,
   parseClaudeUsageMarkdown,
+  pickWarmUpModel,
   runClaudeUsageProbe
 } from "../providers/claudeUsage.js";
 import { CLAUDE_LIMITS_PENDING_NOTE } from "../providers/claudeProvider.js";
@@ -150,6 +152,68 @@ describe("Claude /usage probe", () => {
     expect(text).toBe(USAGE_MARKDOWN);
   });
 
+  it("on warm-up, switches to Haiku, sends one short turn, then returns only the /usage answer", async () => {
+    // The fake agent echoes the calls it received at the start of its /usage answer.
+    const script = [
+      "const rl = require('node:readline').createInterface({ input: process.stdin });",
+      "const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');",
+      "const chunk = (text) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'u1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });",
+      "const calls = [];",
+      "rl.on('line', (line) => { const m = JSON.parse(line);",
+      "  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });",
+      "  else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'u1', configOptions: [",
+      "    { id: 'model', category: 'model', type: 'select', currentValue: 'default', options: [",
+      "      { value: 'default', name: 'Default (Opus)' }, { value: 'haiku', name: 'Haiku' } ] } ] } });",
+      "  else if (m.method === 'session/set_config_option') { calls.push('model=' + m.params.value); send({ jsonrpc: '2.0', id: m.id, result: {} }); }",
+      "  else if (m.method === 'session/prompt') {",
+      "    const text = m.params.prompt[0].text; calls.push('prompt=' + text);",
+      `    chunk(text === '/usage' ? calls.join('|') + '\\n' + ${JSON.stringify(USAGE_MARKDOWN)} : 'ok');`,
+      "    send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });",
+      "  }",
+      "});"
+    ].join("\n");
+    const text = await runClaudeUsageProbe({ command: process.execPath, args: ["-e", script], timeoutMs: 5_000, warmUp: true });
+    const [calls, ...rest] = text.split("\n");
+    expect(calls).toBe(`model=haiku|prompt=${CLAUDE_WARM_UP_PROMPT}|prompt=/usage`);
+    // The warm-up reply ("ok") isn't part of the parsed text.
+    expect(rest.join("\n")).toBe(USAGE_MARKDOWN);
+  });
+
+  it("picks the Haiku model from flat or grouped choices, and nothing when there is none", () => {
+    expect(
+      pickWarmUpModel([{ id: "model", options: [{ value: "opus", name: "Opus" }, { value: "claude-haiku-4-5", name: "Haiku 4.5" }] }])
+    ).toBe("claude-haiku-4-5");
+    expect(pickWarmUpModel([{ id: "model", options: [{ group: "Fast", options: [{ value: "haiku", name: "Haiku" }] }] }])).toBe("haiku");
+    expect(pickWarmUpModel([{ id: "model", options: [{ value: "opus", name: "Opus" }] }])).toBeNull();
+    expect(pickWarmUpModel(undefined)).toBeNull();
+  });
+
+  it("warms up only on Refresh, and shows the last reading on normal loads", async () => {
+    const probe = vi.fn<(options: { warmUp?: boolean }) => Promise<string>>(async () => USAGE_MARKDOWN);
+    await withOAuthToken(async () => {
+      const adapter = createClaudeProviderAdapter({ usageProbe: probe, usageApi: refusedApi });
+      const refreshed = await adapter.getQuotaSnapshot!({ runtimeMode: "docker-acp", refresh: true });
+      expect(refreshed).toMatchObject({ status: "available", source: "cli_usage" });
+      expect(refreshed.groups[0]!.buckets.map((b) => b.window)).toEqual(["5h", "weekly"]);
+      expect(probe.mock.calls[0]![0].warmUp).toBe(true);
+
+      // Opening the panel later costs nothing: no new probe, the last reading is shown.
+      const later = await adapter.getQuotaSnapshot!({ runtimeMode: "docker-acp" });
+      expect(probe).toHaveBeenCalledTimes(1);
+      expect(later.groups).toEqual(refreshed.groups);
+      expect(later.summaryNote).toMatch(/From your last Refresh/);
+    });
+  });
+
+  it("never warms up on a normal load", async () => {
+    const probe = vi.fn<(options: { warmUp?: boolean }) => Promise<string>>(async () => "## Usage\n\n### This session");
+    const snapshot = await withOAuthToken(() =>
+      createClaudeProviderAdapter({ usageProbe: probe, usageApi: refusedApi }).getQuotaSnapshot!({ runtimeMode: "docker-acp" })
+    );
+    expect(probe.mock.calls[0]![0].warmUp).toBe(false);
+    expect(snapshot.summaryNote).toBe(CLAUDE_LIMITS_PENDING_NOTE);
+  });
+
   it("builds a hardened, network-proxied probe with the token by name only", async () => {
     const probe = vi.fn<(options: { args: string[]; env?: NodeJS.ProcessEnv }) => Promise<string>>(
       async () => USAGE_MARKDOWN
@@ -178,7 +242,7 @@ describe("Claude /usage probe", () => {
     }
   });
 
-  it("explains that limits come after the first turn when a fresh session has none", async () => {
+  it("asks for a Refresh when a fresh session has no limits, keeping the endpoint's reason", async () => {
     // What the adapter answered on the real server: no requests yet, so no Limits section.
     const freshSession = [
       "## Usage", "", "---", "", "### This session", "", "| Cost | API time | Active |", "|:--|:--|:--|",
@@ -192,9 +256,8 @@ describe("Claude /usage probe", () => {
       });
       expect(snapshot.status).toBe("unsupported");
       // Not a red error in the panel (status stays unsupported), but kept for the fallback card.
-      expect(snapshot.error).toBe("Anthropic's usage endpoint refused this token (403).")
-      expect(snapshot.summaryNote).toContain(CLAUDE_LIMITS_PENDING_NOTE);
-      expect(snapshot.summaryNote).toContain("refused this token (403)");
+      expect(snapshot.error).toBe("press Refresh to read it (one short Claude turn on the cheapest model).");
+      expect(snapshot.summaryNote).toBe(CLAUDE_LIMITS_PENDING_NOTE);
     } finally {
       if (previous === undefined) {
         delete process.env.CLAUDE_CODE_OAUTH_TOKEN;

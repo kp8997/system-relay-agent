@@ -33,7 +33,11 @@ export const CLAUDE_PROVIDER_ID = "claude";
 export const CLAUDE_DEFAULT_CONFIG_VOLUME = "system-relay-claude-config";
 export const CLAUDE_CONTAINER_CONFIG_DIR = "/home/relay-agent/.claude";
 export const CLAUDE_LIMITS_PENDING_NOTE =
-  "Claude shares its 5-hour and weekly limits after its first turn on this relay. Run a prompt in a Claude session, then refresh.";
+  "Press Refresh to read Claude's 5-hour and weekly limits. It runs one short Claude turn on the cheapest model, which counts a little against your limits.";
+export const CLAUDE_WARM_UP_NO_LIMITS_NOTE =
+  "Claude Code didn't report plan limits, even after a short turn.";
+/** A plan reading stays on screen this long without another Refresh (unless a window resets). */
+const LAST_PLAN_MAX_AGE_MS = 12 * 3_600_000;
 export const CLAUDE_SKILLS_CONTAINER_DIR = `${CLAUDE_CONTAINER_CONFIG_DIR}/skills`;
 /** Subscription token from `claude setup-token` (Pro/Max plan). Preferred. */
 export const CLAUDE_OAUTH_TOKEN_ENV_KEY = "CLAUDE_CODE_OAUTH_TOKEN";
@@ -53,6 +57,19 @@ export function createClaudeProviderAdapter(
   options: CreateClaudeProviderOptions = {}
 ): AgentProviderAdapter {
   const configVolume = options.configVolume?.trim() || CLAUDE_DEFAULT_CONFIG_VOLUME;
+  /** The last real plan reading (from a Refresh), shown on normal loads so they cost nothing. */
+  let lastPlan: { snapshot: ProviderQuotaSnapshot; at: number } | null = null;
+  const lastPlanIfCurrent = (): ProviderQuotaSnapshot | null => {
+    if (!lastPlan || Date.now() - lastPlan.at > LAST_PLAN_MAX_AGE_MS) {
+      return null;
+    }
+    // Once a window has reset, its percentage is wrong: ask for a new Refresh instead.
+    const now = Date.now();
+    const reset = lastPlan.snapshot.groups.some((group) =>
+      group.buckets.some((bucket) => bucket.resetAt && Date.parse(bucket.resetAt) <= now)
+    );
+    return reset ? null : lastPlan.snapshot;
+  };
 
   return {
     id: CLAUDE_PROVIDER_ID,
@@ -182,6 +199,15 @@ export function createClaudeProviderAdapter(
               ? error.message.slice(0, 200)
               : "Anthropic's usage endpoint failed.";
       }
+      if (!ctx.refresh) {
+        const remembered = lastPlanIfCurrent();
+        if (remembered) {
+          return {
+            ...remembered,
+            summaryNote: "From your last Refresh (one short Claude turn). Press Refresh for current numbers."
+          };
+        }
+      }
       const image = ctx.image?.trim() || options.defaultImage?.trim() || "system-relay-sandbox:latest";
       const secretNames = Object.keys(credentials.containerSecrets);
       const args = [
@@ -209,7 +235,9 @@ export function createClaudeProviderAdapter(
           command: ctx.dockerBin ?? "docker",
           args,
           env: { ...process.env, ...credentials.containerSecrets },
-          timeoutMs: 30_000
+          // Only on Refresh: one short turn first, so Claude Code has plan limits to report.
+          warmUp: Boolean(ctx.refresh),
+          timeoutMs: ctx.refresh ? 120_000 : 30_000
         });
         const parsed = parseClaudeUsageMarkdown(markdown);
         if (parsed.groups.length === 0) {
@@ -222,20 +250,26 @@ export function createClaudeProviderAdapter(
             groups: [],
             source: "cli_usage",
             fetchedAt,
-            summaryNote: apiFailure ? `${CLAUDE_LIMITS_PENDING_NOTE} (${apiFailure})` : CLAUDE_LIMITS_PENDING_NOTE,
-            // Kept separately so the relay's fallback (limits from turns) can still show why the
-            // full plan view is missing.
-            ...(apiFailure ? { error: apiFailure } : {})
+            summaryNote: ctx.refresh ? CLAUDE_WARM_UP_NO_LIMITS_NOTE : CLAUDE_LIMITS_PENDING_NOTE,
+            // Shown on the relay's fallback card (limits from turns): what to do, or why it failed.
+            // The endpoint's refusal of setup tokens is expected, so it isn't the headline.
+            error: ctx.refresh
+              ? `${CLAUDE_WARM_UP_NO_LIMITS_NOTE}${apiFailure ? ` (${apiFailure})` : ""}`
+              : "press Refresh to read it (one short Claude turn on the cheapest model)."
           };
         }
-        return {
+        const snapshot: ProviderQuotaSnapshot = {
           status: "available",
           tier: parsed.subscription ? { id: `claude-${parsed.subscription}`, name: `Claude ${parsed.subscription}` } : null,
           groups: parsed.groups,
           source: "cli_usage",
           fetchedAt,
-          summaryNote: "From Claude Code's /usage (no model tokens used)."
+          summaryNote: ctx.refresh
+            ? "From Claude Code's /usage after one short turn on the cheapest model (it counts a little against your limits)."
+            : "From Claude Code's /usage (no model tokens used)."
         };
+        lastPlan = { snapshot, at: Date.now() };
+        return snapshot;
       } catch (error) {
         return {
           status: "error",

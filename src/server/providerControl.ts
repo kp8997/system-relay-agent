@@ -812,7 +812,8 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
             uid: sandbox.uid,
             gid: sandbox.gid,
             runtimeMode: config.runtimeMode,
-            cachedTier: cachedCaps?.providerMeta?.tier ?? null
+            cachedTier: cachedCaps?.providerMeta?.tier ?? null,
+            refresh: Boolean(quotaOptions.refresh)
           });
           const response: ProviderQuotaResponse = withUsageFallback({
             ...snapshot,
