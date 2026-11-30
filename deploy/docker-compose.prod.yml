@@ -100,6 +100,8 @@ services:
       REPOS_ROOT: ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}/repos
       CONTEXT_ROOT: ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}/context
       UPLOADED_DOCS_ROOT: ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}/uploaded_documents
+      # On the workspace volume: the default (./workspace inside the image) is wiped by every deploy.
+      SESSION_ATTACHMENTS_ROOT: ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}/session_attachments
       RUNTIME_MODE: ${RUNTIME_MODE:-docker-acp}
       SANDBOX_IMAGE: ${SANDBOX_IMAGE:-system-relay-sandbox:latest}
       SANDBOX_NETWORK: ${SANDBOX_NETWORK:-system-relay-internal}
