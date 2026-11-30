@@ -32,7 +32,7 @@ Out of scope:
 | --- | --- | --- |
 | What | The whole `relay.db`, agent volumes and workspace parts | One file per session |
 | When | Every night at 03:00 server time | Sessions with no activity for 30 days |
-| Object name | `backups/db/<date>/relay.db.gz`, … | `archive/sessions/<sessionId>.tar.zst` |
+| Object name | `backups/db/<date>/relay-<HHMMSS>Z.db.gz`, … | `archive/sessions/<sessionId>.tar.zst` |
 | Local data afterwards | Unchanged | Heavy data deleted (session row and messages stay) |
 | Used for | Disaster recovery (VM lost), by a manual script | Opening an old session, automatically |
 
@@ -58,7 +58,7 @@ Oracle VM (same containers as today)
 └─ volumes          │ HTTPS via the VCN service gateway; auth = instance principal (no keys)
                     ▼
      ┌──────────── Object Storage bucket: relay-backups (private, versioned) ────────────┐
-     │  backups/db/<date>/relay.db.gz              nightly database copy                │
+     │  backups/db/<date>/relay-<HHMMSS>Z.db.gz    nightly database copy                │
      │  backups/volumes/<date>/<volume>.tar.zst    nightly agent volumes                │
      │  backups/workspace/<date>/<part>.tar.zst    nightly workspace parts              │
      │  archive/sessions/<sessionId>.tar.zst       archived sessions                    │
