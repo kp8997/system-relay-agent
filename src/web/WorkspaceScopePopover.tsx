@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   AttachedResource,
   GitRepoStatusResponse,
@@ -78,6 +78,13 @@ export function WorkspaceScopePopover({
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const [uncontrolledShowPicker, setUncontrolledShowPicker] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const [panelPos, setPanelPos] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    maxHeight: number;
+  } | null>(null);
 
   const isOpen = controlledOpen ?? uncontrolledOpen;
   const setOpen = (next: boolean) => {
@@ -107,6 +114,33 @@ export function WorkspaceScopePopover({
 
   useEscapeLayer(isOpen, closePopover, 200);
 
+  // Anchor to the trigger but clamp inside the viewport, so the panel never runs off-screen.
+  useLayoutEffect(() => {
+    if (!isOpen) {
+      setPanelPos(null);
+      return;
+    }
+    const place = () => {
+      const rect = triggerRef.current?.getBoundingClientRect();
+      if (!rect) {
+        return;
+      }
+      const margin = 12;
+      const width = Math.min(416, window.innerWidth - margin * 2);
+      const left = Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin));
+      const top = rect.bottom + 8;
+      setPanelPos({
+        left,
+        top,
+        width,
+        maxHeight: Math.max(160, window.innerHeight - top - margin)
+      });
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [isOpen]);
+
   useEffect(() => {
     if (!isOpen) {
       return;
@@ -135,6 +169,7 @@ export function WorkspaceScopePopover({
   return (
     <div ref={containerRef} className="relative min-w-0">
       <button
+        ref={triggerRef}
         type="button"
         aria-label="Workspace scope"
         aria-expanded={isOpen}
@@ -176,7 +211,8 @@ export function WorkspaceScopePopover({
         <section
           role="dialog"
           aria-label="Workspace scope"
-          className="fixed inset-x-3 top-[calc(3.5rem+env(safe-area-inset-top))] z-50 flex max-h-[80dvh] flex-col gap-3 overflow-y-auto rounded-2xl border border-zinc-700/80 bg-[#18181b] p-3.5 text-xs text-zinc-100 shadow-2xl sm:absolute sm:inset-x-auto sm:left-0 sm:top-full sm:mt-2 sm:w-[26rem]"
+          style={panelPos ?? undefined}
+          className="fixed z-50 flex flex-col gap-3 overflow-y-auto rounded-2xl border border-zinc-700/80 bg-[#18181b] p-3.5 text-xs text-zinc-100 shadow-2xl"
         >
           <div className="flex items-center justify-between gap-2 border-b border-zinc-800 pb-2">
             <div>
