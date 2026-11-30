@@ -156,7 +156,8 @@ describe("Backups card", () => {
     } finally {
       db.close();
     }
-  });
+    // Two 5 s waits above: the test's own limit must cover both, or a slow CI runner times it out.
+  }, 20_000);
 });
 
 describe("monitor formatting", () => {
