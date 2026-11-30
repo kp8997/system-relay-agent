@@ -156,6 +156,9 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
       return busy[lane];
     }
     const run = (async () => {
+      // Yield first: if the lane has nothing to do, this function would otherwise finish (and
+      // clear `busy`) before `busy[lane] = run` below, leaving the lane marked busy forever.
+      await Promise.resolve();
       try {
         for (;;) {
           if (paused || stopped) {
