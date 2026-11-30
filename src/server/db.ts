@@ -368,6 +368,8 @@ export interface RelayDatabase {
   hasEgressHostGrant(repoName: string, host: string): boolean;
   listEgressHostGrants(): EgressHostGrant[];
   deleteEgressHostGrant(repoName: string, host: string): boolean;
+  getRepoImageApproval(repoName: string): { hash: string; dockerfile: string } | null;
+  setRepoImageApproval(repoName: string, hash: string, dockerfile: string): void;
   createQuestion(input: CreateQuestionInput): QuestionRecord;
   getQuestion(sessionId: string, questionId: string): QuestionRecord | null;
   answerQuestion(
@@ -610,6 +612,14 @@ const AUXILIARY_TABLES_SQL = `
     host TEXT NOT NULL,
     granted_at TEXT NOT NULL,
     PRIMARY KEY (repo_name, host)
+  );
+
+  -- Plan 23 C: the .relay/sandbox.Dockerfile content the user approved, per repo.
+  CREATE TABLE IF NOT EXISTS repo_image_approvals (
+    repo_name TEXT PRIMARY KEY,
+    hash TEXT NOT NULL,
+    dockerfile TEXT NOT NULL,
+    approved_at TEXT NOT NULL
   );
 
   CREATE TABLE IF NOT EXISTS questions (
@@ -3822,6 +3832,20 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     deleteEgressHostGrant(repoName: string, host: string): boolean {
       return deleteEgressGrantStmt.run(repoName, host).changes > 0;
+    },
+    getRepoImageApproval(repoName: string): { hash: string; dockerfile: string } | null {
+      return (
+        (db
+          .prepare(`SELECT hash, dockerfile FROM repo_image_approvals WHERE repo_name = ?`)
+          .get(repoName) as { hash: string; dockerfile: string } | undefined) ?? null
+      );
+    },
+    setRepoImageApproval(repoName: string, hash: string, dockerfile: string): void {
+      db.prepare(
+        `INSERT INTO repo_image_approvals (repo_name, hash, dockerfile, approved_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(repo_name) DO UPDATE SET hash = excluded.hash, dockerfile = excluded.dockerfile,
+           approved_at = excluded.approved_at`
+      ).run(repoName, hash, dockerfile, new Date().toISOString());
     },
     createQuestion(input: CreateQuestionInput): QuestionRecord {
       const id = input.id ?? randomUUID();

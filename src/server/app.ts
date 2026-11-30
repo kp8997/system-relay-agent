@@ -160,6 +160,12 @@ import {
   type EgressGate,
   type HostDecision
 } from "./egressGate.js";
+import {
+  createDockerImageOps,
+  createRepoImageService,
+  type DockerImageOps,
+  type RepoImageService
+} from "./repoImage.js";
 import { createBackgroundTaskTracker } from "./backgroundTaskTracker.js";
 import {
   createDockerAgentStorageRunner,
@@ -301,7 +307,12 @@ export interface RelayAppDependencies {
   volumeTar?: TarRunner | null;
   /** Plan 21 PR C: moves an agent session's files to/from an archive (tests); null = events only. */
   agentFilesArchiver?: AgentFilesArchiver | null;
+  /** Plan 23 C: docker image operations for repo images (tests); default in docker-acp mode. */
+  repoImageDocker?: DockerImageOps | null;
 }
+
+/** Plan 23 C: each app's repo image service, read by its runtime's launcher at spawn time. */
+const repoImageServices = new WeakMap<ServerConfig, RepoImageService>();
 
 export interface RunningRelayServer {
   server: ServerType;
@@ -590,6 +601,7 @@ function resolveActiveRuntime(
     return createDockerAcpRuntime({
       ...sandbox,
       ...(config.egress ? { proxyIdentity: createProxyIdentity(config.egress.secret) } : {}),
+      imageForRepo: (repoName) => repoImageServices.get(config)?.imageFor(repoName) ?? null,
       reposRoot: config.reposRoot,
       sessionAttachmentsRoot: resolveSessionAttachmentsRoot(config),
       providerRegistry
@@ -698,7 +710,8 @@ function createRelayAppWithResolvedRuntime(
     agentStorageRunner: providedAgentStorageRunner,
     objectStore: providedObjectStore,
     volumeTar: providedVolumeTar,
-    agentFilesArchiver: providedAgentFilesArchiver
+    agentFilesArchiver: providedAgentFilesArchiver,
+    repoImageDocker: providedRepoImageDocker
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -3475,6 +3488,58 @@ function createRelayAppWithResolvedRuntime(
       })
     : null;
 
+  /** Plan 23 C: repos' `.relay/sandbox.Dockerfile`, approved per content and built in the background. */
+  const repoImageDocker =
+    providedRepoImageDocker !== undefined
+      ? providedRepoImageDocker
+      : config.runtimeMode === "docker-acp" && config.sandbox?.repoImages !== false
+        ? createDockerImageOps(config.sandbox?.dockerBin)
+        : null;
+  const openImagePrompts = new Map<string, { approvalId: string; sessionId: string }>();
+  const deniedImages = new Set<string>();
+  const repoImageService: RepoImageService | null = repoImageDocker
+    ? createRepoImageService({
+        reposRoot: config.reposRoot,
+        baseImage: config.sandbox?.image ?? "system-relay-sandbox:latest",
+        docker: repoImageDocker,
+        getApproval: (repoName) => db.getRepoImageApproval(repoName),
+        requestApproval({ sessionId, repoName, hash, dockerfile, previous }) {
+          const key = `${repoName}\n${hash}`;
+          if (deniedImages.has(key)) {
+            return "denied";
+          }
+          const open = openImagePrompts.get(key);
+          if (open && db.listPendingApprovals(open.sessionId).some((a) => a.id === open.approvalId)) {
+            return "asked";
+          }
+          const approval = db.createApproval({
+            sessionId,
+            toolName: "sandbox_image",
+            tier: 2,
+            title: previous
+              ? `${repoName} changed its sandbox image. Build and use it?`
+              : `${repoName} asks for a custom sandbox image. Build and use it?`,
+            detail: {
+              kind: "repo_image",
+              repoName,
+              hash,
+              // Shown as the command, so the card displays the whole Dockerfile.
+              command: dockerfile,
+              ...(previous ? { previousDockerfile: previous } : {})
+            }
+          });
+          openImagePrompts.set(key, { approvalId: approval.id, sessionId });
+          safeAppendAndPublish(sessionId, "approval_required", { approval });
+          return "asked";
+        }
+      })
+    : null;
+  if (repoImageService) {
+    repoImageServices.set(config, repoImageService);
+  }
+
+  app.get("/api/repo-images", (c) => c.json({ images: repoImageService?.statuses() ?? [] }, 200));
+
   app.get("/api/egress-hosts", (c) => c.json({ grants: db.listEgressHostGrants() }, 200));
 
   app.delete("/api/egress-hosts/:repoName/:host", (c) => {
@@ -3651,6 +3716,12 @@ function createRelayAppWithResolvedRuntime(
       });
 
       try {
+        // Plan 23 C: notice a new or changed repo image (asks; never waits for a build).
+        if (repoImageService && detail.session.repoName) {
+          await repoImageService
+            .prepare({ repoName: detail.session.repoName, sessionId })
+            .catch((error: unknown) => console.warn("Repo image check failed", error));
+        }
         const { fullText, usage } = await activeRuntime.runTurn({
           sessionId,
           providerId: detail.session.providerId,
@@ -4688,8 +4759,8 @@ function createRelayAppWithResolvedRuntime(
   function approvePendingByAutonomy(sessionId: string, autonomy: SessionAutonomy): void {
     for (const approval of db.getSession(sessionId, { limit: 1 })?.pendingApprovals ?? []) {
       const detail = approval.detail ?? {};
-      if (detail.kind === "network_host") {
-        continue; // Hosts are always the user's call (plan 23 B2).
+      if (detail.kind === "network_host" || detail.kind === "repo_image") {
+        continue; // Hosts and sandbox images are always the user's call (plan 23).
       }
       const request = {
         tier: approval.tier,
@@ -4757,6 +4828,21 @@ function createRelayAppWithResolvedRuntime(
     const resolvedDetail = outcome.approval.detail;
     if (resolvedDetail.kind === "network_host" && typeof resolvedDetail.host === "string") {
       egressGate?.record(sessionId, resolvedDetail.host, body.decision);
+    }
+    if (
+      resolvedDetail.kind === "repo_image" &&
+      typeof resolvedDetail.repoName === "string" &&
+      typeof resolvedDetail.hash === "string" &&
+      typeof resolvedDetail.command === "string"
+    ) {
+      const imageKey = `${resolvedDetail.repoName}\n${resolvedDetail.hash}`;
+      openImagePrompts.delete(imageKey);
+      if (body.decision === "approve") {
+        db.setRepoImageApproval(resolvedDetail.repoName, resolvedDetail.hash, resolvedDetail.command);
+        void repoImageService?.approved(resolvedDetail.repoName);
+      } else {
+        deniedImages.add(imageKey);
+      }
     }
     pendingApprovalWaiters.get(approvalId)?.resolve(body.decision);
 

@@ -1,6 +1,6 @@
 # 23 — Sandbox workbench: let agents install, build and test by themselves
 
-Status: PR A built (2026-11-30); PR B1 built (developer hosts, wildcards, install grant); PR B2 built (host prompts); C–D in progress. The Autonomous AI Database ideas move to
+Status: PR A built (2026-11-30); PR B1 built (developer hosts, wildcards, install grant); PR B2 built (host prompts); PR C built (repo images); D in progress. The Autonomous AI Database ideas move to
 plan 24.
 
 ## Why
@@ -50,6 +50,7 @@ who reaches the app, not what the agent is tricked into. Layers:
 | B1 | The developer host list and `*.domain` wildcards in the proxy (`PROXY_DEVELOPER_HOSTS`, default on). "Allow installs for Session" on new-dependency prompts: the relay stores a narrow `@new-dependency` grant (not the whole shell tool, even though installs are tier 2) and keeps telling the agent "once", so later installs come back to the relay, which approves them unless the command also deletes, pushes or uses sudo. |
 | B2 | Host prompts. Each sandbox's proxy URL carries `<sessionId>:<token>` (HMAC with a secret the relay makes at start), so the proxy knows the session. For a host outside its list the proxy asks the relay over a Unix socket in the `system-relay-egress-control` volume (relay rw, proxy ro, never sandboxes); the relay checks the token, then grants (Allow once = 10 min for that session, session grant, repo grant in `egress_host_grants`), otherwise shows "Allow network access to `<host>`?" and holds the connection up to 2 min. Deny is remembered for the session (no prompt spam); a late answer still applies. Autonomy never answers these. Private IPs stay blocked after DNS. Monitor → "Allowed hosts" lists and removes repo grants. Off when `RELAY_EGRESS_SOCKET`/`PROXY_RELAY_SOCKET` are empty, or if the relay can't be reached (the proxy refuses). |
 | C | Per-repo sandbox image: the repo declares `.relay/sandbox.Dockerfile` (FROM the base image). The relay builds it, and asks the user to approve it whenever its content changes (hash), since the agent can edit it. |
+| C (built) | `.relay/sandbox.Dockerfile`: must be exactly `FROM <SANDBOX_IMAGE>`; only RUN/ENV/ARG/WORKDIR/LABEL/USER; no COPY/ADD, RUN flags, heredocs or parser directives (`# syntax=` would pull a build frontend). At each turn the relay reads it; new content (sha256) gets a tier 2 prompt showing the whole file, which autonomy never answers. On approve: stored in `repo_image_approvals`, built in the background with `docker build -` (no context, 20 min limit) as `system-relay-repo-<repo>-<hash>:<content+base hash>`; the old tag is removed. Sessions keep the last ready image (or the base) until the build finishes; a rebuilt base image rebuilds approved repo images without a new prompt. Deny is remembered until the file changes. Monitor → "Sandbox images" shows state and errors. `SANDBOX_REPO_IMAGES=off` ignores the files. Note: build steps (RUN) have internet access; that's why every content change is approved. |
 | D | Service containers per repo (Postgres, Redis…) on the sandbox's internal network, declared and approved the same way as C. |
 
 ## Notes

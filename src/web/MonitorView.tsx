@@ -283,6 +283,52 @@ function AllowedHostsCard() {
   );
 }
 
+const REPO_IMAGE_STATE_LABELS: Record<string, string> = {
+  ready: "In use",
+  building: "Building…",
+  failed: "Build failed",
+  invalid: "Not allowed",
+  awaiting_approval: "Waiting for your approval",
+  denied: "Denied"
+};
+
+/** Plan 23 C: repos that extend the sandbox with `.relay/sandbox.Dockerfile`. Hidden when none do. */
+function RepoImagesCard() {
+  const [images, setImages] = useState<Array<{ repoName: string; state: string; reason?: string }>>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetch("/api/repo-images", { headers: { Accept: "application/json" } })
+      .then(async (response) => (response.ok ? ((await response.json()) as { images: typeof images }).images : []))
+      .catch(() => [])
+      .then((list) => {
+        if (!cancelled) setImages(list);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (images.length === 0) {
+    return null;
+  }
+  return (
+    <Card title="Sandbox images">
+      <ul className="flex flex-col gap-1.5 text-xs">
+        {images.map((image) => (
+          <li key={image.repoName} className="flex flex-col gap-0.5">
+            <span>
+              <span className="font-mono text-zinc-200">{image.repoName}</span>
+              <span className="text-zinc-500"> · {REPO_IMAGE_STATE_LABELS[image.state] ?? image.state}</span>
+            </span>
+            {image.reason && <span className="break-words text-zinc-500">{image.reason}</span>}
+          </li>
+        ))}
+      </ul>
+    </Card>
+  );
+}
+
 function BackupsCard() {
   const [status, setStatus] = useState<StorageStatusResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -470,6 +516,7 @@ export function MonitorView() {
       )}
       <BackupsCard />
       <AllowedHostsCard />
+      <RepoImagesCard />
     </div>
   );
 }

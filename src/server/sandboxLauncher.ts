@@ -65,6 +65,8 @@ export interface SandboxConfig {
   tmpSize?: string;
   /** Plan 23: false = no per-repo toolbox volume (caches go to /tmp, as before). */
   toolbox?: boolean;
+  /** Plan 23 C: false = ignore repos' `.relay/sandbox.Dockerfile` (SANDBOX_REPO_IMAGES=off). */
+  repoImages?: boolean;
   /**
    * Plan 22: Docker volume for the shared pnpm store at /pnpm-store (the root filesystem is
    * read-only), so installs in any session reuse downloaded packages. Unset = no store volume.
@@ -75,6 +77,8 @@ export interface SandboxConfig {
    * so the proxy can ask the relay about hosts for that session. Unset = anonymous proxy URL.
    */
   proxyIdentity?: { tokenFor(sessionId: string): string };
+  /** Plan 23 C: the repo's approved, built image (`.relay/sandbox.Dockerfile`), or null for the base. */
+  imageForRepo?: (repoName: string | null) => string | null;
 }
 
 export const CONTAINER_PACKAGE_STORE_DIR = "/pnpm-store";
@@ -268,7 +272,7 @@ export function buildDockerSandboxArgs(
 ): string[] {
   const { repoName, attachments, workdir } = normalizeSandboxTarget(targetOrRepoName);
 
-  const requestedImage = options.image ?? DEFAULT_SANDBOX_IMAGE;
+  const requestedImage = options.imageForRepo?.(repoName) ?? options.image ?? DEFAULT_SANDBOX_IMAGE;
   const network = assertNonFlagOption(options.network ?? DEFAULT_SANDBOX_NETWORK, "network");
   const baseProxyUrl = assertValidProxyUrl(options.proxyUrl ?? DEFAULT_SANDBOX_PROXY_URL);
   const sessionId = typeof targetOrRepoName === "string" ? undefined : targetOrRepoName.sessionId;

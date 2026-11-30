@@ -106,6 +106,24 @@ describe("Docker Sandbox Launcher", () => {
     expect(loadServerConfig({ SANDBOX_PACKAGE_STORE_VOLUME: "off" }).sandbox?.packageStoreVolume).toBeUndefined();
   });
 
+  it("runs a repo's approved image instead of the base, with the same hardening (plan 23 C)", () => {
+    const base = {
+      image: "system-relay-sandbox:v1",
+      reposRoot: "/srv/agent-workspace/repos",
+      contextRoot: "/srv/agent-workspace/context",
+      uploadedDocsRoot: "/srv/agent-workspace/uploaded_documents",
+      imageForRepo: (repo: string | null) => (repo === "alpha" ? "system-relay-repo-alpha-1234abcd:0123456789abcdef" : null)
+    };
+    const alpha = buildDockerSandboxArgs(base, "alpha");
+    expect(alpha).toContain("system-relay-repo-alpha-1234abcd:0123456789abcdef");
+    expect(alpha).not.toContain("system-relay-sandbox:v1");
+    for (const flag of ["--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true"]) {
+      expect(alpha).toContain(flag);
+    }
+    expect(buildDockerSandboxArgs(base, "beta")).toContain("system-relay-sandbox:v1");
+    expect(loadServerConfig({ SANDBOX_REPO_IMAGES: "off" }).sandbox?.repoImages).toBe(false);
+  });
+
   it("gives each session's sandbox a signed proxy identity when host prompts are on (plan 23 B2)", () => {
     const base = {
       image: "system-relay-sandbox:v1",
