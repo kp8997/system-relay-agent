@@ -1,14 +1,19 @@
-import { loadProxyConfig, startAllowlistProxyServer } from "./server.js";
+import { createRelayHostClient, loadProxyConfig, startAllowlistProxyServer } from "./server.js";
+
+/** A little longer than the relay's prompt wait (2 min), so the relay answers first. */
+const RELAY_ASK_TIMEOUT_MS = 130_000;
 
 const config = loadProxyConfig(process.env);
 const running = await startAllowlistProxyServer({
   host: config.host,
   port: config.port,
-  allowedHosts: config.allowedHosts
+  allowedHosts: config.allowedHosts,
+  // Plan 23 B2: other hosts are asked about (agent sessions only; not the verification port).
+  ...(config.relaySocket ? { askHost: createRelayHostClient(config.relaySocket, RELAY_ASK_TIMEOUT_MS) } : {})
 });
 
 console.log(
-  `Outbound allowlist proxy listening on http://${running.host}:${running.port} (hosts: ${config.allowedHosts.join(", ")})`
+  `Outbound allowlist proxy listening on http://${running.host}:${running.port} (hosts: ${config.allowedHosts.join(", ")}; host prompts: ${config.relaySocket ? "on" : "off"})`
 );
 
 // Verification jobs only (package registries allowed); agent sessions use the port above.

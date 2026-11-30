@@ -151,6 +151,15 @@ import {
 import { createSessionEventBus, type SessionEventBus } from "./eventBus.js";
 import { createNotificationHub } from "./notificationHub.js";
 import { autoApproves, isNewDependencyCommand, NEW_DEPENDENCY_GRANT } from "./autonomy.js";
+import {
+  createEgressGate,
+  createProxyIdentity,
+  HOST_PROMPT_TIMEOUT_MS,
+  hostGrantKey,
+  startEgressSocketServer,
+  type EgressGate,
+  type HostDecision
+} from "./egressGate.js";
 import { createBackgroundTaskTracker } from "./backgroundTaskTracker.js";
 import {
   createDockerAgentStorageRunner,
@@ -580,6 +589,7 @@ function resolveActiveRuntime(
     const sandbox = config.sandbox ?? loadSandboxConfig({});
     return createDockerAcpRuntime({
       ...sandbox,
+      ...(config.egress ? { proxyIdentity: createProxyIdentity(config.egress.secret) } : {}),
       reposRoot: config.reposRoot,
       sessionAttachmentsRoot: resolveSessionAttachmentsRoot(config),
       providerRegistry
@@ -650,6 +660,7 @@ export function createRelayAppHandle(dependencies: RelayAppDependencies): {
   app: Hono<{ Variables: AuthVariables }>;
   dispose: () => void;
   drain: (timeoutMs: number) => Promise<DrainResult>;
+  egressGate: EgressGate | null;
 } {
   const providerRegistry = resolveProviderRegistry(dependencies.config, dependencies.providerRegistry);
   const activeRuntime = resolveActiveRuntime(dependencies.config, dependencies.runtime, providerRegistry);
@@ -694,6 +705,7 @@ function createRelayAppWithResolvedRuntime(
   app: Hono<{ Variables: AuthVariables }>;
   dispose: () => void;
   drain: (timeoutMs: number) => Promise<DrainResult>;
+  egressGate: EgressGate | null;
 } {
   const app = new Hono<{ Variables: AuthVariables }>();
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
@@ -3410,6 +3422,68 @@ function createRelayAppWithResolvedRuntime(
     }
   };
 
+  /**
+   * Plan 23 B2: the proxy asks about a host outside its list for this session. Shows a prompt
+   * and waits up to HOST_PROMPT_TIMEOUT_MS; autonomy levels never answer it.
+   */
+  function promptForHost(input: {
+    sessionId: string;
+    host: string;
+    repoName: string | null;
+  }): Promise<HostDecision> {
+    const approval = db.createApproval({
+      sessionId: input.sessionId,
+      toolName: "network",
+      tier: 1,
+      title: `Allow network access to ${input.host}?`,
+      detail: {
+        kind: "network_host",
+        host: input.host,
+        accessMode: "read",
+        sessionGrant: hostGrantKey(input.host),
+        ...(input.repoName ? { repoGrant: { repoName: input.repoName, host: input.host } } : {})
+      }
+    });
+    safeAppendAndPublish(input.sessionId, "approval_required", { approval });
+    return new Promise<HostDecision>((resolve) => {
+      const finish = (decision: HostDecision) => {
+        clearTimeout(timer);
+        pendingApprovalWaiters.delete(approval.id);
+        resolve(decision);
+      };
+      // The prompt stays open after the proxy stops waiting; a later answer still applies.
+      const timer = setTimeout(() => finish("timeout"), HOST_PROMPT_TIMEOUT_MS);
+      timer.unref?.();
+      pendingApprovalWaiters.set(approval.id, {
+        sessionId: input.sessionId,
+        resolve: finish,
+        reject: () => finish("timeout")
+      });
+    });
+  }
+
+  const egressGate: EgressGate | null = config.egress
+    ? createEgressGate({
+        identity: createProxyIdentity(config.egress.secret),
+        sessionRepo: (sessionId) => {
+          const detail = db.getSession(sessionId, { limit: 1 });
+          return detail ? detail.session.repoName : undefined;
+        },
+        hasSessionGrant: (sessionId, key) => db.isToolApprovedForSession(sessionId, key),
+        hasRepoGrant: (repoName, host) => db.hasEgressHostGrant(repoName, host),
+        prompt: promptForHost
+      })
+    : null;
+
+  app.get("/api/egress-hosts", (c) => c.json({ grants: db.listEgressHostGrants() }, 200));
+
+  app.delete("/api/egress-hosts/:repoName/:host", (c) => {
+    const removed = db.deleteEgressHostGrant(c.req.param("repoName"), c.req.param("host"));
+    return removed
+      ? c.json({ ok: true }, 200)
+      : c.json(errorBody("not_found", "No such host grant"), 404);
+  });
+
   const rejectSessionWaiters = (sessionId: string, error: Error) => {
     for (const [approvalId, waiter] of pendingApprovalWaiters.entries()) {
       if (waiter.sessionId === sessionId) {
@@ -4614,6 +4688,9 @@ function createRelayAppWithResolvedRuntime(
   function approvePendingByAutonomy(sessionId: string, autonomy: SessionAutonomy): void {
     for (const approval of db.getSession(sessionId, { limit: 1 })?.pendingApprovals ?? []) {
       const detail = approval.detail ?? {};
+      if (detail.kind === "network_host") {
+        continue; // Hosts are always the user's call (plan 23 B2).
+      }
       const request = {
         tier: approval.tier,
         accessMode: detail.accessMode === "read" ? ("read" as const) : ("write" as const),
@@ -4645,10 +4722,14 @@ function createRelayAppWithResolvedRuntime(
       !body ||
       (body.decision !== "approve" &&
         body.decision !== "approve_session" &&
+        body.decision !== "approve_repo" &&
         body.decision !== "deny")
     ) {
       return c.json(
-        errorBody("bad_request", 'decision must be "approve", "approve_session", or "deny"'),
+        errorBody(
+          "bad_request",
+          'decision must be "approve", "approve_session", "approve_repo", or "deny"'
+        ),
         400
       );
     }
@@ -4664,13 +4745,19 @@ function createRelayAppWithResolvedRuntime(
       return c.json(
         errorBody(
           "bad_request",
-          "Tier 2 approvals require explicit per-call approval and cannot be approved for the session"
+          body.decision === "approve_repo"
+            ? "Only host prompts in a repo session can be allowed for the repo"
+            : "Tier 2 approvals require explicit per-call approval and cannot be approved for the session"
         ),
         400
       );
     }
 
     safeAppendAndPublish(sessionId, "approval_resolved", { approval: outcome.approval });
+    const resolvedDetail = outcome.approval.detail;
+    if (resolvedDetail.kind === "network_host" && typeof resolvedDetail.host === "string") {
+      egressGate?.record(sessionId, resolvedDetail.host, body.decision);
+    }
     pendingApprovalWaiters.get(approvalId)?.resolve(body.decision);
 
     const payload: ResolveApprovalResponse = { approval: outcome.approval };
@@ -4917,6 +5004,7 @@ function createRelayAppWithResolvedRuntime(
   return {
     app,
     drain,
+    egressGate,
     dispose: () => {
       for (const timer of agentStorageTimers) {
         clearTimeout(timer);
@@ -4941,10 +5029,18 @@ export async function startRelayServer({
 }: RelayAppDependencies): Promise<RunningRelayServer> {
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
   const activeRuntime = resolveActiveRuntime(config, runtime, providerRegistry);
-  const { app, dispose, drain } = createRelayAppWithResolvedRuntime(
+  const { app, dispose, drain, egressGate } = createRelayAppWithResolvedRuntime(
     { config, db, runtime: activeRuntime, providerRegistry, eventBus, githubTransport },
     activeRuntime
   );
+  // Plan 23 B2: the proxy's questions about hosts (a socket only the relay and proxy mount).
+  const egressServer =
+    config.egress && egressGate
+      ? await startEgressSocketServer(config.egress.socketPath, egressGate).catch((error: unknown) => {
+          console.error(`Host prompts are off: could not listen on ${config.egress!.socketPath}`, error);
+          return null;
+        })
+      : null;
   const terminalManager = createRepoTerminalManager({
     config,
     ...(terminalSpawner ? { spawner: terminalSpawner } : {}),
@@ -4967,6 +5063,7 @@ export async function startRelayServer({
           close: () =>
             new Promise<void>((resolveClose) => {
               const finishClose = () => {
+                void egressServer?.close();
                 try {
                   dispose();
                 } catch {

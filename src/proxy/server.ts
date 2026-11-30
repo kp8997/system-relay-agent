@@ -26,10 +26,76 @@ export interface ForwardHttpParams {
 
 export type ForwardHttp = (params: ForwardHttpParams) => void | Promise<void>;
 
+/** Which sandbox session a request comes from (the proxy URL's `user:password`). */
+export interface ProxyIdentity {
+  sessionId: string;
+  token: string;
+}
+
+export type AskHost = (request: ProxyIdentity & { host: string }) => Promise<boolean>;
+
+/** Reads `Proxy-Authorization: Basic base64(sessionId:token)`; anything else is no identity. */
+export function parseProxyIdentity(header: string | string[] | undefined): ProxyIdentity | null {
+  if (typeof header !== "string") {
+    return null;
+  }
+  const match = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(header.trim());
+  if (!match) {
+    return null;
+  }
+  const decoded = Buffer.from(match[1]!, "base64").toString("utf8");
+  const colon = decoded.indexOf(":");
+  const sessionId = decoded.slice(0, colon);
+  const token = decoded.slice(colon + 1);
+  if (colon < 0 || !/^[A-Za-z0-9_-]{1,100}$/.test(sessionId) || !/^[A-Za-z0-9]{1,128}$/.test(token)) {
+    return null;
+  }
+  return { sessionId, token };
+}
+
+/**
+ * Plan 23 B2: asks the relay (over its Unix socket) whether a session may reach a host. Waits
+ * while the user decides; any error or timeout is a "no".
+ */
+export function createRelayHostClient(socketPath: string, timeoutMs: number): AskHost {
+  return (request) =>
+    new Promise<boolean>((resolve) => {
+      const req = http.request(
+        {
+          socketPath,
+          method: "POST",
+          path: "/egress/check",
+          headers: { "content-type": "application/json" },
+          timeout: timeoutMs
+        },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => {
+            body += chunk;
+          });
+          res.on("end", () => {
+            try {
+              resolve(res.statusCode === 200 && (JSON.parse(body) as { allow?: unknown }).allow === true);
+            } catch {
+              resolve(false);
+            }
+          });
+          res.on("error", () => resolve(false));
+        }
+      );
+      req.on("timeout", () => req.destroy());
+      req.on("error", () => resolve(false));
+      req.end(JSON.stringify(request));
+    });
+}
+
 export interface AllowlistProxyOptions {
   allowedHosts?: ReadonlySet<string> | readonly string[];
   allowedPorts?: ReadonlySet<number> | readonly number[];
   lookupAll?: LookupAll;
+  /** Plan 23 B2: hosts outside the list are asked about, for requests that carry an identity. */
+  askHost?: AskHost;
   connectTarget?: ConnectTarget;
   forwardHttp?: ForwardHttp;
 }
@@ -416,6 +482,13 @@ export function createAllowlistProxyHandlers(
   const connectTarget = options.connectTarget ?? defaultConnectTarget;
   const forwardHttp = options.forwardHttp ?? defaultForwardHttp;
 
+  function askHostFor(req: http.IncomingMessage): ((host: string) => Promise<boolean>) | undefined {
+    const identity = options.askHost ? parseProxyIdentity(req.headers["proxy-authorization"]) : null;
+    return identity && options.askHost
+      ? (host) => options.askHost!({ ...identity, host })
+      : undefined;
+  }
+
   async function dialFirstReachableTarget(
     targets: readonly ValidatedProxyDestination[],
     clientSocket: Duplex
@@ -467,7 +540,8 @@ export function createAllowlistProxyHandlers(
         port,
         allowedHosts: options.allowedHosts,
         allowedPorts: connectAllowedPorts,
-        lookupAll: options.lookupAll
+        lookupAll: options.lookupAll,
+        askHost: askHostFor(req)
       });
     } catch (error) {
       const mapped = mapProxyError(error, "Failed to resolve proxy target");
@@ -515,7 +589,8 @@ export function createAllowlistProxyHandlers(
         port: parsedTarget.port,
         allowedHosts: options.allowedHosts,
         allowedPorts: options.allowedPorts,
-        lookupAll: options.lookupAll
+        lookupAll: options.lookupAll,
+        askHost: askHostFor(req)
       });
     } catch (error) {
       const mapped = mapProxyError(error, "Failed to resolve proxy target");
@@ -577,6 +652,8 @@ export interface ProxyConfig {
    * (VERIFY_PROXY_PORT, VERIFY_ALLOWED_HOSTS). Agent sessions never get this port.
    */
   verify: { port: number; allowedHosts: readonly string[] } | null;
+  /** Plan 23 B2: the relay's Unix socket for host prompts (PROXY_RELAY_SOCKET); null = off. */
+  relaySocket: string | null;
 }
 
 export const DEFAULT_VERIFY_ALLOWED_HOSTS: readonly string[] = ["registry.npmjs.org"];
@@ -642,7 +719,8 @@ export function loadProxyConfig(env: NodeJS.ProcessEnv = process.env): ProxyConf
     host,
     port,
     allowedHosts,
-    verify
+    verify,
+    relaySocket: env.PROXY_RELAY_SOCKET?.trim() || null
   };
 }
 

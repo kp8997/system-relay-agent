@@ -106,6 +106,27 @@ describe("Docker Sandbox Launcher", () => {
     expect(loadServerConfig({ SANDBOX_PACKAGE_STORE_VOLUME: "off" }).sandbox?.packageStoreVolume).toBeUndefined();
   });
 
+  it("gives each session's sandbox a signed proxy identity when host prompts are on (plan 23 B2)", () => {
+    const base = {
+      image: "system-relay-sandbox:v1",
+      reposRoot: "/srv/agent-workspace/repos",
+      contextRoot: "/srv/agent-workspace/context",
+      uploadedDocsRoot: "/srv/agent-workspace/uploaded_documents",
+      proxyUrl: "http://relay-proxy:3128"
+    };
+    const proxyIdentity = { tokenFor: (sessionId: string) => `tok${sessionId.replace(/-/g, "")}` };
+    const args = buildDockerSandboxArgs({ ...base, proxyIdentity }, { sessionId: "s-1", repoName: "alpha" }).join(" ");
+    expect(args).toContain("-e HTTPS_PROXY=http://s-1:toks1@relay-proxy:3128");
+    expect(args).toContain("-e http_proxy=http://s-1:toks1@relay-proxy:3128");
+    expect(buildDockerSandboxArgs(base, { sessionId: "s-1", repoName: "alpha" }).join(" ")).toContain(
+      "-e HTTPS_PROXY=http://relay-proxy:3128"
+    );
+    expect(loadServerConfig({}).egress).toBeUndefined();
+    const egress = loadServerConfig({ RELAY_EGRESS_SOCKET: "/run/relay-egress/relay.sock" }).egress;
+    expect(egress?.socketPath).toBe("/run/relay-egress/relay.sock");
+    expect(egress?.secret).toMatch(/^[0-9a-f]{64}$/);
+  });
+
   it("builds hardened docker run args with cgroup limits, internal network, proxy/XDG envs, oauth volume, and workspace mounts", () => {
     const args = buildDockerSandboxArgs(
       {

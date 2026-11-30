@@ -25,4 +25,9 @@ describe("approvalSessionOption (plan 23)", () => {
     const install = approval(2, { newDependency: true, sessionGrant: "@new-dependency" });
     expect(approvalSessionOption(install)).toEqual({ allowed: true, label: "Allow installs for Session" });
   });
+
+  it("host prompts always offer the session option", () => {
+    const host = approval(1, { kind: "network_host", host: "docs.example.dev", sessionGrant: "host:docs.example.dev" });
+    expect(approvalSessionOption(host)).toEqual({ allowed: true, label: "Allow for Session" });
+  });
 });
