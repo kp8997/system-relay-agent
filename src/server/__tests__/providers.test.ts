@@ -271,7 +271,8 @@ describe("Modular AgentProviderAdapter & ProviderRegistry", () => {
       SANDBOX_WARM_IDLE_MS: "60000"
     });
     const db = createDatabase(":memory:");
-    const app = createRelayApp({ config, db, providerRegistry: registry });
+    // Repo image/services docker calls would land in the same args log; this test is about the provider.
+    const app = createRelayApp({ config, db, providerRegistry: registry, repoImageDocker: null, repoServicesDocker: null });
 
     try {
       const providersRes = await app.request("/api/providers", { headers: AUTH_HEADERS });
