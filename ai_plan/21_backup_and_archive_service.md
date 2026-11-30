@@ -57,7 +57,7 @@ Oracle VM (same containers as today)
 ├─ relay-proxy (sandbox egress, unchanged)
 └─ volumes          │ HTTPS via the VCN service gateway; auth = instance principal (no keys)
                     ▼
-     ┌──────────── Object Storage bucket: relay-backups (private) ───────────────────────┐
+     ┌──────────── Object Storage bucket: relay-backups (private) ──────────────────────┐
      │  backups/db/<date>/relay-<HHMMSS>Z.db.gz    nightly database copy                │
      │  backups/volumes/<date>/<volume>.tar.zst    nightly agent volumes                │
      │  backups/workspace/<date>/<part>.tar.zst    nightly workspace parts              │
