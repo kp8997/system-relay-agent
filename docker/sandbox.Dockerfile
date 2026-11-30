@@ -3,9 +3,17 @@ FROM node:22-bookworm-slim
 ARG AGENT_UID=1001
 ARG AGENT_GID=1001
 
+# Plan 23: a lean, common base. python3 + build-essential let native modules (better-sqlite3,
+# node-gyp, Python wheels) compile when no prebuilt binary fits; jq/ripgrep are everyday tools.
+# Language-specific toolchains belong in a repo's own sandbox image (plan 23 PR C).
 RUN apt-get update \
   && apt-get install -y --no-install-recommends git ca-certificates curl gh \
+     python3 python3-venv build-essential jq ripgrep unzip xz-utils \
   && rm -rf /var/lib/apt/lists/*
+
+# uv: fast Python package and tool manager (user-level installs land on the /toolbox volume).
+RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh \
+  && command -v uv
 
 RUN curl -fsSL https://antigravity.google/cli/install.sh | bash \
   && mv /root/.local/bin/agy /usr/local/bin/agy \
@@ -42,9 +50,9 @@ ENV NODE_PATH=/usr/local/lib/node_modules
 
 RUN groupadd --gid "${AGENT_GID}" relay-agent \
   && useradd --uid "${AGENT_UID}" --gid "${AGENT_GID}" --create-home --home-dir /home/relay-agent --shell /bin/bash relay-agent \
-  && mkdir -p /home/relay-agent/.gemini /home/relay-agent/.gemini/config/skills /home/relay-agent/.claude/skills /workspace/repos /workspace/context /workspace/uploaded_documents /pnpm-store \
-  && touch /pnpm-store/.relay-store \
-  && chown -R "${AGENT_UID}:${AGENT_GID}" /home/relay-agent /workspace /pnpm-store
+  && mkdir -p /home/relay-agent/.gemini /home/relay-agent/.gemini/config/skills /home/relay-agent/.claude/skills /workspace/repos /workspace/context /workspace/uploaded_documents /pnpm-store /toolbox \
+  && touch /pnpm-store/.relay-store /toolbox/.relay-toolbox \
+  && chown -R "${AGENT_UID}:${AGENT_GID}" /home/relay-agent /workspace /pnpm-store /toolbox
 
 ENV HOME=/home/relay-agent
 ENV AGY_CLI_DISABLE_AUTO_UPDATE=true

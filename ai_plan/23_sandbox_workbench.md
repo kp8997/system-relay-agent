@@ -1,0 +1,62 @@
+# 23 — Sandbox workbench: let agents install, build and test by themselves
+
+Status: PR A built (2026-11-30); B–D agreed, not built. The Autonomous AI Database ideas move to
+plan 24.
+
+## Why
+
+A simple chat task stopped repeatedly because the sandbox couldn't do ordinary developer work.
+Approvals were fixed in plan 22 (chat autonomy). This plan fixes the sandbox itself, for any
+language or repo, while keeping it a security boundary.
+
+## Review of the sandbox (2026-11-30)
+
+Today (`src/server/sandboxLauncher.ts`, `docker/sandbox.Dockerfile`, `src/proxy/allowlist.ts`):
+user 1001, read-only root filesystem, `--cap-drop=ALL`, `no-new-privileges`, internal network
+behind the allowlist proxy, `/tmp` 256 MB tmpfs `noexec`, 2 GB / 1.5 CPU / 256 processes, `--rm`
+after 10 minutes idle.
+
+| # | Problem | Effect |
+| --- | --- | --- |
+| 1 | Egress allowlist = AI providers only (+ `EXTRA_ALLOWED_PROXY_HOSTS`), exact hostnames, no wildcards | No package registries, no GitHub release downloads (prebuilt native modules), no docs pages |
+| 2 | Only Node in the image; no python3, compiler, Go, Ruby, … | Native modules can't compile (even this repo's `better-sqlite3`); other languages can't run tests |
+| 3 | Read-only root and home, non-root | No `apt`, `npm -g`, `pip install`; nowhere to keep user-level tools |
+| 4 | `/tmp` 256 MB `noexec` | `npx`, many build tools and native compiles fail |
+| 5 | Nothing persists past the container | Every cold start downloads and installs again |
+| 6 | 256 processes, 2 GB | Test runners and Playwright run out |
+| 7 | No Docker or databases | Integration tests needing Postgres can't run |
+
+## Security model (kept)
+
+The sandbox holds the agents' sign-in tokens and can commit to repos, and with Auto/Full autonomy
+a prompt injection (web page, issue, package README) could act without the user. The VPN protects
+who reaches the app, not what the agent is tricked into. Layers:
+
+1. Network: curated developer hosts + hosts the user approved per repo; private ranges always
+   blocked (the proxy already does this).
+2. GitHub: pushes go through the relay's broker; the sandbox token stays narrowly scoped; Auto
+   never pushes or opens PRs without asking (plan 22).
+3. Per-repo state: caches and tools are per repo, so a tricked session can't plant a tool another
+   repo's session runs; system directories come first on PATH, so nothing replaces git/node/sh.
+4. Anything that widens the sandbox (a host allowlist, a repo's image) is stored or approved in the
+   relay, never taken from a file the agent can edit.
+
+## Delivery
+
+| PR | Scope |
+| --- | --- |
+| A (this) | Lean base image: python3 + venv, `uv`, `build-essential`, `jq`, `ripgrep`, `unzip`, `xz-utils`. Per-repo **toolbox** volume `system-relay-toolbox-<repo>-<hash>` at `/toolbox`: npm/pip/uv/go/cargo caches, `npm -g` prefix, `pip --user`, `uv tool`, `go install`, `GEM_HOME`; PATH = system dirs, then toolbox bins. `/tmp` 1 GB and executable (`SANDBOX_TMP_SIZE`). Defaults 4 GB / 2 CPUs / 1024 processes. `SANDBOX_TOOLBOX=off` restores /tmp caches. |
+| B | Network: built-in developer host list (npm, PyPI + files, Go proxy/sum, crates, RubyGems, GitHub incl. release and raw downloads, common docs), wildcard entries (`*.githubusercontent.com`), and a one-time "Allow `<host>` for repo X?" prompt when the agent hits a blocked host, remembered per repo in the relay DB. The proxy learns which session/repo a request comes from. |
+| C | Per-repo sandbox image: the repo declares `.relay/sandbox.Dockerfile` (FROM the base image). The relay builds it, and asks the user to approve it whenever its content changes (hash), since the agent can edit it. |
+| D | Service containers per repo (Postgres, Redis…) on the sandbox's internal network, declared and approved the same way as C. |
+
+## Notes
+
+- Existing servers whose `.env` sets `SANDBOX_MEMORY=2g`, `SANDBOX_CPUS=1.5`,
+  `SANDBOX_PIDS_LIMIT=256` keep those until edited (the example now shows 4g / 2 / 1024).
+  `/tmp` counts toward the memory limit. With 4 warm sessions × 4 GB the limits sum to 16 GB on a
+  23 GB host, but limits are caps, not reservations.
+- Toolbox volumes are caches: not backed up. They grow with use; a later cleanup can drop volumes
+  of repos that no longer exist (they're named by repo + hash).
+- Until PR B, add hosts by hand: `EXTRA_ALLOWED_PROXY_HOSTS=api.github.com,github.com,
+  registry.npmjs.org,objects.githubusercontent.com,release-assets.githubusercontent.com`.

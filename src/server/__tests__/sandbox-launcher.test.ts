@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createRelayApp } from "../app.js";
 import { loadServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
-import { buildDockerSandboxArgs, createDockerAcpRuntime } from "../sandboxLauncher.js";
+import { buildDockerSandboxArgs, createDockerAcpRuntime, toolboxVolumeName } from "../sandboxLauncher.js";
 import { discoverSkills } from "../skills.js";
 
 const tempDirs: string[] = [];
@@ -63,6 +63,35 @@ afterEach(() => {
 });
 
 describe("Docker Sandbox Launcher", () => {
+  it("gives each repo its own toolbox volume, with system programs first on PATH (plan 23)", () => {
+    const base = {
+      image: "system-relay-sandbox:v1",
+      reposRoot: "/srv/agent-workspace/repos",
+      contextRoot: "/srv/agent-workspace/context",
+      uploadedDocsRoot: "/srv/agent-workspace/uploaded_documents"
+    };
+    const alpha = toolboxVolumeName("alpha");
+    expect(alpha).toMatch(/^system-relay-toolbox-alpha-[0-9a-f]{8}$/);
+    expect(toolboxVolumeName("beta")).not.toBe(alpha);
+    expect(toolboxVolumeName("Weird Repo/../x")).toMatch(/^system-relay-toolbox-[a-z0-9_.-]+-[0-9a-f]{8}$/);
+    expect(toolboxVolumeName(null)).toMatch(/^system-relay-toolbox-no-repo-/);
+
+    const args = buildDockerSandboxArgs(base, "alpha").join(" ");
+    expect(args).toContain(`-v ${alpha}:/toolbox`);
+    expect(args).toContain("-e npm_config_prefix=/toolbox/npm-global");
+    expect(args).toContain("-e UV_TOOL_BIN_DIR=/toolbox/local/bin");
+    expect(args).toMatch(/-e PATH=\/usr\/local\/sbin:\/usr\/local\/bin:\/usr\/sbin:\/usr\/bin:\/sbin:\/bin:\/toolbox\/local\/bin/);
+
+    const off = buildDockerSandboxArgs({ ...base, toolbox: false, tmpSize: "512m" }, "alpha").join(" ");
+    expect(off).not.toContain("/toolbox");
+    expect(off).toContain("-e XDG_CACHE_HOME=/tmp/.cache");
+    expect(off).toContain("--tmpfs /tmp:rw,exec,nosuid,size=512m");
+    expect(loadServerConfig({ SANDBOX_TOOLBOX: "off", SANDBOX_TMP_SIZE: "2g" }).sandbox).toMatchObject({
+      toolbox: false,
+      tmpSize: "2g"
+    });
+  });
+
   it("mounts the shared pnpm store and points pnpm at it, or leaves it out when off (plan 22)", () => {
     const base = {
       image: "system-relay-sandbox:v1",
@@ -105,7 +134,7 @@ describe("Docker Sandbox Launcher", () => {
     expect(args).toContain("--read-only");
     const tmpfsIndex = args.indexOf("--tmpfs");
     expect(tmpfsIndex).toBeGreaterThan(-1);
-    expect(args[tmpfsIndex + 1]).toBe("/tmp:rw,noexec,nosuid,size=256m");
+    expect(args[tmpfsIndex + 1]).toBe("/tmp:rw,exec,nosuid,size=1g");
 
     expect(args).toContain("--cap-drop=ALL");
     expect(args).toContain("--security-opt=no-new-privileges:true");
@@ -130,9 +159,9 @@ describe("Docker Sandbox Launcher", () => {
         "NO_PROXY=",
         "HOME=/home/relay-agent",
         "XDG_CONFIG_HOME=/tmp/.config",
-        "XDG_CACHE_HOME=/tmp/.cache",
+        "XDG_CACHE_HOME=/toolbox/cache",
         "XDG_STATE_HOME=/tmp/.local/state",
-        "npm_config_cache=/tmp/.npm",
+        "npm_config_cache=/toolbox/cache/npm",
         "AGY_CLI_DISABLE_AUTO_UPDATE=true"
       ])
     );
@@ -144,6 +173,7 @@ describe("Docker Sandbox Launcher", () => {
       }
     }
     expect(mountValues).toEqual([
+      `${toolboxVolumeName("gomoku")}:/toolbox`,
       "relay-gemini-oauth:/home/relay-agent/.gemini:rw",
       "/srv/agent-workspace/repos/gomoku:/workspace/repos/gomoku:rw",
       "/srv/agent-workspace/context:/workspace/context:ro",
@@ -387,9 +417,9 @@ describe("Docker Sandbox Launcher", () => {
       uploadedDocsRoot: "./workspace/uploaded_documents",
       uid: 1001,
       gid: 1001,
-      memoryLimit: "2g",
-      cpus: "1.5",
-      pidsLimit: 256,
+      memoryLimit: "4g",
+      cpus: "2",
+      pidsLimit: 1024,
       warmIdleMs: 600_000,
       maxWarmSessions: 4
     });
