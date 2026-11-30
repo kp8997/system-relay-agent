@@ -127,6 +127,22 @@ describe("ChatWorkspace Pack-Aware Slash Command Picker (#44)", () => {
             { status: 200, headers: { "Content-Type": "application/json" } }
           );
         }
+        if (parsed.pathname === "/api/sessions/sess-1/messages") {
+          return new Response(
+            JSON.stringify({
+              status: "accepted",
+              userMessage: {
+                id: "msg-sent-1",
+                sessionId: "sess-1",
+                role: "user",
+                content: "first line",
+                attachments: [],
+                createdAt: new Date().toISOString()
+              }
+            }),
+            { status: 202, headers: { "Content-Type": "application/json" } }
+          );
+        }
         if (parsed.pathname === "/api/sessions/sess-1/events") {
           return new Response(": connected\n\n", {
             status: 200,
