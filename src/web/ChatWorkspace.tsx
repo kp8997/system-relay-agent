@@ -4016,7 +4016,7 @@ export function ChatWorkspace() {
                   />
 
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         disabled={isSending || isUpdatingSession}
@@ -4209,7 +4209,7 @@ export function ChatWorkspace() {
                       ))}
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex shrink-0 items-center self-end gap-2">
                       {isSending && (
                         <button
                           type="button"
