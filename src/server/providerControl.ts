@@ -295,7 +295,17 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
           limitValue: info.utilization === null ? null : 100,
           unit: "%",
           resetAt: info.resetsAt,
-          description: info.status === "rejected" ? "Limit reached" : undefined
+          // Turns don't always carry a percentage, but they always carry a status.
+          description:
+            info.status === "rejected"
+              ? "Limit reached"
+              : info.utilization !== null
+                ? undefined
+                : info.status === "allowed_warning"
+                  ? "Close to the limit (no percentage reported)"
+                  : info.status === "allowed"
+                    ? "Within the limit (no percentage reported)"
+                    : undefined
         }))
       });
     }
@@ -318,6 +328,11 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
     }
     if (groups.length === 0) {
       return response;
+    }
+    if (response.error) {
+      // Visible on the card, not only in the collapsed note: why the full plan view is missing.
+      const first = groups[0]!;
+      first.description = [`Full plan usage unavailable: ${response.error}`, first.description].filter(Boolean).join(" ");
     }
     return {
       ...response,

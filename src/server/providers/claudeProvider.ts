@@ -222,7 +222,10 @@ export function createClaudeProviderAdapter(
             groups: [],
             source: "cli_usage",
             fetchedAt,
-            summaryNote: apiFailure ? `${CLAUDE_LIMITS_PENDING_NOTE} (${apiFailure})` : CLAUDE_LIMITS_PENDING_NOTE
+            summaryNote: apiFailure ? `${CLAUDE_LIMITS_PENDING_NOTE} (${apiFailure})` : CLAUDE_LIMITS_PENDING_NOTE,
+            // Kept separately so the relay's fallback (limits from turns) can still show why the
+            // full plan view is missing.
+            ...(apiFailure ? { error: apiFailure } : {})
           };
         }
         return {
