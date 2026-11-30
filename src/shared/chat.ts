@@ -340,7 +340,18 @@ export interface ChatMessage {
   content: string;
   attachments?: MessageAttachmentRecord[];
   createdAt: string;
+  /**
+   * Set on an assistant reply whose turn didn't finish: what the agent had written when a relay
+   * update, the user's Cancel or an error stopped it. Not stored; derived from the turn's events.
+   */
+  interrupted?: TurnInterruption;
 }
+
+/** Why a turn stopped before finishing. */
+export type TurnInterruption = "restart" | "cancelled" | "error";
+
+/** Start of the turn_cancelled reason when a relay update paused the turn (plan 20). */
+export const RESTART_PAUSE_REASON_PREFIX = "Paused for a relay update";
 
 export type ApprovalTier = 0 | 1 | 2;
 export type ApprovalStatus = "pending" | "approved" | "approved_session" | "denied" | "expired";
@@ -727,9 +738,11 @@ export interface SessionEventPayloadMap {
     retryingMessageId?: string;
   };
   turn_done: { message: ChatMessage; usage?: TurnUsageRecord };
-  turn_error: { error: string };
+  /** `message`: what the agent had written before the error, when it wrote anything. */
+  turn_error: { error: string; message?: ChatMessage };
   turn_liveness: TurnLivenessPayload;
-  turn_cancelled: { reason: string };
+  /** `message`: what the agent had written before it was stopped, when it wrote anything. */
+  turn_cancelled: { reason: string; message?: ChatMessage };
 }
 
 export type SessionEvent<T extends SessionEventType = SessionEventType> = {
@@ -834,6 +847,8 @@ export interface GetSessionResponse {
   recentUsage?: TurnUsageRecord[];
   turnActivities?: Record<string, TurnActivityRecord>;
   activeTurnActivity?: TurnActivityRecord | null;
+  /** Reply text the running turn has written so far (for a reload during a turn). */
+  activeTurnText?: string;
   lastTurnError?: string | null;
   pendingAttachments?: MessageAttachmentRecord[];
   hasMoreMessages?: boolean;

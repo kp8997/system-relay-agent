@@ -43,6 +43,8 @@ import {
   type GetSessionUsageResponse,
   type TurnActivityRecord,
   type TurnApprovalReceipt,
+  type TurnInterruption,
+  RESTART_PAUSE_REASON_PREFIX,
   type TurnToolCallRecord,
   type TurnUsageRecord,
   type TurnUsageSummary,
@@ -249,6 +251,8 @@ export interface StoredDocumentWithText {
 export interface GetSessionOptions {
   limit?: number;
   beforeMessageId?: string;
+  /** Whether a turn is running now; false lets a turn the relay never ended show as cut off. */
+  turnRunning?: boolean;
 }
 
 export interface UpsertArtifactInput {
@@ -1425,14 +1429,48 @@ function upsertTurnReceipt(
  * Reconstructs per-turn tool calls, reasoning text, background tasks, resolved decision receipts,
  * and trailing error status from ordered `events` rows.
  */
-export function reconstructTurnActivities(events: readonly SessionEvent[]): {
+/** A cut-off turn with no saved reply (before replies were saved, or a crash): display only. */
+export interface RebuiltInterruptedTurn {
+  /** The message it followed (its user message), or null when the events don't say. */
+  afterMessageId: string | null;
+  message: ChatMessage;
+}
+
+export function interruptionFromCancelReason(reason: string | undefined): TurnInterruption {
+  return reason?.startsWith(RESTART_PAUSE_REASON_PREFIX) ? "restart" : "cancelled";
+}
+
+export interface ReconstructOptions {
+  /**
+   * False when no turn is running: a turn left open at the end of the events then stopped
+   * without an end event (the relay was killed) and is rebuilt as cut off. Default true.
+   */
+  turnRunning?: boolean;
+}
+
+export function reconstructTurnActivities(
+  events: readonly SessionEvent[],
+  options: ReconstructOptions = {}
+): {
   turnActivities: Record<string, TurnActivityRecord>;
   activeTurnActivity: TurnActivityRecord | null;
+  /** Reply text of the turn still open at the end of the events. */
+  activeTurnText: string;
   lastTurnError: string | null;
+  /** Cut-off turns without a saved reply, in event order. */
+  interruptedTurns: RebuiltInterruptedTurn[];
+  /** Saved replies of cut-off turns, and why each stopped. */
+  interruptedMessageIds: Map<string, TurnInterruption>;
 } {
   const turnActivities: Record<string, TurnActivityRecord> = {};
+  const interruptedTurns: RebuiltInterruptedTurn[] = [];
+  const interruptedMessageIds = new Map<string, TurnInterruption>();
   let current = createEmptyTurnActivity();
+  let currentText = "";
   let lastTurnError: string | null = null;
+  // The latest message the events mention: a cut-off turn is shown right after it.
+  let anchorMessageId: string | null = null;
+  let lastTurnEvent: SessionEvent | null = null;
   // Thinking time: a segment runs from a thought_delta to the next event of another kind.
   let thoughtSegmentStart: number | null = null;
   let thoughtTotalMs = 0;
@@ -1446,9 +1484,66 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
     }
     thoughtSegmentStart = null;
   };
-  const resetThoughtTiming = () => {
+  const resetTurn = () => {
     thoughtSegmentStart = null;
     thoughtTotalMs = 0;
+    current = createEmptyTurnActivity();
+    currentText = "";
+    lastTurnEvent = null;
+  };
+  const snapshot = (
+    backgroundStatus: Exclude<BackgroundTaskStatus, "running">,
+    endedAt: string
+  ): TurnActivityRecord | null => {
+    const settledTasks = settleBackgroundTasks(current.backgroundTasks, backgroundStatus, endedAt);
+    if (settledTasks) {
+      current.backgroundTasks = settledTasks;
+    }
+    if (!isTurnActivityNonEmpty(current)) {
+      return null;
+    }
+    return {
+      toolCalls: [...current.toolCalls],
+      thoughtText: current.thoughtText,
+      ...(current.thoughtText && thoughtTotalMs > 0 ? { thoughtDurationMs: thoughtTotalMs } : {}),
+      receipts: [...current.receipts],
+      ...(current.planSteps ? { planSteps: [...current.planSteps] } : {}),
+      ...(current.focusText ? { focusText: current.focusText } : {}),
+      ...(current.backgroundTasks && current.backgroundTasks.length > 0
+        ? { backgroundTasks: [...current.backgroundTasks] }
+        : {})
+    };
+  };
+  const hasTurnOutput = () =>
+    currentText.trim().length > 0 || current.toolCalls.length > 0 || current.thoughtText.length > 0;
+  /** End a turn that stopped early: keep what it produced. */
+  const closeInterrupted = (
+    kind: TurnInterruption,
+    endEvent: SessionEvent,
+    savedMessage: ChatMessage | undefined
+  ) => {
+    const activity = snapshot(kind === "error" ? "failed" : "cancelled", endEvent.createdAt);
+    if (savedMessage) {
+      interruptedMessageIds.set(savedMessage.id, kind);
+      if (activity) {
+        turnActivities[savedMessage.id] = activity;
+      }
+      anchorMessageId = savedMessage.id;
+    } else if (hasTurnOutput()) {
+      const message: ChatMessage = {
+        id: `interrupted-${endEvent.id}`,
+        sessionId: endEvent.sessionId,
+        role: "assistant",
+        content: currentText,
+        createdAt: endEvent.createdAt,
+        interrupted: kind
+      };
+      if (activity) {
+        turnActivities[message.id] = activity;
+      }
+      interruptedTurns.push({ afterMessageId: anchorMessageId, message });
+    }
+    resetTurn();
   };
 
   for (const event of events) {
@@ -1463,19 +1558,32 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
 
     switch (event.type) {
       case "user_message": {
-        current = createEmptyTurnActivity();
-        resetThoughtTiming();
+        // The previous turn never recorded an end (the relay was killed mid-turn).
+        if (hasTurnOutput() && lastTurnEvent) {
+          closeInterrupted("restart", lastTurnEvent, undefined);
+        }
+        resetTurn();
         lastTurnError = null;
+        anchorMessageId = event.payload.message?.id ?? anchorMessageId;
+        break;
+      }
+      case "assistant_delta": {
+        if (typeof event.payload.delta === "string") {
+          currentText += event.payload.delta;
+          lastTurnEvent = event;
+        }
         break;
       }
       case "thought_delta": {
         if (typeof event.payload.delta === "string" && event.payload.delta.length > 0) {
           current.thoughtText += event.payload.delta;
+          lastTurnEvent = event;
         }
         break;
       }
       case "tool_call": {
         current.toolCalls = upsertTurnToolCall(current.toolCalls, event.payload);
+        lastTurnEvent = event;
         break;
       }
       case "background_task_update": {
@@ -1519,59 +1627,57 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
         break;
       }
       case "session_reverted": {
-        for (const removedId of event.payload.removedMessageIds ?? []) {
+        const removed = new Set(event.payload.removedMessageIds ?? []);
+        for (const removedId of removed) {
           delete turnActivities[removedId];
+          interruptedMessageIds.delete(removedId);
         }
-        resetThoughtTiming();
-        current = createEmptyTurnActivity();
+        // A retry keeps its user message but replaces the reply that followed it.
+        const retried = event.payload.reason === "retry" ? event.payload.retryingMessageId : undefined;
+        for (let index = interruptedTurns.length - 1; index >= 0; index -= 1) {
+          const anchor = interruptedTurns[index]!.afterMessageId;
+          if (anchor !== null && (removed.has(anchor) || anchor === retried)) {
+            delete turnActivities[interruptedTurns[index]!.message.id];
+            interruptedTurns.splice(index, 1);
+          }
+        }
+        if (retried) {
+          anchorMessageId = retried;
+        } else if (anchorMessageId !== null && removed.has(anchorMessageId)) {
+          anchorMessageId = null;
+        }
+        resetTurn();
         lastTurnError = null;
         break;
       }
       case "turn_done": {
-        const settledTasks = settleBackgroundTasks(
-          current.backgroundTasks,
-          "completed",
-          event.createdAt
-        );
-        if (settledTasks) {
-          current.backgroundTasks = settledTasks;
-        }
         const messageId = event.payload.message?.id;
-        if (messageId && isTurnActivityNonEmpty(current)) {
-          turnActivities[messageId] = {
-            toolCalls: [...current.toolCalls],
-            thoughtText: current.thoughtText,
-            ...(current.thoughtText && thoughtTotalMs > 0
-              ? { thoughtDurationMs: thoughtTotalMs }
-              : {}),
-            receipts: [...current.receipts],
-            ...(current.planSteps ? { planSteps: [...current.planSteps] } : {}),
-            ...(current.focusText ? { focusText: current.focusText } : {}),
-            ...(current.backgroundTasks && current.backgroundTasks.length > 0
-              ? { backgroundTasks: [...current.backgroundTasks] }
-              : {})
-          };
+        const activity = snapshot("completed", event.createdAt);
+        if (messageId && activity) {
+          turnActivities[messageId] = activity;
         }
-        current = createEmptyTurnActivity();
-        resetThoughtTiming();
+        anchorMessageId = messageId ?? anchorMessageId;
+        resetTurn();
         lastTurnError = null;
         break;
       }
       case "turn_error": {
-        resetThoughtTiming();
-        current = createEmptyTurnActivity();
+        closeInterrupted("error", event, event.payload.message);
         lastTurnError = typeof event.payload.error === "string" ? event.payload.error : "Turn error";
         break;
       }
       case "turn_cancelled": {
-        resetThoughtTiming();
-        current = createEmptyTurnActivity();
+        closeInterrupted(interruptionFromCancelReason(event.payload.reason), event, event.payload.message);
         lastTurnError = null;
         break;
       }
       default:
         break;
     }
+  }
+
+  if (options.turnRunning === false && hasTurnOutput() && lastTurnEvent) {
+    closeInterrupted("restart", lastTurnEvent, undefined);
   }
 
   // A live turn carries its timing so a reconnecting client can keep the timer running.
@@ -1586,8 +1692,55 @@ export function reconstructTurnActivities(events: readonly SessionEvent[]): {
   return {
     turnActivities,
     activeTurnActivity,
-    lastTurnError
+    activeTurnText: currentText,
+    lastTurnError,
+    interruptedTurns,
+    interruptedMessageIds
   };
+}
+
+/**
+ * Put rebuilt cut-off turns right after the message each followed, and mark saved cut-off
+ * replies. A turn whose message isn't on this page is left out. A turn with no known message
+ * goes by its time, if that time falls within this page.
+ */
+export function placeInterruptedTurns(
+  messages: readonly ChatMessage[],
+  interruptedTurns: readonly RebuiltInterruptedTurn[],
+  interruptedMessageIds: ReadonlyMap<string, TurnInterruption>,
+  page: { isEarliest: boolean; isLatest: boolean }
+): ChatMessage[] {
+  const byAnchor = new Map<string, ChatMessage[]>();
+  const unanchored: ChatMessage[] = [];
+  for (const turn of interruptedTurns) {
+    if (turn.afterMessageId === null) {
+      unanchored.push(turn.message);
+      continue;
+    }
+    const list = byAnchor.get(turn.afterMessageId) ?? [];
+    list.push(turn.message);
+    byAnchor.set(turn.afterMessageId, list);
+  }
+  const placed: ChatMessage[] = [];
+  for (const message of messages) {
+    const kind = interruptedMessageIds.get(message.id);
+    placed.push(kind ? { ...message, interrupted: kind } : message);
+    placed.push(...(byAnchor.get(message.id) ?? []));
+  }
+  for (const turn of unanchored) {
+    const index = placed.findIndex((message) => message.createdAt > turn.createdAt);
+    if (index === 0 && !page.isEarliest) {
+      continue;
+    }
+    if (index === -1) {
+      if (page.isLatest) {
+        placed.push(turn);
+      }
+      continue;
+    }
+    placed.splice(index, 0, turn);
+  }
+  return placed;
 }
 
 function buildSafeFtsQuery(rawQuery: string): string | null {
@@ -3204,12 +3357,24 @@ export function createDatabase(dbPath: string): RelayDatabase {
       const {
         turnActivities: allTurnActivities,
         activeTurnActivity,
-        lastTurnError
-      } = reconstructTurnActivities(eventRows.map(mapEventRow));
+        activeTurnText,
+        lastTurnError,
+        interruptedTurns,
+        interruptedMessageIds
+      } = reconstructTurnActivities(
+        eventRows.map(mapEventRow),
+        options?.turnRunning === undefined ? {} : { turnRunning: options.turnRunning }
+      );
+      const messages = placeInterruptedTurns(
+        hydrateMessagesWithAttachments(sessionId, messageRows),
+        interruptedTurns,
+        interruptedMessageIds,
+        { isEarliest: !hasMoreMessages, isLatest: !beforeMessageId }
+      );
 
       let turnActivities = allTurnActivities;
       if (isPaginated) {
-        const includedMessageIds = new Set(messageRows.map((m) => m.id));
+        const includedMessageIds = new Set(messages.map((m) => m.id));
         const filteredActivities: Record<string, TurnActivityRecord> = {};
         for (const [msgId, activity] of Object.entries(allTurnActivities)) {
           if (includedMessageIds.has(msgId)) {
@@ -3227,14 +3392,13 @@ export function createDatabase(dbPath: string): RelayDatabase {
         mapQuestionRow
       );
       const usageSummary = buildSessionUsageSummary(sessionId);
-      const hydratedMessages = hydrateMessagesWithAttachments(sessionId, messageRows);
       const pendingAttachments = (
         listPendingAttachmentsStmt.all(sessionId) as MessageAttachmentRow[]
       ).map((attRow) => mapAttachmentRow(attRow).record);
 
       return {
         session: mapSessionRow(row),
-        messages: hydratedMessages,
+        messages,
         latestEventId: latestRow?.latest_id ?? 0,
         activeTurn: false,
         pendingApprovals,
@@ -3244,6 +3408,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
         recentUsage: usageSummary.turns,
         turnActivities,
         activeTurnActivity: beforeMessageId ? null : activeTurnActivity,
+        ...(beforeMessageId || !activeTurnText ? {} : { activeTurnText }),
         lastTurnError,
         pendingAttachments,
         ...(isPaginated ? { hasMoreMessages, totalMessageCount } : {})

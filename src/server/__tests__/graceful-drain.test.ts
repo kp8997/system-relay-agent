@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { SendMessageResponse, SessionEvent } from "../../shared/chat.js";
+import type { GetSessionResponse, SendMessageResponse, SessionEvent } from "../../shared/chat.js";
 import { CHAT_RESUME_PROMPT, createRelayAppHandle } from "../app.js";
 import type { ServerConfig } from "../config.js";
 import { createDatabase, type RelayDatabase } from "../db.js";
@@ -97,6 +97,10 @@ describe("graceful drain on deploy (plan 20)", () => {
     expect(await draining).toEqual({ finished: 0, interrupted: 1 });
     const paused = lastOfType(db1, busy, "turn_cancelled");
     expect(paused?.type === "turn_cancelled" && paused.payload.reason).toMatch(/^Paused for a relay update/);
+    // What the agent wrote before the pause is kept as its reply.
+    const partial = paused?.type === "turn_cancelled" ? paused.payload.message : undefined;
+    expect(partial).toMatchObject({ role: "assistant", interrupted: "restart" });
+    expect(partial?.content).toContain("Working...");
     expect(db1.listPendingTurns().map((p) => [p.sessionId, p.kind])).toEqual(
       expect.arrayContaining([
         [busy, "resume"],
@@ -115,6 +119,14 @@ describe("graceful drain on deploy (plan 20)", () => {
         return done && done.id > (paused?.id ?? 0) ? done : undefined;
       });
       expect(resumed.type === "turn_done" && resumed.payload.message.content).toContain(CHAT_RESUME_PROMPT);
+
+      // After the restart the session still shows the cut-off reply, before the resume prompt.
+      const res = await relay2.app.request(`/api/sessions/${busy}`, { headers: AUTH_HEADERS });
+      const loaded = (await res.json()) as GetSessionResponse;
+      const contents = loaded.messages.map((m) => [m.role, m.interrupted ?? null, m.content.slice(0, 20)]);
+      expect(contents[0]).toEqual(["user", null, "[SLOW_CANCEL]"]);
+      expect(contents[1]).toEqual(["assistant", "restart", expect.stringContaining("Working...")]);
+      expect(contents[2]?.[0]).toBe("user");
 
       const started = await waitFor(() => lastOfType(db2, idle, "turn_done"));
       expect(started.type === "turn_done" && started.payload.message.content).toContain("Hello during the update");

@@ -1,8 +1,10 @@
 import { type FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { defaultChoiceLabel, groupModelChoices, selectValue, withoutAgentDefault } from "./modelLabels.js";
+import { pairTurnUsages } from "./turnUsagePairing.js";
 import {
   AGY_MODEL_PRESETS,
   DEFAULT_PROVIDER_ID,
+  RESTART_PAUSE_REASON_PREFIX,
   type AcpConfigOption,
   type AnswerQuestionRequest,
   type ApprovalDecision,
@@ -1241,6 +1243,23 @@ export function ChatWorkspace() {
       void cursorStore.setLastEventId(sessionId, eventId);
     };
 
+    /** Move the live turn's tool calls and thinking onto its saved reply, then clear them. */
+    const keepLiveActivityFor = (messageId: string) => {
+      flushPendingDeltas();
+      const snapshot = liveActivityRef.current;
+      if (
+        snapshot.toolCalls.length > 0 ||
+        snapshot.thoughtText.length > 0 ||
+        snapshot.receipts.length > 0 ||
+        Boolean(snapshot.backgroundTasks && snapshot.backgroundTasks.length > 0) ||
+        Boolean(snapshot.planSteps && snapshot.planSteps.length > 0) ||
+        Boolean(snapshot.focusText)
+      ) {
+        setTurnActivitiesByMessageId((prev) => ({ ...prev, [messageId]: snapshot }));
+      }
+      resetLiveActivity();
+    };
+
     const handleSessionEvent = (event: SessionEvent) => {
       if (seenEventIds.has(event.id)) {
         return;
@@ -1458,22 +1477,7 @@ export function ChatWorkspace() {
       } else if (event.type === "turn_done") {
         setRelayNotice(null);
         if (!isHistoricalAlreadyLoaded) {
-          flushPendingDeltas();
-          const snapshot = liveActivityRef.current;
-          if (
-            snapshot.toolCalls.length > 0 ||
-            snapshot.thoughtText.length > 0 ||
-            snapshot.receipts.length > 0 ||
-            Boolean(snapshot.backgroundTasks && snapshot.backgroundTasks.length > 0) ||
-            Boolean(snapshot.planSteps && snapshot.planSteps.length > 0) ||
-            Boolean(snapshot.focusText)
-          ) {
-            setTurnActivitiesByMessageId((prev) => ({
-              ...prev,
-              [event.payload.message.id]: snapshot
-            }));
-          }
-          resetLiveActivity();
+          keepLiveActivityFor(event.payload.message.id);
         }
         pendingAssistantDelta = "";
         pendingThoughtDelta = "";
@@ -1503,6 +1507,14 @@ export function ChatWorkspace() {
         setIsSending(false);
         setIsCancelling(false);
       } else if (event.type === "turn_error") {
+        // The reply written before the error is saved: keep it instead of clearing it.
+        const partialReply = event.payload.message;
+        if (!isHistoricalAlreadyLoaded && partialReply) {
+          keepLiveActivityFor(partialReply.id);
+        }
+        if (partialReply) {
+          setMessages((prev) => upsertMessage(prev, partialReply));
+        }
         pendingAssistantDelta = "";
         pendingThoughtDelta = "";
         cancelDeltaFrame();
@@ -1518,10 +1530,18 @@ export function ChatWorkspace() {
       } else if (event.type === "turn_cancelled") {
         // Paused by a relay update (not the user): say it continues by itself.
         setRelayNotice(
-          !isHistoricalAlreadyLoaded && event.payload.reason?.startsWith("Paused for a relay update")
+          !isHistoricalAlreadyLoaded && event.payload.reason?.startsWith(RESTART_PAUSE_REASON_PREFIX)
             ? event.payload.reason
             : null
         );
+        // The reply written before the stop is saved: keep it instead of clearing it.
+        const partialReply = event.payload.message;
+        if (!isHistoricalAlreadyLoaded && partialReply) {
+          keepLiveActivityFor(partialReply.id);
+        }
+        if (partialReply) {
+          setMessages((prev) => upsertMessage(prev, partialReply));
+        }
         pendingAssistantDelta = "";
         pendingThoughtDelta = "";
         cancelDeltaFrame();
@@ -1637,7 +1657,10 @@ export function ChatWorkspace() {
 
         if (highestAppliedLiveEventId <= detailLatestEventId) {
           setIsSending(detail.activeTurn);
-          if (!detail.activeTurn) {
+          if (detail.activeTurn) {
+            // Reloaded mid-turn: show what the reply has written so far; new deltas append.
+            setStreamingText(detail.activeTurnText ?? "");
+          } else {
             setStreamingText("");
             setTurnError(
               detail.archived
@@ -3439,7 +3462,7 @@ export function ChatWorkspace() {
                   </div>
                 ) : (
                   (() => {
-                    let assistantIndex = 0;
+                    const usageByMessageId = pairTurnUsages(messages, turnUsages);
                     let latestUserMessageId: string | null = null;
                     for (let i = messages.length - 1; i >= 0; i -= 1) {
                       const candidate = messages[i]!;
@@ -3450,17 +3473,17 @@ export function ChatWorkspace() {
                     }
 
                     return messages.map((msg, idx) => {
-                      const turnUsage =
-                        msg.role === "assistant" ? (turnUsages[assistantIndex++] ?? null) : null;
+                      const turnUsage = usageByMessageId.get(msg.id) ?? null;
                       const isLatestUserTurn = msg.role === "user" && msg.id === latestUserMessageId;
                       const isLatestAssistantTurn =
                         msg.role === "assistant" && idx === messages.length - 1;
                       const nextMessage = messages[idx + 1];
                       const hasFollowingAssistantReply =
                         msg.role === "user" && nextMessage?.role === "assistant";
-                      const pairedAssistantUsage = hasFollowingAssistantReply
-                        ? (turnUsages[assistantIndex] ?? null)
-                        : null;
+                      const pairedAssistantUsage =
+                        hasFollowingAssistantReply && nextMessage
+                          ? (usageByMessageId.get(nextMessage.id) ?? null)
+                          : null;
                       const hasErrorAssistantReply = Boolean(
                         hasFollowingAssistantReply &&
                           nextMessage &&

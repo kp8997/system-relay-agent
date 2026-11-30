@@ -3,6 +3,7 @@ import type {
   ChatMessage,
   MessageAttachmentRecord,
   TurnActivityRecord,
+  TurnInterruption,
   TurnUsageRecord
 } from "../shared/chat.js";
 import { IconButton } from "./IconButton.js";
@@ -10,6 +11,12 @@ import { RotateCcwIcon, Undo2Icon } from "./icons.js";
 import { ThoughtBlock } from "./InteractiveCards.js";
 import { MarkdownContent } from "./MarkdownContent.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
+
+const INTERRUPTION_NOTES: Record<TurnInterruption, string> = {
+  restart: "Stopped by a relay update",
+  cancelled: "Stopped by you",
+  error: "Stopped by an error"
+};
 
 const LazyActivityTimeline = lazy(() =>
   import("./ActivityTimeline.js").then((mod) => ({ default: mod.ActivityTimeline }))
@@ -28,6 +35,10 @@ export function isAssistantErrorReply(
   message: ChatMessage,
   turnUsage: TurnUsageRecord | null
 ): boolean {
+  // A cut-off reply is unfinished: offer Retry and Revert like a failed one.
+  if (message.interrupted) {
+    return true;
+  }
   const trimmed = message.content.trim();
   if (
     trimmed.startsWith("\u26A0") ||
@@ -275,12 +286,19 @@ export const MessageTurnItem = memo(function MessageTurnItem({
         />
       )}
       <article className="w-full py-1 text-sm text-zinc-200">
-        <MarkdownContent
-          content={message.content}
-          isStreaming={false}
-          activeRepoName={repoName}
-          onOpenExplorerFile={onOpenExplorerFile}
-        />
+        {message.content.trim().length > 0 && (
+          <MarkdownContent
+            content={message.content}
+            isStreaming={false}
+            activeRepoName={repoName}
+            onOpenExplorerFile={onOpenExplorerFile}
+          />
+        )}
+        {message.interrupted && (
+          <p className="mt-2 text-[11px] font-medium text-amber-300/90">
+            {INTERRUPTION_NOTES[message.interrupted]}
+          </p>
+        )}
         <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
           <button
             type="button"
