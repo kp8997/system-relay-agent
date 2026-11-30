@@ -173,12 +173,7 @@ export function App() {
 
           {state.kind === "connected" && (
             <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
-              <span className="hidden font-mono text-[11px] text-emerald-300/90 sm:inline">
-                {state.data.database}
-              </span>
-              <span aria-hidden="true" className="hidden text-zinc-600 sm:inline">
-                ·
-              </span>
+              {/* The "Connected" badge already implies database === "connected"; no second label. */}
               <span className="hidden rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-300 sm:inline">
                 {state.data.runtimeMode}
               </span>

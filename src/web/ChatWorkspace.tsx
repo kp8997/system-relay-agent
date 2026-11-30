@@ -166,6 +166,15 @@ const REASONING_EFFORT_OPTIONS: readonly ReasoningEffort[] = [
   "max"
 ];
 
+/** Phones and tablets with no mouse or trackpad: Enter there should insert a newline. */
+function isTouchOnlyDevice(): boolean {
+  return (
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches &&
+    !window.matchMedia("(any-pointer: fine)").matches
+  );
+}
+
 function readSessionDraft(sessionId: string): string {
   try {
     return window.localStorage?.getItem(`relay:draft:${sessionId}`) ?? "";
@@ -3894,7 +3903,13 @@ export function ChatWorkspace() {
                         }
                       }
 
-                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      if (e.key !== "Enter" || e.shiftKey || e.altKey || e.nativeEvent.isComposing) {
+                        return;
+                      }
+                      // Enter sends; Shift+Enter inserts a newline. On touch-only devices the
+                      // on-screen Enter key keeps inserting newlines (Send is a tap away), but
+                      // Cmd/Ctrl+Enter sends everywhere.
+                      if (e.metaKey || e.ctrlKey || !isTouchOnlyDevice()) {
                         e.preventDefault();
                         if (
                           !isSending &&

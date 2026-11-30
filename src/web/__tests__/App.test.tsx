@@ -283,7 +283,8 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       render(<App />);
 
       expect(await screen.findByText("Connected")).toBeInTheDocument();
-      expect(screen.getByText("connected")).toBeInTheDocument();
+      // The badge is the single connection indicator; the raw database field isn't repeated.
+      expect(screen.queryByText("connected")).not.toBeInTheDocument();
       expect(screen.getByText("fake-acp")).toBeInTheDocument();
       expect(screen.getByText("owner@example.com")).toBeInTheDocument();
     } finally {
