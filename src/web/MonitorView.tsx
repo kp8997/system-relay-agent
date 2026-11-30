@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { ServerMetricsResponse } from "../shared/serverMetrics.js";
+import type { StorageStatusResponse } from "../shared/storage.js";
 
 /**
  * Monitor tab: the host's CPU, memory, disks and per-container usage, like a glance at htop.
@@ -198,6 +199,121 @@ function ContainersCard({ data }: { data: ServerMetricsResponse }) {
   );
 }
 
+export const BACKUPS_POLL_MS = 15_000;
+const BACKUPS_BUSY_POLL_MS = 2_000;
+
+const JOB_LABELS: Record<string, string> = {
+  backup_db: "Database backup",
+  backup_volume: "Volume backup",
+  backup_workspace: "Workspace backup",
+  prune: "Prune old backups",
+  restore_test: "Restore test",
+  archive_session: "Archive session",
+  restore_session: "Restore session"
+};
+
+function formatWhen(iso: string): string {
+  return new Date(iso).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+}
+
+/** Plan 21: backups to object storage. Polls its own endpoint while the Monitor tab is open. */
+function BackupsCard() {
+  const [status, setStatus] = useState<StorageStatusResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [requesting, setRequesting] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const response = await fetch("/api/storage/status", { headers: { Accept: "application/json" } });
+      if (!response.ok) throw new Error(`Backup status failed (${response.status})`);
+      setStatus((await response.json()) as StorageStatusResponse);
+      setError(null);
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : "Backup status is unavailable.");
+    }
+  }, []);
+
+  const busy = status ? status.counts.queued + status.counts.running > 0 : false;
+
+  // Poll faster while a job runs, so "Backing up…" clears soon after it finishes.
+  useEffect(() => {
+    const timer = window.setTimeout(() => void load(), status === null ? 0 : busy ? BACKUPS_BUSY_POLL_MS : BACKUPS_POLL_MS);
+    return () => window.clearTimeout(timer);
+  }, [load, status, busy]);
+
+  const backUpNow = async () => {
+    setRequesting(true);
+    try {
+      const response = await fetch("/api/storage/backup-now", { method: "POST" });
+      if (!response.ok) throw new Error(`Back up now failed (${response.status})`);
+      await load();
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Back up now failed.");
+    } finally {
+      setRequesting(false);
+    }
+  };
+
+  return (
+    <Card title="Backups">
+      {!status ? (
+        <p className="text-xs text-zinc-500">{error ?? "Loading…"}</p>
+      ) : status.backend === "off" ? (
+        <p className="text-xs text-zinc-500">
+          Backups are off. Set <code className="text-zinc-300">STORAGE_BACKEND=oci</code> to copy the relay's data to
+          object storage every night.
+        </p>
+      ) : (
+        <div className="flex flex-col gap-3 text-xs">
+          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">
+            <dt className="text-zinc-500">Last backup</dt>
+            <dd className="text-zinc-200">
+              {status.lastBackup
+                ? `${formatWhen(status.lastBackup.finishedAt)} · ${formatBytes(status.lastBackup.sizeBytes)}`
+                : "None yet"}
+            </dd>
+            <dt className="text-zinc-500">Next</dt>
+            <dd className="text-zinc-200">{status.nextBackupAt ? formatWhen(status.nextBackupAt) : "—"}</dd>
+            <dt className="text-zinc-500">Stored in</dt>
+            <dd className="truncate font-mono text-zinc-300" title={status.location ?? undefined}>
+              {status.location}
+            </dd>
+            <dt className="text-zinc-500">Jobs</dt>
+            <dd className="text-zinc-200">
+              {busy ? `${status.counts.running} running · ${status.counts.queued} queued` : "Idle"}
+              {status.counts.failed > 0 && <span className="text-rose-300"> · {status.counts.failed} failed</span>}
+            </dd>
+          </dl>
+          {status.lastError && (
+            <p className="text-amber-300">Retrying after an error: {status.lastError}</p>
+          )}
+          {status.failed.length > 0 && (
+            <ul aria-label="Failed backup jobs" className="flex flex-col gap-1 text-rose-200">
+              {status.failed.map((job) => (
+                <li key={job.id}>
+                  {JOB_LABELS[job.kind] ?? job.kind}
+                  {job.finishedAt ? ` · ${formatWhen(job.finishedAt)}` : ""}: {job.lastError}
+                </li>
+              ))}
+            </ul>
+          )}
+          {error && <p className="text-rose-300">{error}</p>}
+          <div>
+            <button
+              type="button"
+              onClick={() => void backUpNow()}
+              disabled={requesting || busy}
+              className="rounded-lg border border-zinc-700 px-3 py-1.5 font-medium text-zinc-100 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {busy ? "Backing up…" : "Back up now"}
+            </button>
+          </div>
+        </div>
+      )}
+    </Card>
+  );
+}
+
 export function MonitorView() {
   const [state, setState] = useState<MetricsState>({ kind: "loading" });
   const controllerRef = useRef<AbortController | null>(null);
@@ -280,6 +396,7 @@ export function MonitorView() {
           <ContainersCard data={state.data} />
         </>
       )}
+      <BackupsCard />
     </div>
   );
 }

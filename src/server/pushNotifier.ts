@@ -33,6 +33,8 @@ export interface PushNotifier {
   /** Device `subscriptionId` has the app open and visible (heartbeat). */
   notePresence(subscriptionId: string, visible: boolean): void;
   sendTest(subscriptionId: string): Promise<boolean>;
+  /** A relay-level alert (not tied to a session), sent to devices that get "Failed" alerts. */
+  sendSystemAlert(alert: { title: string; body: string; tag: string; url?: string }): Promise<void>;
 }
 
 /** A device counts as "looking at the app" for this long after its last visible heartbeat. */
@@ -186,7 +188,7 @@ export function createPushNotifier({
 
     async notify(record) {
       const payload = buildPushPayload(record);
-      if (!payload || payload.kind === "test") {
+      if (!payload || payload.kind === "test" || payload.kind === "system") {
         return;
       }
       const kind = payload.kind;
@@ -204,6 +206,20 @@ export function createPushNotifier({
       } else {
         visibleUntil.delete(subscriptionId);
       }
+    },
+
+    async sendSystemAlert(alert) {
+      const payload: PushNotificationPayload = {
+        title: alert.title,
+        body: truncate(alert.body, 180),
+        tag: alert.tag,
+        url: alert.url ?? "/",
+        notificationId: null,
+        sessionId: null,
+        kind: "system"
+      };
+      const targets = db.listPushSubscriptions().filter((sub) => sub.record.kinds.includes("turn_error"));
+      await Promise.all(targets.map((sub) => deliver(sub, payload)));
     },
 
     async sendTest(subscriptionId) {

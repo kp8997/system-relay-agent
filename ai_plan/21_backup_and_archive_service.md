@@ -1,7 +1,7 @@
 # 21 — Backup and archive service (Oracle Object Storage)
 
-Status: design, not scheduled. Depends on plan 20 (agent session IDs and the adapter storage
-convention).
+Status: agreed design (2026-11-30). Build after plan 20 C (adapter storage convention). PR A can
+start once the Oracle setup below is done and verified.
 
 ## Why
 
@@ -13,39 +13,61 @@ data ≈ 210 MB, 127 GB free); durability is.
 Goals, in order:
 
 1. **Backups:** a recent, restorable copy of all relay state off the VM.
-2. **Archive:** sessions untouched for 30 days move off the VM and can be restored on demand,
+2. **Archive:** sessions with no activity for 30 days move off the VM and are restored when opened,
    instead of being deleted (plan 20's retention step).
 3. **Never slow or break the app:** storage work runs in the background, survives restarts, retries
    on failure, and the relay works fully while the storage is unreachable.
 
-Out of scope: moving live data to a remote database. Every streamed chunk is a database write, and
-the agents read their transcripts from local files, so the hot path stays on local SQLite and
-volumes.
+Out of scope:
 
-## Where data goes
+- Moving live data off the VM. Every streamed chunk is a database write and the agents read their
+  transcripts from local files, so the hot path stays on local SQLite and volumes. The bucket only
+  ever holds **copies**.
+- The Autonomous AI Database and MySQL HeatWave. No job in this plan talks to either. Search
+  across sessions is a possible separate plan (see the end).
+
+## Two kinds of copy
+
+| | Nightly backup | Archive |
+| --- | --- | --- |
+| What | The whole `relay.db`, agent volumes and workspace parts | One file per session |
+| When | Every night at 03:00 server time | Sessions with no activity for 30 days |
+| Object name | `backups/db/<date>/relay-<HHMMSS>Z.db.gz`, … | `archive/sessions/<sessionId>.tar.zst` |
+| Local data afterwards | Unchanged | Heavy data deleted (session row and messages stay) |
+| Used for | Disaster recovery (VM lost), by a manual script | Opening an old session, automatically |
+
+The archive is named after the relay's `sessions.id`. The agent's own ID (`sessions.agent_session_id`,
+plan 20) is how the archive finds the agent's files to pack and where it puts them back.
+
+## Architecture
+
+No new Docker service. The storage worker and its scheduler run inside the existing `relay`
+container, like the metrics collector (plan 18). The relay owns the session lifecycle, which
+archiving must coordinate with. The only new piece of infrastructure is the bucket, which Oracle
+runs.
 
 ```
-                 ┌──────────────────────── Oracle VM (Ubuntu) ─────────────────────────┐
-                 │                                                                     │
-  PWA ──HTTPS──▶ │  relay (Hono)                                                       │
-                 │   ├─ hot path: SQLite relay.db, workspace, agent volumes (local)    │
-                 │   └─ storage worker (background, 1 job at a time)                   │
-                 │        reads storage_jobs (outbox table in relay.db)                │
-                 │        │                                                            │
-                 └────────┼────────────────────────────────────────────────────────────┘
-                          │ HTTPS via the VCN's service gateway (no public internet)
-                          │ auth: instance principal (no keys on disk)
-                          ▼
-                 ┌──────────── Object Storage bucket: relay-backups (private) ─────────┐
-                 │  backups/db/<date>/relay.db.gz              nightly database copy   │
-                 │  backups/volumes/<date>/<volume>.tar.zst    nightly agent volumes   │
-                 │  backups/workspace/<date>/<part>.tar.zst    nightly workspace parts │
-                 │  archive/sessions/<sessionId>.tar.zst       archived sessions       │
-                 └─────────────────────────────────────────────────────────────────────┘
+Oracle VM (same containers as today)
+├─ tailscale ── private network to the PWA
+│   └─ relay (shares tailscale's network)
+│        ├─ hot path, unchanged: SQLite relay.db, workspace, agent volumes
+│        └─ NEW storage worker (in-process, low priority)
+│               scheduler → storage_jobs table (outbox in relay.db) → worker
+│                       │
+├─ relay-proxy (sandbox egress, unchanged)
+└─ volumes          │ HTTPS via the VCN service gateway; auth = instance principal (no keys)
+                    ▼
+     ┌──────────── Object Storage bucket: relay-backups (private) ──────────────────────┐
+     │  backups/db/<date>/relay-<HHMMSS>Z.db.gz    nightly database copy                │
+     │  backups/volumes/<date>/<volume>.tar.zst    nightly agent volumes                │
+     │  backups/workspace/<date>/<part>.tar.zst    nightly workspace parts              │
+     │  archive/sessions/<sessionId>.tar.zst       archived sessions                    │
+     └───────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-No new container: the worker runs inside the relay at low priority, like the metrics collector in
-plan 18. The relay owns the session lifecycle, which archiving must coordinate with.
+Docker change: mount the agent volumes (`system-relay-claude-config`, `system-relay-gemini-oauth`)
+into `relay` so it can pack, delete and restore agent files directly, instead of running a helper
+container for each job.
 
 ## Components
 
@@ -61,105 +83,215 @@ interface ObjectStore {
 }
 ```
 
-- `OciObjectStore`: OCI Object Storage, authenticated with an **instance principal**. The VM itself
-  is allowed into the bucket by an IAM policy, so no API keys are stored on the server.
+- `OciObjectStore`: OCI Object Storage via the OCI TypeScript SDK, authenticated with an
+  **instance principal**. The VM is allowed into the bucket by an IAM policy, so no API keys are
+  stored on the server.
 - `FsObjectStore`: a local folder, for tests and development.
-- Chosen by `STORAGE_BACKEND=oci|fs|off` (default `off`: everything below becomes a no-op).
+- Chosen by `STORAGE_BACKEND=oci|fs|off`. The default is `off`: every job below becomes a no-op,
+  so the code can merge before the Oracle setup exists.
+- Config: `OCI_BUCKET=relay-backups`, `OCI_REGION`, and `OCI_NAMESPACE` (optional, looked up once
+  if unset).
 
-### 2. `storage_jobs` outbox table
+### 2. `storage_jobs` outbox table and worker
 
 ```
-storage_jobs(id, kind, target, state, attempts, next_attempt_at, last_error, created_at, finished_at)
-  kind:  backup_db | backup_volume | backup_workspace | archive_session | restore_session | prune
+storage_jobs(id, kind, target, lane, state, attempts, next_attempt_at, last_error,
+             created_at, finished_at)
+  kind:  backup_db | backup_volume | backup_workspace | prune | restore_test
+         | archive_session | restore_session
+  lane:  background | interactive
   state: queued | running | done | failed
 ```
 
 - Work is written to this table first, then done by the worker. Nothing is lost on a crash or
   deploy: on startup, jobs left `running` go back to `queued`.
-- One job at a time, streamed (constant memory), with low CPU priority for compression.
+- **Two lanes.** `background` runs one job at a time, streamed (constant memory), with low CPU
+  priority for compression. `interactive` is only for `restore_session`. It runs alongside the
+  background lane, so a restore never waits behind a backup upload.
 - Retries with backoff: 1 min, 5 min, 30 min, 2 h, then every 6 h. After 8 failures the job is
   `failed` and the relay sends a push notification (existing notification hub).
-- Plan 20's drain pauses the worker; a half-finished upload is simply retried.
+- Plan 20's drain pauses the worker. A half-finished upload is simply retried.
+- Every upload is checked afterwards (`head`: size and SHA-256) before the job counts as done.
 
-### 3. Nightly backups (03:00 server time)
+### 3. Scheduler (in-process, no system cron)
+
+- At 03:00 server time it queues the nightly backup jobs. When they finish, the archive sweep and
+  `prune` run.
+- On startup, if the last successful `backup_db` is older than 24 hours (the relay was down at
+  03:00), it queues a backup at once.
+- Weekly (Sunday 04:00): `restore_test`.
+
+## Jobs
+
+Eight job kinds in total. None touch the Autonomous AI Database.
+
+| # | Job | When | Touches |
+| --- | --- | --- | --- |
+| 1 | `backup_db` | Nightly 03:00 | SQLite (read), bucket |
+| 2 | `backup_volume`, one per agent volume | Nightly | Volumes (read), bucket |
+| 3 | `backup_workspace`: `uploaded_documents`, `session_attachments`, `context`, `skills` | Nightly | Workspace (read), bucket |
+| 4 | `prune` | Nightly, after backups are verified | Bucket |
+| 5 | `restore_test` | Weekly | Bucket, temp file |
+| 6 | Archive sweep (queues #7) | Nightly, after backups | SQLite |
+| 7 | `archive_session` | One per idle session | SQLite, files, bucket |
+| 8 | `restore_session` (interactive lane) | When an archived session is opened | Bucket, SQLite, files |
+
+### Backups (jobs 1–5)
 
 | Job | How | Why this way |
 | --- | --- | --- |
-| `backup_db` | SQLite online backup API (`db.backup()`) to a temp file → gzip → upload | A consistent snapshot while the relay keeps writing; copying the live file could catch a half-written page. |
-| `backup_volume` (one per agent volume) | Short helper container mounts the volume read-only → `tar` + `zstd` → upload | The relay doesn't mount the Claude volume; this works for any agent volume from plan 20's adapter convention. |
-| `backup_workspace` | Same, for `uploaded_documents`, `session_attachments`, `context`, `skills` | Repos are excluded: they live on GitHub. |
+| `backup_db` | SQLite online backup API (`db.backup()`) to a temp file → gzip → upload | A consistent snapshot while the relay keeps writing. Copying the live file could catch a half-written page. |
+| `backup_volume` | `tar` + `zstd` of the mounted volume → upload | Works for any agent volume from plan 20's adapter convention. |
+| `backup_workspace` | Same, per workspace part | Repos are excluded: they live on GitHub. |
+| `prune` | Keep 7 daily + 4 weekly + 6 monthly copies, delete older ones | Never deletes a copy until a newer one is verified. |
+| `restore_test` | Download the latest database copy → `PRAGMA integrity_check` | A backup that has never been restored isn't proven. |
 
-- Every upload is checked afterwards (`head`: size and SHA-256) before the job counts as done.
-- Full copies, not incremental. Total today ≈ 210 MB, ≈ 60–80 MB compressed per night. Incremental
-  (content-addressed) uploads only if this grows past a few GB.
-- **Retention:** 7 daily + 4 weekly + 6 monthly copies ≈ 17 copies ≈ 1.5 GB at today's size. The
-  `prune` job deletes older copies after the newer one is verified.
+Full copies, not incremental. Total today ≈ 210 MB, ≈ 60–80 MB compressed per night, ≈ 1.5 GB for
+17 retained copies. Switch to incremental (content-addressed) uploads only if this grows past a
+few GB.
 
-### 4. Archive (replaces plan 20's delete-after-30-days)
+### Archive sweep and `archive_session` (jobs 6–7)
 
-`archive_session` for a session untouched for 30 days:
+Replaces plan 20's delete-after-30-days. The sweep selects:
 
-1. Pack: its `events`, approvals, questions and usage rows (JSON lines), its attachment files, and
-   its agent files (via the adapter's `sessions.pathsFor`), into `archive/sessions/<id>.tar.zst`.
-2. Upload and verify (size + SHA-256).
-3. Only then, in one transaction: set `sessions.archived_at` and `archive_key`, and delete the
-   local rows and files. The session row and its `messages` stay, so the list and chat text still
-   show.
-4. If anything fails before step 3, nothing local is touched; the job retries.
+```sql
+SELECT id FROM sessions
+WHERE archived_at IS NULL
+  AND pinned_at IS NULL                       -- pinned sessions are never archived
+  AND updated_at < :now_minus_30_days         -- activity only: messages and turns
+  AND id NOT IN (:sessions_with_a_running_turn)
+```
 
-`restore_session` when an archived session is opened: the UI shows "Restoring…", the worker
-downloads and unpacks the archive, restores the rows and files, and clears `archived_at`. The
-session then reopens with full agent context (plan 20). Restore jumps the job queue.
+"Activity" means messages and turns. Opening or reading a session does not reset the clock
+(decided 2026-11-30). This matches how `updated_at` already behaves.
 
-### 5. Disaster recovery
+For each session, `archive_session`:
 
-- `scripts/restore-from-backup.sh <date>`: on a fresh VM, after `bootstrap-host.sh`, download the
-  database, volumes and workspace parts for that date and put them back before the stack starts.
-  Repos are cloned from GitHub again.
-- **Restore test:** a weekly job downloads the latest database copy and runs
-  `PRAGMA integrity_check`. A backup that has never been restored isn't proven.
+1. Packs its `events`, approvals, questions and `turn_usage` rows (JSON lines), its attachment
+   files, and its agent files (found from `agent_session_id` via the adapter's
+   `sessions.pathsFor`) into `archive/sessions/<id>.tar.zst`:
+   ```
+   session.json  events.jsonl  approvals.jsonl  questions.jsonl  turn_usage.jsonl
+   message_attachments.jsonl  attachments/…  agent/…
+   ```
+2. Uploads it and checks it (size + SHA-256).
+3. Only then, in one transaction: sets `sessions.archived_at` and `archive_key` and deletes the
+   local rows. After the commit it deletes the local files. The session row and its `messages`
+   stay, so the list and chat text still show.
+4. If anything fails before step 3, nothing local is touched and the job retries.
 
-### 6. Visibility
+Schema: `sessions.archived_at TEXT NULL`, `sessions.archive_key TEXT NULL`.
+
+### `restore_session` (job 8)
+
+```
+open session in the PWA
+  → relay reads SQLite
+      archived_at IS NULL → open as usual
+      archived_at set     → queue restore_session (interactive lane); PWA shows "Restoring…"
+                            (chat text is visible at once: messages are never archived)
+  → download archive_key → put back rows and files → archived_at = NULL
+  → reopen the agent with agent_session_id (plan 20: resume → load → text replay)
+```
+
+After a restore the session counts as active, so it isn't archived again until it has had no
+activity for another 30 days. Sending a message while "Restoring…" is shown waits for the restore.
+
+Expected time (estimates from plan 20's sizes, to be measured in PR C):
+
+| Step | Typical (few MB) | Largest today (≈ 50 MB agy) |
+| --- | --- | --- |
+| Download (same region) | < 1 s | 1–3 s |
+| Unpack, restore rows and files | < 1 s | 1–2 s |
+| Reopen the agent | 2–5 s | 2–5 s |
+| **Total** | **≈ 3–6 s** | **≈ 5–10 s** |
+
+Archives stay on the Standard tier. A lifecycle rule moving them to the Archive tier would make a
+restore take about an hour; not worth it at this size.
+
+## Disaster recovery
+
+`scripts/restore-from-backup.sh <date>`: on a fresh VM, after `bootstrap-host.sh`, download the
+database, volumes and workspace parts for that date and put them back before the stack starts.
+Repos are cloned from GitHub again. Archived sessions need nothing: they are already in the bucket
+and `relay.db` still points at them.
+
+## Visibility
 
 Monitor tab card "Backups": last successful backup and its size, archived session count and size,
 queued and failed jobs, and a "Back up now" button.
 
-## Oracle setup (one time, in the OCI console)
+## Oracle setup (one time, done by the user in the OCI console)
 
-1. **Bucket:** Storage → Buckets → Create `relay-backups`. Standard tier, private (no public
-   access), object versioning on.
-2. **Dynamic group** matching the relay's instance OCID.
-3. **Policy:** `Allow dynamic-group relay-host to manage objects in compartment <c> where
-   target.bucket.name = 'relay-backups'`. Objects only, this bucket only.
-4. **Service gateway** on the VCN, with a route for "All <region> Services in Oracle Services
-   Network", so traffic to Object Storage stays inside Oracle's network.
-5. Optional: a lifecycle rule moving `archive/` objects older than 90 days to the Archive tier.
-   Archive-tier objects take about an hour to restore, so the UI would say so.
+0. On the server, read the VM's OCID, compartment and region:
+   `curl -s -H "Authorization: Bearer Oracle" http://169.254.169.254/opc/v2/instance/ | grep -E '"(id|compartmentId|region|canonicalRegionName)"'`
+1. **Bucket:** Storage → Object Storage → Buckets, in the VM's compartment → Create bucket
+   `relay-backups`. Scope Namespace, Standard tier, private (default), uncommitted multipart
+   cleanup on. Auto-tiering and object versioning **off**: with versioning, deleted backups stay
+   as previous versions and keep counting toward the free 20 GB, so pruning would never free
+   space. Our keys are unique (date + time), so nothing is ever overwritten anyway.
+2. **Dynamic group:** Identity & Security → Domains → Default domain → Dynamic groups → Create
+   `relay-host`, rule `instance.id = '<instance OCID>'`.
+3. **Policy:** Identity & Security → Policies, in the VM's compartment → Create `relay-backups-access`:
+   ```
+   Allow dynamic-group relay-host to read buckets in compartment <compartment-name> where target.bucket.name = 'relay-backups'
+   Allow dynamic-group relay-host to manage objects in compartment <compartment-name> where target.bucket.name = 'relay-backups'
+   ```
+   On an identity-domains tenancy that isn't the Default domain, write the group as
+   `'<domain>'/'relay-host'`.
+4. **Service gateway (recommended):** Networking → the VM's VCN → Service gateways → Create, with
+   "All <region> Services in Oracle Services Network". Then in the VM subnet's route table add a
+   rule: destination type Service, destination that same service, target the new gateway. Without
+   it, uploads still work over the internet gateway (HTTPS).
+5. **Verify from the relay's network path** (no install needed):
+   ```bash
+   docker run --rm --network container:system-relay-tailscale ghcr.io/oracle/oci-cli \
+     os object list --bucket-name relay-backups --auth instance_principal
+   ```
+   `"data": []` means the setup is done. An authorization error means step 2 or 3 needs fixing.
+   Policies can take a minute or two to apply.
 
 ## Security
 
-- Private bucket, instance-principal auth, policy limited to one bucket. No keys on disk.
+- Private bucket, instance-principal auth, a policy limited to one bucket. No keys on disk.
 - Oracle encrypts objects at rest by default. Agent transcripts can contain secrets that
-  appeared in tool output; client-side encryption with a key in `.env` is possible but means
-  losing the key loses every backup. Default: Oracle-managed encryption. Revisit if this bucket is
-  ever shared.
+  appeared in tool output. Client-side encryption with a key in `.env` is possible, but losing the
+  key loses every backup. Default: Oracle-managed encryption. Revisit if this bucket is ever shared.
 
 ## Cost
 
-The Always Free tier includes 20 GB of Object Storage and 50,000 API requests a month. Expected
-use: ≈ 1.5 GB of backups plus archives, and a few hundred requests a day.
+The Always Free tier includes 20 GB of Object Storage (all tiers combined, home region) and 50,000
+API requests a month. Expected use: ≈ 1.5 GB of backups plus archives, and a few thousand requests
+a month. Target: $0 on a Pay As You Go account, so versioning stays off and a $1 budget alert on
+the tenancy emails on any charge.
 
 ## Delivery
 
 | PR | Scope |
 | --- | --- |
-| A | `ObjectStore` port (OCI + fs), `storage_jobs` table and worker with retries, `backup_db`, Monitor card. |
-| B | Volume and workspace backups, retention and prune, restore script, weekly restore test. |
-| C | Archive and restore of sessions, wired into plan 20's retention step. |
+| A | `ObjectStore` port (OCI + fs), `storage_jobs` table, worker with lanes and retries, scheduler, `backup_db`, Monitor card. |
+| B | Volume mounts, volume and workspace backups, `prune`, `restore_test`, restore script. |
+| C | `archived_at`/`archive_key`, archive sweep, `archive_session`, `restore_session`, "Restoring…" UI, wired into plan 20's retention step. |
+
+## Decisions (2026-11-30)
+
+- No new Docker service. Everything runs in the `relay` process.
+- Object Storage only. No job uses the Autonomous AI Database or MySQL HeatWave.
+- Archive after 30 days with no activity (messages and turns, not opening). Pinned sessions are
+  never archived.
+- Restores get their own lane and never wait behind background jobs.
+- Archives stay on the Standard tier.
+
+## Possible later plan: search across sessions
+
+Not part of this plan. If wanted, a `SearchIndex` port with an Oracle (Autonomous AI Database
+vector search) adapter and an `off` default. It would copy session info and message text with
+embeddings (not `events`), and add three jobs: `index_session`, `unindex_session` and
+`reindex_all`. SQLite stays the source of truth and the index can be rebuilt. The nightly
+connection also keeps the Always Free database from being stopped after 7 idle days.
 
 ## Open questions
 
-- Confirm the bucket, dynamic group, policy and service gateway exist before PR A.
-- The two databases (Autonomous AI Database, MySQL HeatWave) aren't needed here. Possible later
-  uses: semantic search across sessions (Autonomous AI Database vector search), usage and cost
-  analytics (HeatWave). Separate plan if wanted.
+- Oracle setup done and verified (step 5) before PR A.
+- Plan 20: does agy support `session/load` or `resume`? If not, a restored agy session reopens
+  with the old chat replayed as text instead of the agent's own memory.

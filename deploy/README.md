@@ -76,3 +76,36 @@ docker run --rm -it \
    - Status shows **Connected**, `database: connected`, `runtimeMode: docker-acp`.
    - Select a repo, create a session, and stream a real Gemini Pro response.
    - Turning Tailscale **OFF** makes the endpoint completely unreachable.
+
+## Step 6: Backups to OCI Object Storage (plan 21)
+
+The relay can copy its database to a private Object Storage bucket every night (03:00 server
+time). It signs in as the VM itself (instance principal), so no keys are stored on the server.
+Nothing runs in a new container: the worker is part of the relay.
+
+One-time setup in the OCI console:
+
+1. **Bucket:** Storage → Buckets, in the VM's compartment → Create bucket `relay-backups`
+   (scope Namespace, Standard tier, private, versioning **off**: old versions would keep
+   counting toward the free 20 GB).
+2. **Dynamic group:** Identity & Security → Domains → Default → Dynamic groups → Create
+   `relay-host` with the rule `instance.id = '<instance OCID>'`. Get the OCID on the server with
+   `curl -s -H "Authorization: Bearer Oracle" http://169.254.169.254/opc/v2/instance/ | grep '"id"'`.
+3. **Policy** in the VM's compartment:
+   ```
+   Allow dynamic-group relay-host to read buckets in compartment <name> where target.bucket.name = 'relay-backups'
+   Allow dynamic-group relay-host to manage objects in compartment <name> where target.bucket.name = 'relay-backups'
+   ```
+4. **Service gateway (recommended):** on the VCN, for "All <region> Services in Oracle Services
+   Network", plus a route rule in the VM subnet's route table.
+5. **Check from the relay's network path:**
+   ```bash
+   docker run --rm --network container:system-relay-tailscale ghcr.io/oracle/oci-cli \
+     os object list --bucket-name relay-backups --auth instance_principal
+   ```
+   `"data": []` means it works.
+
+Then set `STORAGE_BACKEND=oci` in `.env` and redeploy. The relay backs up once at start (no
+backup yet) and then nightly. The Monitor tab's **Backups** card shows the last backup, failures,
+and a **Back up now** button. A job that fails 8 times in a row sends a push notification.
+

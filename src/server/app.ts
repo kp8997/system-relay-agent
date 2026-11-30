@@ -109,7 +109,9 @@ import {
   DEFAULT_UPLOADED_DOCS_ROOT,
   loadSandboxConfig,
   type ServerConfig,
-  DEFAULT_AGENT_SESSION_RETENTION_DAYS
+  type StorageConfig,
+  DEFAULT_AGENT_SESSION_RETENTION_DAYS,
+  DEFAULT_STORAGE_BACKUP_HOUR
 } from "./config.js";
 import type { RelayDatabase } from "./db.js";
 import {
@@ -118,6 +120,10 @@ import {
   type DiskTarget,
   type ServerMetricsCollector
 } from "./serverMetrics.js";
+import { createFsObjectStore, type ObjectStore } from "./storage/objectStore.js";
+import { createOciObjectStore } from "./storage/ociObjectStore.js";
+import { createDatabaseBackupHandler, createStorageService } from "./storage/storageService.js";
+import type { StorageBackupNowResponse, StorageStatusResponse } from "../shared/storage.js";
 import {
   buildDocumentPreview,
   deleteOriginalDocument,
@@ -264,6 +270,8 @@ export interface RelayAppDependencies {
   serverMetrics?: ServerMetricsCollector;
   /** Runs agent-volume file work (plan 20); defaults to a helper container in docker-acp mode. */
   agentStorageRunner?: AgentStorageRunner | null;
+  /** Plan 21: backup/archive store override (tests); null = storage off. */
+  objectStore?: ObjectStore | null;
 }
 
 export interface RunningRelayServer {
@@ -656,7 +664,8 @@ function createRelayAppWithResolvedRuntime(
     verificationContainerRunner,
     driveFetch,
     serverMetrics: providedServerMetrics,
-    agentStorageRunner: providedAgentStorageRunner
+    agentStorageRunner: providedAgentStorageRunner,
+    objectStore: providedObjectStore
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -871,6 +880,47 @@ function createRelayAppWithResolvedRuntime(
   app.get("/api/server-metrics", async (c) => {
     c.header("Cache-Control", "no-store");
     return c.json(await serverMetrics.snapshot());
+  });
+
+  // ---- Plan 21: backups to object storage ------------------------------------------------
+  const storageConfig = config.storage;
+  const objectStore =
+    providedObjectStore !== undefined ? providedObjectStore : createConfiguredObjectStore(storageConfig);
+  const storageService = createStorageService({
+    backend: objectStore ? (storageConfig?.backend ?? "fs") : "off",
+    store: objectStore,
+    jobs: db.storageJobs,
+    backupHour: storageConfig?.backupHour ?? DEFAULT_STORAGE_BACKUP_HOUR,
+    handlers: {
+      backup_db: createDatabaseBackupHandler({ backupTo: (destination) => db.backupTo(destination) })
+    },
+    onGiveUp: (job) => {
+      void pushNotifier
+        .sendSystemAlert({
+          title: "Backup failed",
+          body: `${job.kind} gave up after ${job.attempts} attempts: ${job.lastError ?? "unknown error"}`,
+          tag: `storage:${job.kind}`
+        })
+        .catch(() => {
+          // Best-effort; the Monitor card shows the failure too.
+        });
+    }
+  });
+  storageService.start();
+
+  app.get("/api/storage/status", (c) => {
+    c.header("Cache-Control", "no-store");
+    const payload: StorageStatusResponse = storageService.status();
+    return c.json(payload);
+  });
+
+  app.post("/api/storage/backup-now", (c) => {
+    const job = storageService.enqueue("backup_db");
+    if (!job) {
+      return c.json({ error: "Backups are off (STORAGE_BACKEND=off)" }, 409);
+    }
+    const payload: StorageBackupNowResponse = { job };
+    return c.json(payload, 202);
   });
 
   app.get("/api/repos", (c) => {
@@ -4153,6 +4203,7 @@ function createRelayAppWithResolvedRuntime(
   const drain = async (timeoutMs: number): Promise<DrainResult> => {
     draining = true;
     taskRunner.beginDrain();
+    storageService.pause();
     const startedWith = activeTurns.size;
     const deadline = Date.now() + Math.max(0, timeoutMs);
     while (activeTurns.size > 0 && Date.now() < deadline) {
@@ -4689,6 +4740,7 @@ function createRelayAppWithResolvedRuntime(
       for (const timer of agentStorageTimers) {
         clearTimeout(timer);
       }
+      storageService.stop();
       taskRunnerRef.current?.dispose();
       unsubscribePush();
       notificationHub.dispose();
@@ -4775,4 +4827,21 @@ export async function startRelayServer({
 
     server.on("error", reject);
   });
+}
+
+
+/** Plan 21: the object store chosen by STORAGE_BACKEND, or null when backups are off. */
+function createConfiguredObjectStore(storage: StorageConfig | undefined): ObjectStore | null {
+  switch (storage?.backend) {
+    case "fs":
+      return createFsObjectStore(storage.fsRoot);
+    case "oci":
+      return createOciObjectStore({
+        bucket: storage.ociBucket,
+        namespace: storage.ociNamespace,
+        region: storage.ociRegion
+      });
+    default:
+      return null;
+  }
 }

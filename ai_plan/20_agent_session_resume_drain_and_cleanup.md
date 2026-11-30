@@ -102,8 +102,8 @@ sessions?: {
 ### 4. Cleanup
 
 - **Delete with the session:** deleting a relay session deletes its agent files.
-- **Retention:** sessions untouched for `AGENT_SESSION_RETENTION_DAYS` (default 30) lose their
-  agent files; the chat stays viewable in the relay, and reopening it falls back to the summary.
+- **Retention:** unpinned sessions with no activity (messages and turns, not just opening) for
+  `AGENT_SESSION_RETENTION_DAYS` (default 30) lose their agent files; the chat stays viewable in the relay, and reopening it falls back to the summary.
   The step is written as "archive, then delete locally" behind `AGENT_SESSION_ARCHIVE`: until the
   archive from plan 21 exists, the archive step is a no-op and this only deletes. Plan 21 plugs in
   the upload without changing this code path.

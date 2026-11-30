@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import type { RuntimeMode } from "../shared/health.js";
+import type { StorageBackend } from "../shared/storage.js";
 import {
   DEFAULT_DEV_AUTH_USER,
   normalizeTailscaleUser,
@@ -54,6 +55,46 @@ function parseSweepMode(raw: string | undefined): AgentStorageConfig["sweep"] {
   throw new Error(`Invalid AGENT_SESSION_SWEEP value: "${raw}" (use on, dry-run or off)`);
 }
 
+/** Plan 21: backups and archives in object storage. */
+export interface StorageConfig {
+  /** off = every storage job is a no-op (the default). */
+  backend: StorageBackend;
+  /** fs backend: the folder that plays the bucket. */
+  fsRoot: string;
+  /** oci backend. */
+  ociBucket: string;
+  ociNamespace: string | null;
+  ociRegion: string | null;
+  /** Hour of the day (server time, 0–23) for the nightly backup. */
+  backupHour: number;
+}
+
+export const DEFAULT_STORAGE_BACKUP_HOUR = 3;
+export const DEFAULT_OCI_BUCKET = "relay-backups";
+
+export function loadStorageConfig(env: NodeJS.ProcessEnv): StorageConfig {
+  const rawBackend = env.STORAGE_BACKEND?.trim().toLowerCase() || "off";
+  if (rawBackend !== "off" && rawBackend !== "fs" && rawBackend !== "oci") {
+    throw new Error(`Invalid STORAGE_BACKEND value: "${env.STORAGE_BACKEND}" (use off, fs or oci)`);
+  }
+  const backupHour = parseNonNegativeIntEnv(
+    env.STORAGE_BACKUP_HOUR,
+    DEFAULT_STORAGE_BACKUP_HOUR,
+    "STORAGE_BACKUP_HOUR"
+  );
+  if (backupHour > 23) {
+    throw new Error(`Invalid STORAGE_BACKUP_HOUR value: "${env.STORAGE_BACKUP_HOUR}" (use 0–23)`);
+  }
+  return {
+    backend: rawBackend,
+    fsRoot: env.STORAGE_FS_ROOT?.trim() || "./data/object-store",
+    ociBucket: env.OCI_BUCKET?.trim() || DEFAULT_OCI_BUCKET,
+    ociNamespace: env.OCI_NAMESPACE?.trim() || null,
+    ociRegion: env.OCI_REGION?.trim() || null,
+    backupHour
+  };
+}
+
 export interface DocumentStorageConfig {
   maxFileBytes: number;
   maxTotalBytes: number;
@@ -74,6 +115,8 @@ export interface ServerConfig {
   sessionAttachmentsRoot?: string;
   /** Plan 20: cleanup of the agents' saved sessions. Absent = defaults. */
   agentStorage?: AgentStorageConfig;
+  /** Plan 21: backups and archives. Absent = off. */
+  storage?: StorageConfig;
   auth: TailscaleAuthOptions;
   runtimeMode: RuntimeMode;
   staticDir?: string;
@@ -249,6 +292,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): LoadedSe
       ),
       sweep: parseSweepMode(env.AGENT_SESSION_SWEEP)
     },
+    storage: loadStorageConfig(env),
     auth: {
       allowedTailscaleUser,
       isProduction,

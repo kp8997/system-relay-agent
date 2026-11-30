@@ -1,0 +1,51 @@
+/** Plan 21: backup and archive to object storage. Shared between server and Monitor tab. */
+
+export const STORAGE_JOB_KINDS = [
+  "backup_db",
+  "backup_volume",
+  "backup_workspace",
+  "prune",
+  "restore_test",
+  "archive_session",
+  "restore_session"
+] as const;
+export type StorageJobKind = (typeof STORAGE_JOB_KINDS)[number];
+
+/** `interactive` is for restores only, so they never wait behind a backup upload. */
+export type StorageJobLane = "background" | "interactive";
+export type StorageJobState = "queued" | "running" | "done" | "failed";
+
+export type StorageBackend = "off" | "fs" | "oci";
+
+export interface StorageJobRecord {
+  id: string;
+  kind: StorageJobKind;
+  target: string | null;
+  lane: StorageJobLane;
+  state: StorageJobState;
+  attempts: number;
+  nextAttemptAt: string;
+  lastError: string | null;
+  /** What the job produced, e.g. `{ key, size }` for an upload. */
+  result: Record<string, unknown> | null;
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+export interface StorageStatusResponse {
+  backend: StorageBackend;
+  /** Bucket name (oci) or folder (fs); null when off. */
+  location: string | null;
+  lastBackup: { finishedAt: string; key: string; sizeBytes: number } | null;
+  /** When the next nightly backup is due (server time). Null when off. */
+  nextBackupAt: string | null;
+  counts: Record<StorageJobState, number>;
+  /** Most recent failed jobs, newest first. */
+  failed: Array<Pick<StorageJobRecord, "id" | "kind" | "target" | "attempts" | "lastError" | "finishedAt">>;
+  /** Set when the last attempt of a still-retrying job failed. */
+  lastError: string | null;
+}
+
+export interface StorageBackupNowResponse {
+  job: StorageJobRecord;
+}
