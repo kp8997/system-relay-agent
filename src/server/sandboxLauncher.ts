@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { AttachedResource, SessionMode } from "../shared/chat.js";
+import { proxyUrlWithIdentity } from "./egressGate.js";
 import { StdioAcpRuntime, type AgentRuntime, type BuildAcpProcessSpec } from "./acpRuntime.js";
 import {
   createAgyProviderAdapter,
@@ -69,6 +70,11 @@ export interface SandboxConfig {
    * read-only), so installs in any session reuse downloaded packages. Unset = no store volume.
    */
   packageStoreVolume?: string;
+  /**
+   * Plan 23 B2: signs each session's proxy identity (`<sessionId>:<token>` in the proxy URL),
+   * so the proxy can ask the relay about hosts for that session. Unset = anonymous proxy URL.
+   */
+  proxyIdentity?: { tokenFor(sessionId: string): string };
 }
 
 export const CONTAINER_PACKAGE_STORE_DIR = "/pnpm-store";
@@ -264,7 +270,12 @@ export function buildDockerSandboxArgs(
 
   const requestedImage = options.image ?? DEFAULT_SANDBOX_IMAGE;
   const network = assertNonFlagOption(options.network ?? DEFAULT_SANDBOX_NETWORK, "network");
-  const proxyUrl = assertValidProxyUrl(options.proxyUrl ?? DEFAULT_SANDBOX_PROXY_URL);
+  const baseProxyUrl = assertValidProxyUrl(options.proxyUrl ?? DEFAULT_SANDBOX_PROXY_URL);
+  const sessionId = typeof targetOrRepoName === "string" ? undefined : targetOrRepoName.sessionId;
+  const proxyUrl =
+    options.proxyIdentity && sessionId
+      ? proxyUrlWithIdentity(baseProxyUrl, sessionId, options.proxyIdentity.tokenFor(sessionId))
+      : baseProxyUrl;
   const oauthVolume = assertNonFlagOption(
     options.oauthVolume ?? DEFAULT_SANDBOX_OAUTH_VOLUME,
     "oauthVolume"

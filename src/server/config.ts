@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import type { RuntimeMode } from "../shared/health.js";
 import type { StorageBackend } from "../shared/storage.js";
@@ -139,6 +140,11 @@ export interface ServerConfig {
   agentStorage?: AgentStorageConfig;
   /** Plan 21: backups and archives. Absent = off. */
   storage?: StorageConfig;
+  /**
+   * Plan 23 B2: host prompts. The relay listens on `socketPath` for the proxy's questions and
+   * signs each sandbox's proxy identity with `secret` (random per start). Absent = off.
+   */
+  egress?: { socketPath: string; secret: string };
   auth: TailscaleAuthOptions;
   runtimeMode: RuntimeMode;
   staticDir?: string;
@@ -329,6 +335,9 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): LoadedSe
       sweep: parseSweepMode(env.AGENT_SESSION_SWEEP)
     },
     storage: loadStorageConfig(env),
+    ...(env.RELAY_EGRESS_SOCKET?.trim()
+      ? { egress: { socketPath: env.RELAY_EGRESS_SOCKET.trim(), secret: randomBytes(32).toString("hex") } }
+      : {}),
     auth: {
       allowedTailscaleUser,
       isProduction,

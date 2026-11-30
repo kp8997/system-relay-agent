@@ -13,6 +13,10 @@ volumes:
     name: system-relay-data
   gemini_oauth:
     name: system-relay-gemini-oauth
+  # Plan 23 B2: the relay's socket for the proxy's host questions. Mounted by relay and proxy
+  # only, never by sandboxes.
+  egress_control:
+    name: system-relay-egress-control
 
 services:
   tailscale:
@@ -64,9 +68,13 @@ services:
       PROXY_DEVELOPER_HOSTS: ${PROXY_DEVELOPER_HOSTS:-on}
       # Agents whose API hosts the sandbox may reach (comma-separated): agy, claude.
       PROXY_PROVIDERS: ${PROXY_PROVIDERS:-agy}
+      # Plan 23 B2: ask the relay about other hosts (the user approves them). Empty = off.
+      PROXY_RELAY_SOCKET: ${PROXY_RELAY_SOCKET-/run/relay-egress/relay.sock}
       # Verification jobs only (Phase 13): same allowlist plus the npm registry.
       VERIFY_PROXY_PORT: "3129"
       VERIFY_ALLOWED_HOSTS: ${VERIFY_ALLOWED_HOSTS:-registry.npmjs.org}
+    volumes:
+      - egress_control:/run/relay-egress:ro
     networks:
       system-relay-internal:
         aliases:
@@ -156,6 +164,9 @@ services:
       GOOGLE_DRIVE_CLIENT_SECRET: ${GOOGLE_DRIVE_CLIENT_SECRET:-}
       GOOGLE_DRIVE_REFRESH_TOKEN: ${GOOGLE_DRIVE_REFRESH_TOKEN:-}
       GOOGLE_DRIVE_FOLDER_ID: ${GOOGLE_DRIVE_FOLDER_ID:-}
+      # Plan 23 B2: answer the proxy's questions about hosts outside its list (prompts the user).
+      # Empty = off (the proxy then refuses those hosts, as before).
+      RELAY_EGRESS_SOCKET: ${RELAY_EGRESS_SOCKET-/run/relay-egress/relay.sock}
       # Plan 21: nightly backups to OCI Object Storage (instance-principal auth, no keys).
       # off (default) | oci | fs. See deploy/README.md "Step 6: Backups".
       STORAGE_BACKEND: ${STORAGE_BACKEND:-off}
@@ -177,6 +188,7 @@ services:
       - relay_data:/var/lib/system-relay-agent
       - ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}:${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}:rw
       - gemini_oauth:/var/lib/system-relay-agent/providers/agy:rw
+      - egress_control:/run/relay-egress:rw
       # Optional: bind-mount host SSH-installed skill directories read-only and list them in EXTRA_SKILLS_DIRS:
       # - /home/ubuntu/.agents/skills:/srv/host-skills/agents:ro
       - /var/run/docker.sock:/var/run/docker.sock

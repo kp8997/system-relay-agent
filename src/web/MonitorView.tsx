@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { ServerMetricsResponse } from "../shared/serverMetrics.js";
 import type { StorageStatusResponse } from "../shared/storage.js";
+import type { EgressHostGrant } from "../shared/chat.js";
 
 /**
  * Monitor tab: the host's CPU, memory, disks and per-container usage, like a glance at htop.
@@ -217,6 +218,71 @@ function formatWhen(iso: string): string {
 }
 
 /** Plan 21: backups to object storage. Polls its own endpoint while the Monitor tab is open. */
+/** Plan 23 B2: hosts allowed "Always for this repo" from a host prompt; each can be removed. */
+function AllowedHostsCard() {
+  const [grants, setGrants] = useState<EgressHostGrant[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const response = await fetch("/api/egress-hosts", { headers: { Accept: "application/json" } });
+      if (!response.ok) throw new Error(`Allowed hosts failed (${response.status})`);
+      setGrants(((await response.json()) as { grants: EgressHostGrant[] }).grants);
+      setError(null);
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : "Allowed hosts are unavailable.");
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const remove = async (grant: EgressHostGrant) => {
+    const response = await fetch(
+      `/api/egress-hosts/${encodeURIComponent(grant.repoName)}/${encodeURIComponent(grant.host)}`,
+      { method: "DELETE" }
+    );
+    if (!response.ok) {
+      setError(`Remove failed (${response.status})`);
+    }
+    await load();
+  };
+
+  return (
+    <Card title="Allowed hosts">
+      {!grants ? (
+        <p className="text-xs text-zinc-500">{error ?? "Loading…"}</p>
+      ) : grants.length === 0 ? (
+        <p className="text-xs text-zinc-500">
+          None yet. When an agent needs a site outside the built-in list, you're asked; "Always for this repo"
+          answers are listed here.
+        </p>
+      ) : (
+        <ul className="flex flex-col gap-1.5 text-xs">
+          {grants.map((grant) => (
+            <li key={`${grant.repoName}/${grant.host}`} className="flex items-center justify-between gap-3">
+              <span className="min-w-0 truncate">
+                <span className="font-mono text-zinc-200">{grant.host}</span>
+                <span className="text-zinc-500"> · {grant.repoName}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => void remove(grant)}
+                aria-label={`Remove ${grant.host} for ${grant.repoName}`}
+                className="shrink-0 rounded-md border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-300 transition hover:border-rose-500/50 hover:text-rose-300"
+              >
+                Remove
+              </button>
+            </li>
+          ))}
+          {error && <li className="text-rose-300">{error}</li>}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
 function BackupsCard() {
   const [status, setStatus] = useState<StorageStatusResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -403,6 +469,7 @@ export function MonitorView() {
         </>
       )}
       <BackupsCard />
+      <AllowedHostsCard />
     </div>
   );
 }

@@ -60,7 +60,8 @@ import {
   type VerificationState,
   TASK_STATES,
   type PushSubscriptionRecord,
-  PUSH_NOTIFICATION_KINDS
+  PUSH_NOTIFICATION_KINDS,
+  type EgressHostGrant
 } from "../shared/chat.js";
 import { createStorageJobStore, STORAGE_JOBS_TABLE_SQL, type StorageJobStore } from "./storage/jobStore.js";
 import { createSessionArchiveStore, type SessionArchiveStore } from "./storage/sessionArchiveStore.js";
@@ -364,6 +365,9 @@ export interface RelayDatabase {
   expirePendingApprovals(sessionId: string): ApprovalRecord[];
   isToolApprovedForSession(sessionId: string, toolName: string): boolean;
   approveToolForSession(sessionId: string, toolName: string): void;
+  hasEgressHostGrant(repoName: string, host: string): boolean;
+  listEgressHostGrants(): EgressHostGrant[];
+  deleteEgressHostGrant(repoName: string, host: string): boolean;
   createQuestion(input: CreateQuestionInput): QuestionRecord;
   getQuestion(sessionId: string, questionId: string): QuestionRecord | null;
   answerQuestion(
@@ -598,6 +602,14 @@ const AUXILIARY_TABLES_SQL = `
     tool_name TEXT NOT NULL,
     approved_at TEXT NOT NULL,
     PRIMARY KEY (session_id, tool_name)
+  );
+
+  -- Plan 23 B2: hosts the user allowed for every session of a repo ("Always for this repo").
+  CREATE TABLE IF NOT EXISTS egress_host_grants (
+    repo_name TEXT NOT NULL,
+    host TEXT NOT NULL,
+    granted_at TEXT NOT NULL,
+    PRIMARY KEY (repo_name, host)
   );
 
   CREATE TABLE IF NOT EXISTS questions (
@@ -2854,6 +2866,22 @@ export function createDatabase(dbPath: string): RelayDatabase {
     }
   );
 
+  const insertEgressGrantStmt = db.prepare(
+    `INSERT OR IGNORE INTO egress_host_grants (repo_name, host, granted_at) VALUES (?, ?, ?)`
+  );
+  const getEgressGrantStmt = db.prepare(
+    `SELECT 1 AS present FROM egress_host_grants WHERE repo_name = ? AND host = ?`
+  );
+  const listEgressGrantsStmt = db.prepare(
+    `SELECT repo_name, host, granted_at FROM egress_host_grants ORDER BY repo_name, host`
+  );
+  const deleteEgressGrantStmt = db.prepare(
+    `DELETE FROM egress_host_grants WHERE repo_name = ? AND host = ?`
+  );
+  const updateApprovalDetailStmt = db.prepare(
+    `UPDATE approvals SET detail_json = ? WHERE id = ? AND session_id = ?`
+  );
+
   const resolveApprovalTx = db.transaction(
     (sessionId: string, approvalId: string, decision: ApprovalDecision): ResolveApprovalOutcome => {
       const existing = getApprovalStmt.get(approvalId, sessionId) as ApprovalRow | undefined;
@@ -2864,20 +2892,39 @@ export function createDatabase(dbPath: string): RelayDatabase {
         return { outcome: "already_resolved", approval: mapApprovalRow(existing) };
       }
       // Tier 2 can't be approved for the session, except through a narrow grant (plan 23).
-      const narrowGrant = (JSON.parse(existing.detail_json) as { sessionGrant?: unknown }).sessionGrant;
+      const parsedDetail = JSON.parse(existing.detail_json) as Record<string, unknown>;
+      const narrowGrant = parsedDetail.sessionGrant;
       if (decision === "approve_session" && existing.tier >= 2 && typeof narrowGrant !== "string") {
+        return { outcome: "session_not_allowed", approval: mapApprovalRow(existing) };
+      }
+      // "Always for this repo" exists only on host prompts that name a repo (plan 23 B2).
+      const repoGrant = parsedDetail.repoGrant as { repoName?: unknown; host?: unknown } | undefined;
+      if (
+        decision === "approve_repo" &&
+        (typeof repoGrant?.repoName !== "string" || typeof repoGrant.host !== "string")
+      ) {
         return { outcome: "session_not_allowed", approval: mapApprovalRow(existing) };
       }
 
       const now = new Date().toISOString();
       const nextStatus: ApprovalStatus =
-        decision === "approve"
+        decision === "approve" || decision === "approve_repo"
           ? "approved"
           : decision === "approve_session"
             ? "approved_session"
             : "denied";
 
-      updateApprovalStmt.run(nextStatus, decision, now, approvalId, sessionId);
+      if (decision === "approve_repo") {
+        insertEgressGrantStmt.run(repoGrant!.repoName, repoGrant!.host, now);
+        updateApprovalDetailStmt.run(
+          JSON.stringify({ ...parsedDetail, resolvedScope: "repo" }),
+          approvalId,
+          sessionId
+        );
+      }
+      // The table's decision column predates approve_repo: it is stored as approve + resolvedScope.
+      const storedDecision = decision === "approve_repo" ? "approve" : decision;
+      updateApprovalStmt.run(nextStatus, storedDecision, now, approvalId, sessionId);
       if (decision === "approve_session") {
         // A narrower grant (e.g. "@new-dependency") when the request names one, else the tool.
         const grantKey =
@@ -3764,6 +3811,17 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     approveToolForSession(sessionId: string, toolName: string): void {
       upsertApprovedToolStmt.run(sessionId, toolName, new Date().toISOString());
+    },
+    hasEgressHostGrant(repoName: string, host: string): boolean {
+      return Boolean(getEgressGrantStmt.get(repoName, host));
+    },
+    listEgressHostGrants(): EgressHostGrant[] {
+      return (
+        listEgressGrantsStmt.all() as Array<{ repo_name: string; host: string; granted_at: string }>
+      ).map((row) => ({ repoName: row.repo_name, host: row.host, grantedAt: row.granted_at }));
+    },
+    deleteEgressHostGrant(repoName: string, host: string): boolean {
+      return deleteEgressGrantStmt.run(repoName, host).changes > 0;
     },
     createQuestion(input: CreateQuestionInput): QuestionRecord {
       const id = input.id ?? randomUUID();
