@@ -66,6 +66,9 @@ import {
 import { createStorageJobStore, STORAGE_JOBS_TABLE_SQL, type StorageJobStore } from "./storage/jobStore.js";
 import { createSessionArchiveStore, type SessionArchiveStore } from "./storage/sessionArchiveStore.js";
 
+/** Plan 23: which `.relay/` sandbox file an approval is for. */
+export type RepoSandboxKind = "image" | "services";
+
 export interface CreateSessionInput {
   repoName?: string | null;
   attachedResources?: AttachedResource[];
@@ -368,6 +371,8 @@ export interface RelayDatabase {
   hasEgressHostGrant(repoName: string, host: string): boolean;
   listEgressHostGrants(): EgressHostGrant[];
   deleteEgressHostGrant(repoName: string, host: string): boolean;
+  getRepoSandboxApproval(repoName: string, kind: RepoSandboxKind): { hash: string; content: string } | null;
+  setRepoSandboxApproval(repoName: string, kind: RepoSandboxKind, hash: string, content: string): void;
   createQuestion(input: CreateQuestionInput): QuestionRecord;
   getQuestion(sessionId: string, questionId: string): QuestionRecord | null;
   answerQuestion(
@@ -610,6 +615,17 @@ const AUXILIARY_TABLES_SQL = `
     host TEXT NOT NULL,
     granted_at TEXT NOT NULL,
     PRIMARY KEY (repo_name, host)
+  );
+
+  -- Plan 23 C/D: the .relay/ sandbox files the user approved, per repo and kind
+  -- ("image" = sandbox.Dockerfile, "services" = services.json).
+  CREATE TABLE IF NOT EXISTS repo_sandbox_approvals (
+    repo_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    content TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    PRIMARY KEY (repo_name, kind)
   );
 
   CREATE TABLE IF NOT EXISTS questions (
@@ -3822,6 +3838,20 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     deleteEgressHostGrant(repoName: string, host: string): boolean {
       return deleteEgressGrantStmt.run(repoName, host).changes > 0;
+    },
+    getRepoSandboxApproval(repoName: string, kind: RepoSandboxKind): { hash: string; content: string } | null {
+      return (
+        (db
+          .prepare(`SELECT hash, content FROM repo_sandbox_approvals WHERE repo_name = ? AND kind = ?`)
+          .get(repoName, kind) as { hash: string; content: string } | undefined) ?? null
+      );
+    },
+    setRepoSandboxApproval(repoName: string, kind: RepoSandboxKind, hash: string, content: string): void {
+      db.prepare(
+        `INSERT INTO repo_sandbox_approvals (repo_name, kind, hash, content, approved_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(repo_name, kind) DO UPDATE SET hash = excluded.hash, content = excluded.content,
+           approved_at = excluded.approved_at`
+      ).run(repoName, kind, hash, content, new Date().toISOString());
     },
     createQuestion(input: CreateQuestionInput): QuestionRecord {
       const id = input.id ?? randomUUID();
