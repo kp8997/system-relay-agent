@@ -57,7 +57,7 @@ Oracle VM (same containers as today)
 ├─ relay-proxy (sandbox egress, unchanged)
 └─ volumes          │ HTTPS via the VCN service gateway; auth = instance principal (no keys)
                     ▼
-     ┌──────────── Object Storage bucket: relay-backups (private, versioned) ────────────┐
+     ┌──────────── Object Storage bucket: relay-backups (private) ───────────────────────┐
      │  backups/db/<date>/relay-<HHMMSS>Z.db.gz    nightly database copy                │
      │  backups/volumes/<date>/<volume>.tar.zst    nightly agent volumes                │
      │  backups/workspace/<date>/<part>.tar.zst    nightly workspace parts              │
@@ -226,8 +226,10 @@ queued and failed jobs, and a "Back up now" button.
 0. On the server, read the VM's OCID, compartment and region:
    `curl -s -H "Authorization: Bearer Oracle" http://169.254.169.254/opc/v2/instance/ | grep -E '"(id|compartmentId|region|canonicalRegionName)"'`
 1. **Bucket:** Storage → Object Storage → Buckets, in the VM's compartment → Create bucket
-   `relay-backups`. Standard tier, object versioning **on**, visibility private (default). Leave
-   auto-tiering off.
+   `relay-backups`. Scope Namespace, Standard tier, private (default), uncommitted multipart
+   cleanup on. Auto-tiering and object versioning **off**: with versioning, deleted backups stay
+   as previous versions and keep counting toward the free 20 GB, so pruning would never free
+   space. Our keys are unique (date + time), so nothing is ever overwritten anyway.
 2. **Dynamic group:** Identity & Security → Domains → Default domain → Dynamic groups → Create
    `relay-host`, rule `instance.id = '<instance OCID>'`.
 3. **Policy:** Identity & Security → Policies, in the VM's compartment → Create `relay-backups-access`:
@@ -252,15 +254,16 @@ queued and failed jobs, and a "Back up now" button.
 ## Security
 
 - Private bucket, instance-principal auth, a policy limited to one bucket. No keys on disk.
-- Versioning means a bad or malicious overwrite keeps the previous version.
 - Oracle encrypts objects at rest by default. Agent transcripts can contain secrets that
   appeared in tool output. Client-side encryption with a key in `.env` is possible, but losing the
   key loses every backup. Default: Oracle-managed encryption. Revisit if this bucket is ever shared.
 
 ## Cost
 
-The Always Free tier includes 20 GB of Object Storage and 50,000 API requests a month. Expected
-use: ≈ 1.5 GB of backups plus archives, and a few hundred requests a day.
+The Always Free tier includes 20 GB of Object Storage (all tiers combined, home region) and 50,000
+API requests a month. Expected use: ≈ 1.5 GB of backups plus archives, and a few thousand requests
+a month. Target: $0 on a Pay As You Go account, so versioning stays off and a $1 budget alert on
+the tenancy emails on any charge.
 
 ## Delivery
 

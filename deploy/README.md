@@ -86,7 +86,8 @@ Nothing runs in a new container: the worker is part of the relay.
 One-time setup in the OCI console:
 
 1. **Bucket:** Storage → Buckets, in the VM's compartment → Create bucket `relay-backups`
-   (Standard tier, object versioning on, private).
+   (scope Namespace, Standard tier, private, versioning **off**: old versions would keep
+   counting toward the free 20 GB).
 2. **Dynamic group:** Identity & Security → Domains → Default → Dynamic groups → Create
    `relay-host` with the rule `instance.id = '<instance OCID>'`. Get the OCID on the server with
    `curl -s -H "Authorization: Bearer Oracle" http://169.254.169.254/opc/v2/instance/ | grep '"id"'`.
