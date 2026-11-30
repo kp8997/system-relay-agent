@@ -72,6 +72,8 @@ services:
       system-relay-egress: {}
 
   relay:
+    # Plan 20: room for RELAY_DRAIN_TIMEOUT_MS (30 s) plus settling and close before Docker kills it.
+    stop_grace_period: 60s
     build:
       context: ..
       dockerfile: docker/relay.Dockerfile
@@ -102,6 +104,9 @@ services:
       UPLOADED_DOCS_ROOT: ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}/uploaded_documents
       # On the workspace volume: the default (./workspace inside the image) is wiped by every deploy.
       SESSION_ATTACHMENTS_ROOT: ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}/session_attachments
+      # Plan 20: on deploy, running turns get this long to finish; the rest continue after the
+      # restart. 0 = interrupt at once. Keep stop_grace_period above it.
+      RELAY_DRAIN_TIMEOUT_MS: ${RELAY_DRAIN_TIMEOUT_MS:-30000}
       RUNTIME_MODE: ${RUNTIME_MODE:-docker-acp}
       SANDBOX_IMAGE: ${SANDBOX_IMAGE:-system-relay-sandbox:latest}
       SANDBOX_NETWORK: ${SANDBOX_NETWORK:-system-relay-internal}

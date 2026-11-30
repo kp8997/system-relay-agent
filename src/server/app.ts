@@ -260,8 +260,25 @@ export interface RelayAppDependencies {
 export interface RunningRelayServer {
   server: ServerType;
   port: number;
+  /**
+   * Graceful shutdown, step 1: start no new turns, give running ones up to `timeoutMs` to
+   * finish, then interrupt the rest and record them to continue after the restart.
+   */
+  drain(timeoutMs: number): Promise<DrainResult>;
   close(): Promise<void>;
 }
+
+export interface DrainResult {
+  /** Turns that finished on their own during the drain. */
+  finished: number;
+  /** Turns interrupted at the timeout; they continue after the restart. */
+  interrupted: number;
+}
+
+/** Sent into a chat session whose turn a relay update interrupted (plan 20). */
+export const CHAT_RESUME_PROMPT =
+  "The relay restarted while you were working (an update was deployed). Continue from where you stopped.";
+const RESTART_PAUSE_REASON = "Paused for a relay update. It continues automatically after the restart.";
 
 interface ActiveTurnState {
   abortController: AbortController;
@@ -591,6 +608,17 @@ function serverDiskTargets(config: ServerConfig): DiskTarget[] {
   return targets;
 }
 
+/** The app plus its lifecycle hooks (drain, dispose) without starting a server; for tests. */
+export function createRelayAppHandle(dependencies: RelayAppDependencies): {
+  app: Hono<{ Variables: AuthVariables }>;
+  dispose: () => void;
+  drain: (timeoutMs: number) => Promise<DrainResult>;
+} {
+  const providerRegistry = resolveProviderRegistry(dependencies.config, dependencies.providerRegistry);
+  const activeRuntime = resolveActiveRuntime(dependencies.config, dependencies.runtime, providerRegistry);
+  return createRelayAppWithResolvedRuntime({ ...dependencies, providerRegistry }, activeRuntime);
+}
+
 export function createRelayApp(dependencies: RelayAppDependencies): Hono<{
   Variables: AuthVariables;
 }> {
@@ -624,6 +652,7 @@ function createRelayAppWithResolvedRuntime(
 ): {
   app: Hono<{ Variables: AuthVariables }>;
   dispose: () => void;
+  drain: (timeoutMs: number) => Promise<DrainResult>;
 } {
   const app = new Hono<{ Variables: AuthVariables }>();
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
@@ -668,6 +697,9 @@ function createRelayAppWithResolvedRuntime(
     }
   });
   const activeTurns = new Map<string, ActiveTurnState>();
+  // Plan 20: while draining for a restart, no new turn starts; interrupted ones resume after.
+  let draining = false;
+  const interruptedForRestart = new Set<string>();
   // Runtime-provided controls ("Keep going") for running turns, keyed by session.
   const turnControlsBySession = new Map<string, TurnControls>();
   const pendingApprovalWaiters = new Map<string, PendingApprovalWaiter>();
@@ -3645,6 +3677,11 @@ function createRelayAppWithResolvedRuntime(
         const err = error instanceof Error ? error : new Error(String(error));
         rejectSessionWaiters(sessionId, err);
         expirePendingPrompts(sessionId);
+        if (interruptedForRestart.has(sessionId)) {
+          tracker.onTurnSettled("cancelled");
+          safeAppendAndPublish(sessionId, "turn_cancelled", { reason: RESTART_PAUSE_REASON });
+          return;
+        }
         if (error instanceof TurnCancelledError || abortController.signal.aborted) {
           tracker.onTurnSettled("cancelled");
           safeAppendAndPublish(sessionId, "turn_cancelled", { reason: "Cancelled by user" });
@@ -3958,13 +3995,93 @@ function createRelayAppWithResolvedRuntime(
     }
   });
   taskRunnerRef.current = taskRunner;
+
+  /** Start a turn for a message that was saved while the relay was draining. */
+  const startTurnForSavedMessage = (sessionId: string, messageId: string): void => {
+    const detail = db.getSession(sessionId);
+    const index = detail ? detail.messages.findIndex((message) => message.id === messageId) : -1;
+    if (!detail || index < 0 || !activeRuntime) {
+      return;
+    }
+    const message = detail.messages[index]!;
+    const resolvedTargets = resolveSessionTurnTargets(detail.session);
+    if (!resolvedTargets.ok) {
+      safeAppendAndPublish(sessionId, "turn_error", {
+        error: "The session's repository or context couldn't be opened after the restart"
+      });
+      return;
+    }
+    const storedRows = db.listMessageAttachments(sessionId, message.id);
+    startTurnExecution({
+      sessionId,
+      detail,
+      resolvedRepoPath: resolvedTargets.resolvedRepoPath,
+      resolvedAttachments: resolvedTargets.resolvedAttachments,
+      runtimePromptText:
+        message.content.trim().length > 0 ? message.content : "Please inspect the attached image(s).",
+      turnImages: storedRows.length > 0 ? attachmentStore.loadTurnImages(storedRows) : [],
+      priorMessages: detail.messages.slice(0, index)
+    });
+  };
+
+  /** After a restart: continue interrupted chat turns and start messages sent during the drain. */
+  const resumePendingTurns = (): void => {
+    for (const pending of db.listPendingTurns()) {
+      db.deletePendingTurn(pending.sessionId);
+      if (activeTurns.has(pending.sessionId) || !db.getSession(pending.sessionId)) {
+        continue;
+      }
+      const reportFailure = (error: unknown) => {
+        safeAppendAndPublish(pending.sessionId, "turn_error", {
+          error: `Couldn't continue after the restart: ${error instanceof Error ? error.message : String(error)}`
+        });
+      };
+      try {
+        if (pending.kind === "message" && pending.messageId) {
+          startTurnForSavedMessage(pending.sessionId, pending.messageId);
+        } else if (pending.kind === "resume") {
+          void runPromptInSession(pending.sessionId, CHAT_RESUME_PROMPT).catch(reportFailure);
+        }
+      } catch (error) {
+        reportFailure(error);
+      }
+    }
+  };
+
   queueMicrotask(() => {
     try {
       taskRunner.recoverAfterRestart();
+      resumePendingTurns();
     } catch {
       // The database may already be closed (shutdown, or an app created only briefly).
     }
   });
+
+  const drain = async (timeoutMs: number): Promise<DrainResult> => {
+    draining = true;
+    taskRunner.beginDrain();
+    const startedWith = activeTurns.size;
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (activeTurns.size > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now()))));
+    }
+    const remaining = [...activeTurns.entries()];
+    for (const [sessionId, turn] of remaining) {
+      interruptedForRestart.add(sessionId);
+      // Task sessions resume through the task runner (the task stays "running").
+      if (!db.getSession(sessionId)?.session.taskId) {
+        db.addPendingTurn({ sessionId, kind: "resume" });
+      }
+      turn.abortController.abort();
+    }
+    // Let the interrupted turns record their outcome before the database closes.
+    await Promise.race([
+      Promise.allSettled(remaining.map(([, turn]) => turn.done)),
+      new Promise((resolve) => setTimeout(resolve, 10_000))
+    ]);
+    return { finished: startedWith - remaining.length, interrupted: remaining.length };
+  };
+
 
   app.post("/api/sessions/:id/messages", async (c) => {
     const sessionId = c.req.param("id");
@@ -4006,6 +4123,12 @@ function createRelayAppWithResolvedRuntime(
     if (activeTurns.has(sessionId)) {
       return c.json(errorBody("conflict", "A turn is already active for this session"), 409);
     }
+    if (db.hasPendingTurn(sessionId)) {
+      return c.json(
+        errorBody("conflict", "This session already has a message waiting for the relay update"),
+        409
+      );
+    }
 
     const resolvedTargets = resolveSessionTurnTargets(detail.session);
     if (!resolvedTargets.ok) {
@@ -4032,6 +4155,13 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("bad_request", message), 400);
     }
     safeAppendAndPublish(sessionId, "user_message", { message: userMessage });
+
+    if (draining) {
+      // The relay is restarting for an update: keep the message and start it afterwards.
+      db.addPendingTurn({ sessionId, kind: "message", messageId: userMessage.id });
+      const queued: SendMessageResponse = { status: "queued", userMessage };
+      return c.json(queued, 202);
+    }
 
     if (!activeRuntime) {
       return failImmediate(
@@ -4461,6 +4591,7 @@ function createRelayAppWithResolvedRuntime(
 
   return {
     app,
+    drain,
     dispose: () => {
       taskRunnerRef.current?.dispose();
       unsubscribePush();
@@ -4481,7 +4612,7 @@ export async function startRelayServer({
 }: RelayAppDependencies): Promise<RunningRelayServer> {
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
   const activeRuntime = resolveActiveRuntime(config, runtime, providerRegistry);
-  const { app, dispose } = createRelayAppWithResolvedRuntime(
+  const { app, dispose, drain } = createRelayAppWithResolvedRuntime(
     { config, db, runtime: activeRuntime, providerRegistry, eventBus, githubTransport },
     activeRuntime
   );
@@ -4503,6 +4634,7 @@ export async function startRelayServer({
         resolve({
           server,
           port: info.port,
+          drain,
           close: () =>
             new Promise<void>((resolveClose) => {
               const finishClose = () => {

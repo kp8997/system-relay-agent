@@ -470,6 +470,8 @@ export function ChatWorkspace() {
   const [reconnectingAfterId, setReconnectingAfterId] = useState<number | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [turnError, setTurnError] = useState<string | null>(null);
+  /** Relay update in progress: a paused turn or a message waiting for the restart (plan 20). */
+  const [relayNotice, setRelayNotice] = useState<string | null>(null);
   const [isCreatingSession, setIsCreatingSession] = useState<boolean>(false);
   const [isSending, setIsSending] = useState<boolean>(false);
   const [isCancelling, setIsCancelling] = useState<boolean>(false);
@@ -1131,6 +1133,7 @@ export function ChatWorkspace() {
       setContextUsage(null);
       setTurnUsages([]);
       setTurnError(null);
+      setRelayNotice(null);
       setStreamStatus("idle");
       setReconnectingAfterId(null);
       setPromptInput("");
@@ -1214,6 +1217,7 @@ export function ChatWorkspace() {
     setTurnUsages([]);
     setResolvingPromptIds({});
     setTurnError(null);
+    setRelayNotice(null);
     setStreamStatus("idle");
     setReconnectingAfterId(null);
     setPromptInput(readSessionDraft(sessionId));
@@ -1441,6 +1445,7 @@ export function ChatWorkspace() {
           setContextUsage(computeContextUsage(event.payload));
         }
       } else if (event.type === "turn_done") {
+        setRelayNotice(null);
         if (!isHistoricalAlreadyLoaded) {
           flushPendingDeltas();
           const snapshot = liveActivityRef.current;
@@ -1500,6 +1505,12 @@ export function ChatWorkspace() {
         setIsSending(false);
         setIsCancelling(false);
       } else if (event.type === "turn_cancelled") {
+        // Paused by a relay update (not the user): say it continues by itself.
+        setRelayNotice(
+          !isHistoricalAlreadyLoaded && event.payload.reason?.startsWith("Paused for a relay update")
+            ? event.payload.reason
+            : null
+        );
         pendingAssistantDelta = "";
         pendingThoughtDelta = "";
         cancelDeltaFrame();
@@ -2041,6 +2052,9 @@ export function ChatWorkspace() {
         return;
       }
       setMessages((prev) => upsertMessage(prev, result.userMessage));
+      if (result.status === "queued") {
+        setRelayNotice("The relay is restarting for an update. Your message starts automatically right after.");
+      }
     } catch (error) {
       if (activeSessionIdRef.current !== targetSessionId) {
         return;
@@ -3618,6 +3632,15 @@ export function ChatWorkspace() {
                   >
                     Approve Plan & Execute
                   </button>
+                </div>
+              )}
+
+              {relayNotice && !turnError && (
+                <div
+                  role="status"
+                  className="rounded-xl border border-sky-500/30 bg-sky-950/30 px-4 py-2.5 text-xs text-sky-200"
+                >
+                  {relayNotice}
                 </div>
               )}
 

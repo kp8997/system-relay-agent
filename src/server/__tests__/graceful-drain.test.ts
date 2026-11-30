@@ -1,0 +1,153 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { SendMessageResponse, SessionEvent } from "../../shared/chat.js";
+import { CHAT_RESUME_PROMPT, createRelayAppHandle } from "../app.js";
+import type { ServerConfig } from "../config.js";
+import { createDatabase, type RelayDatabase } from "../db.js";
+
+const AUTH_HEADERS = { "Tailscale-User-Login": "owner@example.com" };
+const JSON_HEADERS = { ...AUTH_HEADERS, "Content-Type": "application/json" };
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function testConfig(reposRoot: string, dbPath: string): ServerConfig {
+  return {
+    host: "127.0.0.1",
+    port: 8787,
+    dbPath,
+    reposRoot,
+    auth: {
+      allowedTailscaleUser: "owner@example.com",
+      isProduction: false,
+      devAuthBypass: false,
+      devAuthUser: "dev@local.tailnet"
+    },
+    runtimeMode: "fake-acp"
+  };
+}
+
+async function waitFor<T>(read: () => T | undefined, timeoutMs = 5_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = read();
+    if (value !== undefined) {
+      return value;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("Timed out waiting");
+}
+
+const lastOfType = (db: RelayDatabase, sessionId: string, type: SessionEvent["type"]) =>
+  db.listEventsAfter(sessionId).filter((event) => event.type === type).at(-1);
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("graceful drain on deploy (plan 20)", () => {
+  it("interrupts slow turns at the timeout, queues new messages, and continues both after a restart", async () => {
+    const reposRoot = makeTempDir("relay-drain-repos-");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    const dbPath = path.join(makeTempDir("relay-drain-db-"), "relay.db");
+    const config = testConfig(reposRoot, dbPath);
+
+    const db1 = createDatabase(dbPath);
+    const relay1 = createRelayAppHandle({ config, db: db1 });
+    const createSession = async () => {
+      const res = await relay1.app.request("/api/sessions", {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ repoName: "alpha" })
+      });
+      return ((await res.json()) as { session: { id: string } }).session.id;
+    };
+    const busy = await createSession();
+    const idle = await createSession();
+
+    // A turn that runs ~3 s, longer than the drain allows.
+    const slow = await relay1.app.request(`/api/sessions/${busy}/messages`, {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ content: "[SLOW_CANCEL]" })
+    });
+    expect(slow.status).toBe(202);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    const draining = relay1.drain(100);
+
+    // Sent during the drain: accepted and kept for after the restart.
+    const queuedRes = await relay1.app.request(`/api/sessions/${idle}/messages`, {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ content: "Hello during the update" })
+    });
+    expect(queuedRes.status).toBe(202);
+    expect(((await queuedRes.json()) as SendMessageResponse).status).toBe("queued");
+
+    expect(await draining).toEqual({ finished: 0, interrupted: 1 });
+    const paused = lastOfType(db1, busy, "turn_cancelled");
+    expect(paused?.type === "turn_cancelled" && paused.payload.reason).toMatch(/^Paused for a relay update/);
+    expect(db1.listPendingTurns().map((p) => [p.sessionId, p.kind])).toEqual(
+      expect.arrayContaining([
+        [busy, "resume"],
+        [idle, "message"]
+      ])
+    );
+    relay1.dispose();
+    db1.close();
+
+    // The new relay process picks both up.
+    const db2 = createDatabase(dbPath);
+    const relay2 = createRelayAppHandle({ config, db: db2 });
+    try {
+      const resumed = await waitFor(() => {
+        const done = lastOfType(db2, busy, "turn_done");
+        return done && done.id > (paused?.id ?? 0) ? done : undefined;
+      });
+      expect(resumed.type === "turn_done" && resumed.payload.message.content).toContain(CHAT_RESUME_PROMPT);
+
+      const started = await waitFor(() => lastOfType(db2, idle, "turn_done"));
+      expect(started.type === "turn_done" && started.payload.message.content).toContain("Hello during the update");
+      expect(db2.listPendingTurns()).toEqual([]);
+    } finally {
+      relay2.dispose();
+      db2.close();
+    }
+  });
+
+  it("finishes without interrupting when running turns end within the timeout", async () => {
+    const reposRoot = makeTempDir("relay-drain-repos-");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    const db = createDatabase(":memory:");
+    const relay = createRelayAppHandle({ config: testConfig(reposRoot, ":memory:"), db });
+    try {
+      const created = await relay.app.request("/api/sessions", {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ repoName: "alpha" })
+      });
+      const sessionId = ((await created.json()) as { session: { id: string } }).session.id;
+      await relay.app.request(`/api/sessions/${sessionId}/messages`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ content: "Quick one" })
+      });
+      expect(await relay.drain(5_000)).toEqual({ finished: 1, interrupted: 0 });
+      expect(lastOfType(db, sessionId, "turn_done")).toBeDefined();
+      expect(db.listPendingTurns()).toEqual([]);
+    } finally {
+      relay.dispose();
+      db.close();
+    }
+  });
+});

@@ -291,6 +291,11 @@ export interface RelayDatabase {
   deletePushSubscription(id: string): boolean;
   markPushSubscriptionSuccess(id: string, at: string): void;
   getRelaySetting(key: string): string | null;
+  /** Record work to pick up after a restart (one per session; false if one is already there). */
+  addPendingTurn(input: { sessionId: string; kind: PendingTurnKind; messageId?: string | null }): boolean;
+  hasPendingTurn(sessionId: string): boolean;
+  listPendingTurns(): PendingTurnRecord[];
+  deletePendingTurn(sessionId: string): void;
   /** PRD tasks: the database owns state and the auto-run checkbox; the file owns the fields. */
   upsertTaskFromFile(path: string, fields: TaskFields): TaskRecord;
   getTask(id: string): TaskRecord | null;
@@ -796,7 +801,25 @@ const AUXILIARY_TABLES_SQL = `
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   );
+
+  -- Plan 20: work to pick up after a relay restart. 'resume' = a turn the shutdown interrupted;
+  -- 'message' = a message sent while the relay was draining.
+  CREATE TABLE IF NOT EXISTS pending_turns (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('resume', 'message')),
+    message_id TEXT,
+    created_at TEXT NOT NULL
+  );
 `;
+
+export type PendingTurnKind = "resume" | "message";
+
+export interface PendingTurnRecord {
+  sessionId: string;
+  kind: PendingTurnKind;
+  messageId: string | null;
+  createdAt: string;
+}
 
 interface MessageAttachmentRow {
   id: string;
@@ -1818,6 +1841,14 @@ export function createDatabase(dbPath: string): RelayDatabase {
     `UPDATE push_subscriptions SET last_success_at = ? WHERE id = ?`
   );
   const getRelaySettingStmt = db.prepare(`SELECT value FROM relay_settings WHERE key = ?`);
+  const addPendingTurnStmt = db.prepare(`
+    INSERT OR IGNORE INTO pending_turns (session_id, kind, message_id, created_at) VALUES (?, ?, ?, ?)
+  `);
+  const hasPendingTurnStmt = db.prepare(`SELECT 1 FROM pending_turns WHERE session_id = ?`);
+  const listPendingTurnsStmt = db.prepare(`
+    SELECT session_id, kind, message_id, created_at FROM pending_turns ORDER BY created_at, session_id
+  `);
+  const deletePendingTurnStmt = db.prepare(`DELETE FROM pending_turns WHERE session_id = ?`);
   const setRelaySettingStmt = db.prepare(`
     INSERT INTO relay_settings (key, value) VALUES (?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
@@ -3346,6 +3377,30 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     deleteTask(id: string): boolean {
       return db.prepare("DELETE FROM tasks WHERE id = ?").run(id).changes > 0;
+    },
+    addPendingTurn(input: { sessionId: string; kind: PendingTurnKind; messageId?: string | null }): boolean {
+      const result = addPendingTurnStmt.run(input.sessionId, input.kind, input.messageId ?? null, new Date().toISOString());
+      return result.changes > 0;
+    },
+    hasPendingTurn(sessionId: string): boolean {
+      return Boolean(hasPendingTurnStmt.get(sessionId));
+    },
+    listPendingTurns(): PendingTurnRecord[] {
+      const rows = listPendingTurnsStmt.all() as Array<{
+        session_id: string;
+        kind: PendingTurnKind;
+        message_id: string | null;
+        created_at: string;
+      }>;
+      return rows.map((row) => ({
+        sessionId: row.session_id,
+        kind: row.kind,
+        messageId: row.message_id,
+        createdAt: row.created_at
+      }));
+    },
+    deletePendingTurn(sessionId: string): void {
+      deletePendingTurnStmt.run(sessionId);
     },
     getRelaySetting(key: string): string | null {
       const row = getRelaySettingStmt.get(key) as { value: string } | undefined;

@@ -84,6 +84,34 @@ describe("task result parsing and prompt", () => {
 });
 
 describe("task runner", () => {
+  it("starts nothing new while draining and leaves an interrupted task running for the next process", async () => {
+    const db = createDatabase(":memory:");
+    try {
+      const turns = fakeTurns();
+      const runner = createTaskRunner({ db, readBody: () => "## Goal", startTaskTurn: turns.start, stopSession: async () => {}, maxConcurrent: 2, schedulerIntervalMs: 3_600_000 });
+      const a = addTask(db, "a", "alpha");
+      runner.handleTaskChanged(a);
+      await flush();
+      expect(turns.started).toEqual(["a"]);
+
+      runner.beginDrain();
+      const b = addTask(db, "b", "beta");
+      runner.handleTaskChanged(b);
+      await flush();
+      expect(turns.started).toEqual(["a"]);
+
+      // The relay interrupts the running turn for the restart.
+      turns.pending.get("a")!({ kind: "cancelled" });
+      await flush();
+      await flush();
+      expect(db.getTask(a.id)!.state).toBe("running");
+      expect(db.getTask(b.id)!.state).toBe("queued");
+      runner.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
   it("queues on tick, runs 2 at once but one per repo, and records results", async () => {
     const db = createDatabase(":memory:");
     try {
