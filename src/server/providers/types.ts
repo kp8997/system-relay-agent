@@ -91,6 +91,8 @@ export interface ProviderQuotaContext {
   runtimeMode?: "fake-acp" | "docker-acp";
   cachedTier?: ProviderMeta["tier"] | null;
   signal?: AbortSignal;
+  /** The user pressed Refresh (an adapter may then do costlier work, e.g. Claude's warm-up turn). */
+  refresh?: boolean;
 }
 
 export type ProviderQuotaSnapshot = Omit<

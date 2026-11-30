@@ -202,11 +202,44 @@ export interface ClaudeUsageProbeOptions {
   args: string[];
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
+  /**
+   * Send one short prompt before `/usage`. Claude Code learns the plan windows from its own API
+   * responses, so a session that has made no request answers `/usage` without them. This spends
+   * one small turn of the user's quota: only on an explicit Refresh.
+   */
+  warmUp?: boolean;
+}
+
+export const CLAUDE_WARM_UP_PROMPT = "Reply with just the word: ok";
+
+/** The cheapest model the session offers (Haiku), from session/new's config options. */
+export function pickWarmUpModel(configOptions: unknown): string | null {
+  if (!Array.isArray(configOptions)) {
+    return null;
+  }
+  const model = configOptions.find(
+    (option): option is { id: string; options?: unknown[] } =>
+      Boolean(option) && typeof option === "object" && ((option as { id?: unknown }).id === "model" || (option as { category?: unknown }).category === "model")
+  );
+  const choices: Array<{ value?: unknown; name?: unknown }> = [];
+  for (const entry of (model?.options ?? []) as Array<Record<string, unknown>>) {
+    // Choices may be grouped: { group, options: [...] }.
+    if (Array.isArray(entry?.options)) {
+      choices.push(...(entry.options as Array<{ value?: unknown; name?: unknown }>));
+    } else if (entry) {
+      choices.push(entry);
+    }
+  }
+  const haiku = choices.find(
+    (choice) => typeof choice.value === "string" && /haiku/i.test(`${choice.value} ${String(choice.name ?? "")}`)
+  );
+  return model && haiku ? (haiku.value as string) : null;
 }
 
 /**
- * Drive a throwaway Claude ACP session just far enough to run `/usage`, and return its text.
- * The agent's own client requests are refused; nothing else is executed.
+ * Drive a throwaway Claude ACP session just far enough to run `/usage` (optionally after one
+ * short warm-up turn), and return the `/usage` text. The agent's own client requests are
+ * refused; nothing else is executed.
  */
 export async function runClaudeUsageProbe(options: ClaudeUsageProbeOptions): Promise<string> {
   const timeoutMs = options.timeoutMs ?? 30_000;
@@ -251,6 +284,24 @@ export async function runClaudeUsageProbe(options: ClaudeUsageProbeOptions): Pro
     child.on("close", (code) => {
       finish(new Error(`Claude usage probe exited (${code}): ${stderr.trim().slice(0, 300)}`));
     });
+    const askUsage = () => {
+      // Only the /usage answer is parsed, not the warm-up reply.
+      text = "";
+      send({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "session/prompt",
+        params: { sessionId, prompt: [{ type: "text", text: "/usage" }] }
+      });
+    };
+    const sendWarmUp = () => {
+      send({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "session/prompt",
+        params: { sessionId, prompt: [{ type: "text", text: CLAUDE_WARM_UP_PROMPT }] }
+      });
+    };
     child.stdout.on("data", (chunk: Buffer) => {
       buffer += chunk.toString("utf8");
       let newline = buffer.indexOf("\n");
@@ -293,12 +344,30 @@ export async function runClaudeUsageProbe(options: ClaudeUsageProbeOptions): Pro
             return;
           }
           sessionId = result.sessionId;
-          send({
-            jsonrpc: "2.0",
-            id: 3,
-            method: "session/prompt",
-            params: { sessionId, prompt: [{ type: "text", text: "/usage" }] }
-          });
+          if (!options.warmUp) {
+            askUsage();
+            return;
+          }
+          const model = pickWarmUpModel((message.result as { configOptions?: unknown }).configOptions);
+          if (model) {
+            send({
+              jsonrpc: "2.0",
+              id: 4,
+              method: "session/set_config_option",
+              params: { sessionId, configId: "model", value: model }
+            });
+          } else {
+            sendWarmUp();
+          }
+        } else if (message.id === 4) {
+          // A rejected model switch only means the warm-up runs on the default model.
+          sendWarmUp();
+        } else if (message.id === 5) {
+          if (message.error) {
+            finish(new Error(`warm-up turn failed: ${JSON.stringify(message.error).slice(0, 300)}`));
+            return;
+          }
+          askUsage();
         } else if (message.id === 3) {
           if (message.error) {
             finish(new Error(`/usage failed: ${JSON.stringify(message.error).slice(0, 300)}`));
