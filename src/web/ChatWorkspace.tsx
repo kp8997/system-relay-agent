@@ -1,5 +1,5 @@
 import { type FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { defaultChoiceLabel, selectValue, withoutAgentDefault } from "./modelLabels.js";
+import { defaultChoiceLabel, groupModelChoices, selectValue, withoutAgentDefault } from "./modelLabels.js";
 import {
   AGY_MODEL_PRESETS,
   DEFAULT_PROVIDER_ID,
@@ -4027,10 +4027,14 @@ export function ChatWorkspace() {
                           !modelChoices.some((choice) => choice.value === activeSession.model) && (
                             <option value={activeSession.model!}>{activeSession.model}</option>
                           )}
-                        {withoutAgentDefault(modelChoices).map((choice) => (
-                          <option key={choice.value} value={choice.value}>
-                            {choice.name}
-                          </option>
+                        {groupModelChoices(withoutAgentDefault(modelChoices)).map((group) => (
+                          <optgroup key={group.label} label={group.label}>
+                            {group.choices.map((choice) => (
+                              <option key={choice.value} value={choice.value}>
+                                {choice.name}
+                              </option>
+                            ))}
+                          </optgroup>
                         ))}
                       </select>
 

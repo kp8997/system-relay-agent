@@ -29,7 +29,7 @@ import {
 import { modelChoices } from "./AgentDefaultsPanel.js";
 import { ImageIcon, XIcon } from "./icons.js";
 import { formatBytesCompact } from "./imageMeta.js";
-import { defaultChoiceLabel, selectValue, withoutAgentDefault } from "./modelLabels.js";
+import { defaultChoiceLabel, groupModelChoices, selectValue, withoutAgentDefault } from "./modelLabels.js";
 
 /** Same limit as images on a chat message: they're sent with the task's first prompt. */
 const MAX_TASK_IMAGES = 4;
@@ -569,8 +569,12 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                   {modelOptions.length > 0 ? (
                     <select aria-label="Task model" value={selectValue(draft.fields.model)} onChange={(e) => updateField("model", e.target.value || null)} className={selectClass}>
                       <option value="">{defaultChoiceLabel(modelOptions, "Agent default")}</option>
-                      {withoutAgentDefault(modelOptions).map((option) => (
-                        <option key={option.value} value={option.value}>{option.name}</option>
+                      {groupModelChoices(withoutAgentDefault(modelOptions)).map((group) => (
+                        <optgroup key={group.label} label={group.label}>
+                          {group.choices.map((option) => (
+                            <option key={option.value} value={option.value}>{option.name}</option>
+                          ))}
+                        </optgroup>
                       ))}
                     </select>
                   ) : (
