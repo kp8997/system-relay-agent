@@ -122,6 +122,8 @@ describe("verification jobs", () => {
 
       const args = container.calls[0]!.args;
       expect(args).toEqual(expect.arrayContaining(["--read-only", "--cap-drop=ALL", "--cpus", "1", "--cpu-shares", "128"]));
+      // Test suites run scripts they write to the temp folder: /tmp must be executable.
+      expect(args[args.indexOf("--tmpfs") + 1]).toBe("/tmp:rw,exec,nosuid,size=1g");
       expect(args).toContain("HTTPS_PROXY=http://relay-proxy:3129");
       expect(args.slice(-5)).toEqual(["relay-verify", "--mode", "video", "--out", `.relay/verify/out-${job.id}`]);
 
@@ -157,7 +159,7 @@ describe("verification jobs", () => {
       kind: "screenshots",
       state: "failed",
       commitSha: "abcdef1234",
-      steps: [{ name: "Tests", status: "failed", durationMs: 2000, detail: "Expected 2, got 3" }],
+      steps: [{ name: "Tests", status: "failed", durationMs: 2000, detail: "\u001b[41m\u001b[1m FAIL \u001b[22m\u001b[49m Expected 2, got 3\u001b[39m" }],
       error: null,
       createdAt: "",
       startedAt: "",
@@ -166,7 +168,11 @@ describe("verification jobs", () => {
     });
     expect(message).toContain("### Verification failed · `abcdef1`");
     expect(message).toContain("| Tests | **Failed** | 2.0s |");
-    expect(message).toContain("Expected 2, got 3");
+    expect(message).toContain(" FAIL  Expected 2, got 3");
+    expect(message).toContain("**Tests output**");
+    // Readable in the chat: no terminal colour codes, no raw HTML.
+    expect(message).not.toContain("\u001b");
+    expect(message).not.toContain("<details>");
   });
 
   it("only passes VERIFY_* test logins named by the repo", () => {

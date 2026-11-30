@@ -41,7 +41,7 @@ function tail(text, max = 4000) {
 function run(command, commandArgs, { timeoutMs = 600_000, env = {} } = {}) {
   return new Promise((resolve) => {
     const child = spawn(command, commandArgs, {
-      env: { ...process.env, CI: "1", FORCE_COLOR: "0", ...env },
+      env: { ...process.env, CI: "1", FORCE_COLOR: "0", NO_COLOR: "1", ...env },
       stdio: ["ignore", "pipe", "pipe"]
     });
     let output = "";
@@ -80,6 +80,8 @@ const fromRun = (result) => ({ status: result.code === 0 ? "passed" : "failed", 
 await step("Install dependencies", async () => {
   if (!pkg) return { status: "skipped", detail: "No package.json" };
   if (fs.existsSync("node_modules")) return { status: "skipped", detail: "node_modules already present" };
+  // Use the repo's own package manager: npm ignores pnpm-lock.yaml and would resolve fresh versions.
+  if (fs.existsSync("pnpm-lock.yaml")) return fromRun(await run("pnpm", ["install", "--frozen-lockfile"]));
   const lock = fs.existsSync("package-lock.json");
   return fromRun(await run(npmCmd, lock ? ["ci", "--no-audit", "--no-fund"] : ["install", "--no-audit", "--no-fund"]));
 });
@@ -137,8 +139,23 @@ function linkGlobalModules() {
   };
 }
 
+/**
+ * The folder to serve for the built-in check: build output first (one level down too, e.g.
+ * dist/web), then public/ and the repo root for plain static sites. A Vite repo also has an
+ * index.html at its root, but that's the unbuilt source page and renders blank when served.
+ */
 function findServeDir() {
-  for (const dir of ["dist", "build", "out", "public", "."]) {
+  const candidates = [];
+  for (const base of ["dist", "build", "out"]) {
+    candidates.push(base);
+    if (fs.existsSync(base) && fs.statSync(base).isDirectory()) {
+      for (const entry of fs.readdirSync(base, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (entry.isDirectory()) candidates.push(path.join(base, entry.name));
+      }
+    }
+  }
+  candidates.push("public", ".");
+  for (const dir of candidates) {
     if (fs.existsSync(path.join(dir, "index.html"))) return path.resolve(dir);
   }
   return null;
@@ -204,7 +221,11 @@ async function startApp() {
   const root = findServeDir();
   if (!root) return null;
   const server = await serveStatic(root);
-  return { url: "http://127.0.0.1:4173", stop: () => server.close() };
+  return {
+    url: "http://127.0.0.1:4173",
+    served: path.relative(process.cwd(), root) || ".",
+    stop: () => server.close()
+  };
 }
 
 if (typecheck === "failed" || tests === "failed") {
@@ -284,7 +305,7 @@ if (typecheck === "failed" || tests === "failed") {
     } finally {
       app.stop();
     }
-    return { status: "passed", detail: `Opened ${baseUrl}` };
+    return { status: "passed", detail: `Opened ${baseUrl}${app.served ? ` (serving ${app.served}/)` : ""}` };
   });
 }
 

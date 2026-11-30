@@ -258,6 +258,13 @@ export function createVerificationRunner(deps: VerificationRunnerDeps): Verifica
   return runner;
 }
 
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+
+function stripAnsi(text: string): string {
+  return text.replace(ANSI_ESCAPE, "");
+}
+
 /** The session message that reports a finished verification. */
 export function formatVerificationMessage(job: VerificationJobRecord): string {
   const heading =
@@ -284,7 +291,10 @@ export function formatVerificationMessage(job: VerificationJobRecord): string {
   }
   const failed = job.steps.find((step) => step.status === "failed");
   if (failed?.detail) {
-    lines.push("", `<details><summary>${failed.name} output</summary>`, "", "```text", failed.detail.slice(-3000), "```", "", "</details>");
+    // Plain Markdown: the chat doesn't render raw HTML such as <details>. Tools that ignore
+    // FORCE_COLOR=0 still colour their output; drop the escape codes so the text stays readable.
+    const output = stripAnsi(failed.detail).slice(-3000);
+    lines.push("", `**${failed.name} output** (last lines):`, "", "```text", output, "```");
   }
   return lines.join("\n").trim();
 }
