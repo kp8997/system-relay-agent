@@ -12,9 +12,14 @@ import {
 } from "../allowlist.js";
 import {
   createAllowlistProxyServer,
+  createRelayHostClient,
   loadProxyConfig,
+  parseProxyIdentity,
   startAllowlistProxyServer
 } from "../server.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 class MemorySocket extends Duplex {
   remoteAddress = "127.0.0.1";
@@ -879,6 +884,100 @@ describe("Plan 23: developer hosts and wildcards", () => {
     expect(() => parseAllowedProxyHosts("*")).toThrow(/wildcard/i);
     expect(() => parseAllowedProxyHosts("*.com")).toThrow(/wildcard/i);
     expect(() => parseAllowedProxyHosts("foo.*.com")).toThrow(/wildcard/i);
+  });
+});
+
+describe("Plan 23 B2: asking the relay about other hosts", () => {
+  const basic = (user: string, pass: string) => `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}`;
+
+  async function connect(
+    options: Parameters<typeof createAllowlistProxyServer>[0],
+    host: string,
+    auth?: string
+  ): Promise<string> {
+    const server = createAllowlistProxyServer(options);
+    const [clientSocket, serverSocket] = createSocketPair();
+    server.emit("connection", serverSocket);
+    const reply = readUntil(clientSocket, (text) => text.includes("\r\n\r\n"));
+    clientSocket.write(
+      `CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\n${auth ? `Proxy-Authorization: ${auth}\r\n` : ""}\r\n`
+    );
+    const text = await reply;
+    clientSocket.destroy();
+    server.close();
+    return text;
+  }
+
+  it("parses the session identity from Proxy-Authorization", () => {
+    expect(parseProxyIdentity(basic("s1", "tok"))).toEqual({ sessionId: "s1", token: "tok" });
+    expect(parseProxyIdentity(undefined)).toBeNull();
+    expect(parseProxyIdentity("Bearer x")).toBeNull();
+    expect(parseProxyIdentity(basic("../etc", "tok"))).toBeNull();
+    expect(parseProxyIdentity(basic("s1", ""))).toBeNull();
+  });
+
+  it("asks the relay for a host outside the list, with the session's identity", async () => {
+    const lookupAll = vi.fn(async () => [{ address: "93.184.216.34", family: 4 }]);
+    const connectTarget = vi.fn(() => createEchoUpstream());
+    const askHost = vi.fn(async () => true);
+    const text = await connect({ lookupAll, connectTarget, askHost }, "docs.example.dev", basic("s1", "tok"));
+    expect(text.startsWith("HTTP/1.1 200")).toBe(true);
+    expect(askHost).toHaveBeenCalledWith({ sessionId: "s1", token: "tok", host: "docs.example.dev" });
+  });
+
+  it("refuses when the relay says no, when there is no identity, and private IPs even if allowed", async () => {
+    const connectTarget = vi.fn(() => createEchoUpstream());
+    const lookupPublic = vi.fn(async () => [{ address: "93.184.216.34", family: 4 }]);
+    expect(await connect({ lookupAll: lookupPublic, connectTarget, askHost: async () => false }, "docs.example.dev", basic("s1", "tok"))).toMatch(/^HTTP\/1.1 403/);
+    const askHost = vi.fn(async () => true);
+    expect(await connect({ lookupAll: lookupPublic, connectTarget, askHost }, "docs.example.dev")).toMatch(/^HTTP\/1.1 403/);
+    expect(askHost).not.toHaveBeenCalled();
+    const lookupPrivate = vi.fn(async () => [{ address: "10.1.2.3", family: 4 }]);
+    expect(await connect({ lookupAll: lookupPrivate, connectTarget, askHost }, "docs.example.dev", basic("s1", "tok"))).toMatch(/^HTTP\/1.1 403/);
+    expect(connectTarget).not.toHaveBeenCalled();
+  });
+
+  it("doesn't ask about hosts already on the list", async () => {
+    const askHost = vi.fn(async () => false);
+    const text = await connect(
+      { lookupAll: async () => [{ address: "142.250.0.10", family: 4 }], connectTarget: () => createEchoUpstream(), askHost },
+      "generativelanguage.googleapis.com",
+      basic("s1", "tok")
+    );
+    expect(text.startsWith("HTTP/1.1 200")).toBe(true);
+    expect(askHost).not.toHaveBeenCalled();
+  });
+
+  it("talks to the relay over its unix socket and denies when the relay is unreachable", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "proxy-relay-"));
+    const socketPath = path.join(dir, "relay.sock");
+    const seen: unknown[] = [];
+    const relay = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        seen.push(JSON.parse(body));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ allow: true }));
+      });
+    });
+    await new Promise<void>((resolve) => relay.listen(socketPath, resolve));
+    try {
+      const ask = createRelayHostClient(socketPath, 5_000);
+      expect(await ask({ sessionId: "s1", token: "t", host: "docs.example.dev" })).toBe(true);
+      expect(seen).toEqual([{ sessionId: "s1", token: "t", host: "docs.example.dev" }]);
+    } finally {
+      await new Promise<void>((resolve) => relay.close(() => resolve()));
+    }
+    expect(await createRelayHostClient(socketPath, 1_000)({ sessionId: "s1", token: "t", host: "x.dev" })).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("reads the relay socket path from PROXY_RELAY_SOCKET (off when unset)", () => {
+    expect(loadProxyConfig({}).relaySocket).toBeNull();
+    expect(loadProxyConfig({ PROXY_RELAY_SOCKET: "/run/relay-egress/relay.sock" }).relaySocket).toBe(
+      "/run/relay-egress/relay.sock"
+    );
   });
 });
 
