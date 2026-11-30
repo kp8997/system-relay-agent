@@ -58,6 +58,10 @@ function mockApi(initial: TaskRecord[]) {
     if (url === "/api/tasks/images" && method === "POST") {
       return json({ image: { name: "0123456789abcdef.png", url: "/api/tasks/images/0123456789abcdef.png", sizeBytes: 2048 } }, 201);
     }
+    if (url === "/api/skills") {
+      const skill = (name: string, providers: string[], enabled = true) => ({ name, providers, enabled, sourceType: "github" });
+      return json({ skills: [skill("tdd", ["*"]), skill("implement", ["claude"]), skill("gemini-only", ["agy"]), skill("off", ["*"], false)], skillsRootConfigured: true });
+    }
     if (url === "/api/tasks/template") {
       return new Response(TEMPLATE, { status: 200 });
     }
@@ -129,6 +133,26 @@ describe("TasksPanel", () => {
     const post = calls.find((call) => call.method === "POST")!.body as { fields: { labels: string[]; repo: string } };
     expect(post.fields).toMatchObject({ repo: "intro-hub", labels: ["frontend", "cv"] });
     expect(await screen.findByText("Saved to tasks/new.md")).toBeTruthy();
+  });
+
+  it("picks a skill by writing /skill on the PRD's first line", async () => {
+    mockApi([]);
+    render(<TasksPanel repos={[{ name: "intro-hub" }]} providers={[...providers]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "+ New task" }));
+    const description = (await screen.findByLabelText("Task description")) as HTMLTextAreaElement;
+    const picker = screen.getByLabelText("Task skill") as HTMLSelectElement;
+
+    // Only enabled skills the task's agent (default: claude) can use.
+    await waitFor(() => expect(Array.from(picker.options).map((option) => option.value)).toEqual(["", "implement", "tdd"]));
+
+    fireEvent.change(picker, { target: { value: "implement" } });
+    expect(description.value.startsWith("/implement\n\n## Goal")).toBe(true);
+
+    fireEvent.change(description, { target: { value: "/tdd\n\n## Goal\n" } });
+    expect(picker.value).toBe("tdd");
+
+    fireEvent.change(picker, { target: { value: "" } });
+    expect(description.value).toBe("## Goal\n");
   });
 
   it("pastes images into the PRD and picks the model from the chosen agent's list", async () => {

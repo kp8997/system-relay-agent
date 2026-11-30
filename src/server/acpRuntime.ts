@@ -31,6 +31,7 @@ import {
 } from "../shared/chat.js";
 import type { RawToolCallMetadata } from "./backgroundTaskTracker.js";
 import { WarmAcpSessionPool, type WarmPoolEntrySnapshot } from "./sessionPool.js";
+import { formatSlashCommandLine, parseLeadingSlashCommand } from "../shared/slashCommand.js";
 
 export class TurnCancelledError extends Error {
   constructor(message = "Turn cancelled") {
@@ -515,6 +516,18 @@ function formatPromptBody(input: {
 
   if (sections.length === 0) {
     return input.prompt;
+  }
+
+  // Keep a leading `/command` first, or Claude Code reads it as plain text.
+  const command = parseLeadingSlashCommand(input.prompt);
+  if (command) {
+    const request = command.rest.trim();
+    return [
+      formatSlashCommandLine(command),
+      "",
+      ...sections,
+      ...(request ? ["", "Current user request:", request] : [])
+    ].join("\n");
   }
 
   return [...sections, "", "Current user request:", input.prompt].join("\n");

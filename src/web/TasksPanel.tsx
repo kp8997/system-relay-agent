@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ProviderSummary,
+  SkillRecord,
   TaskImageRef,
   RepoSummary,
   TaskAutonomy,
@@ -11,6 +12,7 @@ import type {
   VerificationJobRecord,
   TaskVerify
 } from "../shared/chat.js";
+import { parseLeadingSlashCommand, setLeadingSlashCommand } from "../shared/slashCommand.js";
 import { suggestTaskAutonomy } from "../shared/taskAutonomy.js";
 import {
   createTask,
@@ -24,6 +26,7 @@ import {
   stopTask,
   fetchAgentSettings,
   fetchProviderCapabilities,
+  fetchSkills,
   uploadTaskImage
 } from "./chatClient.js";
 import { modelChoices } from "./AgentDefaultsPanel.js";
@@ -136,6 +139,17 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const [defaultAgentId, setDefaultAgentId] = useState<string>("");
   const [modelsByAgent, setModelsByAgent] = useState<Record<string, Array<{ value: string; name: string; description?: string }>>>({});
+  const [skills, setSkills] = useState<SkillRecord[]>([]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchSkills(controller.signal)
+      .then(setSkills)
+      .catch(() => {
+        // Without the list the PRD's first line can still name a skill.
+      });
+    return () => controller.abort();
+  }, []);
 
   // Model choices come from each agent's own model list (the same one the composer shows).
   useEffect(() => {
@@ -392,6 +406,21 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
     return current && !options.some((option) => option.value === current) ? [...options, { value: current, name: current }] : options;
   })();
 
+  // The PRD's first line (`/skill`) is the setting; the picker only edits that line.
+  const taskSkill = draft ? (parseLeadingSlashCommand(draft.body)?.name ?? "") : "";
+  const skillOptions = (() => {
+    if (!draft) {
+      return [];
+    }
+    const agent = draft.fields.agent ?? defaultAgentId;
+    const names = skills
+      .filter((skill) => skill.enabled && (skill.providers.includes("*") || skill.providers.includes(agent)))
+      .map((skill) => skill.name)
+      .sort((a, b) => a.localeCompare(b));
+    // Keep a command typed into the PRD visible even when it isn't an installed skill.
+    return taskSkill && !names.includes(taskSkill) ? [...names, taskSkill] : names;
+  })();
+
   const suggested = draft ? suggestTaskAutonomy({ repo: draft.fields.repo, context: splitList(contextText) }, draft.body) : "ask";
   const selectClass =
     "min-h-9 rounded-lg border border-zinc-700 bg-zinc-950 px-2 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none";
@@ -625,6 +654,27 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                       Suggested: {suggested === "auto_edits" ? "Auto-approve file edits" : "Ask me"}
                     </button>
                   )}
+                </label>
+                <label className="flex flex-col gap-1 text-[11px] text-zinc-400 sm:col-span-2">
+                  Run with skill (optional)
+                  <select
+                    aria-label="Task skill"
+                    value={taskSkill}
+                    onChange={(e) => {
+                      const name = e.target.value || null;
+                      setDraft((prev) => (prev ? { ...prev, body: setLeadingSlashCommand(prev.body, name) } : prev));
+                      setDirty(true);
+                    }}
+                    className={selectClass}
+                  >
+                    <option value="">No skill</option>
+                    {skillOptions.map((name) => (
+                      <option key={name} value={name}>/{name}</option>
+                    ))}
+                  </select>
+                  <span className="text-[10px] text-zinc-500">
+                    Puts <code>/skill</code> on the PRD&apos;s first line. It runs as if you typed it, including skills only you can start. A skill that asks you questions waits for your answers.
+                  </span>
                 </label>
               </div>
               <div className="flex flex-col gap-1 text-[11px] text-zinc-400">
