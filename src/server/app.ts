@@ -89,7 +89,13 @@ import type {
   InitRepoRequest,
   UpsertPullRequestRequest
 } from "../shared/chat.js";
-import { PUSH_NOTIFICATION_KINDS, SESSION_AUTONOMY_LEVELS, type SessionAutonomy } from "../shared/chat.js";
+import {
+  PUSH_NOTIFICATION_KINDS,
+  RESTART_PAUSE_REASON_PREFIX,
+  SESSION_AUTONOMY_LEVELS,
+  type SessionAutonomy,
+  type TurnInterruption
+} from "../shared/chat.js";
 import type { HealthResponse } from "../shared/health.js";
 import {
   AcpConfigError,
@@ -345,7 +351,7 @@ export interface DrainResult {
 /** Sent into a chat session whose turn a relay update interrupted (plan 20). */
 export const CHAT_RESUME_PROMPT =
   "The relay restarted while you were working (an update was deployed). Continue from where you stopped.";
-const RESTART_PAUSE_REASON = "Paused for a relay update. It continues automatically after the restart.";
+const RESTART_PAUSE_REASON = `${RESTART_PAUSE_REASON_PREFIX}. It continues automatically after the restart.`;
 
 interface ActiveTurnState {
   abortController: AbortController;
@@ -3044,16 +3050,17 @@ function createRelayAppWithResolvedRuntime(
 
     const beforeMessageId = rawBefore?.trim() || undefined;
     const archived = await ensureRestored(sessionId);
-    const detail = db.getSession(
-      sessionId,
-      limit !== undefined ? { limit, ...(beforeMessageId ? { beforeMessageId } : {}) } : undefined
-    );
+    const turnRunning = activeTurns.has(sessionId);
+    const detail = db.getSession(sessionId, {
+      turnRunning,
+      ...(limit !== undefined ? { limit, ...(beforeMessageId ? { beforeMessageId } : {}) } : {})
+    });
     if (!detail) {
       return c.json(errorBody("not_found", "Session not found"), 404);
     }
     return c.json({
       ...detail,
-      activeTurn: activeTurns.has(sessionId),
+      activeTurn: turnRunning,
       artifactCount: db.countSessionArtifacts(sessionId),
       ...(archived ? { archived } : {})
     });
@@ -3765,6 +3772,30 @@ function createRelayAppWithResolvedRuntime(
 
     const done = (async () => {
       const turnWrittenPaths = new Set<string>();
+      // What the agent has written so far, kept as its reply if the turn is cut off.
+      let streamedText = "";
+      let hadOutput = false;
+      const savePartialReply = (kind: TurnInterruption): ChatMessage | undefined => {
+        if (!streamedText.trim() && !hadOutput) {
+          return undefined;
+        }
+        try {
+          const saved = db.addMessage({ sessionId, role: "assistant", content: streamedText });
+          return { ...saved, interrupted: kind };
+        } catch {
+          // Database may already be closed during shutdown.
+          return undefined;
+        }
+      };
+      const endCancelled = () => {
+        const restart = interruptedForRestart.has(sessionId);
+        tracker.onTurnSettled("cancelled");
+        const message = savePartialReply(restart ? "restart" : "cancelled");
+        safeAppendAndPublish(sessionId, "turn_cancelled", {
+          reason: restart ? RESTART_PAUSE_REASON : "Cancelled by user",
+          ...(message ? { message } : {})
+        });
+      };
       const recordWrittenPaths = (paths: readonly string[]) => {
         for (const p of paths) {
           if (p.trim()) {
@@ -3839,12 +3870,14 @@ function createRelayAppWithResolvedRuntime(
               return;
             }
             tracker.onAssistantDelta();
+            streamedText += delta;
             safeAppendAndPublish(sessionId, "assistant_delta", { delta });
           },
           onThoughtDelta(delta) {
             if (!delta || abortController.signal.aborted) {
               return;
             }
+            hadOutput = true;
             safeAppendAndPublish(sessionId, "thought_delta", { delta });
           },
           onToolCall(update, rawMeta) {
@@ -3852,6 +3885,7 @@ function createRelayAppWithResolvedRuntime(
               return;
             }
             tracker.onToolCall(rawMeta ?? update);
+            hadOutput = true;
             const combined = `${update.title} ${update.detail ?? ""}`;
             if (/write|edit|create|save|patch/i.test(combined)) {
               recordWrittenPaths(extractMarkdownPathsFromToolText(combined));
@@ -4140,8 +4174,7 @@ function createRelayAppWithResolvedRuntime(
         if (abortController.signal.aborted) {
           rejectSessionWaiters(sessionId, new TurnCancelledError());
           expirePendingPrompts(sessionId);
-          tracker.onTurnSettled("cancelled");
-          safeAppendAndPublish(sessionId, "turn_cancelled", { reason: "Cancelled by user" });
+          endCancelled();
           return;
         }
 
@@ -4184,19 +4217,19 @@ function createRelayAppWithResolvedRuntime(
         const err = error instanceof Error ? error : new Error(String(error));
         rejectSessionWaiters(sessionId, err);
         expirePendingPrompts(sessionId);
-        if (interruptedForRestart.has(sessionId)) {
-          tracker.onTurnSettled("cancelled");
-          safeAppendAndPublish(sessionId, "turn_cancelled", { reason: RESTART_PAUSE_REASON });
-          return;
-        }
-        if (error instanceof TurnCancelledError || abortController.signal.aborted) {
-          tracker.onTurnSettled("cancelled");
-          safeAppendAndPublish(sessionId, "turn_cancelled", { reason: "Cancelled by user" });
+        if (
+          interruptedForRestart.has(sessionId) ||
+          error instanceof TurnCancelledError ||
+          abortController.signal.aborted
+        ) {
+          endCancelled();
           return;
         }
         tracker.onTurnSettled("failed");
+        const message = savePartialReply("error");
         safeAppendAndPublish(sessionId, "turn_error", {
-          error: explainSignInError(err.message, detail.session.providerId)
+          error: explainSignInError(err.message, detail.session.providerId),
+          ...(message ? { message } : {})
         });
       } finally {
         tracker.dispose();

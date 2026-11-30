@@ -272,7 +272,8 @@ describe("opening an archived session", () => {
     expect(response.status).toBe(200);
     const detail = (await response.json()) as GetSessionResponse;
     expect(detail.archived).toBeUndefined();
-    expect(detail.messages.map((m) => m.content)).toEqual(["fix the DNS"]);
+    // The seeded turn failed after writing "Looking": its partial reply is rebuilt from events.
+    expect(detail.messages.map((m) => m.content)).toEqual(["fix the DNS", "Looking"]);
     expect(detail.latestEventId).toBeGreaterThan(0);
     expect(db.sessionArchive.exportEvents(sessionId)).toHaveLength(2);
     expect(agentFiles.volume.get("agent-123")).toBe("transcript lines");
@@ -286,7 +287,10 @@ describe("opening an archived session", () => {
 
     const detail = (await (await app.request(`/api/sessions/${sessionId}`, { headers: auth })).json()) as GetSessionResponse;
     expect(detail.archived?.error).toMatch(/Backups are off/);
-    expect(detail.messages).toHaveLength(1);
+    expect(detail.messages.map((m) => [m.content, m.interrupted ?? null])).toEqual([
+      ["fix the DNS", null],
+      ["Looking", "error"]
+    ]);
 
     const send = await app.request(`/api/sessions/${sessionId}/messages`, {
       method: "POST",
