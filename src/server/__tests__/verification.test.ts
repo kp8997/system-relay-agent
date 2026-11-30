@@ -127,7 +127,9 @@ describe("verification jobs", () => {
 
       // Output in the repo is cleaned up and ignored by git.
       expect(fs.existsSync(path.join(reposRoot, "intro-hub", ".relay", "verify", `out-${job.id}`))).toBe(false);
-      expect(fs.readFileSync(path.join(reposRoot, "intro-hub", ".git", "info", "exclude"), "utf8")).toContain(".relay/verify/out-*/");
+      const exclude = fs.readFileSync(path.join(reposRoot, "intro-hub", ".git", "info", "exclude"), "utf8");
+      expect(exclude).toContain(".relay/verify/out-*/");
+      expect(exclude).toContain(".relay/verify/node_modules");
 
       const media = await app.request(job.media[0]!.url, { headers: AUTH });
       expect(media.headers.get("content-type")).toBe("image/png");
