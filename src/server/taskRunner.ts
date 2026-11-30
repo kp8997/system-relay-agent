@@ -62,6 +62,11 @@ export interface TaskRunner {
   idle(): Promise<void>;
   /** Move retrying / waiting_quota tasks whose wait is over back to the queue. */
   releaseDueTasks(): void;
+  /**
+   * The relay is shutting down: start nothing new, and leave a task whose turn gets interrupted
+   * in "running" so the next relay process resumes it (`recoverAfterRestart`).
+   */
+  beginDrain(): void;
   dispose(): void;
 }
 
@@ -210,6 +215,7 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
 
   let scheduler: ReturnType<typeof setInterval> | null = null;
   let disposed = false;
+  let draining = false;
   const ensureScheduler = () => {
     if (scheduler || disposed) {
       return;
@@ -250,6 +256,10 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
         entry.sessionId = started.sessionId;
         deps.db.finishTaskRun(run.id, { state: "running", sessionId: started.sessionId });
         const outcome = await started.outcome;
+        if (draining && outcome.kind !== "done" && !stopping.has(task.id)) {
+          // Interrupted by the relay shutting down, not by the user: keep it running.
+          return;
+        }
         if (outcome.kind === "cancelled" || stopping.has(task.id)) {
           finish(task, run.id, "cancelled", {});
         } else if (outcome.kind === "error") {
@@ -303,7 +313,7 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
     },
 
     tick() {
-      if (running.size >= maxConcurrent) {
+      if (draining || running.size >= maxConcurrent) {
         return;
       }
       const busyRepos = new Set([...running.values()].map((entry) => entry.repo).filter(Boolean));
@@ -392,6 +402,10 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
         scheduler = null;
       }
       runner.tick();
+    },
+
+    beginDrain() {
+      draining = true;
     },
 
     dispose() {

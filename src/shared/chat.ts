@@ -854,7 +854,8 @@ export interface DeleteSessionResponse {
 }
 
 export interface SendMessageResponse {
-  status: "accepted";
+  /** "queued": the relay is restarting for an update; the turn starts right after. */
+  status: "accepted" | "queued";
   userMessage: ChatMessage;
 }
 
