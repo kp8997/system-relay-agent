@@ -101,6 +101,17 @@ describe("autonomy rules", () => {
     }
   });
 
+  it("an install grant for the session lets new dependencies through, never deletes or pushes", () => {
+    const grants = { newDependencies: true };
+    expect(autoApproves(chat("auto"), run("pnpm add left-pad"), grants)).toBe(true);
+    expect(autoApproves(chat("ask"), run("pip install requests"), grants)).toBe(true);
+    expect(autoApproves(chat("ask"), run("pnpm add x && git push"), grants)).toBe(false);
+    expect(autoApproves(chat("ask"), run("pnpm test"), grants)).toBe(false); // not an install
+    expect(autoApproves(chat("auto"), { ...run("pnpm add x"), tier: 2 }, grants)).toBe(true);
+    expect(autoApproves(chat("auto"), run("sudo apt-get install -y libpq-dev"), grants)).toBe(false);
+    expect(autoApproves(chat("auto"), run("pnpm add x"), {})).toBe(false);
+  });
+
   it("Ask never auto-approves; Full always does; tasks keep their own rules", () => {
     expect(autoApproves(chat("ask"), run("pnpm test"))).toBe(false);
     expect(autoApproves(chat("full"), run("git push --force"))).toBe(true);
@@ -211,6 +222,33 @@ describe("chat session autonomy (fake agent)", () => {
       expect((await setAutonomy(app, session.id, "auto")).status).toBe(200);
       await waitUntil(() => lastReply(db, session.id).includes("Install="), "the reply");
       expect(lastReply(db, session.id)).toContain("Install=selected:allow_once");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("'Allow installs for this session' approves later installs, not other commands", async () => {
+    const { app, db } = setup();
+    try {
+      const session = await newSession(app);
+      await setAutonomy(app, session.id, "auto");
+      await send(app, session.id, "[NEED_APPROVAL_TWO_DEPS]");
+      await waitUntil(() => db.getSession(session.id)!.pendingApprovals.length === 1, "the first install prompt");
+      const approval = db.getSession(session.id)!.pendingApprovals[0]!;
+      expect(approval.detail.newDependency).toBe(true);
+      const response = await app.request(`/api/sessions/${session.id}/approvals/${approval.id}`, {
+        method: "POST",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ decision: "approve_session" })
+      });
+      expect(response.status).toBe(200);
+      await waitUntil(() => lastReply(db, session.id).includes("Dep2="), "the reply");
+      // The agent gets "once" each time, so it keeps asking the relay (which holds the grant).
+      expect(lastReply(db, session.id)).toContain("Dep1=selected:allow_once");
+      expect(lastReply(db, session.id)).toContain("Dep2=selected:allow_once");
+      // The grant covers installs only, not the shell tool as a whole.
+      expect(db.isToolApprovedForSession(session.id, "run_command")).toBe(false);
+      expect(db.isToolApprovedForSession(session.id, "@new-dependency")).toBe(true);
     } finally {
       db.close();
     }

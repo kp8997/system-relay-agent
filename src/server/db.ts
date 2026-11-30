@@ -2863,7 +2863,9 @@ export function createDatabase(dbPath: string): RelayDatabase {
       if (existing.status !== "pending") {
         return { outcome: "already_resolved", approval: mapApprovalRow(existing) };
       }
-      if (decision === "approve_session" && existing.tier >= 2) {
+      // Tier 2 can't be approved for the session, except through a narrow grant (plan 23).
+      const narrowGrant = (JSON.parse(existing.detail_json) as { sessionGrant?: unknown }).sessionGrant;
+      if (decision === "approve_session" && existing.tier >= 2 && typeof narrowGrant !== "string") {
         return { outcome: "session_not_allowed", approval: mapApprovalRow(existing) };
       }
 
@@ -2877,7 +2879,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
 
       updateApprovalStmt.run(nextStatus, decision, now, approvalId, sessionId);
       if (decision === "approve_session") {
-        upsertApprovedToolStmt.run(sessionId, existing.tool_name, now);
+        // A narrower grant (e.g. "@new-dependency") when the request names one, else the tool.
+        const grantKey =
+          typeof narrowGrant === "string" && narrowGrant ? narrowGrant : existing.tool_name;
+        upsertApprovedToolStmt.run(sessionId, grantKey, now);
       }
 
       const updated = getApprovalStmt.get(approvalId, sessionId) as ApprovalRow;

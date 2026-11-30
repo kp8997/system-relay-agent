@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ApprovalDecision, ApprovalRecord } from "../shared/chat.js";
 import { ChevronDownIcon } from "./icons.js";
+import { approvalSessionOption } from "./InteractiveCards.js";
 import { useEscapeLayer } from "./keyboardLayers.js";
 
 export interface ApprovalActionMenuProps {
@@ -73,7 +74,7 @@ export function ApprovalActionMenu({
     );
   }
 
-  const allowSession = approval.tier === 1;
+  const allowSession = approvalSessionOption(approval).allowed;
   const menuOpen = hovered || tapOpen || focusWithin;
 
   const chooseDecision = (decision: ApprovalDecision) => {

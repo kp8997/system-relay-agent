@@ -60,6 +60,8 @@ services:
       PROXY_PORT: "3128"
       ALLOWED_PROXY_HOSTS: ${ALLOWED_PROXY_HOSTS:-}
       EXTRA_ALLOWED_PROXY_HOSTS: ${EXTRA_ALLOWED_PROXY_HOSTS:-}
+      # Plan 23: registries, GitHub downloads and docs for any language ("off" = none).
+      PROXY_DEVELOPER_HOSTS: ${PROXY_DEVELOPER_HOSTS:-on}
       # Agents whose API hosts the sandbox may reach (comma-separated): agy, claude.
       PROXY_PROVIDERS: ${PROXY_PROVIDERS:-agy}
       # Verification jobs only (Phase 13): same allowlist plus the npm registry.
