@@ -17,3 +17,20 @@ describe("relay-question protocol note", () => {
     );
   });
 });
+
+describe("leading slash commands", () => {
+  it("stay first when the relay adds workspace scope, so Claude Code runs them", () => {
+    const prompt = formatPromptWithContext({
+      prompt: "/grill-me the plan\n\nHere is the plan.",
+      repoName: "intro-hub",
+      attachedScopePaths: ["context/notes"],
+      includeQuestionProtocol: true
+    });
+    expect(prompt.startsWith("/grill-me the plan\n\nWorkspace scope:")).toBe(true);
+    expect(prompt).toContain("Current user request:\nHere is the plan.");
+
+    expect(formatPromptWithContext({ prompt: "/compact", repoName: null })).toBe(
+      "/compact\n\nWorkspace scope:\n- Target repository: none (read-only session)"
+    );
+  });
+});

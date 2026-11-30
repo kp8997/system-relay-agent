@@ -70,6 +70,17 @@ describe("task result parsing and prompt", () => {
     expect(prompt.endsWith("## Goal\nShip.")).toBe(true);
     expect(parseTaskResult(prompt)).toBeNull();
   });
+
+  it("moves a PRD's leading /skill to the very start of the prompt", () => {
+    const record = { ...FIELDS, id: "t", path: "tasks/x.md", autoRun: true, state: "queued" as const, attempts: 0, nextAttemptAt: null, lastError: null, createdAt: "", updatedAt: "" };
+    const prompt = buildTaskPrompt(record, "/implement the spec\n\n## Goal\nShip.");
+    expect(prompt.startsWith("/implement the spec\n\nYou are working on an automated task")).toBe(true);
+    expect(prompt.endsWith("## Goal\nShip.")).toBe(true);
+    expect(prompt.match(/\/implement/g)).toHaveLength(1);
+
+    // A command below the first line is ordinary PRD text.
+    expect(buildTaskPrompt(record, "## Goal\n/implement").startsWith("You are working")).toBe(true);
+  });
 });
 
 describe("task runner", () => {

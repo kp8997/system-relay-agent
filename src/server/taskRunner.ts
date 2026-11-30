@@ -1,5 +1,6 @@
 import type { TaskRecord, TaskState } from "../shared/chat.js";
 import type { RelayDatabase } from "./db.js";
+import { formatSlashCommandLine, parseLeadingSlashCommand } from "../shared/slashCommand.js";
 import { slugifyTaskTitle } from "./prdTasks.js";
 
 /**
@@ -115,7 +116,12 @@ export function taskBranchName(task: TaskRecord): string {
 /** The first prompt of an auto session: working rules, then the PRD. */
 export function buildTaskPrompt(task: TaskRecord, body: string): string {
   const branch = taskBranchName(task);
+  // A leading `/skill` must start the prompt, or Claude Code reads it as plain text.
+  const command = parseLeadingSlashCommand(body);
+  const prd = command ? command.rest : body;
+  const lead = command ? [formatSlashCommandLine(command), ""] : [];
   return [
+    ...lead,
     "You are working on an automated task from the user's task queue. Nobody is watching live, so work",
     "carefully and only ask questions when you truly can't continue.",
     "",
@@ -131,7 +137,7 @@ export function buildTaskPrompt(task: TaskRecord, body: string): string {
     "",
     "---",
     "",
-    body.trim()
+    prd.trim()
   ].join("\n");
 }
 
