@@ -24,6 +24,12 @@ A simple chat task ("fix the Attach button glitches") stopped three times for th
   tools), escalates (`sudo`), rewrites history (`reset --hard`, `clean`, `checkout -- .`,
   `branch -D`, `rebase`, `merge`), or leaves the machine (`git push`, `gh pr/issue/release/…`,
   `npm publish`, `curl` uploads). Note proposals always ask (the user reviews the diff).
+- **Auto never adds a dependency the repo doesn't declare** (user, 2026-11-30). Restoring the repo's
+  own set runs (`pnpm install`, `npm ci`, `uv sync`, `pip install -r …`, `bundle install`,
+  `go mod download`); adding something asks: `pnpm add x`, `npm install x`, `npm -g`, `pnpm dlx`,
+  `pip install x`, `uv add`, `uv tool install`, `pipx`, `cargo add/install`, `gem install`,
+  `go install/get`, `apt-get install`, `curl … | sh`. Plan 23 PR B adds "Allow for this session"
+  so one answer covers the rest of the session, like Claude Code's own prompts.
 - **Full auto** approves everything (still inside the sandbox).
 - The npm registry for agents is the user's choice in `.env`:
   `EXTRA_ALLOWED_PROXY_HOSTS=registry.npmjs.org` (the proxy already supports it; no code change).

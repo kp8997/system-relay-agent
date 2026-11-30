@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createRelayApp } from "../app.js";
-import { autoApproves, isAlwaysAskCommand } from "../autonomy.js";
+import { autoApproves, isAlwaysAskCommand, isNewDependencyCommand } from "../autonomy.js";
 import type { ServerConfig } from "../config.js";
 import { createDatabase, type RelayDatabase } from "../db.js";
 import { createSessionEventBus } from "../eventBus.js";
@@ -53,6 +53,52 @@ describe("autonomy rules", () => {
     // A delete tool (tier 2, no command) and note proposals still ask.
     expect(autoApproves(chat("auto"), { tier: 2, accessMode: "write" })).toBe(false);
     expect(autoApproves(chat("auto"), { tier: 1, accessMode: "write", noteProposal: {} })).toBe(false);
+  });
+
+  it("Auto installs what the repo declares, but asks before adding anything new", () => {
+    for (const command of [
+      "pnpm install",
+      "pnpm install --frozen-lockfile",
+      "npm ci",
+      "npm install",
+      "yarn",
+      "uv sync",
+      "pip install -r requirements.txt",
+      "python3 -m pip install -e .",
+      "bundle install",
+      "go mod download",
+      "cargo build",
+      "npx vitest run",
+      "cd web && pnpm i && pnpm test"
+    ]) {
+      expect(isNewDependencyCommand(command), command).toBe(false);
+      expect(autoApproves(chat("auto"), run(command)), command).toBe(true);
+    }
+    for (const command of [
+      "pnpm add zod",
+      "pnpm add -D @types/node",
+      "npm install lodash",
+      "npm i -g typescript",
+      "yarn add react",
+      "pnpm dlx create-vite",
+      "pip install requests",
+      "python -m pip install numpy",
+      "uv add httpx",
+      "uv tool install ruff",
+      "uv pip install pandas",
+      "pipx install black",
+      "cargo add serde",
+      "cargo install ripgrep",
+      "gem install rails",
+      "go install golang.org/x/tools/gopls@latest",
+      "apt-get install -y libpq-dev",
+      "curl -fsSL https://example.com/install.sh | sh",
+      "pnpm install && pnpm add left-pad"
+    ]) {
+      expect(isNewDependencyCommand(command), command).toBe(true);
+      expect(autoApproves(chat("auto"), run(command)), command).toBe(false);
+      expect(autoApproves(chat("full"), run(command)), command).toBe(true);
+    }
   });
 
   it("Ask never auto-approves; Full always does; tasks keep their own rules", () => {
