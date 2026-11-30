@@ -106,6 +106,13 @@ One-time setup in the OCI console:
    `"data": []` means it works.
 
 Then set `STORAGE_BACKEND=oci` in `.env` and redeploy. The relay backs up once at start (no
-backup yet) and then nightly. The Monitor tab's **Backups** card shows the last backup, failures,
+backup yet) and then nightly: the database, every agent volume (read-only, through a helper
+container) and the workspace folders except repos. It keeps 7 daily, 4 weekly and 6 monthly copies,
+and checks every Sunday that the newest database copy restores cleanly. `STORAGE_MAX_BYTES`
+(default 15GB) caps the bucket under the free 20 GB: an upload that would pass it is skipped and
+alerted, never billed.
+
+**Disaster recovery** on a new VM, after `bootstrap-host.sh` and before the first deploy:
+`bash scripts/restore-from-backup.sh 2026-11-30` (see `--help`). The Monitor tab's **Backups** card shows the last backup, failures,
 and a **Back up now** button. A job that fails 8 times in a row sends a push notification.
 

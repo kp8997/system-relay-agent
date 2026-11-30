@@ -32,7 +32,7 @@ Out of scope:
 | --- | --- | --- |
 | What | The whole `relay.db`, agent volumes and workspace parts | One file per session |
 | When | Every night at 03:00 server time | Sessions with no activity for 30 days |
-| Object name | `backups/db/<date>/relay-<HHMMSS>Z.db.gz`, … | `archive/sessions/<sessionId>.tar.zst` |
+| Object name | `backups/db/<date>/relay-<HHMMSS>Z.db.gz`, … | `archive/sessions/<sessionId>.tar.gz` |
 | Local data afterwards | Unchanged | Heavy data deleted (session row and messages stay) |
 | Used for | Disaster recovery (VM lost), by a manual script | Opening an old session, automatically |
 
@@ -59,15 +59,16 @@ Oracle VM (same containers as today)
                     ▼
      ┌──────────── Object Storage bucket: relay-backups (private) ──────────────────────┐
      │  backups/db/<date>/relay-<HHMMSS>Z.db.gz    nightly database copy                │
-     │  backups/volumes/<date>/<volume>.tar.zst    nightly agent volumes                │
-     │  backups/workspace/<date>/<part>.tar.zst    nightly workspace parts              │
-     │  archive/sessions/<sessionId>.tar.zst       archived sessions                    │
-     └───────────────────────────────────────────────────────────────────────────────────┘
+     │  backups/volumes/<date>/<vol>-<t>Z.tar.gz   nightly agent volumes                │
+     │  backups/workspace/<date>/<part>-<t>Z.tar.gz nightly workspace parts             │
+     │  archive/sessions/<sessionId>.tar.gz        archived sessions                    │
+     └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Docker change: mount the agent volumes (`system-relay-claude-config`, `system-relay-gemini-oauth`)
-into `relay` so it can pack, delete and restore agent files directly, instead of running a helper
-container for each job.
+Agent volumes are read through a short-lived helper container (the sandbox image, no network,
+volume mounted read-only), the same pattern plan 20 uses to delete agent sessions. No compose
+change. Compression is gzip (built into Node and both images); zstd would need an extra dependency
+for a few percent.
 
 ## Components
 
@@ -115,11 +116,12 @@ storage_jobs(id, kind, target, lane, state, attempts, next_attempt_at, last_erro
 
 ### 3. Scheduler (in-process, no system cron)
 
-- At 03:00 server time it queues the nightly backup jobs. When they finish, the archive sweep and
-  `prune` run.
+- At 03:00 server time it queues the nightly set: `backup_db`, one `backup_volume` per agent volume,
+  one `backup_workspace` per part, then `prune` (and the archive sweep, PR C). Jobs in a lane run
+  in the order they were queued.
 - On startup, if the last successful `backup_db` is older than 24 hours (the relay was down at
-  03:00), it queues a backup at once.
-- Weekly (Sunday 04:00): `restore_test`.
+  03:00, or this is the first start), it queues the nightly set at once.
+- Sundays: `restore_test` after the nightly set.
 
 ## Jobs
 
@@ -141,14 +143,41 @@ Eight job kinds in total. None touch the Autonomous AI Database.
 | Job | How | Why this way |
 | --- | --- | --- |
 | `backup_db` | SQLite online backup API (`db.backup()`) to a temp file → gzip → upload | A consistent snapshot while the relay keeps writing. Copying the live file could catch a half-written page. |
-| `backup_volume` | `tar` + `zstd` of the mounted volume → upload | Works for any agent volume from plan 20's adapter convention. |
+| `backup_volume` | Helper container, volume read-only → `tar` + gzip → upload | Works for any agent volume from plan 20's adapter convention. |
 | `backup_workspace` | Same, per workspace part | Repos are excluded: they live on GitHub. |
 | `prune` | Keep 7 daily + 4 weekly + 6 monthly copies, delete older ones | Never deletes a copy until a newer one is verified. |
 | `restore_test` | Download the latest database copy → `PRAGMA integrity_check` | A backup that has never been restored isn't proven. |
 
-Full copies, not incremental. Total today ≈ 210 MB, ≈ 60–80 MB compressed per night, ≈ 1.5 GB for
-17 retained copies. Switch to incremental (content-addressed) uploads only if this grows past a
-few GB.
+Full copies, not incremental. Switch to incremental (content-addressed) uploads only if one
+night's set grows past a few hundred MB compressed.
+
+### Size cap and one-year growth (stay in the free tier)
+
+**Hard cap:** `STORAGE_MAX_BYTES` (default 15 GiB, below the free 20 GB). Before every upload the
+worker totals the bucket. If the new object would pass the cap, the job fails at once without
+retrying and a push alert says so. Nothing is ever deleted to make room; `prune` is the only thing
+that deletes backups. The Monitor card shows the bucket total against the cap.
+
+**Rule:** volume and workspace backups never ship or run without `prune`. Without it each night
+adds ≈ 300 MB, ≈ 100 GB a year, which would be billed.
+
+Estimate (2026-11-30), from plan 20's measurements: `relay.db` 7 MB growing ≈ 1 MB/month, agy
+volume 196 MB growing ≈ 30 MB/month (the VM started 2026-05-13), Claude volume 5 MB. Assumes
+≈ 50% gzip ratio; "2×" doubles the growth rate.
+
+| | Month 1 | Month 12 | Month 12 (2× growth) |
+| --- | --- | --- | --- |
+| Raw data per nightly set | 210 MB | ≈ 600 MB | ≈ 1 GB |
+| Compressed per night | ≈ 100 MB | ≈ 300 MB | ≈ 500 MB |
+| × 17 retained sets | ≈ 1.7 GB | ≈ 5 GB | ≈ 8.5 GB |
+| + archived sessions (PR C) | 0 | ≈ 0.3 GB | ≈ 0.5 GB |
+| **Bucket total** | **≈ 1.7 GB** | **≈ 5.3 GB** | **≈ 9 GB** |
+
+Archiving lowers the nightly set: sessions idle for 30 days leave the volumes. Requests: ≈ 30 a
+night plus a few per archived session, ≈ 1,000–2,000 a month (free: 50,000). Same-region traffic is
+free. Measured 2026-11-30: the first production `backup_db` (7 MB database) was 1.3 MB gzipped (≈ 19%).
+Until PR B, only the database is backed up and nothing is pruned: ≈ 1.3–3 MB a night, under 1 GB
+after a year.
 
 ### Archive sweep and `archive_session` (jobs 6–7)
 
@@ -169,7 +198,7 @@ For each session, `archive_session`:
 
 1. Packs its `events`, approvals, questions and `turn_usage` rows (JSON lines), its attachment
    files, and its agent files (found from `agent_session_id` via the adapter's
-   `sessions.pathsFor`) into `archive/sessions/<id>.tar.zst`:
+   `sessions.pathsFor`) into `archive/sessions/<id>.tar.gz`:
    ```
    session.json  events.jsonl  approvals.jsonl  questions.jsonl  turn_usage.jsonl
    message_attachments.jsonl  attachments/…  agent/…
@@ -255,7 +284,7 @@ queued and failed jobs, and a "Back up now" button.
 
 - Private bucket, instance-principal auth, a policy limited to one bucket. No keys on disk.
 - Oracle encrypts objects at rest by default. Agent transcripts can contain secrets that
-  appeared in tool output. Client-side encryption with a key in `.env` is possible, but losing the
+  appeared in tool output, and the agent volumes hold the agents' sign-in files. Client-side encryption with a key in `.env` is possible, but losing the
   key loses every backup. Default: Oracle-managed encryption. Revisit if this bucket is ever shared.
 
 ## Cost
@@ -269,8 +298,8 @@ the tenancy emails on any charge.
 
 | PR | Scope |
 | --- | --- |
-| A | `ObjectStore` port (OCI + fs), `storage_jobs` table, worker with lanes and retries, scheduler, `backup_db`, Monitor card. |
-| B | Volume mounts, volume and workspace backups, `prune`, `restore_test`, restore script. |
+| A (#97, merged) | `ObjectStore` port (OCI + fs), `storage_jobs` table, worker with lanes and retries, scheduler, `backup_db`, Monitor card. |
+| B | Volume and workspace backups, `prune`, size cap, `restore_test`, restore script. |
 | C | `archived_at`/`archive_key`, archive sweep, `archive_session`, `restore_session`, "Restoring…" UI, wired into plan 20's retention step. |
 
 ## Decisions (2026-11-30)

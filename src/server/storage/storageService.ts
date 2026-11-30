@@ -1,8 +1,3 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { pipeline } from "node:stream/promises";
-import { createGzip } from "node:zlib";
 import type {
   StorageBackend,
   StorageJobKind,
@@ -11,7 +6,7 @@ import type {
   StorageStatusResponse
 } from "../../shared/storage.js";
 import type { StorageJobStore } from "./jobStore.js";
-import { putFileVerified, type ObjectStore } from "./objectStore.js";
+import { hashFile, putFileVerified, type ObjectMeta, type ObjectStore } from "./objectStore.js";
 
 /**
  * Plan 21: the storage worker and its nightly scheduler, in-process in the relay.
@@ -29,9 +24,20 @@ const POLL_MS = 30_000;
 const FINISHED_JOB_RETENTION_MS = 30 * 24 * 3_600_000;
 const DAY_MS = 24 * 3_600_000;
 
+/** Default size cap: under the 20 GB Always Free Object Storage allowance. */
+export const DEFAULT_STORAGE_MAX_BYTES = 15 * 1024 ** 3;
+
+/** A failure that retrying can't fix (e.g. the size cap): the job fails at once, with an alert. */
+export class StoragePermanentError extends Error {}
+
 export interface JobContext {
   store: ObjectStore;
   now: () => Date;
+  /**
+   * Upload a local file and verify it, refusing (permanently) when the bucket would pass the
+   * size cap. Every backup and archive upload goes through here.
+   */
+  upload(key: string, filePath: string): Promise<ObjectMeta>;
 }
 
 export type JobHandler = (job: StorageJobRecord, context: JobContext) => Promise<Record<string, unknown> | null>;
@@ -43,6 +49,10 @@ export interface StorageServiceOptions {
   jobs: StorageJobStore;
   handlers: Partial<Record<StorageJobKind, JobHandler>>;
   backupHour: number;
+  /** Bucket size cap in bytes; uploads that would pass it fail. */
+  maxBytes?: number;
+  /** The nightly set after `backup_db`: volumes, workspace parts. `prune` is always queued last. */
+  nightlyTargets?: () => Array<{ kind: StorageJobKind; target: string }>;
   onGiveUp?: (job: StorageJobRecord) => void;
   now?: () => Date;
 }
@@ -55,6 +65,8 @@ export interface StorageService {
   /** Plan 20 drain: take no new jobs. An upload cut off by the restart is retried. */
   pause(): void;
   enqueue(kind: StorageJobKind, options?: { target?: string | null; lane?: StorageJobLane }): StorageJobRecord | null;
+  /** "Back up now": queue the nightly set (without the restore test). Returns the database job. */
+  backupNow(): StorageJobRecord | null;
   /** Run due jobs now instead of waiting for the next poll. Resolves when both lanes are idle. */
   kick(): Promise<void>;
   status(): StorageStatusResponse;
@@ -90,6 +102,28 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
   let pollTimer: NodeJS.Timeout | null = null;
   let nightlyTimer: NodeJS.Timeout | null = null;
   let nextBackupAt: Date | null = null;
+  const maxBytes = options.maxBytes ?? DEFAULT_STORAGE_MAX_BYTES;
+  let usage: { bytes: number; measuredAt: string } | null = null;
+
+  const measureUsage = async (): Promise<number> => {
+    const objects = await store!.list("");
+    const bytes = objects.reduce((total, object) => total + object.size, 0);
+    usage = { bytes, measuredAt: now().toISOString() };
+    return bytes;
+  };
+
+  const upload = async (key: string, filePath: string): Promise<ObjectMeta> => {
+    const { size } = await hashFile(filePath);
+    const used = await measureUsage();
+    if (used + size > maxBytes) {
+      throw new StoragePermanentError(
+        `Skipped ${key}: the bucket would reach ${formatGiB(used + size)}, over the ${formatGiB(maxBytes)} cap (STORAGE_MAX_BYTES)`
+      );
+    }
+    const meta = await putFileVerified(store!, key, filePath);
+    usage = { bytes: used + meta.size, measuredAt: now().toISOString() };
+    return meta;
+  };
 
   const execute = async (job: StorageJobRecord) => {
     const handler = options.handlers[job.kind];
@@ -98,11 +132,11 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
       return;
     }
     try {
-      const result = await handler(job, { store: store!, now });
+      const result = await handler(job, { store: store!, now, upload });
       jobs.complete(job.id, result, now());
     } catch (error) {
       const attempts = job.attempts + 1;
-      const giveUp = attempts >= MAX_ATTEMPTS;
+      const giveUp = attempts >= MAX_ATTEMPTS || error instanceof StoragePermanentError;
       const retryAt = giveUp ? null : new Date(now().getTime() + retryDelayMs(attempts));
       const updated = jobs.fail(job.id, errorMessage(error), retryAt, now());
       console.warn(
@@ -158,9 +192,22 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
     return job;
   };
 
+  /** Queue the nightly set. Jobs in a lane run in queue order, so `prune` comes last. */
+  const queueBackupSet = () => {
+    const databaseJob = enqueue("backup_db");
+    for (const { kind, target } of options.nightlyTargets?.() ?? []) {
+      enqueue(kind, { target });
+    }
+    enqueue("prune");
+    return databaseJob;
+  };
+
   const runNightly = () => {
     jobs.pruneFinished(new Date(now().getTime() - FINISHED_JOB_RETENTION_MS));
-    enqueue("backup_db");
+    queueBackupSet();
+    if (now().getDay() === 0) {
+      enqueue("restore_test");
+    }
   };
 
   const scheduleNightly = () => {
@@ -186,7 +233,7 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
       const last = jobs.lastDone("backup_db");
       if (!last?.finishedAt || now().getTime() - Date.parse(last.finishedAt) > DAY_MS) {
         // The relay was down at backup time (or this is the first start): catch up now.
-        enqueue("backup_db");
+        runNightly();
       }
       scheduleNightly();
       pollTimer = setInterval(() => void kick(), POLL_MS);
@@ -205,6 +252,7 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
     },
 
     enqueue,
+    backupNow: () => (enabled ? queueBackupSet() : null),
     kick,
 
     status() {
@@ -228,40 +276,13 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
           lastError: job.lastError,
           finishedAt: job.finishedAt
         })),
-        lastError: jobs.lastRetryError()
+        lastError: jobs.lastRetryError(),
+        usage: enabled && usage ? { ...usage, capBytes: maxBytes } : null
       };
     }
   };
 }
 
-/** `backups/db/2026-11-30/relay-030000Z.db.gz` (UTC, so keys sort by time). */
-export function databaseBackupKey(at: Date): string {
-  const iso = at.toISOString();
-  const date = iso.slice(0, 10);
-  const time = iso.slice(11, 19).replace(/:/g, "");
-  return `backups/db/${date}/relay-${time}Z.db.gz`;
-}
-
-/**
- * `backup_db`: SQLite's online backup API gives a consistent snapshot while the relay keeps
- * writing (copying the live file could catch a half-written page). Then gzip, upload, verify.
- */
-export function createDatabaseBackupHandler(options: {
-  backupTo: (destination: string) => Promise<void>;
-  tempDir?: string;
-}): JobHandler {
-  return async (_job, { store, now }) => {
-    const workDir = await fs.promises.mkdtemp(path.join(options.tempDir ?? os.tmpdir(), "relay-backup-"));
-    try {
-      const snapshot = path.join(workDir, "relay.db");
-      const compressed = `${snapshot}.gz`;
-      await options.backupTo(snapshot);
-      await pipeline(fs.createReadStream(snapshot), createGzip({ level: 6 }), fs.createWriteStream(compressed));
-      const key = databaseBackupKey(now());
-      const meta = await putFileVerified(store, key, compressed);
-      return { key, size: meta.size, sha256: meta.sha256 };
-    } finally {
-      await fs.promises.rm(workDir, { recursive: true, force: true });
-    }
-  };
+function formatGiB(bytes: number): string {
+  return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
 }

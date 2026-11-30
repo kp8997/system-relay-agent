@@ -278,6 +278,12 @@ function BackupsCard() {
             <dd className="truncate font-mono text-zinc-300" title={status.location ?? undefined}>
               {status.location}
             </dd>
+            <dt className="text-zinc-500">Bucket</dt>
+            <dd className="text-zinc-200">
+              {status.usage
+                ? `${formatBytes(status.usage.bytes)} of ${formatBytes(status.usage.capBytes)} cap`
+                : "Measured at the next upload"}
+            </dd>
             <dt className="text-zinc-500">Jobs</dt>
             <dd className="text-zinc-200">
               {busy ? `${status.counts.running} running · ${status.counts.queued} queued` : "Idle"}

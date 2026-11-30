@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import type { RuntimeMode } from "../shared/health.js";
 import type { StorageBackend } from "../shared/storage.js";
+import { DEFAULT_STORAGE_MAX_BYTES } from "./storage/storageService.js";
 import {
   DEFAULT_DEV_AUTH_USER,
   normalizeTailscaleUser,
@@ -67,10 +68,27 @@ export interface StorageConfig {
   ociRegion: string | null;
   /** Hour of the day (server time, 0–23) for the nightly backup. */
   backupHour: number;
+  /** Bucket size cap; an upload that would pass it is skipped with an alert. */
+  maxBytes: number;
 }
 
 export const DEFAULT_STORAGE_BACKUP_HOUR = 3;
 export const DEFAULT_OCI_BUCKET = "relay-backups";
+
+/** "15GB", "500MB", "1.5G", or plain bytes. Units are binary (1 GB = 1024³ bytes). */
+export function parseByteSize(raw: string, name: string): number {
+  const match = /^(\d+(?:\.\d+)?)\s*(B|K|KB|KIB|M|MB|MIB|G|GB|GIB|T|TB|TIB)?$/i.exec(raw.trim());
+  if (!match) {
+    throw new Error(`Invalid ${name} value: "${raw}" (use bytes or a size like 15GB)`);
+  }
+  const unit = (match[2] ?? "B").toUpperCase()[0]!;
+  const power = { B: 0, K: 1, M: 2, G: 3, T: 4 }[unit as "B" | "K" | "M" | "G" | "T"];
+  const bytes = Math.floor(Number(match[1]) * 1024 ** power);
+  if (bytes <= 0) {
+    throw new Error(`Invalid ${name} value: "${raw}" (must be above 0)`);
+  }
+  return bytes;
+}
 
 export function loadStorageConfig(env: NodeJS.ProcessEnv): StorageConfig {
   const rawBackend = env.STORAGE_BACKEND?.trim().toLowerCase() || "off";
@@ -91,7 +109,10 @@ export function loadStorageConfig(env: NodeJS.ProcessEnv): StorageConfig {
     ociBucket: env.OCI_BUCKET?.trim() || DEFAULT_OCI_BUCKET,
     ociNamespace: env.OCI_NAMESPACE?.trim() || null,
     ociRegion: env.OCI_REGION?.trim() || null,
-    backupHour
+    backupHour,
+    maxBytes: env.STORAGE_MAX_BYTES?.trim()
+      ? parseByteSize(env.STORAGE_MAX_BYTES, "STORAGE_MAX_BYTES")
+      : DEFAULT_STORAGE_MAX_BYTES
   };
 }
 
