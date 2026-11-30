@@ -209,6 +209,25 @@ describe("storage service", () => {
     expect(db.storageJobs.counts().queued).toBe(1);
   });
 
+  it("still runs jobs queued after a check that found nothing to do", async () => {
+    const db = openDb();
+    const handler = vi.fn(async () => null);
+    const svc = createStorageService({
+      backend: "fs",
+      store: createFsObjectStore(tempDir()),
+      jobs: db.storageJobs,
+      backupHour: 3,
+      handlers: { backup_db: handler, restore_session: handler }
+    });
+    // An idle poll on both lanes (what the 30 s timer does when nothing is queued).
+    await svc.kick();
+    svc.enqueue("backup_db");
+    svc.enqueue("restore_session", { target: "s1", lane: "interactive" });
+    await svc.kick();
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(db.storageJobs.counts()).toMatchObject({ done: 2, queued: 0 });
+  });
+
   it("catches up on start when the last backup is over a day old", async () => {
     const db = openDb();
     const handler = vi.fn(async () => ({ key: "k", size: 1 }));
