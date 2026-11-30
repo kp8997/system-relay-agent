@@ -3,6 +3,8 @@ import { Duplex, PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_ALLOWED_PROXY_HOSTS,
+  DEVELOPER_PROXY_HOSTS,
+  isAllowedHost,
   isBlockedIpAddress,
   parseAllowedProxyHosts,
   ProxyDeniedError,
@@ -826,9 +828,63 @@ describe("OutboundAllowlistProxy HTTP forward proxy", () => {
   });
 });
 
+describe("Plan 23: developer hosts and wildcards", () => {
+  it("matches exact hosts and *.domain wildcards (subdomains only, no suffix spoofs)", () => {
+    const allowed = ["registry.npmjs.org", "*.githubusercontent.com"];
+    expect(isAllowedHost("registry.npmjs.org", allowed)).toBe(true);
+    expect(isAllowedHost("REGISTRY.npmjs.org", allowed)).toBe(true);
+    expect(isAllowedHost("objects.githubusercontent.com", allowed)).toBe(true);
+    expect(isAllowedHost("a.b.githubusercontent.com", allowed)).toBe(true);
+    expect(isAllowedHost("githubusercontent.com", allowed)).toBe(false);
+    expect(isAllowedHost("evilgithubusercontent.com", allowed)).toBe(false);
+    expect(isAllowedHost("githubusercontent.com.evil.io", allowed)).toBe(false);
+    expect(isAllowedHost("npmjs.org", allowed)).toBe(false);
+  });
+
+  it("allows wildcard hosts through validation but still blocks private IPs behind them", async () => {
+    const lookupPublic = vi.fn(async () => [{ address: "185.199.108.133", family: 4 }]);
+    await expect(
+      validateProxyDestination({
+        host: "release-assets.githubusercontent.com",
+        port: 443,
+        allowedHosts: ["*.githubusercontent.com"],
+        lookupAll: lookupPublic
+      })
+    ).resolves.toMatchObject({ ip: "185.199.108.133" });
+    await expect(
+      validateProxyDestination({
+        host: "evil.githubusercontent.com",
+        port: 443,
+        allowedHosts: ["*.githubusercontent.com"],
+        lookupAll: async () => [{ address: "10.0.0.5", family: 4 }]
+      })
+    ).rejects.toBeInstanceOf(ProxyDeniedError);
+  });
+
+  it("adds the developer host list by default; PROXY_DEVELOPER_HOSTS=off removes it", () => {
+    const on = loadProxyConfig({});
+    for (const host of ["registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "proxy.golang.org", "static.crates.io", "rubygems.org", "github.com", "*.githubusercontent.com", "nodejs.org"]) {
+      expect(on.allowedHosts).toContain(host);
+    }
+    expect(on.allowedHosts).toEqual(expect.arrayContaining([...DEFAULT_ALLOWED_PROXY_HOSTS]));
+    expect(loadProxyConfig({ PROXY_DEVELOPER_HOSTS: "off" }).allowedHosts).not.toContain("pypi.org");
+    // Never broad catch-alls: no bare TLD wildcards or object stores anyone can upload to.
+    expect(DEVELOPER_PROXY_HOSTS.some((host) => /^\*\.[^.]+$/.test(host))).toBe(false);
+    expect(DEVELOPER_PROXY_HOSTS).not.toContain("storage.googleapis.com");
+    expect(DEVELOPER_PROXY_HOSTS).not.toContain("*.amazonaws.com");
+  });
+
+  it("accepts wildcard entries in EXTRA_ALLOWED_PROXY_HOSTS and rejects bare *", () => {
+    expect(parseAllowedProxyHosts("*.example.dev, docs.rs")).toEqual(["*.example.dev", "docs.rs"]);
+    expect(() => parseAllowedProxyHosts("*")).toThrow(/wildcard/i);
+    expect(() => parseAllowedProxyHosts("*.com")).toThrow(/wildcard/i);
+    expect(() => parseAllowedProxyHosts("foo.*.com")).toThrow(/wildcard/i);
+  });
+});
+
 describe("OutboundAllowlistProxy configuration and lifecycle", () => {
   it("loads default PROXY_HOST, PROXY_PORT, and ALLOWED_PROXY_HOSTS and honors overrides", () => {
-    expect(loadProxyConfig({})).toMatchObject({
+    expect(loadProxyConfig({ PROXY_DEVELOPER_HOSTS: "off" })).toMatchObject({
       host: "127.0.0.1",
       port: 3128,
       allowedHosts: [...DEFAULT_ALLOWED_PROXY_HOSTS]
@@ -838,6 +894,7 @@ describe("OutboundAllowlistProxy configuration and lifecycle", () => {
       loadProxyConfig({
         PROXY_HOST: "0.0.0.0",
         PROXY_PORT: "8118",
+        PROXY_DEVELOPER_HOSTS: "off",
         ALLOWED_PROXY_HOSTS: " generativelanguage.googleapis.com , accounts.google.com "
       })
     ).toMatchObject({
@@ -855,6 +912,7 @@ describe("OutboundAllowlistProxy configuration and lifecycle", () => {
 
     expect(
       loadProxyConfig({
+        PROXY_DEVELOPER_HOSTS: "off",
         EXTRA_ALLOWED_PROXY_HOSTS: " api.github.com , github.com, generativelanguage.googleapis.com "
       })
     ).toMatchObject({

@@ -3,6 +3,7 @@ import net, { type AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import {
   DEFAULT_ALLOWED_PROXY_HOSTS,
+  DEVELOPER_PROXY_HOSTS,
   resolveProviderEgressHosts,
   parseAllowedProxyHosts,
   ProxyDeniedError,
@@ -608,6 +609,11 @@ export function loadProxyConfig(env: NodeJS.ProcessEnv = process.env): ProxyConf
       throw new Error("ALLOWED_PROXY_HOSTS must include at least one valid hostname");
     }
     allowedHosts = parsedHosts;
+  }
+
+  // Plan 23: registries, toolchains and docs for any language (PROXY_DEVELOPER_HOSTS=off drops them).
+  if (env.PROXY_DEVELOPER_HOSTS?.trim().toLowerCase() !== "off") {
+    allowedHosts = Array.from(new Set([...allowedHosts, ...DEVELOPER_PROXY_HOSTS]));
   }
 
   const rawExtraHosts = env.EXTRA_ALLOWED_PROXY_HOSTS;

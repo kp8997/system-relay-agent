@@ -791,6 +791,22 @@ async function handleMessage(msg) {
         });
         extraChunks.push(`Install=${formatPermissionOutcome(res)} `);
       }
+      if (currentPromptText.includes("[NEED_APPROVAL_TWO_DEPS]")) {
+        for (const [index, command] of ["pnpm add left-pad", "pip install requests"].entries()) {
+          const res = await sendClientRequest("session/request_permission", {
+            sessionId: targetSessionId,
+            toolCall: {
+              toolCallId: `perm-dep-${index + 1}`,
+              toolName: "run_command",
+              kind: "execute",
+              title: command,
+              rawInput: { command }
+            },
+            options: DEFAULT_PERMISSION_OPTIONS
+          });
+          extraChunks.push(`Dep${index + 1}=${formatPermissionOutcome(res)} `);
+        }
+      }
       if (currentPromptText.includes("[NEED_APPROVAL_TIER2]")) {
         const res = await sendClientRequest("session/request_permission", {
           sessionId: targetSessionId,

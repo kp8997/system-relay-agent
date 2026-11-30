@@ -1,6 +1,6 @@
 # 23 — Sandbox workbench: let agents install, build and test by themselves
 
-Status: PR A built (2026-11-30); B–D agreed, not built. The Autonomous AI Database ideas move to
+Status: PR A built (2026-11-30); PR B1 built (developer hosts, wildcards, install grant); B2–D in progress. The Autonomous AI Database ideas move to
 plan 24.
 
 ## Why
@@ -47,6 +47,7 @@ who reaches the app, not what the agent is tricked into. Layers:
 | --- | --- |
 | A (this) | Lean base image: python3 + venv, `uv`, `build-essential`, `jq`, `ripgrep`, `unzip`, `xz-utils`. Per-repo **toolbox** volume `system-relay-toolbox-<repo>-<hash>` at `/toolbox`: npm/pip/uv/go/cargo caches, `npm -g` prefix, `pip --user`, `uv tool`, `go install`, `GEM_HOME`; PATH = system dirs, then toolbox bins. `/tmp` 1 GB and executable (`SANDBOX_TMP_SIZE`). Defaults 4 GB / 2 CPUs / 1024 processes. `SANDBOX_TOOLBOX=off` restores /tmp caches. |
 | B | Network: built-in developer host list (npm, PyPI + files, Go proxy/sum, crates, RubyGems, GitHub incl. release and raw downloads, common docs), wildcard entries (`*.githubusercontent.com`), and a one-time "Allow `<host>` for repo X?" prompt when the agent hits a blocked host, remembered per repo in the relay DB. The proxy learns which session/repo a request comes from. |
+| B1 | The developer host list and `*.domain` wildcards in the proxy (`PROXY_DEVELOPER_HOSTS`, default on). "Allow installs for Session" on new-dependency prompts: the relay stores a narrow `@new-dependency` grant (not the whole shell tool, even though installs are tier 2) and keeps telling the agent "once", so later installs come back to the relay, which approves them unless the command also deletes, pushes or uses sudo. |
 | C | Per-repo sandbox image: the repo declares `.relay/sandbox.Dockerfile` (FROM the base image). The relay builds it, and asks the user to approve it whenever its content changes (hash), since the agent can edit it. |
 | D | Service containers per repo (Postgres, Redis…) on the sandbox's internal network, declared and approved the same way as C. |
 
@@ -58,5 +59,5 @@ who reaches the app, not what the agent is tricked into. Layers:
   23 GB host, but limits are caps, not reservations.
 - Toolbox volumes are caches: not backed up. They grow with use; a later cleanup can drop volumes
   of repos that no longer exist (they're named by repo + hash).
-- Until PR B, add hosts by hand: `EXTRA_ALLOWED_PROXY_HOSTS=api.github.com,github.com,
-  registry.npmjs.org,objects.githubusercontent.com,release-assets.githubusercontent.com`.
+- Since B1 the hosts once added by hand (`api.github.com`, `github.com`, `registry.npmjs.org`,
+  `*.githubusercontent.com`) are built in; `EXTRA_ALLOWED_PROXY_HOSTS` can be emptied.

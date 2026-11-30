@@ -188,8 +188,8 @@ describe("provider secrets in the sandbox", () => {
 });
 
 describe("per-provider egress allowlist", () => {
-  it("defaults to Antigravity's hosts only", () => {
-    expect(loadProxyConfig({}).allowedHosts).toEqual([...DEFAULT_ALLOWED_PROXY_HOSTS]);
+  it("defaults to Antigravity's hosts only (plus developer hosts unless off)", () => {
+    expect(loadProxyConfig({ PROXY_DEVELOPER_HOSTS: "off" }).allowedHosts).toEqual([...DEFAULT_ALLOWED_PROXY_HOSTS]);
     expect(loadProxyConfig({}).allowedHosts).not.toContain("api.anthropic.com");
   });
 
@@ -211,7 +211,7 @@ describe("per-provider egress allowlist", () => {
 describe("verification proxy port", () => {
   it("is off by default and adds the npm registry only on its own port", () => {
     expect(loadProxyConfig({}).verify).toBeNull();
-    const config = loadProxyConfig({ PROXY_PORT: "3128", VERIFY_PROXY_PORT: "3129" });
+    const config = loadProxyConfig({ PROXY_PORT: "3128", VERIFY_PROXY_PORT: "3129", PROXY_DEVELOPER_HOSTS: "off" });
     expect(config.allowedHosts).not.toContain("registry.npmjs.org");
     expect(config.verify).toEqual({
       port: 3129,

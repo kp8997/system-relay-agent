@@ -150,7 +150,7 @@ import {
 } from "./documents.js";
 import { createSessionEventBus, type SessionEventBus } from "./eventBus.js";
 import { createNotificationHub } from "./notificationHub.js";
-import { autoApproves } from "./autonomy.js";
+import { autoApproves, isNewDependencyCommand, NEW_DEPENDENCY_GRANT } from "./autonomy.js";
 import { createBackgroundTaskTracker } from "./backgroundTaskTracker.js";
 import {
   createDockerAgentStorageRunner,
@@ -3789,12 +3789,16 @@ function createRelayAppWithResolvedRuntime(
             // Task sessions follow the task's autonomy; chat sessions their own (plan 22).
             // Both are read fresh, so changing them mid-turn applies to the next request.
             const taskAutonomy = currentTaskAutonomy();
+            const newDependency = Boolean(
+              classification.command && isNewDependencyCommand(classification.command)
+            );
             const autoApproved = autoApproves(
               {
                 task: taskAutonomy,
                 session: taskAutonomy === null ? db.getSessionAutonomy(sessionId) : null
               },
-              classification
+              classification,
+              { newDependencies: db.isToolApprovedForSession(sessionId, NEW_DEPENDENCY_GRANT) }
             );
 
             let decision: ApprovalDecision;
@@ -3817,6 +3821,8 @@ function createRelayAppWithResolvedRuntime(
                 targetPaths: classification.targetPaths,
                 resolvedPaths: classification.resolvedPaths,
                 ...(classification.command ? { command: classification.command } : {}),
+                // "Allow for this session" on an install grants installs only (plan 23).
+                ...(newDependency ? { newDependency: true, sessionGrant: NEW_DEPENDENCY_GRANT } : {}),
                 ...(notePreview
                   ? {
                       noteProposal: {
@@ -3869,7 +3875,12 @@ function createRelayAppWithResolvedRuntime(
               }
             }
 
-            return buildPermissionOutcome(params, decision);
+            // A narrow session grant is kept by the relay; the agent is told "once" so it keeps
+            // asking, instead of remembering "always" for the whole tool.
+            return buildPermissionOutcome(
+              params,
+              decision === "approve_session" && newDependency ? "approve" : decision
+            );
           },
           async onQuestionRequest(params) {
             if (abortController.signal.aborted) {
@@ -4609,7 +4620,8 @@ function createRelayAppWithResolvedRuntime(
         ...(typeof detail.command === "string" ? { command: detail.command } : {}),
         ...(detail.noteProposal ? { noteProposal: detail.noteProposal } : {})
       };
-      if (!autoApproves({ task: null, session: autonomy }, request)) {
+      const grants = { newDependencies: db.isToolApprovedForSession(sessionId, NEW_DEPENDENCY_GRANT) };
+      if (!autoApproves({ task: null, session: autonomy }, request, grants)) {
         continue;
       }
       const outcome = db.resolveApproval(sessionId, approval.id, "approve");

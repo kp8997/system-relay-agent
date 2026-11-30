@@ -53,6 +53,45 @@ export function resolveProviderEgressHosts(providerIds: readonly string[]): stri
   return [...hosts];
 }
 
+/**
+ * Plan 23: package registries, toolchain downloads and docs that ordinary development needs, for
+ * any language. Read-mostly hosts only: no general object stores or paste sites anyone can upload
+ * to. `*.domain` matches subdomains (not the domain itself). PROXY_DEVELOPER_HOSTS=off drops it.
+ */
+export const DEVELOPER_PROXY_HOSTS: readonly string[] = [
+  // JavaScript
+  "registry.npmjs.org",
+  "registry.yarnpkg.com",
+  "nodejs.org", // node-gyp headers, Node downloads
+  // Python
+  "pypi.org",
+  "files.pythonhosted.org",
+  // Go
+  "proxy.golang.org",
+  "sum.golang.org",
+  // Rust
+  "crates.io",
+  "index.crates.io",
+  "static.crates.io",
+  "static.rust-lang.org",
+  // Ruby
+  "rubygems.org",
+  "index.rubygems.org",
+  // GitHub: clones, release downloads (prebuilt native modules), raw files
+  "github.com",
+  "api.github.com",
+  "codeload.github.com",
+  "*.githubusercontent.com",
+  // Browsers for Playwright tests
+  "cdn.playwright.dev",
+  "playwright.download.prss.microsoft.com",
+  // Docs
+  "docs.python.org",
+  "developer.mozilla.org",
+  "pkg.go.dev",
+  "docs.rs"
+];
+
 export const DEFAULT_ALLOWED_PROXY_PORTS: readonly number[] = [80, 443];
 
 export interface ResolvedAddress {
@@ -282,13 +321,44 @@ export function isBlockedIpAddress(rawIp: string): boolean {
   return true;
 }
 
-/** Parses and deduplicates a comma-separated list of proxy hostnames. */
+/** `*.example.com` only: one leading label, at least two labels after it. */
+function assertValidWildcard(host: string): void {
+  if (host.includes("*") && !/^\*\.[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) {
+    throw new Error(`Invalid wildcard host "${host}" (use *.example.com)`);
+  }
+}
+
+/**
+ * Whether `host` is allowed: an exact entry, or a `*.domain` entry it is a subdomain of.
+ * The comparison is on whole labels, so `evilexample.com` never matches `*.example.com`.
+ */
+export function isAllowedHost(
+  host: string,
+  allowedHosts: ReadonlySet<string> | readonly string[]
+): boolean {
+  const hostname = normalizeHostname(host);
+  const set = allowedHosts instanceof Set ? allowedHosts : new Set(allowedHosts);
+  if (set.has(hostname)) {
+    return true;
+  }
+  for (let dot = hostname.indexOf("."); dot !== -1; dot = hostname.indexOf(".", dot + 1)) {
+    if (set.has(`*${hostname.slice(dot)}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Parses and deduplicates a comma-separated list of proxy hostnames (`*.domain` allowed). */
 export function parseAllowedProxyHosts(rawHosts: string): string[] {
   const seen = new Set<string>();
   const hosts: string[] = [];
 
   for (const part of rawHosts.split(",")) {
     const normalized = normalizeHostname(part);
+    if (normalized) {
+      assertValidWildcard(normalized);
+    }
     if (normalized && !seen.has(normalized)) {
       seen.add(normalized);
       hosts.push(normalized);
@@ -347,7 +417,7 @@ export async function validateProxyDestinations(
   }
 
   const allowedHostSet = toNormalizedHostSet(options.allowedHosts);
-  if (!allowedHostSet.has(hostname)) {
+  if (!isAllowedHost(hostname, allowedHostSet)) {
     throw new ProxyDeniedError(`Target host "${hostname}" is not in the outbound allowlist`);
   }
 

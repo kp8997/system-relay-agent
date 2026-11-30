@@ -186,6 +186,17 @@ function readDetailStrings(detail: Record<string, unknown>): {
   return { command, targetPaths, noteProposal };
 }
 
+/**
+ * Whether a prompt offers "for this session", and its label. Tier 1 grants the tool; a request
+ * that names a narrow grant (plan 23: new dependencies) grants only that, even at tier 2.
+ */
+export function approvalSessionOption(approval: ApprovalRecord): { allowed: boolean; label: string } {
+  if (approval.detail.newDependency === true && typeof approval.detail.sessionGrant === "string") {
+    return { allowed: true, label: "Allow installs for Session" };
+  }
+  return { allowed: approval.tier === 1, label: "Approve for Session" };
+}
+
 export interface PermissionCardProps {
   approval: ApprovalRecord;
   busy?: boolean;
@@ -214,6 +225,7 @@ export function PermissionCard({
 }: PermissionCardProps) {
   const { command, targetPaths, noteProposal } = readDetailStrings(approval.detail);
   const isHighRisk = approval.tier >= 2;
+  const sessionOption = approvalSessionOption(approval);
   const hasBlockingOverlay = useHasBlockingOverlay(100);
   const [instructOpen, setInstructOpen] = useState(false);
   const [instructText, setInstructText] = useState("");
@@ -257,7 +269,7 @@ export function PermissionCard({
       if (event.key === "Enter" || event.key === "1") {
         event.preventDefault();
         onResolve(approval.id, "approve");
-      } else if (event.key === "2" && approval.tier === 1) {
+      } else if (event.key === "2" && sessionOption.allowed) {
         event.preventDefault();
         onResolve(approval.id, "approve_session");
       } else if (event.key === "3") {
@@ -272,7 +284,7 @@ export function PermissionCard({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
     approval.id,
-    approval.tier,
+    sessionOption.allowed,
     busy,
     hasBlockingOverlay,
     instructOpen,
@@ -300,9 +312,9 @@ export function PermissionCard({
           </span>
         </div>
         <span className="text-[11px] text-zinc-500">
-          {isHighRisk
-            ? "Explicit approval required"
-            : "Session option unlocks repeated calls"}
+          {sessionOption.allowed
+            ? "Session option unlocks repeated calls"
+            : "Explicit approval required"}
         </span>
       </div>
 
@@ -411,7 +423,7 @@ export function PermissionCard({
           <span>Deny</span>
         </button>
 
-        {approval.tier === 1 && (
+        {sessionOption.allowed && (
           <button
             type="button"
             disabled={busy}
@@ -419,7 +431,7 @@ export function PermissionCard({
             className="inline-flex min-h-10 cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 hover:bg-zinc-800 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
           >
             <KeycapHint label="2" />
-            <span>Approve for Session</span>
+            <span>{sessionOption.label}</span>
           </button>
         )}
 

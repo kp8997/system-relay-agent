@@ -137,10 +137,28 @@ export function isNewDependencyCommand(command: string): boolean {
     .some(segmentAddsDependency);
 }
 
+/** Session grant key stored when the user picks "Allow installs for this session". */
+export const NEW_DEPENDENCY_GRANT = "@new-dependency";
+
+/** What the user already allowed for this session beyond its autonomy level. */
+export interface SessionGrants {
+  /** "Allow installs for this session": new dependencies run without asking. */
+  newDependencies?: boolean;
+}
+
 export function autoApproves(
   autonomy: { task: TaskAutonomy | null; session: SessionAutonomy | null },
-  request: AutonomyRequest
+  request: AutonomyRequest,
+  grants: SessionGrants = {}
 ): boolean {
+  if (
+    grants.newDependencies &&
+    request.command &&
+    isNewDependencyCommand(request.command) &&
+    !isAlwaysAskCommand(request.command)
+  ) {
+    return true;
+  }
   if (autonomy.task) {
     return (
       autonomy.task === "full" ||
