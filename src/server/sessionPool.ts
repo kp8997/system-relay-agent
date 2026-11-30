@@ -239,6 +239,8 @@ export class WarmAcpSessionPool implements AgentRuntime {
         initialEffort: input.effort,
         initialAcpConfig: input.acpConfig,
         initialRepoName: input.repoName,
+        resumeAgentSessionId: input.agentSessionId,
+        onAgentSession: input.onAgentSession,
         extractProviderMeta: extractMeta
           ? (initRes, newSessionRes) => extractMeta(providerId, initRes, newSessionRes)
           : undefined,

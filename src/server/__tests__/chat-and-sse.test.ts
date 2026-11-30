@@ -582,7 +582,7 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
     }
   });
 
-  it("retains prior turn context across multi-turn and reopened SQLite sessions", async () => {
+  it("keeps the agent session across multi-turn and reopened SQLite sessions", async () => {
     const tempDir = makeTempDir("relay-multiturn-");
     const reposRoot = createWorkspaceWithRepos(["wogi"]);
     const dbPath = path.join(tempDir, "relay.db");
@@ -635,6 +635,8 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
     const db2 = createDatabase(dbPath);
     try {
       const app2 = createRelayApp({ config: createTestConfig(reposRoot, { dbPath }), db: db2 });
+      // The agent's own session ID survives the restart, so turn 2 reopens it (plan 20).
+      expect(db2.getAgentSessionId(sessionId)).toEqual(expect.any(String));
       const detailBeforeTurn2 = (await (
         await app2.request(`/api/sessions/${sessionId}`, { headers: AUTH_HEADERS })
       ).json()) as { latestEventId: number };
@@ -655,7 +657,9 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       const doneEvent = turn2Events.at(-1);
       expect(doneEvent?.type).toBe("turn_done");
       if (doneEvent?.type === "turn_done") {
-        expect(doneEvent.payload.message.content).toContain("Remember keyword BANANA");
+        // The reopened agent session holds turn 1 itself, so no history summary is pasted in.
+        // (The fallback that pastes history when reopening fails is covered in session-pool.)
+        expect(doneEvent.payload.message.content).not.toContain("Previous conversation context");
         expect(doneEvent.payload.message.content).toContain("What keyword did I mention?");
       }
     } finally {
@@ -1554,6 +1558,8 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       expect(earlierRetry.status).toBe(409);
 
       // Revert turn #2, then revert turn #1 (preserving attachment in pendingAttachments)
+      // A revert forgets the agent's session: its transcript still has the removed turns.
+      expect(db.getAgentSessionId(session.id)).toEqual(expect.any(String));
       const revert2 = await app.request(`/api/sessions/${session.id}/messages/${u2.id}/revert`, {
         method: "POST",
         headers: AUTH_HEADERS
@@ -1562,6 +1568,7 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
       const rev2Body = (await revert2.json()) as RevertMessageResponse;
       expect(rev2Body.restoredContent).toBe("Second turn text");
       expect(rev2Body.removedMessageIds).toHaveLength(2);
+      expect(db.getAgentSessionId(session.id)).toBeNull();
 
       const revert1 = await app.request(`/api/sessions/${session.id}/messages/${u1.id}/revert`, {
         method: "POST",
