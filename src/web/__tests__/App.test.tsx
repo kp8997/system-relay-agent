@@ -1926,3 +1926,52 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
     }
   });
 });
+
+describe("reload during a running turn (plan 24)", () => {
+  it("shows the reply text the turn has written so far", async () => {
+    globalThis.indexedDB = createPersistentFakeIndexedDb();
+    const reposRoot = createWorkspaceRepos(["alpha"]);
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+    attachAppFetch(app);
+    try {
+      const user = userEvent.setup();
+      const firstMount = render(<App />);
+      await user.click(await screen.findByRole("button", { name: "New conversation" }));
+      await waitFor(() => {
+        expect(screen.getByRole("option", { name: "alpha" })).toBeInTheDocument();
+      });
+      await user.type(screen.getByLabelText(/session title/i), "Reload mid-turn");
+      await user.click(screen.getByRole("button", { name: /new session/i }));
+      await user.type(await screen.findByLabelText(/prompt/i), "[[SLOW_STREAM]");
+      await user.click(screen.getByRole("button", { name: /^send$/i }));
+      expect(await screen.findByText(/chunk-3 /)).toBeInTheDocument();
+
+      // Reload while the turn is still running. A big session loads slowly, so live events
+      // from the running turn reach the page before the session itself.
+      firstMount.unmount();
+      resetCursorStoreForTests();
+      vi.restoreAllMocks();
+      const appFetch = attachAppFetch(app).getMockImplementation()!;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const response = await appFetch(input, init);
+        if (/\/api\/sessions\/[^/?]+(\?|$)/.test(url) && (init?.method ?? "GET") === "GET") {
+          // The server has taken its snapshot; the response arrives late.
+          await new Promise((resolve) => setTimeout(resolve, 400));
+        }
+        return response;
+      });
+      render(<App />);
+      expect(await screen.findByRole("button", { name: /^cancel$/i })).toBeInTheDocument();
+      // The text from before the reload is back, and new chunks keep appending after it,
+      // each once and in order.
+      const reply = await screen.findByText(/chunk-1 chunk-2 chunk-3 /);
+      await waitFor(() => expect(reply.textContent).toMatch(/chunk-12 /), { timeout: 3000 });
+      const numbers = [...(reply.textContent ?? "").matchAll(/chunk-(\d+)/g)].map((match) => Number(match[1]));
+      expect(numbers).toEqual(numbers.map((_, index) => index + 1));
+    } finally {
+      db.close();
+    }
+  });
+});

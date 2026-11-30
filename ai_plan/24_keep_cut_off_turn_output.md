@@ -34,6 +34,13 @@ reply text written so far (only tool calls and thinking came back).
    stored. The UI shows "Stopped by …" under the reply and offers Retry / Revert as for a failed
    reply.
 4. **Reload during a turn:** `GetSessionResponse.activeTurnText` returns the reply text so far.
+   Follow-up after testing on production: the page reopens the event stream from its saved cursor
+   while the session loads. On a big session the snapshot arrives after newer live events, and the
+   page then discarded the whole snapshot (text, tool calls, running state). Live events now wait
+   until the session has loaded; events up to its `latestEventId` are treated as already loaded,
+   which also stops text replayed during the reload from showing twice.
+   The page, service worker and manifest are served with `Cache-Control: no-cache`, so a browser
+   (iOS home screen app) checks for the new app after a deploy instead of running a cached one.
 5. **Usage badges are matched by `messageId`.** They used to be matched by position, which would
    shift once replies without usage exist. Old rows without an ID keep the positional fallback.
 

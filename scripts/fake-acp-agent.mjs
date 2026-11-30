@@ -514,6 +514,20 @@ async function handleMessage(msg) {
 
     const repoLabel = path.basename(sessionCwd) || sessionCwd;
 
+    // Keeps writing small chunks for a few seconds, like a real agent mid-reply.
+    if (currentPromptText.includes("[SLOW_STREAM]")) {
+      for (let step = 1; step <= 60; step += 1) {
+        if (turnCancelled) {
+          send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled" } });
+          return;
+        }
+        emitTextChunk(targetSessionId, `chunk-${step} `);
+        await delay(50);
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
     if (currentPromptText.includes("[SLOW_CANCEL]")) {
       emitTextChunk(targetSessionId, `[${repoLabel}] Working... `);
       for (let step = 0; step < 150; step += 1) {

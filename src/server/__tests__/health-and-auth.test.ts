@@ -209,6 +209,10 @@ describe("TailscaleAuthGuard and GET /api/health", () => {
     const rootResponse = await app.request("/");
     expect(rootResponse.status).toBe(200);
     await expect(rootResponse.text()).resolves.toContain("PWA Shell");
+    // Browsers must check for a new app after a deploy instead of reusing a cached page.
+    expect(rootResponse.headers.get("Cache-Control")).toBe("no-cache");
+    const deepLink = await app.request("/sessions/abc");
+    expect(deepLink.headers.get("Cache-Control")).toBe("no-cache");
 
     const unknownApiResponse = await app.request("/api/unknown", {
       headers: { "Tailscale-User-Login": "owner@example.com" }

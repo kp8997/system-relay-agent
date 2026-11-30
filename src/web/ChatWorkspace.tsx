@@ -1168,6 +1168,11 @@ export function ChatWorkspace() {
     let detailLatestEventId = 0;
     let detailCompletedAssistantTurn = false;
     let highestAppliedLiveEventId = 0;
+    // Live events wait until the session has loaded: the snapshot already contains every event
+    // up to its latestEventId (including a running turn's text and activity), so only newer
+    // events apply. Otherwise a slow load loses the snapshot or repeats text (plan 24).
+    let detailSettled = false;
+    const heldEvents: SessionEvent[] = [];
     let attemptController: AbortController | null = null;
     let wakeBackoff: (() => void) | null = null;
     let wakeRequested = false;
@@ -1261,14 +1266,17 @@ export function ChatWorkspace() {
     };
 
     const handleSessionEvent = (event: SessionEvent) => {
+      if (!detailSettled) {
+        heldEvents.push(event);
+        return;
+      }
       if (seenEventIds.has(event.id)) {
         return;
       }
       seenEventIds.add(event.id);
       recordCursor(event.id);
       highestAppliedLiveEventId = Math.max(highestAppliedLiveEventId, event.id);
-      const isHistoricalAlreadyLoaded =
-        detailCompletedAssistantTurn && event.id <= detailLatestEventId;
+      const isHistoricalAlreadyLoaded = event.id <= detailLatestEventId;
 
       if (
         event.type === "user_message" ||
@@ -1708,6 +1716,13 @@ export function ChatWorkspace() {
           return;
         }
         setTurnError(error instanceof Error ? error.message : "Failed to load session");
+      } finally {
+        if (!controller.signal.aborted) {
+          detailSettled = true;
+          for (const event of heldEvents.splice(0)) {
+            handleSessionEvent(event);
+          }
+        }
       }
     })();
 

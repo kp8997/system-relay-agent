@@ -5182,6 +5182,16 @@ function createRelayAppWithResolvedRuntime(
   if (config.staticDir && fs.existsSync(path.join(config.staticDir, "index.html"))) {
     const staticDir = config.staticDir;
     const relativeRoot = path.relative(process.cwd(), staticDir) || ".";
+    // The page, service worker and manifest must be checked on every load, or a browser (iOS
+    // home screen apps especially) keeps running the old app after a deploy. Bundles are hashed.
+    // Set after serveStatic builds its response: its onFound hook runs too late for headers.
+    app.use("/*", async (c, next) => {
+      await next();
+      const isHtml = c.res.headers.get("Content-Type")?.startsWith("text/html") ?? false;
+      if (isHtml || /(^|\/)sw\.js$|\.webmanifest$/.test(c.req.path)) {
+        c.res.headers.set("Cache-Control", "no-cache");
+      }
+    });
     app.use(
       "/*",
       serveStatic({
@@ -5192,6 +5202,7 @@ function createRelayAppWithResolvedRuntime(
       if (c.req.path.startsWith("/api/")) {
         return c.notFound();
       }
+      c.header("Cache-Control", "no-cache");
       return c.html(fs.readFileSync(path.join(staticDir, "index.html"), "utf8"));
     });
   }
