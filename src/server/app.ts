@@ -108,7 +108,8 @@ import {
   DEFAULT_DOC_MAX_TOTAL_BYTES,
   DEFAULT_UPLOADED_DOCS_ROOT,
   loadSandboxConfig,
-  type ServerConfig
+  type ServerConfig,
+  DEFAULT_AGENT_SESSION_RETENTION_DAYS
 } from "./config.js";
 import type { RelayDatabase } from "./db.js";
 import {
@@ -129,6 +130,12 @@ import {
 import { createSessionEventBus, type SessionEventBus } from "./eventBus.js";
 import { createNotificationHub } from "./notificationHub.js";
 import { createBackgroundTaskTracker } from "./backgroundTaskTracker.js";
+import {
+  createDockerAgentStorageRunner,
+  deleteAgentSessions,
+  sweepOrphanAgentSessions,
+  type AgentStorageRunner
+} from "./agentStorage.js";
 import { extractMarkdownPathsFromToolText, extractTurnArtifacts } from "./artifacts.js";
 import { classifyPermissionRequest, type SessionPathScope } from "./pathGuard.js";
 import {
@@ -255,6 +262,8 @@ export interface RelayAppDependencies {
   driveFetch?: typeof fetch;
   /** Host/container metrics for the Monitor tab (tests inject a fake). */
   serverMetrics?: ServerMetricsCollector;
+  /** Runs agent-volume file work (plan 20); defaults to a helper container in docker-acp mode. */
+  agentStorageRunner?: AgentStorageRunner | null;
 }
 
 export interface RunningRelayServer {
@@ -646,7 +655,8 @@ function createRelayAppWithResolvedRuntime(
     pushSend,
     verificationContainerRunner,
     driveFetch,
-    serverMetrics: providedServerMetrics
+    serverMetrics: providedServerMetrics,
+    agentStorageRunner: providedAgentStorageRunner
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -700,6 +710,85 @@ function createRelayAppWithResolvedRuntime(
   // Plan 20: while draining for a restart, no new turn starts; interrupted ones resume after.
   let draining = false;
   const interruptedForRestart = new Set<string>();
+
+  // ---- Plan 20: the agents' saved sessions on their home volumes -------------------------
+  const agentStorageRunner: AgentStorageRunner | null =
+    providedAgentStorageRunner !== undefined
+      ? providedAgentStorageRunner
+      : config.runtimeMode === "docker-acp" && config.sandbox
+        ? createDockerAgentStorageRunner(config.sandbox)
+        : null;
+  const agentStorageFor = (providerId: string) =>
+    providerRegistry.get(providerId)?.sessionStorage?.({ oauthVolume: config.sandbox?.oauthVolume }) ?? null;
+
+  /** Delete an agent's saved session in the background (its relay session is gone). */
+  const forgetAgentSession = (providerId: string, agentSessionId: string): void => {
+    const storage = agentStorageFor(providerId);
+    if (!agentStorageRunner || !storage) {
+      return;
+    }
+    void deleteAgentSessions(agentStorageRunner, storage, [agentSessionId]).catch((error: unknown) => {
+      console.warn(`Couldn't delete ${providerId} session ${agentSessionId}:`, error);
+    });
+  };
+
+  /** Daily: expire idle agent sessions, then sweep orphans no relay session points to. */
+  const runAgentStorageMaintenance = async (): Promise<void> => {
+    if (!agentStorageRunner) {
+      return;
+    }
+    const retentionDays = config.agentStorage?.retentionDays ?? DEFAULT_AGENT_SESSION_RETENTION_DAYS;
+    if (retentionDays > 0) {
+      const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
+      for (const idle of db.listIdleAgentSessions(cutoff)) {
+        const storage = agentStorageFor(idle.providerId);
+        if (!storage) {
+          continue;
+        }
+        try {
+          await deleteAgentSessions(agentStorageRunner, storage, [idle.agentSessionId]);
+          // The chat stays; reopening it later starts a new agent session with the summary.
+          db.setAgentSessionId(idle.sessionId, null);
+        } catch (error) {
+          console.warn(`Couldn't expire ${idle.providerId} session ${idle.agentSessionId}:`, error);
+        }
+      }
+    }
+    const storages = providerRegistry
+      .list()
+      .map((adapter) => ({ providerId: adapter.id, storage: agentStorageFor(adapter.id) }))
+      .filter((item): item is { providerId: string; storage: NonNullable<typeof item.storage> } => item.storage !== null);
+    const mode = config.agentStorage?.sweep ?? "on";
+    const results = await sweepOrphanAgentSessions({
+      runner: agentStorageRunner,
+      storages,
+      referencedIds: db.listAgentSessionIds(),
+      nowMs: Date.now(),
+      minAgeMs: 24 * 60 * 60 * 1000,
+      mode
+    });
+    for (const result of results) {
+      if (result.orphanIds.length > 0) {
+        console.log(
+          `Agent storage sweep (${mode}): ${result.orphanIds.length} orphaned ${result.providerId} session(s)${mode === "dry-run" ? " would be deleted" : " deleted"}`
+        );
+      }
+    }
+  };
+  let agentStorageTimers: NodeJS.Timeout[] = [];
+  if (agentStorageRunner) {
+    const runSafely = () => {
+      void runAgentStorageMaintenance().catch((error: unknown) => {
+        console.warn("Agent storage maintenance failed:", error);
+      });
+    };
+    // A minute after startup (not during a deploy's busy start), then daily.
+    const first = setTimeout(runSafely, 60_000);
+    const daily = setInterval(runSafely, 24 * 60 * 60 * 1000);
+    first.unref?.();
+    daily.unref?.();
+    agentStorageTimers = [first, daily];
+  }
   // Runtime-provided controls ("Keep going") for running turns, keyed by session.
   const turnControlsBySession = new Map<string, TurnControls>();
   const pendingApprovalWaiters = new Map<string, PendingApprovalWaiter>();
@@ -2786,11 +2875,15 @@ function createRelayAppWithResolvedRuntime(
     }
 
     await activeRuntime?.invalidateSession?.(sessionId);
+    const agentSessionId = db.getAgentSessionId(sessionId);
     const deleted = db.deleteSession(sessionId);
     if (!deleted) {
       return c.json(errorBody("not_found", "Session not found"), 404);
     }
     attachmentStore.deleteSessionDirectory(sessionId);
+    if (agentSessionId) {
+      forgetAgentSession(detail.session.providerId, agentSessionId);
+    }
     const payload: DeleteSessionResponse = { deleted: true, id: sessionId };
     return c.json(payload, 200);
   });
@@ -4593,6 +4686,9 @@ function createRelayAppWithResolvedRuntime(
     app,
     drain,
     dispose: () => {
+      for (const timer of agentStorageTimers) {
+        clearTimeout(timer);
+      }
       taskRunnerRef.current?.dispose();
       unsubscribePush();
       notificationHub.dispose();

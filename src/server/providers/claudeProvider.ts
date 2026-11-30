@@ -86,6 +86,15 @@ export function createClaudeProviderAdapter(
       }
     },
 
+    // Claude Code files transcripts by working directory: projects/<cwd as -path->/<id>.jsonl,
+    // plus a <id>/ folder for subagent transcripts.
+    sessionStorage: () => ({
+      volume: configVolume,
+      sessionPaths: ["projects/*/{id}.jsonl", "projects/*/{id}"],
+      indexGlob: "projects/*/*.jsonl",
+      indexSuffix: ".jsonl"
+    }),
+
     buildLaunchSpec(ctx: ProviderLaunchContext): ProviderLaunchSpec {
       const image = ctx.image?.trim() || options.defaultImage?.trim();
       return {

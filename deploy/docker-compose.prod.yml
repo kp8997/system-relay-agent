@@ -107,6 +107,10 @@ services:
       # Plan 20: on deploy, running turns get this long to finish; the rest continue after the
       # restart. 0 = interrupt at once. Keep stop_grace_period above it.
       RELAY_DRAIN_TIMEOUT_MS: ${RELAY_DRAIN_TIMEOUT_MS:-30000}
+      # Plan 20: agents' saved sessions. Expire after N idle days (0 = never); the daily orphan
+      # sweep can be "on", "dry-run" (log only) or "off".
+      AGENT_SESSION_RETENTION_DAYS: ${AGENT_SESSION_RETENTION_DAYS:-30}
+      AGENT_SESSION_SWEEP: ${AGENT_SESSION_SWEEP:-on}
       RUNTIME_MODE: ${RUNTIME_MODE:-docker-acp}
       SANDBOX_IMAGE: ${SANDBOX_IMAGE:-system-relay-sandbox:latest}
       SANDBOX_NETWORK: ${SANDBOX_NETWORK:-system-relay-internal}

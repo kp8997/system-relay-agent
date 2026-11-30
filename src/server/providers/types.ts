@@ -13,6 +13,21 @@ export interface ProviderLaunchContext {
   addDirs: readonly string[];
 }
 
+/**
+ * Where an agent keeps its saved sessions on its home volume (plan 20), so the relay can delete
+ * one with its relay session, expire old ones and sweep orphans. Paths are relative to the
+ * volume root and may use shell globs; `{id}` stands for the agent's session ID.
+ */
+export interface AgentSessionStorage {
+  /** Docker volume mounted as the agent's home. */
+  volume: string;
+  /** Everything that belongs to one session. */
+  sessionPaths: string[];
+  /** Matches exactly one file per session; the ID is its file name minus `indexSuffix`. */
+  indexGlob: string;
+  indexSuffix: string;
+}
+
 export interface ProviderLaunchSpec {
   image?: string;
   command: string[];
@@ -151,6 +166,8 @@ export interface AgentProviderAdapter {
   /** Sign-in from `.env` (optional; providers without it rely on their credential volume). */
   readonly credentials?: ProviderCredentialSpec;
 
+  /** Where this agent keeps saved sessions, for cleanup. Omit if it keeps none. */
+  sessionStorage?(ctx: { oauthVolume?: string }): AgentSessionStorage | null;
   buildLaunchSpec(ctx: ProviderLaunchContext): ProviderLaunchSpec;
   extractProviderMeta(initResult: unknown, newSessionResult: unknown): ProviderMeta | null;
   getStatusSnapshot?(ctx: ProviderStatusContext): Promise<ProviderStatusSnapshot>;

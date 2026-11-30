@@ -275,6 +275,10 @@ export interface RelayDatabase {
   getAgentSessionId(sessionId: string): string | null;
   /** Store or (null) forget it, e.g. after a revert so the agent doesn't keep removed turns. */
   setAgentSessionId(sessionId: string, agentSessionId: string | null): void;
+  /** Every agent session ID a relay session points to (the orphan sweep keeps these). */
+  listAgentSessionIds(): Set<string>;
+  /** Sessions with a stored agent session that haven't been updated since `cutoffIso`. */
+  listIdleAgentSessions(cutoffIso: string): Array<{ sessionId: string; providerId: string; agentSessionId: string }>;
   /** Agent-provided title; ignored once the user has renamed the session. */
   applyAgentTitle(sessionId: string, title: string): boolean;
   setSessionPinned(sessionId: string, pinned: boolean): SessionRecord | null;
@@ -1905,6 +1909,13 @@ export function createDatabase(dbPath: string): RelayDatabase {
   };
   const getAgentSessionIdStmt = db.prepare(`SELECT agent_session_id FROM sessions WHERE id = ?`);
   const setAgentSessionIdStmt = db.prepare(`UPDATE sessions SET agent_session_id = ? WHERE id = ?`);
+  const listAgentSessionIdsStmt = db.prepare(
+    `SELECT agent_session_id FROM sessions WHERE agent_session_id IS NOT NULL`
+  );
+  const listIdleAgentSessionsStmt = db.prepare(`
+    SELECT id, provider_id, agent_session_id FROM sessions
+    WHERE agent_session_id IS NOT NULL AND updated_at < ?
+  `);
   const renameSessionStmt = db.prepare(`
     UPDATE sessions SET title = ?, title_locked = 1 WHERE id = ?
   `);
@@ -2968,6 +2979,22 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     setAgentSessionId(sessionId: string, agentSessionId: string | null): void {
       setAgentSessionIdStmt.run(agentSessionId, sessionId);
+    },
+    listAgentSessionIds(): Set<string> {
+      const rows = listAgentSessionIdsStmt.all() as Array<{ agent_session_id: string }>;
+      return new Set(rows.map((row) => row.agent_session_id));
+    },
+    listIdleAgentSessions(cutoffIso: string) {
+      const rows = listIdleAgentSessionsStmt.all(cutoffIso) as Array<{
+        id: string;
+        provider_id: string;
+        agent_session_id: string;
+      }>;
+      return rows.map((row) => ({
+        sessionId: row.id,
+        providerId: row.provider_id || DEFAULT_PROVIDER_ID,
+        agentSessionId: row.agent_session_id
+      }));
     },
     renameSession(sessionId: string, title: string): SessionRecord | null {
       const result = renameSessionStmt.run(title, sessionId);

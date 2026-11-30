@@ -151,3 +151,45 @@ describe("graceful drain on deploy (plan 20)", () => {
     }
   });
 });
+
+describe("deleting a session deletes the agent's saved session (plan 20)", () => {
+  it("runs the agent's delete in the background with the stored ID", async () => {
+    const reposRoot = makeTempDir("relay-forget-repos-");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    const db = createDatabase(":memory:");
+    const calls: Array<{ volume: string; script: string }> = [];
+    const relay = createRelayAppHandle({
+      config: testConfig(reposRoot, ":memory:"),
+      db,
+      agentStorageRunner: async (volume, script) => {
+        calls.push({ volume, script });
+        return "";
+      }
+    });
+    try {
+      const created = await relay.app.request("/api/sessions", {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ repoName: "alpha" })
+      });
+      const sessionId = ((await created.json()) as { session: { id: string } }).session.id;
+      await relay.app.request(`/api/sessions/${sessionId}/messages`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ content: "Hello" })
+      });
+      await waitFor(() => lastOfType(db, sessionId, "turn_done"));
+      const agentSessionId = db.getAgentSessionId(sessionId);
+      expect(agentSessionId).toEqual(expect.any(String));
+
+      const deleted = await relay.app.request(`/api/sessions/${sessionId}`, { method: "DELETE", headers: AUTH_HEADERS });
+      expect(deleted.status).toBe(200);
+      const call = await waitFor(() => calls.find((item) => item.script.includes("rm -rf")));
+      expect(call.volume).toBe("system-relay-gemini-oauth");
+      expect(call.script).toContain(`antigravity-cli/brain/${agentSessionId}`);
+    } finally {
+      relay.dispose();
+      db.close();
+    }
+  });
+});

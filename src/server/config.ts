@@ -34,6 +34,26 @@ export const DEFAULT_DOC_MAX_FILE_BYTES = 25 * 1024 * 1024;
 export const DEFAULT_DOC_MAX_TOTAL_BYTES = 500 * 1024 * 1024;
 export const DEFAULT_SESSION_ATTACHMENTS_ROOT = "./workspace/session_attachments";
 
+export interface AgentStorageConfig {
+  /** Delete an agent's saved session after this many idle days; 0 = keep forever. */
+  retentionDays: number;
+  /** Orphan sweep: "on", "dry-run" (log only) or "off". */
+  sweep: "on" | "dry-run" | "off";
+}
+
+export const DEFAULT_AGENT_SESSION_RETENTION_DAYS = 30;
+
+function parseSweepMode(raw: string | undefined): AgentStorageConfig["sweep"] {
+  const value = raw?.trim().toLowerCase();
+  if (!value) {
+    return "on";
+  }
+  if (value === "on" || value === "dry-run" || value === "off") {
+    return value;
+  }
+  throw new Error(`Invalid AGENT_SESSION_SWEEP value: "${raw}" (use on, dry-run or off)`);
+}
+
 export interface DocumentStorageConfig {
   maxFileBytes: number;
   maxTotalBytes: number;
@@ -52,6 +72,8 @@ export interface ServerConfig {
   dbPath: string;
   reposRoot: string;
   sessionAttachmentsRoot?: string;
+  /** Plan 20: cleanup of the agents' saved sessions. Absent = defaults. */
+  agentStorage?: AgentStorageConfig;
   auth: TailscaleAuthOptions;
   runtimeMode: RuntimeMode;
   staticDir?: string;
@@ -219,6 +241,14 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): LoadedSe
     reposRoot: env.REPOS_ROOT?.trim() || "./workspace/repos",
     sessionAttachmentsRoot:
       env.SESSION_ATTACHMENTS_ROOT?.trim() || DEFAULT_SESSION_ATTACHMENTS_ROOT,
+    agentStorage: {
+      retentionDays: parseNonNegativeIntEnv(
+        env.AGENT_SESSION_RETENTION_DAYS,
+        DEFAULT_AGENT_SESSION_RETENTION_DAYS,
+        "AGENT_SESSION_RETENTION_DAYS"
+      ),
+      sweep: parseSweepMode(env.AGENT_SESSION_SWEEP)
+    },
     auth: {
       allowedTailscaleUser,
       isProduction,
