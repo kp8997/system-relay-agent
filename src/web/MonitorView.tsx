@@ -223,14 +223,14 @@ export function MonitorView() {
 
   // Mounted only while the Monitor tab is open, so polling stops when you leave it.
   useEffect(() => {
-    let timer: ReturnType<typeof setInterval> | null = null;
+    let timer: number | null = null;
     const start = () => {
       if (timer !== null || document.visibilityState === "hidden") return;
       void load();
-      timer = setInterval(() => void load(), MONITOR_POLL_MS);
+      timer = window.setInterval(() => void load(), MONITOR_POLL_MS);
     };
     const stop = () => {
-      if (timer !== null) clearInterval(timer);
+      if (timer !== null) window.clearInterval(timer);
       timer = null;
       controllerRef.current?.abort();
     };
