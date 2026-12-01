@@ -691,7 +691,8 @@ export type SessionEventType =
   | "session_reverted"
   | "turn_done"
   | "turn_error"
-  | "turn_cancelled";
+  | "turn_cancelled"
+  | "agent_session_opened";
 
 export type ArtifactKind = "file" | "mermaid" | "plan";
 
@@ -748,6 +749,11 @@ export interface SessionEventPayloadMap {
   turn_liveness: TurnLivenessPayload;
   /** `message`: what the agent had written before it was stopped, when it wrote anything. */
   turn_cancelled: { reason: string; message?: ChatMessage };
+  /**
+   * Plan 26: how a cold start opened the agent's conversation. Sent only when it matters: the
+   * old conversation was reopened, or one was stored but couldn't be (the agent got a summary).
+   */
+  agent_session_opened: { how: "resumed" | "loaded" | "new"; providerId: string };
 }
 
 export type SessionEvent<T extends SessionEventType = SessionEventType> = {
@@ -822,7 +828,7 @@ export interface TurnToolCallRecord {
 
 export interface TurnApprovalReceipt {
   id: string;
-  kind: "approval" | "question";
+  kind: "approval" | "question" | "agent_session";
   label: string;
   decision?: ApprovalDecision;
 }
@@ -1528,4 +1534,14 @@ export interface ProviderQuotaResponse {
   fetchedAt: string;
   cached: boolean;
   error?: string | null;
+}
+
+const AGENT_NAMES: Record<string, string> = { agy: "Antigravity", claude: "Claude" };
+
+/** The note shown in a turn when the relay reopened (or couldn't reopen) the agent's conversation. */
+export function formatAgentSessionReceipt(payload: SessionEventPayloadMap["agent_session_opened"]): string {
+  const name = AGENT_NAMES[payload.providerId] ?? payload.providerId;
+  return payload.how === "new"
+    ? `Started a new ${name} conversation: the old one couldn't be reopened`
+    : `Continued ${name}'s conversation`;
 }

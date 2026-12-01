@@ -63,6 +63,17 @@ function shortenCommandLine(command: string): string {
   return `${collapsed.slice(0, 69)}…`;
 }
 
+/**
+ * Titles that name the tool, not the command. Claude's first frame for a Bash call is
+ * `"Terminal"`, and later frames without a title arrive as `"Tool call"`; the command itself
+ * comes in an update. Never let these replace a real command line.
+ */
+const PLACEHOLDER_TITLES = new Set(["terminal", "tool call", "bash", "run_command", "execute", ""]);
+
+function isPlaceholderTitle(text: string | undefined): boolean {
+  return PLACEHOLDER_TITLES.has((text ?? "").trim().toLowerCase());
+}
+
 function isSettledToolStatus(rawStatus: string): boolean {
   const normalized = rawStatus.trim().toLowerCase();
   return (
@@ -147,6 +158,10 @@ export function createBackgroundTaskTracker(
     string,
     { candidate: BackgroundTaskRecord; timer?: NodeJS.Timeout }
   >();
+  /** Calls known to be commands: later frames may omit `kind` and the tool name (Claude). */
+  const commandCallIds = new Set<string>();
+  /** Output seen while a command runs: Claude sends it before a bare "completed" frame. */
+  const commandOutput = new Map<string, string>();
   let disposed = false;
 
   const emitTask = (task: BackgroundTaskRecord) => {
@@ -320,11 +335,14 @@ export function createBackgroundTaskTracker(
         return;
       }
 
-      if (toolName === "run_command" || meta.kind === "execute") {
-        const commandLine =
+      if (toolName === "run_command" || meta.kind === "execute" || commandCallIds.has(meta.callId)) {
+        commandCallIds.add(meta.callId);
+        const knownCommand =
           readStringField(rawInput, ["CommandLine", "command", "Command"]) ??
-          meta.detail ??
-          meta.title;
+          (isPlaceholderTitle(meta.detail) ? undefined : meta.detail) ??
+          (isPlaceholderTitle(meta.title) ? undefined : meta.title);
+        const commandLine = knownCommand ?? meta.title;
+        const description = readStringField(rawInput, ["description", "Description"]);
         const toolSummary = readStringField(rawInput, ["toolSummary"]);
         const isDaemon = rawInput?.IsDaemon === true;
         const waitMs = readNumberField(rawInput, ["WaitMsBeforeAsync", "waitMsBeforeAsync"]);
@@ -332,14 +350,37 @@ export function createBackgroundTaskTracker(
         const outputText =
           readStringField(rawOutput, ["output", "stderr", "stdout"]) ?? meta.contentText;
 
+        /** A later frame carries the real command: name the task after it (Claude, plan 26). */
+        const withCommand = (task: BackgroundTaskRecord): BackgroundTaskRecord =>
+          knownCommand && (isPlaceholderTitle(task.subtitle) || isPlaceholderTitle(task.title))
+            ? {
+                ...task,
+                title: toolSummary || description || shortenCommandLine(knownCommand),
+                subtitle: knownCommand
+              }
+            : task;
+
         if (!isSettledToolStatus(meta.status)) {
-          if (tasks.has(meta.callId) || pendingCommands.has(meta.callId)) {
+          if (outputText) {
+            commandOutput.set(meta.callId, outputText);
+          }
+          const pending = pendingCommands.get(meta.callId);
+          if (pending) {
+            pending.candidate = withCommand(pending.candidate);
+            return;
+          }
+          const running = tasks.get(meta.callId);
+          if (running) {
+            const named = withCommand(running);
+            if (named !== running) {
+              emitTask(named);
+            }
             return;
           }
           const candidate: BackgroundTaskRecord = {
             id: meta.callId,
             kind: "command",
-            title: toolSummary || shortenCommandLine(commandLine),
+            title: toolSummary || description || shortenCommandLine(commandLine),
             subtitle: commandLine,
             status: "running",
             startedAt: now,
@@ -360,16 +401,18 @@ export function createBackgroundTaskTracker(
         }
 
         clearPendingCommand(meta.callId);
+        const finalOutput = outputText ?? commandOutput.get(meta.callId);
+        commandOutput.delete(meta.callId);
         const existing = tasks.get(meta.callId);
         if (!existing) {
           return;
         }
         emitTask({
-          ...existing,
+          ...withCommand(existing),
           status: mapTerminalStatus(meta.status, exitCode),
           completedAt: now,
           ...(exitCode !== undefined ? { exitCode } : {}),
-          ...(outputText ? { detail: truncateTail(outputText, MAX_TASK_DETAIL_CHARS) } : {})
+          ...(finalOutput ? { detail: truncateTail(finalOutput, MAX_TASK_DETAIL_CHARS) } : {})
         });
       }
     },

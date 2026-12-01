@@ -46,6 +46,7 @@ import {
   type TurnInterruption,
   RESTART_PAUSE_REASON_PREFIX,
   RELAY_CRASH_REASON,
+  formatAgentSessionReceipt,
   type TurnToolCallRecord,
   type TurnUsageRecord,
   type TurnUsageSummary,
@@ -574,7 +575,8 @@ const EVENTS_TABLE_SQL = `
       'turn_done',
       'turn_error',
       'turn_cancelled',
-      'turn_liveness'
+      'turn_liveness',
+      'agent_session_opened'
     )
   ),
   payload_json TEXT NOT NULL,
@@ -1613,6 +1615,14 @@ export function reconstructTurnActivities(
         }
         break;
       }
+      case "agent_session_opened": {
+        current.receipts = upsertTurnReceipt(current.receipts, {
+          id: `agent-session-${event.id}`,
+          kind: "agent_session",
+          label: formatAgentSessionReceipt(event.payload)
+        });
+        break;
+      }
       case "approval_resolved": {
         const approval = event.payload.approval;
         current.receipts = upsertTurnReceipt(current.receipts, {
@@ -1822,6 +1832,29 @@ function getSchemaVersion(db: Database.Database): string | null {
  */
 const CURRENT_SCHEMA_VERSION = "11";
 
+/**
+ * Plan 26: rebuild only `events` so its type CHECK lists every current event type. Rows keep
+ * their ids (clients resume their event streams by id). Never goes through the full rebuild
+ * below: that one copies `sessions` with a fixed, older column list and would drop newer
+ * columns such as `agent_session_id`.
+ */
+function ensureEventsTableTypes(db: Database.Database): void {
+  if (!tableExists(db, "events") || eventsTableAllows(db, "agent_session_opened")) {
+    return;
+  }
+  db.pragma("foreign_keys = OFF");
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE events_v12 (${EVENTS_TABLE_SQL});
+      INSERT INTO events_v12 (id, session_id, type, payload_json, created_at)
+      SELECT id, session_id, type, payload_json, created_at FROM events ORDER BY id ASC;
+      DROP TABLE events;
+      ALTER TABLE events_v12 RENAME TO events;
+      CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id, id);
+    `);
+  })();
+}
+
 /** Whether the events table's type CHECK constraint already lists `eventType`. */
 function eventsTableAllows(db: Database.Database, eventType: string): boolean {
   const row = db
@@ -1937,6 +1970,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     tableExists(db, "notifications") &&
     eventsTableAllows(db, "turn_liveness")
   ) {
+    ensureEventsTableTypes(db);
     db.exec(AUXILIARY_TABLES_SQL);
     ensureDocumentsTasksZone(db);
     ensureSessionV11Columns(db);

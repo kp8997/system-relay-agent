@@ -172,4 +172,47 @@ describe("BackgroundTaskTracker", () => {
     expect(tracker.hasRunningTasks()).toBe(false);
     expect(tracker.getSnapshot().find((t) => t.id === "sub-2")?.status).toBe("cancelled");
   });
+
+  it("names a Claude command after its real command line and settles it on Claude's bare completed frame", () => {
+    // Production frames for one Claude Bash call (2026-12-01): the task stayed "Terminal" and
+    // only ended at turn settlement, because later frames lack `kind` and the tool name.
+    vi.useFakeTimers();
+    const emitted: BackgroundTaskRecord[] = [];
+    const tracker = createBackgroundTaskTracker({ promotionDelayMs: 1500, onTaskUpdate: (task) => emitted.push(task) });
+    const id = "toolu_01DM6gHn48dBMwLFfhW9qYaK";
+    const command = "cd /tmp/repro && pnpm install --frozen-lockfile";
+
+    tracker.onToolCall({ callId: id, toolName: "Bash", kind: "execute", title: "Terminal", status: "pending" });
+    tracker.onToolCall({ callId: id, kind: "execute", title: command, detail: command, status: "updated" });
+    tracker.onToolCall({ callId: id, kind: "execute", title: "Tool call", detail: command, status: "updated" });
+    vi.advanceTimersByTime(1600);
+    expect(emitted.at(-1)).toMatchObject({ id, status: "running", subtitle: command, title: command });
+
+    tracker.onToolCall({ callId: id, title: "Tool call", status: "updated", contentText: "Done in 4.2s" });
+    tracker.onToolCall({ callId: id, title: "Tool call", status: "completed" });
+    expect(emitted.at(-1)).toMatchObject({
+      id,
+      status: "completed",
+      title: command,
+      subtitle: command,
+      detail: "Done in 4.2s"
+    });
+    expect(tracker.hasRunningTasks()).toBe(false);
+  });
+
+  it("renames a command that was already promoted when its command line arrives", () => {
+    const emitted: BackgroundTaskRecord[] = [];
+    const tracker = createBackgroundTaskTracker({ promotionDelayMs: 1500, onTaskUpdate: (task) => emitted.push(task) });
+    tracker.onToolCall({ callId: "c1", toolName: "Bash", kind: "execute", title: "Terminal", status: "pending" });
+    tracker.onAssistantDelta();
+    expect(emitted.at(-1)).toMatchObject({ id: "c1", title: "Terminal" });
+    tracker.onToolCall({
+      callId: "c1",
+      kind: "execute",
+      title: "pnpm test",
+      status: "in_progress",
+      rawInput: { command: "pnpm test", description: "Run the test suite" }
+    });
+    expect(emitted.at(-1)).toMatchObject({ id: "c1", title: "Run the test suite", subtitle: "pnpm test" });
+  });
 });
