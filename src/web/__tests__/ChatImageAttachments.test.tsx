@@ -253,4 +253,199 @@ describe("Chat image attachments UI & MessageTurnItem lightbox", () => {
       });
     });
   });
+
+  it("uploads 6 images at once into a scrollable pending strip and sends all 6 attachmentIds", async () => {
+    const sentBodies: Array<{ content?: string; attachmentIds?: string[] }> = [];
+    let uploadCounter = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : "";
+      if (url === "/api/repos") {
+        return new Response(JSON.stringify({ repos: [{ name: "alpha" }] }), { status: 200 });
+      }
+      if (url === "/api/providers") {
+        return new Response(
+          JSON.stringify({
+            defaultProviderId: "agy",
+            providers: [
+              {
+                id: "agy",
+                displayName: "Antigravity",
+                transport: "acp",
+                isDefault: true,
+                supportsSettings: false,
+                supportsSlashCommands: true
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/skills") {
+        return new Response(JSON.stringify({ skills: [] }), { status: 200 });
+      }
+      if (url === "/api/sessions") {
+        return new Response(
+          JSON.stringify({
+            sessions: [
+              {
+                id: "sess-img-6",
+                repoName: "alpha",
+                attachedResources: [],
+                providerId: "agy",
+                acpConfig: {},
+                mode: "plan",
+                model: null,
+                effort: null,
+                title: "Multi Image Session",
+                createdAt: "2026-12-01T08:00:00Z",
+                updatedAt: "2026-12-01T08:00:00Z"
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith("/api/sessions/sess-img-6?limit=")) {
+        return new Response(
+          JSON.stringify({
+            session: {
+              id: "sess-img-6",
+              repoName: "alpha",
+              attachedResources: [],
+              providerId: "agy",
+              acpConfig: {},
+              mode: "plan",
+              model: null,
+              effort: null,
+              title: "Multi Image Session",
+              createdAt: "2026-12-01T08:00:00Z",
+              updatedAt: "2026-12-01T08:00:00Z"
+            },
+            messages: [],
+            latestEventId: 0,
+            activeTurn: false,
+            pendingApprovals: [],
+            pendingQuestions: [],
+            hasMoreMessages: false,
+            totalMessageCount: 0,
+            artifactCount: 0
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/providers/agy/capabilities") {
+        return new Response(
+          JSON.stringify({
+            providerId: "agy",
+            agentInfo: null,
+            agentCapabilities: { promptCapabilities: { image: true } },
+            supportsImagePrompt: true,
+            authMethods: [],
+            configOptions: [],
+            modes: [],
+            currentModeId: null,
+            availableCommands: [],
+            providerMeta: null,
+            fetchedAt: "2026-12-01T08:00:00Z",
+            cached: true
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/sessions/sess-img-6/attachments" && init?.method === "POST") {
+        uploadCounter += 1;
+        const idx = uploadCounter;
+        const form = init.body instanceof FormData ? init.body : null;
+        const fileEntry = form?.get("file");
+        const filename = fileEntry instanceof File && fileEntry.name ? fileEntry.name : `shot-${idx}.png`;
+        return new Response(
+          JSON.stringify({
+            attachment: {
+              id: `att-batch-${idx}`,
+              sessionId: "sess-img-6",
+              messageId: null,
+              filename,
+              mimeType: "image/png",
+              sizeBytes: 1024,
+              url: `/api/sessions/sess-img-6/attachments/att-batch-${idx}`,
+              createdAt: "2026-12-01T08:00:00Z"
+            }
+          }),
+          { status: 201 }
+        );
+      }
+      if (url === "/api/sessions/sess-img-6/messages" && init?.method === "POST") {
+        sentBodies.push(
+          JSON.parse(String(init.body ?? "{}")) as { content?: string; attachmentIds?: string[] }
+        );
+        return new Response(
+          JSON.stringify({
+            status: "accepted",
+            userMessage: {
+              id: "msg-sent-6",
+              sessionId: "sess-img-6",
+              role: "user",
+              content: "Compare all six",
+              attachments: [],
+              createdAt: "2026-12-01T08:00:00Z"
+            }
+          }),
+          { status: 202 }
+        );
+      }
+      if (url.includes("/git/status") || url.includes("/git/fetch")) {
+        return new Response(
+          JSON.stringify({
+            repoName: "alpha",
+            branch: "main",
+            upstream: null,
+            ahead: 0,
+            behind: 0,
+            clean: true,
+            files: []
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/api/sessions/sess-img-6/events")) {
+        return new Response(null, { status: 404 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    render(<ChatWorkspace />);
+
+    fireEvent.click(await screen.findByText("Multi Image Session"));
+
+    const fileInput = (await screen.findByLabelText("Upload image files")) as HTMLInputElement;
+    const files = Array.from({ length: 6 }, (_, i) =>
+      new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, i])], `shot-${i + 1}.png`, {
+        type: "image/png"
+      })
+    );
+    fireEvent.change(fileInput, { target: { files } });
+
+    const strip = await screen.findByLabelText("Pending image attachments");
+    expect(strip.className).toContain("overflow-y-auto");
+    for (let i = 1; i <= 6; i += 1) {
+      expect(await screen.findByText(`shot-${i}.png`)).toBeTruthy();
+    }
+
+    const promptInput = screen.getByLabelText("Prompt");
+    fireEvent.change(promptInput, { target: { value: "Compare all six" } });
+
+    const sendBtn = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+    await waitFor(() => {
+      expect(sendBtn.disabled).toBe(false);
+    });
+    fireEvent.click(sendBtn);
+
+    await waitFor(() => {
+      expect(sentBodies).toHaveLength(1);
+    });
+    const sentIds = sentBodies[0]?.attachmentIds ?? [];
+    expect(sentIds).toHaveLength(6);
+    expect(new Set(sentIds).size).toBe(6);
+  });
 });

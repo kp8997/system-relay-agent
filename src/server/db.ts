@@ -4,6 +4,7 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import {
   DEFAULT_PROVIDER_ID,
+  MAX_IMAGES_PER_MESSAGE,
   type ApprovalDecision,
   type ApprovalRecord,
   type ApprovalStatus,
@@ -2905,8 +2906,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
     const id = randomUUID();
     const now = new Date().toISOString();
     const attachmentIds = input.attachmentIds ? Array.from(new Set(input.attachmentIds)) : [];
-    if (attachmentIds.length > 4) {
-      throw new Error("A single message cannot include more than 4 image attachments");
+    if (attachmentIds.length > MAX_IMAGES_PER_MESSAGE) {
+      throw new Error(
+        `A single message cannot include more than ${MAX_IMAGES_PER_MESSAGE} image attachments`
+      );
     }
 
     const boundRecords: MessageAttachmentRecord[] = [];

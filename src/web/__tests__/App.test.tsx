@@ -1975,3 +1975,107 @@ describe("reload during a running turn (plan 24)", () => {
     }
   });
 });
+
+describe("Header status unification and pinned header actions", () => {
+  it("shows Relay OK · Stream reconnecting in top-left header without duplicating in chat header, and returns to Connected on : connected", async () => {
+    const reposRoot = createWorkspaceRepos(["alpha"]);
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+    const encoder = new TextEncoder();
+
+    const createRes = await app.request("/api/sessions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Tailscale-User-Login": "owner@example.com"
+      },
+      body: JSON.stringify({ repoName: "alpha", title: "Header Polish Session" })
+    });
+    expect(createRes.status).toBe(201);
+    const { session } = (await createRes.json()) as { session: { id: string } };
+    db.addMessage({ sessionId: session.id, role: "user", content: "Ping" });
+    db.addMessage({ sessionId: session.id, role: "assistant", content: "Pong" });
+
+    let eventsAttempt = 0;
+    let reconnectStreamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes(`/api/sessions/${session.id}/events`)) {
+        eventsAttempt += 1;
+        if (eventsAttempt === 1) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(encoder.encode(": connected\n\n"));
+                controller.error(new Error("Transient stream drop"));
+              }
+            }),
+            { status: 200, headers: { "Content-Type": "text/event-stream" } }
+          );
+        }
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              reconnectStreamController = controller;
+              init?.signal?.addEventListener("abort", () => {
+                try {
+                  controller.close();
+                } catch {
+                  // Ignore already closed stream
+                }
+              });
+            }
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } }
+        );
+      }
+
+      const headers = new Headers(init?.headers);
+      headers.set("Tailscale-User-Login", "owner@example.com");
+      return app.request(url, {
+        method: init?.method ?? "GET",
+        headers: Object.fromEntries(headers.entries()),
+        body: init?.body,
+        signal: init?.signal
+      });
+    });
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      const sessionBtn = await screen.findByRole("button", { name: /Header Polish Session/i });
+      await user.click(sessionBtn);
+
+      // Verify pinned right-hand header actions inside a non-wrapping outer chat header.
+      const pinnedActions = await screen.findByTestId("chat-header-pinned-actions");
+      expect(pinnedActions.className).toContain("shrink-0");
+      expect(within(pinnedActions).getByRole("button", { name: "Notifications" })).toBeInTheDocument();
+      expect(within(pinnedActions).getByRole("button", { name: "New conversation" })).toBeInTheDocument();
+      const outerChatHeader = pinnedActions.parentElement;
+      expect(outerChatHeader).not.toBeNull();
+      expect(outerChatHeader!.className).toContain("flex");
+      expect(outerChatHeader!.className).not.toContain("flex-wrap");
+
+      // Transient SSE drop shows unified status in top-left header with no duplicate chat-header pill.
+      const reconnectingBadge = await screen.findByText(/Relay OK · Stream reconnecting/);
+      expect(reconnectingBadge).toBeInTheDocument();
+      expect(screen.queryByText(/^Reconnecting/)).not.toBeInTheDocument();
+
+      // When reconnect emits `: connected\n\n` (no data events), top-left returns to Connected.
+      await waitFor(() => {
+        expect(reconnectStreamController).not.toBeNull();
+      });
+      reconnectStreamController!.enqueue(encoder.encode(": connected\n\n"));
+
+      await waitFor(() => {
+        expect(screen.getByText("Connected")).toBeInTheDocument();
+        expect(screen.queryByText(/Relay OK · Stream reconnecting/)).not.toBeInTheDocument();
+      });
+    } finally {
+      db.close();
+    }
+  });
+});

@@ -404,7 +404,16 @@ function formatAgentBadge(displayName: string, model: string | null): string {
   return model ? `${short} · ${model}` : short;
 }
 
-export function ChatWorkspace() {
+export interface SessionStreamIndicator {
+  status: "idle" | "live" | "reconnecting";
+  afterEventId: number | null;
+}
+
+export interface ChatWorkspaceProps {
+  onStreamStatusChange?: (indicator: SessionStreamIndicator) => void;
+}
+
+export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {}) {
   const [repos, setRepos] = useState<RepoSummary[]>([]);
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
   const [selectedProviderId, setSelectedProviderId] = useState<string>(DEFAULT_PROVIDER_ID);
@@ -482,6 +491,18 @@ export function ChatWorkspace() {
   const [dismissedSlashStart, setDismissedSlashStart] = useState<number | null>(null);
   const [streamStatus, setStreamStatus] = useState<"idle" | "live" | "reconnecting">("idle");
   const [reconnectingAfterId, setReconnectingAfterId] = useState<number | null>(null);
+  const onStreamStatusChangeRef = useRef(onStreamStatusChange);
+  onStreamStatusChangeRef.current = onStreamStatusChange;
+
+  useEffect(() => {
+    onStreamStatusChange?.({ status: streamStatus, afterEventId: reconnectingAfterId });
+  }, [onStreamStatusChange, reconnectingAfterId, streamStatus]);
+
+  useEffect(() => {
+    return () => {
+      onStreamStatusChangeRef.current?.({ status: "idle", afterEventId: null });
+    };
+  }, []);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [turnError, setTurnError] = useState<string | null>(null);
   /** Relay update in progress: a paused turn or a message waiting for the restart (plan 20). */
@@ -1796,6 +1817,12 @@ export function ChatWorkspace() {
           sessionId,
           afterEventId: lastEventIdRef.current,
           signal: perAttemptController.signal,
+          onOpen: () => {
+            reconnectAttempt = 0;
+            setStreamStatus("live");
+            setReconnectingAfterId(null);
+            hadStreamConnectionError = false;
+          },
           onEvent: (event) => {
             reconnectAttempt = 0;
             setStreamStatus("live");
@@ -1971,29 +1998,50 @@ export function ChatWorkspace() {
         );
       }
 
-      for (const rawFile of imageFiles.slice(0, availableSlots)) {
+      const filesToUpload = imageFiles.slice(0, availableSlots);
+      const queuedEntries = filesToUpload.map((rawFile) => {
         const localId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
         const previewUrl =
           typeof URL.createObjectURL === "function" ? URL.createObjectURL(rawFile) : "";
         if (previewUrl.startsWith("blob:")) {
           activeBlobUrlsRef.current.add(previewUrl);
         }
+        return { localId, rawFile, previewUrl };
+      });
 
-        setDraftImages((prev) => [
-          ...prev,
-          {
-            localId,
-            filename: rawFile.name,
-            previewUrl,
-            originalBytes: rawFile.size,
-            optimizedBytes: rawFile.size,
-            wasOptimized: false,
-            status: "uploading"
-          }
-        ]);
+      setDraftImages((prev) => [
+        ...prev,
+        ...queuedEntries.map((entry) => ({
+          localId: entry.localId,
+          filename: entry.rawFile.name,
+          previewUrl: entry.previewUrl,
+          originalBytes: entry.rawFile.size,
+          optimizedBytes: entry.rawFile.size,
+          wasOptimized: false,
+          status: "uploading" as const
+        }))
+      ]);
 
+      const { optimizeImageForUpload, isDirectAcpImageFile } = await import("./imageOptimizer.js");
+      if (activeSessionIdRef.current !== targetSessionId) {
+        for (const entry of queuedEntries) {
+          revokeDraftBlobUrl(entry.previewUrl);
+        }
+        return;
+      }
+
+      const seenAttachmentIds = new Set<string>(
+        draftImagesRef.current
+          .map((item) => item.attachment?.id)
+          .filter((id): id is string => Boolean(id))
+      );
+
+      const UPLOAD_CONCURRENCY = 3;
+      let nextIndex = 0;
+
+      const uploadOne = async (entry: (typeof queuedEntries)[number]) => {
+        const { localId, rawFile, previewUrl } = entry;
         try {
-          const { optimizeImageForUpload, isDirectAcpImageFile } = await import("./imageOptimizer.js");
           const optimized = await optimizeImageForUpload(rawFile);
           if (activeSessionIdRef.current !== targetSessionId) {
             revokeDraftBlobUrl(previewUrl);
@@ -2005,14 +2053,17 @@ export function ChatWorkspace() {
             void deleteSessionAttachment(targetSessionId, uploaded.id).catch(() => {});
             return;
           }
-          const isDuplicatePending = draftImagesRef.current.some(
-            (item) => item.localId !== localId && item.attachment?.id === uploaded.id
-          );
+          const isDuplicatePending =
+            seenAttachmentIds.has(uploaded.id) ||
+            draftImagesRef.current.some(
+              (item) => item.localId !== localId && item.attachment?.id === uploaded.id
+            );
           if (isDuplicatePending) {
             revokeDraftBlobUrl(previewUrl);
             setDraftImages((prev) => prev.filter((item) => item.localId !== localId));
-            continue;
+            return;
           }
+          seenAttachmentIds.add(uploaded.id);
           const needsServerPreviewUrl = !isDirectAcpImageFile(rawFile);
           if (needsServerPreviewUrl) {
             revokeDraftBlobUrl(previewUrl);
@@ -2049,7 +2100,25 @@ export function ChatWorkspace() {
             )
           );
         }
-      }
+      };
+
+      const workerCount = Math.min(UPLOAD_CONCURRENCY, queuedEntries.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (nextIndex < queuedEntries.length) {
+            const current = queuedEntries[nextIndex];
+            nextIndex += 1;
+            if (!current) {
+              continue;
+            }
+            if (activeSessionIdRef.current !== targetSessionId) {
+              revokeDraftBlobUrl(current.previewUrl);
+              continue;
+            }
+            await uploadOne(current);
+          }
+        })
+      );
     },
     [revokeDraftBlobUrl]
   );
@@ -2183,6 +2252,13 @@ export function ChatWorkspace() {
   };
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const activeAgentBadgeLabel = activeSession
+    ? formatAgentBadge(
+        providers.find((provider) => provider.id === activeSession.providerId)?.displayName ??
+          activeSession.providerId,
+        activeSession.model
+      )
+    : null;
 
   // A question the agent asked in plain text (or a relay-question block) in its latest reply.
   const lastMessage = messages.at(-1) ?? null;
@@ -3204,132 +3280,152 @@ export function ChatWorkspace() {
       </div>
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/80 px-3 py-2 sm:px-3.5 sm:py-2.5">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <IconButton
-              label="Toggle sidebar"
-              tooltip={
-                sidebarOpen ? "Hide sidebar (⌘B / Ctrl+B)" : "Show sidebar (⌘B / Ctrl+B)"
-              }
-              aria-expanded={sidebarOpen}
-              active={sidebarOpen}
-              onClick={() => setSidebarOpen((prev) => !prev)}
-            >
-              <PanelLeftIcon />
-            </IconButton>
-
-            {activeSession ? (
-              <>
-                <h2 className="min-w-0 max-w-[14rem] truncate text-sm font-semibold text-zinc-100 sm:max-w-[22rem]" title={activeSession.title}>
-                  {activeSession.title}
-                </h2>
-                {providers.length > 1 && (
-                  <span
-                    data-testid="session-agent-badge"
-                    title="This session's agent"
-                    className="hidden shrink-0 rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-300 sm:inline"
-                  >
-                    {formatAgentBadge(
-                      providers.find((provider) => provider.id === activeSession.providerId)?.displayName ??
-                        activeSession.providerId,
-                      activeSession.model
-                    )}
-                  </span>
-                )}
-                <WorkspaceScopePopover
-                  repoName={activeSession.repoName}
-                  repos={repos}
-                  attachedResources={activeSession.attachedResources}
-                  repoSyncStatus={repoSyncStatus}
-                  isSyncingRepo={isSyncingRepo}
-                  syncNotice={syncNotice}
-                  disabled={isSending || isUpdatingSession}
-                  open={workspaceScopeOpen}
-                  onOpenChange={setWorkspaceScopeOpen}
-                  showPicker={workspacePickerOpen}
-                  onShowPickerChange={setWorkspacePickerOpen}
-                  onChangeRepo={(nextRepo) => {
-                    void handleUpdateActiveSession({ repoName: nextRepo });
-                  }}
-                  onSyncRepo={() => {
-                    if (activeSession.repoName) {
-                      void syncRepository(activeSession.repoName, {
-                        force: true,
-                        allowAutoPull: !isSending,
-                        showErrors: true
-                      });
-                    }
-                  }}
-                  onAttachResource={handleAttachActive}
-                  onRemoveResource={handleRemoveActiveAttachment}
-                  onOpenResource={(resource) => {
-                    setEditorTarget({
-                      zone: resource.zone,
-                      ...(resource.zone === "repos" && activeSession.repoName
-                        ? { repoName: activeSession.repoName }
-                        : {}),
-                      path: resource.path,
-                      mode: "code",
-                      requestId: Date.now()
-                    });
-                    setActiveRailTab("files");
-                    setMainView("editor");
-                  }}
-                />
-                {streamStatus === "reconnecting" && (
-                  <span
-                    role="status"
-                    className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-950/40 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 tabular-nums"
-                  >
-                    <span className="h-1.5 w-1.5 rounded-full bg-amber-400 motion-safe:animate-pulse" />
-                    Reconnecting{reconnectingAfterId ? ` from #${reconnectingAfterId}` : "…"}
-                  </span>
-                )}
-              </>
-            ) : (
-              <span className="text-xs text-zinc-400">Select or create a session to begin</span>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            {contextUsage && (
-              <div
-                aria-label="Context window usage"
-                data-threshold={contextThreshold}
-                className={`inline-flex min-h-10 items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] tabular-nums sm:min-h-8 ${
-                  contextThreshold === "critical"
-                    ? "border-rose-500/50 bg-rose-950/40 text-rose-200"
-                    : contextThreshold === "warning"
-                      ? "border-amber-500/50 bg-amber-950/40 text-amber-200"
-                      : "border-zinc-800 bg-zinc-900 text-zinc-300"
-                }`}
+        <div className="flex items-start justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/80 px-3 py-2 sm:px-3.5 sm:py-2.5">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <IconButton
+                label="Toggle sidebar"
+                tooltip={
+                  sidebarOpen ? "Hide sidebar (⌘B / Ctrl+B)" : "Show sidebar (⌘B / Ctrl+B)"
+                }
+                aria-expanded={sidebarOpen}
+                active={sidebarOpen}
+                onClick={() => setSidebarOpen((prev) => !prev)}
               >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setProviderInspectorTab("usage");
-                    setProviderInspectorOpen(true);
-                  }}
-                  title="Inspect provider quotas and context usage"
-                  className="cursor-pointer transition hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-                >
-                  {formatCompactTokens(contextUsage.used)} / {formatCompactTokens(contextUsage.size)}{" "}
-                  · {contextUsage.percent}%
-                </button>
-                {contextThreshold !== "normal" && supportsCompactCommand && (
+                <PanelLeftIcon />
+              </IconButton>
+
+              {activeSession ? (
+                <>
+                  <h2 className="min-w-0 max-w-[12rem] truncate text-sm font-semibold text-zinc-100 sm:max-w-[18rem]" title={activeSession.title}>
+                    {activeSession.title}
+                  </h2>
+                  {providers.length > 1 && activeAgentBadgeLabel && (
+                    <span
+                      data-testid="session-agent-badge"
+                      title={activeAgentBadgeLabel}
+                      className="hidden max-w-[14rem] shrink-0 truncate rounded-full border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-300 sm:inline"
+                    >
+                      {activeAgentBadgeLabel}
+                    </span>
+                  )}
+                  <WorkspaceScopePopover
+                    repoName={activeSession.repoName}
+                    repos={repos}
+                    attachedResources={activeSession.attachedResources}
+                    repoSyncStatus={repoSyncStatus}
+                    isSyncingRepo={isSyncingRepo}
+                    syncNotice={syncNotice}
+                    disabled={isSending || isUpdatingSession}
+                    open={workspaceScopeOpen}
+                    onOpenChange={setWorkspaceScopeOpen}
+                    showPicker={workspacePickerOpen}
+                    onShowPickerChange={setWorkspacePickerOpen}
+                    onChangeRepo={(nextRepo) => {
+                      void handleUpdateActiveSession({ repoName: nextRepo });
+                    }}
+                    onSyncRepo={() => {
+                      if (activeSession.repoName) {
+                        void syncRepository(activeSession.repoName, {
+                          force: true,
+                          allowAutoPull: !isSending,
+                          showErrors: true
+                        });
+                      }
+                    }}
+                    onAttachResource={handleAttachActive}
+                    onRemoveResource={handleRemoveActiveAttachment}
+                    onOpenResource={(resource) => {
+                      setEditorTarget({
+                        zone: resource.zone,
+                        ...(resource.zone === "repos" && activeSession.repoName
+                          ? { repoName: activeSession.repoName }
+                          : {}),
+                        path: resource.path,
+                        mode: "code",
+                        requestId: Date.now()
+                      });
+                      setActiveRailTab("files");
+                      setMainView("editor");
+                    }}
+                  />
+                  {!onStreamStatusChange && streamStatus === "reconnecting" && (
+                    <span
+                      role="status"
+                      className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-950/40 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 tabular-nums"
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-amber-400 motion-safe:animate-pulse" />
+                      Reconnecting{reconnectingAfterId ? ` from #${reconnectingAfterId}` : "…"}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span className="text-xs text-zinc-400">Select or create a session to begin</span>
+              )}
+            </div>
+
+            {(contextUsage || activeSession) && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {contextUsage && (
+                  <div
+                    aria-label="Context window usage"
+                    data-threshold={contextThreshold}
+                    className={`inline-flex min-h-10 items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] tabular-nums sm:min-h-8 ${
+                      contextThreshold === "critical"
+                        ? "border-rose-500/50 bg-rose-950/40 text-rose-200"
+                        : contextThreshold === "warning"
+                          ? "border-amber-500/50 bg-amber-950/40 text-amber-200"
+                          : "border-zinc-800 bg-zinc-900 text-zinc-300"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProviderInspectorTab("usage");
+                        setProviderInspectorOpen(true);
+                      }}
+                      title="Inspect provider quotas and context usage"
+                      className="cursor-pointer transition hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                    >
+                      {formatCompactTokens(contextUsage.used)} / {formatCompactTokens(contextUsage.size)}{" "}
+                      · {contextUsage.percent}%
+                    </button>
+                    {contextThreshold !== "normal" && supportsCompactCommand && (
+                      <button
+                        type="button"
+                        aria-label="Compact context"
+                        disabled={isSending}
+                        onClick={() => void sendPromptText("/compact")}
+                        className="min-h-8 rounded border border-current/40 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide transition hover:bg-white/10 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-6"
+                      >
+                        Compact
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {activeSession?.repoName && (
+                  <VerifyButton
+                    onVerify={async (kind) => {
+                      await startVerification(activeSession.id, kind);
+                    }}
+                  />
+                )}
+
+                {activeSession && (
                   <button
                     type="button"
-                    aria-label="Compact context"
-                    disabled={isSending}
-                    onClick={() => void sendPromptText("/compact")}
-                    className="min-h-8 rounded border border-current/40 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide transition hover:bg-white/10 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-6"
+                    onClick={() => setArtifactsOpen(true)}
+                    className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
                   >
-                    Compact
+                    {sessionArtifactCount > 0 ? `Artifacts (${sessionArtifactCount})` : "Artifacts"}
                   </button>
                 )}
               </div>
             )}
+          </div>
 
+          <div data-testid="chat-header-pinned-actions" className="flex shrink-0 items-center gap-1.5">
             <button
               ref={notificationBellRef}
               type="button"
@@ -3337,7 +3433,7 @@ export function ChatWorkspace() {
               aria-expanded={notificationsOpen}
               title="Notifications"
               onClick={() => setNotificationsOpen((prev) => !prev)}
-              className={`relative inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8 sm:min-w-8 ${
+              className={`relative inline-flex min-h-10 min-w-10 items-center justify-center rounded-lg border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8 sm:min-w-8 ${
                 notificationsOpen
                   ? "border-zinc-600 bg-zinc-800 text-zinc-100"
                   : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
@@ -3368,24 +3464,6 @@ export function ChatWorkspace() {
             >
               <PlusIcon />
             </IconButton>
-
-            {activeSession?.repoName && (
-              <VerifyButton
-                onVerify={async (kind) => {
-                  await startVerification(activeSession.id, kind);
-                }}
-              />
-            )}
-
-            {activeSession && (
-              <button
-                type="button"
-                onClick={() => setArtifactsOpen(true)}
-                className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
-              >
-                {sessionArtifactCount > 0 ? `Artifacts (${sessionArtifactCount})` : "Artifacts"}
-              </button>
-            )}
           </div>
         </div>
 
@@ -3855,7 +3933,7 @@ export function ChatWorkspace() {
                   }`}
                 >
                   {draftImages.length > 0 && (
-                    <div className="flex flex-wrap gap-2" aria-label="Pending image attachments">
+                    <div className="flex max-h-32 flex-wrap gap-2 overflow-y-auto" aria-label="Pending image attachments">
                       {draftImages.map((img) => {
                         const imgSrc = img.attachment?.url || img.previewUrl;
                         return (
@@ -4030,7 +4108,7 @@ export function ChatWorkspace() {
                     }}
                     placeholder={`Ask about ${activeSession.repoName ?? "this workspace"}…`}
                     disabled={isSending}
-                    className="w-full resize-none bg-transparent text-base leading-relaxed text-zinc-100 placeholder:text-zinc-400 focus:outline-none disabled:opacity-60 sm:text-sm"
+                    className="w-full resize-none bg-transparent text-base leading-relaxed text-zinc-100 placeholder:text-zinc-400 outline-none focus:outline-none focus-visible:outline-none disabled:opacity-60 sm:text-sm"
                   />
 
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-2">
@@ -4064,7 +4142,7 @@ export function ChatWorkspace() {
                       />
                       <IconButton
                         label="Attach image"
-                        tooltip="Attach image (PNG, JPEG, WebP, HEIC, AVIF, GIF · up to 4 MB stored)"
+                        tooltip={`Attach image (up to ${CLIENT_MAX_IMAGES_PER_MESSAGE} · PNG, JPEG, WebP, HEIC, AVIF, GIF · up to 4 MB stored)`}
                         disabled={
                           isSending ||
                           draftImages.filter((entry) => entry.status !== "error").length >=

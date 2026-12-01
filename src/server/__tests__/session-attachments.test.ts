@@ -8,6 +8,7 @@ import { loadServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
 import {
   detectActualImageMime,
+  MAX_ATTACHMENTS_PER_MESSAGE,
   MAX_RAW_UPLOAD_BYTES,
   MAX_STORED_IMAGE_BYTES,
   optimizeImageBuffer
@@ -461,6 +462,91 @@ describe("SessionAttachmentStore and HTTP routes", () => {
       });
       expect(del4.status).toBe(200);
       expect(fs.readdirSync(sessionDir)).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("allows up to 20 image attachments per message (e.g. 6 images) and rejects 21", async () => {
+    expect(MAX_ATTACHMENTS_PER_MESSAGE).toBe(20);
+
+    const reposRoot = makeTempDir("relay-att-limit-repos-");
+    const attachmentsRoot = makeTempDir("relay-att-limit-store-");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    const config = {
+      ...loadServerConfig({}),
+      dbPath: ":memory:",
+      reposRoot,
+      sessionAttachmentsRoot: attachmentsRoot,
+      runtimeMode: "fake-acp" as const,
+      auth: {
+        allowedTailscaleUser: "alice",
+        isProduction: false,
+        devAuthBypass: true,
+        devAuthUser: "alice"
+      }
+    };
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config, db });
+
+    try {
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "alpha" })
+      });
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const attachmentIds: string[] = [];
+      for (let i = 0; i < 6; i += 1) {
+        const pngBytes = await sharp({
+          create: {
+            width: 24,
+            height: 24,
+            channels: 3,
+            background: { r: 20 + i * 30, g: 100, b: 180 }
+          }
+        })
+          .png()
+          .toBuffer();
+        const form = new FormData();
+        form.append("file", new File([new Uint8Array(pngBytes)], `img-${i}.png`, { type: "image/png" }));
+        const upRes = await app.request(`/api/sessions/${session.id}/attachments`, {
+          method: "POST",
+          body: form
+        });
+        expect(upRes.status).toBe(201);
+        const body = (await upRes.json()) as { attachment: { id: string } };
+        attachmentIds.push(body.attachment.id);
+      }
+
+      const okRes = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Inspect all 6 screenshots", attachmentIds })
+      });
+      expect(okRes.status).toBe(202);
+
+      // Wait for fake-acp turn to settle before closing db.
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const pollRes = await app.request(`/api/sessions/${session.id}`);
+        const detail = (await pollRes.json()) as { activeTurn: boolean; messages: Array<{ role: string }> };
+        if (!detail.activeTurn && detail.messages.some((m) => m.role === "assistant")) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+
+      const tooManyIds = Array.from({ length: 21 }, (_, idx) => `fake-att-${idx + 1}`);
+      const failRes = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Too many images", attachmentIds: tooManyIds })
+      });
+      expect(failRes.status).toBe(400);
+      const errBody = (await failRes.json()) as { message: string };
+      expect(errBody.message).toContain("At most 20 image attachments");
     } finally {
       db.close();
     }
