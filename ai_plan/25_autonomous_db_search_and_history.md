@@ -182,13 +182,22 @@ A personal tool produces far fewer than 1 M chunks. Add a size check to the nigh
 - **No-charge guardrails.** Stay on the Always Free instance and never click "Upgrade to paid".
   Always Free cannot auto-scale or exceed its limits, so overage means writes fail, not a bill.
   The relay treats write failures as `degraded`. Keep the ADB in the home region.
-- **Network path: open, to verify in PR A.** We want the relay to reach the ADB over the VCN, but
-  as far as I know Always Free ADBs only offer the **public endpoint** (private endpoints need a
-  paid instance). If so: enable mTLS-required, add an access control list allowing only the VM's
-  public IP, and keep the wallet secret. Verify in the OCI console (Network section of the ADB)
-  before PR A; if a private endpoint is available, use it and drop the ACL step.
+- **Network path: verified (2026-12-01).** Free-tier ADBs have no private endpoint, so the relay
+  connects over the public endpoint. Confirmed setup:
+  - ADB `systemagent`, Always Free, version 26ai, region `ap-singapore-1` (same as the VM).
+  - Access type "specified IPs and VCNs"; the access control list allows only the VM's **reserved**
+    public IP (single IP-address rule). The VM reaches `adb.ap-singapore-1.oraclecloud.com:1522`.
+  - mTLS **Required**, so the relay needs the wallet. Service `systemagent_low` (no parallelism,
+    least CPU), `tcps` on port 1522, `ssl_server_dn_match=yes`.
+  - Wallet: instance wallet unzipped on the VM at `~/adb-wallet/wallet` (`700`/`600`), outside any
+    repo and outside every agent-readable mount. The relay container mounts it read-only; the wallet
+    password is a Docker secret. The agent never reads the wallet, and no connection is made from the
+    sandbox. Connectivity is verified by running a check on the VM and reading only its output.
+  - If the VM's public IP ever changes (it is reserved, so only on instance replacement), update the
+    access list or the relay is locked out.
+  - Fallback if the wallet is awkward to deploy: switch mTLS to "Not required" (TLS only, no
+    wallet); the access list and password remain.
 
 ## Open questions
 
 - Which ONNX embedding model and dimension (set at PR C; update the `VECTOR(...)` size to match).
-- Network path result from the OCI console check above.
