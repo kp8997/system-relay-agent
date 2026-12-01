@@ -327,7 +327,7 @@ the tenancy emails on any charge.
 - Restores get their own lane and never wait behind background jobs.
 - Archives stay on the Standard tier.
 
-## Possible later plan: search across sessions
+## Possible later plan: search across sessions (now plan 25)
 
 Not part of this plan. If wanted, a `SearchIndex` port with an Oracle (Autonomous AI Database
 vector search) adapter and an `off` default. It would copy session info and message text with
