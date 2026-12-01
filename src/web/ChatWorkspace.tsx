@@ -31,7 +31,8 @@ import {
   type TurnActivityRecord,
   type TurnApprovalReceipt,
   type TurnToolCallRecord,
-  type TurnUsageRecord
+  type TurnUsageRecord,
+  formatAgentSessionReceipt
 } from "../shared/chat.js";
 
 /** Plan 22: what each autonomy level lets the agent do in a chat session without asking. */
@@ -1396,6 +1397,17 @@ export function ChatWorkspace() {
               kind: "approval",
               label,
               ...(approval.decision ? { decision: approval.decision } : {})
+            })
+          }));
+        }
+      } else if (event.type === "agent_session_opened") {
+        if (!isHistoricalAlreadyLoaded) {
+          updateLiveActivity((prev) => ({
+            ...prev,
+            receipts: upsertReceipt(prev.receipts, {
+              id: `agent-session-${event.id}`,
+              kind: "agent_session",
+              label: formatAgentSessionReceipt(event.payload)
             })
           }));
         }

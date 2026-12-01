@@ -108,3 +108,23 @@ counts them.
   retry with nothing removed keeps the cut-off turn and the agent session.
 - C: sending a message with an image uploads it once; retry passes the image again.
 - Production: relay restart count stays 0 through a nightly backup; no `relay-backup-*` left over.
+
+## Follow-ups (2026-12-01)
+
+- **Backup helper path.** The data volume is mounted at relay.db's folder, so the helper's
+  archive path is translated relative to that mount (`volumeMountPath`), not to `backup-work/`.
+- **Database backups once a day** (`STORAGE_DB_BACKUP_HOURS=0` by default), the owner's choice.
+- **Which conversation a turn continued.** Checking agy's own conversation files showed the relay
+  reopened agy's conversation across deploys (agy advertises `session/resume`), and that each
+  Retry started a new one (fixed in PR B). The relay now logs how every cold start opened the
+  agent's conversation, and records `agent_session_opened` when it matters (reopened, or a stored
+  one couldn't be). The turn shows "Continued Antigravity's conversation" or "Started a new
+  Antigravity conversation: the old one couldn't be reopened".
+  The new event type needs the `events` CHECK changed: `ensureEventsTableTypes` rebuilds only
+  `events`, keeping ids. It deliberately avoids the full schema rebuild, which copies `sessions`
+  with an older column list and would drop `agent_session_id`, `archived_at` and `autonomy`.
+- **Claude background tasks.** Claude's first frame for a Bash call is a bare `"Terminal"`; the
+  command arrives in a later update, and the final `completed` frame has no `kind` or tool name.
+  The tracker kept the placeholder title and missed the completion (tasks only ended at turn
+  settlement). It now remembers command call ids, renames a task when its command line arrives,
+  and keeps output seen before the bare completion.

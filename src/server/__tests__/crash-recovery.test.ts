@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { RELAY_CRASH_REASON, type GetSessionResponse, type SessionEvent } from "../../shared/chat.js";
 import { CHAT_CRASH_RESUME_PROMPT, createRelayAppHandle } from "../app.js";
+import { createFakeAcpRuntime, type AgentRuntime } from "../acpRuntime.js";
 import type { ServerConfig } from "../config.js";
 import { createDatabase, type RelayDatabase } from "../db.js";
 
@@ -171,6 +172,75 @@ describe("crashed turns (plan 26)", () => {
       const stopped = loaded.messages.filter((m) => m.interrupted === "error");
       expect(stopped).toHaveLength(1);
       expect(loaded.turnActivities?.[stopped[0]!.id]?.toolCalls.map((call) => call.callId)).toEqual(["t1"]);
+    } finally {
+      relay.dispose();
+      db.close();
+    }
+  });
+
+  it("notes in the turn whether the agent's conversation was continued or had to start over", async () => {
+    const { config, db, sessionId } = setUp();
+    const base = createFakeAcpRuntime();
+    let reopenWorks = true;
+    // Like the real runtime: the agent session is reported once per connection (cold start).
+    let connected = false;
+    const runtime: AgentRuntime = {
+      runTurn: async (input) => {
+        // The fake runtime reports its own agent session; this test decides instead.
+        const { onAgentSession, ...rest } = input;
+        if (connected) {
+          return base.runTurn(rest);
+        }
+        connected = true;
+        onAgentSession?.(
+          reopenWorks && input.agentSessionId
+            ? { agentSessionId: input.agentSessionId, how: "resumed" }
+            : { agentSessionId: "agent-session-new", how: "new" }
+        );
+        return base.runTurn(rest);
+      },
+      close: async () => {
+        await base.close?.();
+      }
+    };
+    const relay = createRelayAppHandle({ config, db, runtime });
+    try {
+      // The crash resume reopened the stored conversation.
+      await waitFor(() => eventsOf(db, sessionId, "turn_done")[0]);
+      const opened = eventsOf(db, sessionId, "agent_session_opened");
+      expect(opened.map((event) => event.type === "agent_session_opened" && event.payload.how)).toEqual(["resumed"]);
+      let loaded = (await (await relay.app.request(`/api/sessions/${sessionId}`, { headers: AUTH_HEADERS })).json()) as GetSessionResponse;
+      const reply = loaded.messages.at(-1)!;
+      expect(loaded.turnActivities?.[reply.id]?.receipts.map((receipt) => receipt.label)).toContain(
+        "Continued Antigravity's conversation"
+      );
+
+      // Next cold start: reopening fails, and the note says the agent started over.
+      reopenWorks = false;
+      connected = false;
+      await relay.app.request(`/api/sessions/${sessionId}/messages`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ content: "next" })
+      });
+      await waitFor(() => (eventsOf(db, sessionId, "turn_done").length === 2 ? true : undefined));
+      loaded = (await (await relay.app.request(`/api/sessions/${sessionId}`, { headers: AUTH_HEADERS })).json()) as GetSessionResponse;
+      const second = loaded.messages.at(-1)!;
+      expect(loaded.turnActivities?.[second.id]?.receipts.map((receipt) => receipt.label)).toContain(
+        "Started a new Antigravity conversation: the old one couldn't be reopened"
+      );
+
+      // A cold start with no stored conversation stays quiet.
+      db.setAgentSessionId(sessionId, null);
+      connected = false;
+      const before = eventsOf(db, sessionId, "agent_session_opened").length;
+      await relay.app.request(`/api/sessions/${sessionId}/messages`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ content: "again" })
+      });
+      await waitFor(() => (eventsOf(db, sessionId, "turn_done").length === 3 ? true : undefined));
+      expect(eventsOf(db, sessionId, "agent_session_opened")).toHaveLength(before);
     } finally {
       relay.dispose();
       db.close();

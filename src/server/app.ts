@@ -3918,7 +3918,19 @@ function createRelayAppWithResolvedRuntime(
           agentSessionId: db.getAgentSessionId(sessionId),
           onAgentSession(info) {
             try {
+              const stored = db.getAgentSessionId(sessionId);
               db.setAgentSessionId(sessionId, info.agentSessionId);
+              console.log(
+                `[relay] session ${sessionId}: ${info.how} ${detail.session.providerId} conversation ${info.agentSessionId}` +
+                  (stored && info.how === "new" ? ` (could not reopen ${stored})` : "")
+              );
+              // Plan 26: show it when it matters (reopened, or a stored one couldn't be).
+              if (info.how !== "new" || stored) {
+                safeAppendAndPublish(sessionId, "agent_session_opened", {
+                  how: info.how,
+                  providerId: detail.session.providerId
+                });
+              }
             } catch {
               // Database may already be closed during shutdown.
             }
