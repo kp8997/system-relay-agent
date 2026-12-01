@@ -86,8 +86,8 @@ export interface StorageConfig {
 }
 
 export const DEFAULT_STORAGE_BACKUP_HOUR = 3;
-/** The database holds every session and message: back it up four times a day (≈2.4 MB each). */
-export const DEFAULT_STORAGE_DB_BACKUP_HOURS = 6;
+/** 0 = the database is backed up only with the nightly set (the owner's choice: free-tier bucket). */
+export const DEFAULT_STORAGE_DB_BACKUP_HOURS = 0;
 /** 1 GiB: every backed-up folder and volume is far below this (plan 26). */
 export const DEFAULT_STORAGE_PART_MAX_BYTES = 1024 ** 3;
 export const DEFAULT_OCI_BUCKET = "relay-backups";
