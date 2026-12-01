@@ -46,6 +46,8 @@ export interface StorageJobStore {
   complete(id: string, result: Record<string, unknown> | null, now?: Date): void;
   /** Record a failed attempt: retry at `retryAt`, or give up when it is null. */
   fail(id: string, error: string, retryAt: Date | null, now?: Date): StorageJobRecord | null;
+  /** Make every queued job due now, so a manual run doesn't wait out a retry delay. */
+  makeQueuedDue(now?: Date): number;
   /** After a restart, jobs left running go back to the queue. Returns how many. */
   requeueRunning(now?: Date): number;
   get(id: string): StorageJobRecord | null;
@@ -132,6 +134,9 @@ export function createStorageJobStore(db: Database.Database): StorageJobStore {
   const requeueStmt = db.prepare(
     "UPDATE storage_jobs SET state = 'queued', next_attempt_at = ? WHERE state = 'running'"
   );
+  const makeDueStmt = db.prepare(
+    "UPDATE storage_jobs SET next_attempt_at = ? WHERE state = 'queued' AND next_attempt_at > ?"
+  );
   const lastDoneStmt = db.prepare(`
     SELECT * FROM storage_jobs WHERE kind = ? AND state = 'done'
     ORDER BY finished_at DESC LIMIT 1
@@ -207,6 +212,10 @@ export function createStorageJobStore(db: Database.Database): StorageJobStore {
         counts[row.state] = row.n;
       }
       return counts;
+    },
+    makeQueuedDue(now = new Date()) {
+      const iso = now.toISOString();
+      return makeDueStmt.run(iso, iso).changes;
     },
     recentFailed: (limit) => (recentFailedStmt.all(limit) as StorageJobRow[]).map(toRecord),
     lastRetryError() {

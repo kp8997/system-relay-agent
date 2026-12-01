@@ -289,7 +289,14 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
     },
 
     enqueue,
-    backupNow: () => (enabled ? queueBackupSet() : null),
+    backupNow: () => {
+      if (!enabled) {
+        return null;
+      }
+      // A manual backup should not wait out the retry delay of a job that failed earlier.
+      jobs.makeQueuedDue(now());
+      return queueBackupSet();
+    },
     restoreSession,
     kick,
 

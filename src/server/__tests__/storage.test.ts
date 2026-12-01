@@ -187,6 +187,35 @@ describe("storage service", () => {
     expect(service.status().failed[0]).toMatchObject({ kind: "backup_db", lastError: "bucket unreachable" });
   });
 
+  it("runs a manual backup right away even when a failed job is waiting out its retry delay", async () => {
+    const db = openDb();
+    const clock = at("2026-11-30T03:00:00Z").getTime();
+    let healthy = false;
+    const backup = vi.fn(async () => {
+      if (!healthy) {
+        throw new Error("sign-in failed");
+      }
+      return null;
+    });
+    const service = createStorageService({
+      backend: "fs",
+      store: createFsObjectStore(tempDir()),
+      jobs: db.storageJobs,
+      backupHour: 3,
+      handlers: { backup_db: backup, prune: async () => null },
+      now: () => new Date(clock)
+    });
+
+    const job = service.enqueue("backup_db")!;
+    await service.kick();
+    expect(db.storageJobs.get(job.id)).toMatchObject({ state: "queued", lastError: "sign-in failed" });
+
+    healthy = true;
+    service.backupNow();
+    await service.kick();
+    expect(db.storageJobs.get(job.id)).toMatchObject({ state: "done", lastError: null });
+  });
+
   it("does nothing while off, and takes no new jobs once paused for a drain", async () => {
     const db = openDb();
     const off = createStorageService({ backend: "off", store: null, jobs: db.storageJobs, backupHour: 3, handlers: {} });
