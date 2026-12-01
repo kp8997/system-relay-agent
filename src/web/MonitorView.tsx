@@ -366,6 +366,8 @@ function BackupsCard() {
   }, []);
 
   const busy = status ? status.counts.queued + status.counts.running > 0 : false;
+  // A failed job waiting out its retry delay can be run again by hand.
+  const retryable = status ? status.counts.running === 0 && status.counts.queued > 0 && Boolean(status.lastError) : false;
 
   // Poll faster while a job runs, so "Backing up…" clears soon after it finishes.
   useEffect(() => {
@@ -440,10 +442,10 @@ function BackupsCard() {
             <button
               type="button"
               onClick={() => void backUpNow()}
-              disabled={requesting || busy}
+              disabled={requesting || (busy && !retryable)}
               className="rounded-lg border border-zinc-700 px-3 py-1.5 font-medium text-zinc-100 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {busy ? "Backing up…" : "Back up now"}
+              {retryable ? "Retry now" : busy ? "Backing up…" : "Back up now"}
             </button>
           </div>
         </div>
