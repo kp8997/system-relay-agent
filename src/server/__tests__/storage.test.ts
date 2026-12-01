@@ -333,6 +333,33 @@ describe("storage service", () => {
   });
 });
 
+describe("database every few hours (plan 26)", () => {
+  it("queues a database backup every N hours, besides the nightly set", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "setTimeout", "clearInterval", "clearTimeout"] });
+    try {
+      const db = openDb();
+      const handler = vi.fn(async () => ({ key: "k", size: 1 }));
+      const service = createStorageService({
+        backend: "fs",
+        store: createFsObjectStore(tempDir()),
+        jobs: db.storageJobs,
+        backupHour: 3,
+        databaseEveryHours: 6,
+        handlers: { backup_db: handler, prune: async () => null }
+      });
+      service.start();
+      await service.kick();
+      expect(handler).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(6 * 3_600_000);
+      await service.kick();
+      expect(handler).toHaveBeenCalledTimes(2);
+      service.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("storage helpers", () => {
   it("schedules the next run at the backup hour, tomorrow once it has passed", () => {
     const from = new Date(2026, 10, 30, 2, 59);
@@ -377,6 +404,8 @@ describe("storage helpers", () => {
       })
     ).toMatchObject({ backupTimeZone: "Asia/Singapore", partMaxBytes: 500 * 1024 ** 2, workVolume: "system-relay-data" });
     expect(() => loadStorageConfig({ STORAGE_BACKUP_TIMEZONE: "Mars/Olympus" })).toThrow(/STORAGE_BACKUP_TIMEZONE/);
+    expect(loadStorageConfig({}).databaseEveryHours).toBe(6);
+    expect(loadStorageConfig({ STORAGE_DB_BACKUP_HOURS: "0" }).databaseEveryHours).toBe(0);
   });
 });
 
@@ -427,5 +456,51 @@ describe("storage API", () => {
     expect(status.backend).toBe("fs");
     expect(status.counts.failed).toBe(0);
     expect(status.usage?.bytes).toBeGreaterThan(0);
+  });
+
+  it("copies an image to the bucket when its message is sent, once, and deletes it with the session", async () => {
+    const dir = tempDir();
+    const reposRoot = path.join(dir, "repos");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    const db = openDb(path.join(dir, "relay.db"));
+    const store = createFsObjectStore(path.join(dir, "bucket"));
+    const app = createRelayApp({
+      config: {
+        ...baseConfig,
+        reposRoot,
+        sessionAttachmentsRoot: path.join(dir, "attachments"),
+        storage: { ...loadStorageConfig({}), backend: "fs" }
+      },
+      db,
+      objectStore: store
+    });
+    const json = { ...auth, "Content-Type": "application/json" };
+    const created = await app.request("/api/sessions", { method: "POST", headers: json, body: JSON.stringify({ repoName: "alpha" }) });
+    const sessionId = ((await created.json()) as { session: { id: string } }).session.id;
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64"
+    );
+    const form = new FormData();
+    form.append("file", new File([new Uint8Array(tinyPng)], "screen.png", { type: "image/png" }));
+    const uploaded = await app.request(`/api/sessions/${sessionId}/attachments`, { method: "POST", headers: auth, body: form });
+    const { attachment } = (await uploaded.json()) as { attachment: { id: string } };
+
+    const sent = await app.request(`/api/sessions/${sessionId}/messages`, {
+      method: "POST",
+      headers: json,
+      body: JSON.stringify({ content: "look", attachmentIds: [attachment.id] })
+    });
+    expect(sent.status).toBe(202);
+    await vi.waitFor(async () => expect(await store.list(`attachments/${sessionId}/`)).toHaveLength(1));
+    const [object] = await store.list(`attachments/${sessionId}/`);
+    expect(object!.key).toMatch(new RegExp(`^attachments/${sessionId}/${attachment.id}\\.`));
+
+    await vi.waitFor(() =>
+      expect(db.listEventsAfter(sessionId).some((event) => event.type === "turn_done")).toBe(true)
+    );
+    const deleted = await app.request(`/api/sessions/${sessionId}`, { method: "DELETE", headers: auth });
+    expect(deleted.status).toBe(200);
+    await vi.waitFor(async () => expect(await store.list(`attachments/${sessionId}/`)).toEqual([]));
   });
 });

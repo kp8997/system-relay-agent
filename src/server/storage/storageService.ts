@@ -55,6 +55,8 @@ export interface StorageServiceOptions {
   maxBytes?: number;
   /** The nightly set after `backup_db`: volumes, workspace parts. `prune` is always queued last. */
   nightlyTargets?: () => Array<{ kind: StorageJobKind; target: string }>;
+  /** Plan 26: also back up the database every this many hours (0 = only with the nightly set). */
+  databaseEveryHours?: number;
   /** Sessions to archive tonight (queued after `prune`). */
   archiveCandidates?: () => string[];
   onGiveUp?: (job: StorageJobRecord) => void;
@@ -147,6 +149,7 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
   let ready = true;
   let pollTimer: NodeJS.Timeout | null = null;
   let nightlyTimer: NodeJS.Timeout | null = null;
+  let databaseTimer: NodeJS.Timeout | null = null;
   let nextBackupAt: Date | null = null;
   const maxBytes = options.maxBytes ?? DEFAULT_STORAGE_MAX_BYTES;
   let usage: { bytes: number; measuredAt: string } | null = null;
@@ -312,12 +315,18 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
         console.warn(`[storage] ${job.kind}${job.target ? ` ${job.target}` : ""} failed: ${job.lastError}`);
         options.onGiveUp?.(job);
       }
-      const last = jobs.lastDone("backup_db");
+      // `prune` runs only with the nightly set (the database is also backed up on its own).
+      const last = jobs.lastDone("prune");
       if (!last?.finishedAt || now().getTime() - Date.parse(last.finishedAt) > DAY_MS) {
         // The relay was down at backup time (or this is the first start): catch up now.
         runNightly();
       }
       scheduleNightly();
+      const everyHours = options.databaseEveryHours ?? 0;
+      if (everyHours > 0) {
+        databaseTimer = setInterval(() => enqueue("backup_db"), everyHours * 3_600_000);
+        databaseTimer.unref?.();
+      }
       // Clean up first, so no job starts while leftovers from a killed run are being removed.
       const cleaned = (options.cleanup?.() ?? Promise.resolve()).catch((error: unknown) => {
         console.warn(`[storage] cleanup on start failed: ${errorMessage(error)}`);
@@ -335,6 +344,7 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
       stopped = true;
       if (pollTimer) clearInterval(pollTimer);
       if (nightlyTimer) clearTimeout(nightlyTimer);
+      if (databaseTimer) clearInterval(databaseTimer);
     },
 
     pause() {

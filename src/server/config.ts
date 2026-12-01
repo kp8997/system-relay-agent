@@ -72,6 +72,8 @@ export interface StorageConfig {
   backupHour: number;
   /** IANA time zone for `backupHour` (e.g. "Asia/Singapore"); null = server time. */
   backupTimeZone: string | null;
+  /** Plan 26: hours between database backups besides the nightly one (0 = nightly only). */
+  databaseEveryHours: number;
   /** Largest folder or volume one backup job archives; larger ones are skipped with an alert. */
   partMaxBytes: number;
   /**
@@ -84,6 +86,8 @@ export interface StorageConfig {
 }
 
 export const DEFAULT_STORAGE_BACKUP_HOUR = 3;
+/** The database holds every session and message: back it up four times a day (≈2.4 MB each). */
+export const DEFAULT_STORAGE_DB_BACKUP_HOURS = 6;
 /** 1 GiB: every backed-up folder and volume is far below this (plan 26). */
 export const DEFAULT_STORAGE_PART_MAX_BYTES = 1024 ** 3;
 export const DEFAULT_OCI_BUCKET = "relay-backups";
@@ -132,6 +136,11 @@ export function loadStorageConfig(env: NodeJS.ProcessEnv): StorageConfig {
     ociRegion: env.OCI_REGION?.trim() || null,
     backupHour,
     backupTimeZone,
+    databaseEveryHours: parseNonNegativeIntEnv(
+      env.STORAGE_DB_BACKUP_HOURS,
+      DEFAULT_STORAGE_DB_BACKUP_HOURS,
+      "STORAGE_DB_BACKUP_HOURS"
+    ),
     partMaxBytes: env.STORAGE_PART_MAX_BYTES?.trim()
       ? parseByteSize(env.STORAGE_PART_MAX_BYTES, "STORAGE_PART_MAX_BYTES")
       : DEFAULT_STORAGE_PART_MAX_BYTES,

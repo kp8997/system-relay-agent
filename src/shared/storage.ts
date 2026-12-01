@@ -7,7 +7,8 @@ export const STORAGE_JOB_KINDS = [
   "prune",
   "restore_test",
   "archive_session",
-  "restore_session"
+  "restore_session",
+  "backup_attachment"
 ] as const;
 export type StorageJobKind = (typeof STORAGE_JOB_KINDS)[number];
 
