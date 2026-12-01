@@ -1563,9 +1563,15 @@ export function ChatWorkspace() {
         setIsCancelling(false);
       } else if (event.type === "session_reverted") {
         const removedSet = new Set(event.payload.removedMessageIds);
+        // Plan 26: a retried cut-off reply stays on screen above the new attempt, with its steps
+        // (the server rebuilds it the same way after a reload).
+        const isRetry = event.payload.reason === "retry";
         if (removedSet.size > 0) {
-          setMessages((prev) => prev.filter((msg) => !removedSet.has(msg.id)));
+          setMessages((prev) => prev.filter((msg) => !removedSet.has(msg.id) || (isRetry && Boolean(msg.interrupted))));
           setTurnActivitiesByMessageId((prev) => {
+            if (isRetry) {
+              return prev;
+            }
             const next = { ...prev };
             for (const id of removedSet) {
               delete next[id];

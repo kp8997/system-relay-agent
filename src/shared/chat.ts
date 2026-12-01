@@ -352,6 +352,11 @@ export type TurnInterruption = "restart" | "cancelled" | "error";
 
 /** Start of the turn_cancelled reason when a relay update paused the turn (plan 20). */
 export const RESTART_PAUSE_REASON_PREFIX = "Paused for a relay update";
+/**
+ * Plan 26: a turn the relay never ended because it crashed (OOM, kill), closed on the next start.
+ * It is resumed like a deploy interruption.
+ */
+export const RELAY_CRASH_REASON = "The relay restarted unexpectedly. It continues automatically.";
 
 export type ApprovalTier = 0 | 1 | 2;
 export type ApprovalStatus = "pending" | "approved" | "approved_session" | "denied" | "expired";

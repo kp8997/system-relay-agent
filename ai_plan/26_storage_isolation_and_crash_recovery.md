@@ -59,8 +59,15 @@ then shares the relay's memory, CPU and fate.
 - **Retry keeps the agent's context when nothing is removed.** The agent session is cleared only
   when the retry removes a reply. Otherwise the agent's transcript holds exactly the work the user
   wants continued.
-- **No empty "Result ready".** A turn that ends with no reply text notifies "Finished without a
-  reply" (with failed step count when there are any) instead of "Response ready".
+- **No empty "Result ready".** A turn that ends with no reply text notifies "Session finished
+  without a reply" instead of "Response ready".
+- The cut-off label reads "Stopped by a relay restart" (a deploy or a crash).
+
+As built (PR B): crashed turns are found by `listOpenTurns` (latest turn boundary is a
+`user_message` or a retry, within the last hour, chat sessions only) and closed with
+`RELAY_CRASH_REASON`. A saved cut-off reply that Retry deletes from `messages` is rebuilt from
+its `turn_cancelled` / `turn_error` event as `interrupted-<eventId>-<messageId>`, so it stays
+visible too.
 
 ### C. Important data is durable
 

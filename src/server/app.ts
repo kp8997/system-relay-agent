@@ -93,6 +93,7 @@ import type {
 import {
   PUSH_NOTIFICATION_KINDS,
   RESTART_PAUSE_REASON_PREFIX,
+  RELAY_CRASH_REASON,
   SESSION_AUTONOMY_LEVELS,
   type SessionAutonomy,
   type TurnInterruption
@@ -356,6 +357,11 @@ export interface DrainResult {
 export const CHAT_RESUME_PROMPT =
   "The relay restarted while you were working (an update was deployed). Continue from where you stopped.";
 const RESTART_PAUSE_REASON = `${RESTART_PAUSE_REASON_PREFIX}. It continues automatically after the restart.`;
+/** Sent into a chat session whose turn a relay crash cut off (plan 26). */
+export const CHAT_CRASH_RESUME_PROMPT =
+  "The relay restarted unexpectedly while you were working. Continue from where you stopped.";
+/** Only turns cut off this recently are resumed after a crash; older ones are just closed. */
+const CRASH_RESUME_WINDOW_MS = 60 * 60_000;
 
 interface ActiveTurnState {
   abortController: AbortController;
@@ -4627,9 +4633,48 @@ function createRelayAppWithResolvedRuntime(
     }
   };
 
+  /**
+   * Plan 26: a crash (OOM, kill) ends no turn. Close each turn it left open, keeping what the
+   * agent wrote, and continue it in the same agent session, as after a deploy. A turn that was
+   * itself a crash resume is closed but not resumed again, so a turn that crashes the relay
+   * can't loop.
+   */
+  const recoverCrashedTurns = (): void => {
+    const since = new Date(Date.now() - CRASH_RESUME_WINDOW_MS).toISOString();
+    for (const sessionId of db.listOpenTurns(since)) {
+      if (activeTurns.has(sessionId) || db.hasPendingTurn(sessionId)) {
+        continue;
+      }
+      const detail = db.getSession(sessionId, { turnRunning: true });
+      if (!detail) {
+        continue;
+      }
+      const text = detail.activeTurnText ?? "";
+      let message: ChatMessage | undefined;
+      if (text.trim() || detail.activeTurnActivity) {
+        message = { ...db.addMessage({ sessionId, role: "assistant", content: text }), interrupted: "restart" };
+      }
+      safeAppendAndPublish(sessionId, "turn_cancelled", {
+        reason: RELAY_CRASH_REASON,
+        ...(message ? { message } : {})
+      });
+      const lastUser = [...detail.messages].reverse().find((item) => item.role === "user");
+      if (lastUser?.content === CHAT_CRASH_RESUME_PROMPT) {
+        console.warn(`[relay] not resuming session ${sessionId}: its crash resume was cut off by another crash`);
+        continue;
+      }
+      void runPromptInSession(sessionId, CHAT_CRASH_RESUME_PROMPT).catch((error: unknown) => {
+        safeAppendAndPublish(sessionId, "turn_error", {
+          error: `Couldn't continue after the restart: ${error instanceof Error ? error.message : String(error)}`
+        });
+      });
+    }
+  };
+
   queueMicrotask(() => {
     try {
       taskRunner.recoverAfterRestart();
+      recoverCrashedTurns();
       resumePendingTurns();
     } catch {
       // The database may already be closed (shutdown, or an app created only briefly).
@@ -4816,8 +4861,14 @@ function createRelayAppWithResolvedRuntime(
     }
 
     await activeRuntime?.invalidateSession?.(sessionId);
-    // The agent's transcript still has the removed turns: start fresh with the summary.
-    db.setAgentSessionId(sessionId, null);
+    // The agent's transcript still has the removed replies: start fresh with the summary. A
+    // retry that removes nothing, or only a cut-off reply, keeps the agent's session (plan 26):
+    // its transcript holds exactly the work the user wants continued.
+    const removed = new Set(outcome.removedMessageIds);
+    const removesFinishedReply = detail.messages.some((item) => removed.has(item.id) && !item.interrupted);
+    if (removesFinishedReply) {
+      db.setAgentSessionId(sessionId, null);
+    }
     safeAppendAndPublish(sessionId, "session_reverted", {
       removedMessageIds: outcome.removedMessageIds,
       reason: "retry",

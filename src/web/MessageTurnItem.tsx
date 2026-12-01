@@ -13,7 +13,7 @@ import { MarkdownContent } from "./MarkdownContent.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
 const INTERRUPTION_NOTES: Record<TurnInterruption, string> = {
-  restart: "Stopped by a relay update",
+  restart: "Stopped by a relay restart",
   cancelled: "Stopped by you",
   error: "Stopped by an error"
 };

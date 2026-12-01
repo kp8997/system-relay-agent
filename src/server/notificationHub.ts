@@ -173,11 +173,17 @@ export function createNotificationHub({
         const { message, usage } = event.payload;
         const isSoftError = isSoftErrorText(message.content, usage?.stopReason ?? null);
         const preview = truncateSnippet(message.content);
+        // Plan 26: a turn can end with tool calls only. Say so, instead of "Response ready".
+        const noReply = !preview;
         const created = db.upsertNotification({
           sessionId: event.sessionId,
           kind: "turn_done",
-          title: isSoftError ? "Session finished with warning" : "Session result ready",
-          body: preview || "Response ready.",
+          title: isSoftError
+            ? "Session finished with warning"
+            : noReply
+              ? "Session finished without a reply"
+              : "Session result ready",
+          body: preview || "The agent stopped without writing a reply. Open the session to see its steps.",
           turnSummary: {
             stopReason: usage?.stopReason ?? null,
             isSoftError,
