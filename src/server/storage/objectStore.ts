@@ -46,9 +46,10 @@ export function assertValidObjectKey(key: string): void {
 export async function putFileVerified(
   store: ObjectStore,
   key: string,
-  filePath: string
+  filePath: string,
+  known?: ObjectMeta
 ): Promise<ObjectMeta> {
-  const meta = await hashFile(filePath);
+  const meta = known ?? (await hashFile(filePath));
   await store.put(key, fs.createReadStream(filePath), meta);
   const stored = await store.head(key);
   if (!stored) {

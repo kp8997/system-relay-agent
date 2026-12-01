@@ -64,8 +64,22 @@ describe("storage job store", () => {
     const { storageJobs } = openDb();
     const job = storageJobs.enqueue({ kind: "backup_db" });
     storageJobs.claim("background");
-    expect(storageJobs.requeueRunning()).toBe(1);
+    expect(storageJobs.requeueRunning()).toEqual({ requeued: 1, failed: [] });
     expect(storageJobs.get(job.id)?.state).toBe("queued");
+  });
+
+  it("fails a job the second time a restart cuts it off, instead of running it again", () => {
+    // Plan 26: a backup that kept getting the relay OOM-killed was requeued on every start.
+    const { storageJobs } = openDb();
+    const job = storageJobs.enqueue({ kind: "backup_workspace", target: "context" });
+    storageJobs.claim("background");
+    expect(storageJobs.requeueRunning().requeued).toBe(1);
+    storageJobs.claim("background");
+    const { requeued, failed } = storageJobs.requeueRunning();
+    expect(requeued).toBe(0);
+    expect(failed).toEqual([expect.objectContaining({ id: job.id, state: "failed" })]);
+    expect(failed[0]?.lastError).toMatch(/may be what is crashing the relay/);
+    expect(storageJobs.claim("background")).toBeNull();
   });
 
   it("prunes old finished jobs but keeps the newest successful one of each kind", () => {
@@ -273,6 +287,50 @@ describe("storage service", () => {
     expect(handler).toHaveBeenCalledTimes(1);
     expect(service.status().nextBackupAt).not.toBeNull();
   });
+
+  it("cleans up before any job runs on start, and alerts for a job that keeps dying with the relay", async () => {
+    const db = openDb();
+    const order: string[] = [];
+    let finishCleanup!: () => void;
+    const cleanup = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          order.push("cleanup started");
+          finishCleanup = () => {
+            order.push("cleanup done");
+            resolve();
+          };
+        })
+    );
+    const onGiveUp = vi.fn();
+    const stuck = db.storageJobs.enqueue({ kind: "backup_workspace", target: "big" });
+    db.storageJobs.claim("background");
+    db.storageJobs.requeueRunning();
+    db.storageJobs.claim("background");
+    const service = createStorageService({
+      backend: "fs",
+      store: createFsObjectStore(tempDir()),
+      jobs: db.storageJobs,
+      backupHour: 3,
+      cleanup,
+      onGiveUp,
+      handlers: {
+        backup_db: async () => {
+          order.push("backup_db");
+          return { key: "k", size: 1 };
+        }
+      }
+    });
+    service.start();
+    await service.kick();
+    expect(order).toEqual(["cleanup started"]);
+    finishCleanup();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await service.kick();
+    service.stop();
+    expect(order).toEqual(["cleanup started", "cleanup done", "backup_db"]);
+    expect(onGiveUp).toHaveBeenCalledWith(expect.objectContaining({ id: stuck.id, state: "failed" }));
+  });
 });
 
 describe("storage helpers", () => {
@@ -280,6 +338,16 @@ describe("storage helpers", () => {
     const from = new Date(2026, 10, 30, 2, 59);
     expect(nextRunAt(from, 3)).toEqual(new Date(2026, 10, 30, 3, 0));
     expect(nextRunAt(new Date(2026, 10, 30, 3, 0), 3)).toEqual(new Date(2026, 11, 1, 3, 0));
+  });
+
+  it("reads the backup hour in a named time zone", () => {
+    // 03:00 in Singapore (UTC+8) is 19:00 UTC the day before.
+    expect(nextRunAt(at("2026-12-01T08:40:00Z"), 3, "Asia/Singapore")).toEqual(at("2026-12-01T19:00:00Z"));
+    expect(nextRunAt(at("2026-12-01T18:59:59Z"), 3, "Asia/Singapore")).toEqual(at("2026-12-01T19:00:00Z"));
+    expect(nextRunAt(at("2026-12-01T19:00:00Z"), 3, "Asia/Singapore")).toEqual(at("2026-12-02T19:00:00Z"));
+    // Across a daylight-saving change: still 03:00 on the local clock.
+    expect(nextRunAt(at("2026-03-28T12:00:00Z"), 3, "Europe/Berlin")).toEqual(at("2026-03-29T01:00:00Z"));
+    expect(nextRunAt(at("2026-03-29T12:00:00Z"), 3, "Europe/Berlin")).toEqual(at("2026-03-30T01:00:00Z"));
   });
 
   it("backs off 1 min, 5 min, 30 min, 2 h, then every 6 h", () => {
@@ -300,6 +368,15 @@ describe("storage helpers", () => {
     });
     expect(() => loadStorageConfig({ STORAGE_BACKEND: "s3" })).toThrow(/STORAGE_BACKEND/);
     expect(() => loadStorageConfig({ STORAGE_BACKUP_HOUR: "24" })).toThrow(/STORAGE_BACKUP_HOUR/);
+    expect(loadStorageConfig({})).toMatchObject({ backupTimeZone: null, partMaxBytes: 1024 ** 3, workVolume: null });
+    expect(
+      loadStorageConfig({
+        STORAGE_BACKUP_TIMEZONE: "Asia/Singapore",
+        STORAGE_PART_MAX_BYTES: "500MB",
+        STORAGE_WORK_VOLUME: "system-relay-data"
+      })
+    ).toMatchObject({ backupTimeZone: "Asia/Singapore", partMaxBytes: 500 * 1024 ** 2, workVolume: "system-relay-data" });
+    expect(() => loadStorageConfig({ STORAGE_BACKUP_TIMEZONE: "Mars/Olympus" })).toThrow(/STORAGE_BACKUP_TIMEZONE/);
   });
 });
 

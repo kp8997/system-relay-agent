@@ -37,7 +37,7 @@ export interface JobContext {
    * Upload a local file and verify it, refusing (permanently) when the bucket would pass the
    * size cap. Every backup and archive upload goes through here.
    */
-  upload(key: string, filePath: string): Promise<ObjectMeta>;
+  upload(key: string, filePath: string, meta?: ObjectMeta): Promise<ObjectMeta>;
 }
 
 export type JobHandler = (job: StorageJobRecord, context: JobContext) => Promise<Record<string, unknown> | null>;
@@ -49,6 +49,8 @@ export interface StorageServiceOptions {
   jobs: StorageJobStore;
   handlers: Partial<Record<StorageJobKind, JobHandler>>;
   backupHour: number;
+  /** IANA time zone the backup hour is read in (e.g. "Asia/Singapore"); null = server time. */
+  backupTimeZone?: string | null;
   /** Bucket size cap in bytes; uploads that would pass it fail. */
   maxBytes?: number;
   /** The nightly set after `backup_db`: volumes, workspace parts. `prune` is always queued last. */
@@ -56,6 +58,8 @@ export interface StorageServiceOptions {
   /** Sessions to archive tonight (queued after `prune`). */
   archiveCandidates?: () => string[];
   onGiveUp?: (job: StorageJobRecord) => void;
+  /** On start, before any job runs: remove what a killed job left behind (work files, helpers). */
+  cleanup?: () => Promise<void>;
   now?: () => Date;
 }
 
@@ -84,14 +88,47 @@ export function retryDelayMs(failedAttempts: number): number {
   return RETRY_DELAYS_MS[index]!;
 }
 
-/** The next time the clock reads `hour`:00 local time, strictly after `from`. */
-export function nextRunAt(from: Date, hour: number): Date {
-  const next = new Date(from);
-  next.setHours(hour, 0, 0, 0);
-  if (next.getTime() <= from.getTime()) {
-    next.setDate(next.getDate() + 1);
+/** How far `timeZone`'s wall clock is ahead of UTC at `at`, in ms. */
+function zoneOffsetMs(at: Date, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    second: "numeric"
+  }).formatToParts(at);
+  const part = (type: string) => Number(parts.find((item) => item.type === type)?.value);
+  const wall = Date.UTC(part("year"), part("month") - 1, part("day"), part("hour"), part("minute"), part("second"));
+  return wall - Math.floor(at.getTime() / 1000) * 1000;
+}
+
+/**
+ * The next time the clock reads `hour`:00, strictly after `from`: in `timeZone` when given,
+ * else in server time.
+ */
+export function nextRunAt(from: Date, hour: number, timeZone?: string | null): Date {
+  if (!timeZone) {
+    const next = new Date(from);
+    next.setHours(hour, 0, 0, 0);
+    if (next.getTime() <= from.getTime()) {
+      next.setDate(next.getDate() + 1);
+    }
+    return next;
   }
-  return next;
+  // Today's date on the zone's clock, at `hour`:00 there; then tomorrow if that has passed.
+  const wallNow = new Date(from.getTime() + zoneOffsetMs(from, timeZone));
+  for (let dayOffset = 0; dayOffset <= 2; dayOffset += 1) {
+    const wallTarget = Date.UTC(wallNow.getUTCFullYear(), wallNow.getUTCMonth(), wallNow.getUTCDate() + dayOffset, hour);
+    const guess = new Date(wallTarget - zoneOffsetMs(new Date(wallTarget), timeZone));
+    const at = new Date(wallTarget - zoneOffsetMs(guess, timeZone));
+    if (at.getTime() > from.getTime()) {
+      return at;
+    }
+  }
+  throw new Error(`Could not schedule ${hour}:00 in ${timeZone}`);
 }
 
 function errorMessage(error: unknown): string {
@@ -106,6 +143,8 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
   const busy: Record<StorageJobLane, Promise<void> | null> = { background: null, interactive: null };
   let paused = false;
   let stopped = false;
+  /** False while start-up cleanup runs: no job may start until the leftovers are gone. */
+  let ready = true;
   let pollTimer: NodeJS.Timeout | null = null;
   let nightlyTimer: NodeJS.Timeout | null = null;
   let nextBackupAt: Date | null = null;
@@ -119,15 +158,16 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
     return bytes;
   };
 
-  const upload = async (key: string, filePath: string): Promise<ObjectMeta> => {
-    const { size } = await hashFile(filePath);
+  const upload = async (key: string, filePath: string, known?: ObjectMeta): Promise<ObjectMeta> => {
+    // A helper container that packed the file already hashed it, so the relay doesn't reread it.
+    const { size } = known ?? (await hashFile(filePath));
     const used = await measureUsage();
     if (used + size > maxBytes) {
       throw new StoragePermanentError(
         `Skipped ${key}: the bucket would reach ${formatGiB(used + size)}, over the ${formatGiB(maxBytes)} cap (STORAGE_MAX_BYTES)`
       );
     }
-    const meta = await putFileVerified(store!, key, filePath);
+    const meta = await putFileVerified(store!, key, filePath, known);
     usage = { bytes: used + meta.size, measuredAt: now().toISOString() };
     return meta;
   };
@@ -156,7 +196,7 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
   };
 
   const drainLane = (lane: StorageJobLane): Promise<void> => {
-    if (!enabled || paused || stopped) {
+    if (!enabled || paused || stopped || !ready) {
       return Promise.resolve();
     }
     if (busy[lane]) {
@@ -248,7 +288,7 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
   };
 
   const scheduleNightly = () => {
-    nextBackupAt = nextRunAt(now(), options.backupHour);
+    nextBackupAt = nextRunAt(now(), options.backupHour, options.backupTimeZone);
     nightlyTimer = setTimeout(() => {
       runNightly();
       scheduleNightly();
@@ -263,9 +303,14 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
       if (!enabled) {
         return;
       }
-      const requeued = jobs.requeueRunning(now());
+      ready = !options.cleanup;
+      const { requeued, failed } = jobs.requeueRunning(now());
       if (requeued > 0) {
         console.log(`[storage] requeued ${requeued} job(s) interrupted by the last shutdown`);
+      }
+      for (const job of failed) {
+        console.warn(`[storage] ${job.kind}${job.target ? ` ${job.target}` : ""} failed: ${job.lastError}`);
+        options.onGiveUp?.(job);
       }
       const last = jobs.lastDone("backup_db");
       if (!last?.finishedAt || now().getTime() - Date.parse(last.finishedAt) > DAY_MS) {
@@ -273,9 +318,17 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
         runNightly();
       }
       scheduleNightly();
-      pollTimer = setInterval(() => void kick(), POLL_MS);
-      pollTimer.unref?.();
-      void kick();
+      // Clean up first, so no job starts while leftovers from a killed run are being removed.
+      const cleaned = (options.cleanup?.() ?? Promise.resolve()).catch((error: unknown) => {
+        console.warn(`[storage] cleanup on start failed: ${errorMessage(error)}`);
+      });
+      void cleaned.then(() => {
+        ready = true;
+        if (stopped) return;
+        pollTimer = setInterval(() => void kick(), POLL_MS);
+        pollTimer.unref?.();
+        void kick();
+      });
     },
 
     stop() {

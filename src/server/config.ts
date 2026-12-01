@@ -68,13 +68,24 @@ export interface StorageConfig {
   ociBucket: string;
   ociNamespace: string | null;
   ociRegion: string | null;
-  /** Hour of the day (server time, 0–23) for the nightly backup. */
+  /** Hour of the day (0–23) for the nightly backup, in `backupTimeZone`. */
   backupHour: number;
+  /** IANA time zone for `backupHour` (e.g. "Asia/Singapore"); null = server time. */
+  backupTimeZone: string | null;
+  /** Largest folder or volume one backup job archives; larger ones are skipped with an alert. */
+  partMaxBytes: number;
+  /**
+   * The Docker volume holding the relay's data folder, so a backup helper container can write
+   * archives the relay then uploads. Null = archive inside the relay (no helper).
+   */
+  workVolume: string | null;
   /** Bucket size cap; an upload that would pass it is skipped with an alert. */
   maxBytes: number;
 }
 
 export const DEFAULT_STORAGE_BACKUP_HOUR = 3;
+/** 1 GiB: every backed-up folder and volume is far below this (plan 26). */
+export const DEFAULT_STORAGE_PART_MAX_BYTES = 1024 ** 3;
 export const DEFAULT_OCI_BUCKET = "relay-backups";
 
 /** "15GB", "500MB", "1.5G", or plain bytes. Units are binary (1 GB = 1024³ bytes). */
@@ -105,6 +116,14 @@ export function loadStorageConfig(env: NodeJS.ProcessEnv): StorageConfig {
   if (backupHour > 23) {
     throw new Error(`Invalid STORAGE_BACKUP_HOUR value: "${env.STORAGE_BACKUP_HOUR}" (use 0–23)`);
   }
+  const backupTimeZone = env.STORAGE_BACKUP_TIMEZONE?.trim() || null;
+  if (backupTimeZone) {
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: backupTimeZone });
+    } catch {
+      throw new Error(`Invalid STORAGE_BACKUP_TIMEZONE value: "${backupTimeZone}" (use a name like Asia/Singapore)`);
+    }
+  }
   return {
     backend: rawBackend,
     fsRoot: env.STORAGE_FS_ROOT?.trim() || "./data/object-store",
@@ -112,6 +131,11 @@ export function loadStorageConfig(env: NodeJS.ProcessEnv): StorageConfig {
     ociNamespace: env.OCI_NAMESPACE?.trim() || null,
     ociRegion: env.OCI_REGION?.trim() || null,
     backupHour,
+    backupTimeZone,
+    partMaxBytes: env.STORAGE_PART_MAX_BYTES?.trim()
+      ? parseByteSize(env.STORAGE_PART_MAX_BYTES, "STORAGE_PART_MAX_BYTES")
+      : DEFAULT_STORAGE_PART_MAX_BYTES,
+    workVolume: env.STORAGE_WORK_VOLUME?.trim() || null,
     maxBytes: env.STORAGE_MAX_BYTES?.trim()
       ? parseByteSize(env.STORAGE_MAX_BYTES, "STORAGE_MAX_BYTES")
       : DEFAULT_STORAGE_MAX_BYTES

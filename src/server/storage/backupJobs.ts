@@ -4,7 +4,8 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
 import Database from "better-sqlite3";
-import { runStreaming } from "./processes.js";
+import { runCapture, runStreaming } from "./processes.js";
+import { hashFile } from "./objectStore.js";
 import type { JobHandler } from "./storageService.js";
 import { StoragePermanentError } from "./storageService.js";
 
@@ -29,8 +30,14 @@ export function databaseBackupKey(at: Date): string {
   return backupKey("db", "relay", at, "db.gz");
 }
 
+/** Work folders start with this, so a restart can find and remove the ones a crash left. */
+export const WORK_DIR_PREFIX = "relay-backup-";
+const WORK_DIR_PATTERN = /^relay-backup-[A-Za-z0-9]{6}$/;
+
 async function withWorkDir<T>(tempDir: string | undefined, run: (dir: string) => Promise<T>): Promise<T> {
-  const dir = await fs.promises.mkdtemp(path.join(tempDir ?? os.tmpdir(), "relay-backup-"));
+  const parent = tempDir ?? os.tmpdir();
+  await fs.promises.mkdir(parent, { recursive: true });
+  const dir = await fs.promises.mkdtemp(path.join(parent, WORK_DIR_PREFIX));
   try {
     return await run(dir);
   } finally {
@@ -67,62 +74,191 @@ export function createDatabaseBackupHandler(options: {
     });
 }
 
-// ---- tar helpers ----------------------------------------------------------------------------
+// ---- packing: measure, tar and hash a source ------------------------------------------------
 
-/** Writes a gzipped tar of a source to `destination`. */
-export type TarRunner = (source: string, destination: string) => Promise<void>;
+/** What to archive: an agent's Docker volume, or a folder the relay mounts. */
+export type PackSource = { volume: string } | { directory: string };
 
-/** GNU tar exits 1 when a file changed while being read: the archive is still usable. */
-const TAR_OK_CODES = [0, 1] as const;
+/** Size and checksum of a finished archive, so the upload doesn't read it twice. */
+export interface PackedFile {
+  size: number;
+  sha256: string;
+}
 
 /**
- * Agent volumes aren't mounted in the relay: tar them in a short-lived helper container (the
- * sandbox image, no network, volume read-only), streaming the archive back over stdout.
+ * Writes a gzipped tar of `source` to `destination`. Refuses (permanently) a source larger than
+ * `maxBytes` before archiving anything, so one oversized folder can't fill the disk or run for
+ * an hour. Plan 26: a 7 GB folder once did, and took the relay down with it.
  */
-export function createDockerVolumeTar(options: { dockerBin: string; image: string; uid: number; gid: number }): TarRunner {
-  return async (volume, destination) => {
-    await runStreaming({
-      command: options.dockerBin,
-      args: [
-        "run",
-        "--rm",
-        "--network",
-        "none",
-        "--user",
-        `${options.uid}:${options.gid}`,
-        "-v",
-        `${volume}:/h:ro`,
-        "--entrypoint",
-        "sh",
-        options.image,
-        "-c",
-        "nice -n 10 tar -czf - -C /h ."
-      ],
-      stdoutTo: destination,
-      okCodes: TAR_OK_CODES
-    });
+export type Packer = (source: PackSource, destination: string, maxBytes: number) => Promise<PackedFile>;
+
+/** Default per-source limit (`STORAGE_PART_MAX_BYTES`). */
+export const DEFAULT_PART_MAX_BYTES = 1024 ** 3;
+
+/** Docker label on helper containers, so a restart can remove ones a crash left running. */
+export const STORAGE_HELPER_LABEL = "system-relay.storage-helper=1";
+
+const TOO_BIG_EXIT = 64;
+
+function formatBytes(bytes: number): string {
+  return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GiB` : `${Math.ceil(bytes / 1024 ** 2)} MiB`;
+}
+
+function tooBig(source: PackSource, bytes: number, maxBytes: number): StoragePermanentError {
+  const name = "volume" in source ? source.volume : source.directory;
+  return new StoragePermanentError(
+    `Skipped ${name}: it is ${formatBytes(bytes)}, over the ${formatBytes(maxBytes)} limit for one backup (STORAGE_PART_MAX_BYTES)`
+  );
+}
+
+/**
+ * Packs in a short-lived helper container, so the work never counts against the relay's memory
+ * or CPU: a helper that runs out of memory dies alone. The sandbox image, no network, the source
+ * read-only, its own memory and CPU caps. It writes the archive into the relay's data volume
+ * (`workVolume`, mounted in the relay at `workDir`), then prints its size and checksum.
+ *
+ * Workspace folders are bind mounts at the same path on the host and in the relay, so a folder
+ * path is also a valid host path for the helper.
+ */
+export function createDockerPacker(options: {
+  dockerBin: string;
+  image: string;
+  uid: number;
+  gid: number;
+  /** Where the relay sees the data volume. */
+  workDir: string;
+  /** The data volume's Docker name. */
+  workVolume: string;
+  memory?: string;
+  cpus?: string;
+}): Packer {
+  return async (source, destination, maxBytes) => {
+    const relative = path.relative(options.workDir, destination);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) {
+      throw new Error(`Archive path ${destination} is outside the work folder ${options.workDir}`);
+    }
+    const mount = "volume" in source ? `${requireSafeTarget(source.volume, "volume")}:/src:ro` : `${source.directory}:/src:ro`;
+    // Values go in through the environment, never into the script text.
+    const script = [
+      "set -eu",
+      'used=$(du -sb /src | cut -f1)',
+      `if [ "$used" -gt "$MAX_BYTES" ]; then echo "$used"; exit ${TOO_BIG_EXIT}; fi`,
+      'rc=0; nice -n 10 tar -czf "$OUT" -C /src . || rc=$?',
+      // GNU tar exits 1 when a file changed while being read: the archive is still usable.
+      '[ "$rc" -le 1 ] || exit "$rc"',
+      'echo "$(stat -c %s "$OUT") $(sha256sum "$OUT" | cut -d" " -f1)"'
+    ].join("\n");
+    const { code, stdout, stderr } = await runCapture(options.dockerBin, [
+      "run",
+      "--rm",
+      "--label",
+      STORAGE_HELPER_LABEL,
+      "--network",
+      "none",
+      "--memory",
+      options.memory ?? "512m",
+      "--cpus",
+      options.cpus ?? "1",
+      "--user",
+      `${options.uid}:${options.gid}`,
+      "-v",
+      mount,
+      "-v",
+      `${options.workVolume}:/work`,
+      "-e",
+      `MAX_BYTES=${maxBytes}`,
+      "-e",
+      `OUT=/work/${relative.split(path.sep).join("/")}`,
+      "--entrypoint",
+      "sh",
+      options.image,
+      "-c",
+      script
+    ]);
+    if (code === TOO_BIG_EXIT) {
+      throw tooBig(source, Number(stdout.trim()), maxBytes);
+    }
+    const match = /^(\d+) ([0-9a-f]{64})$/m.exec(stdout);
+    if (code !== 0 || !match) {
+      throw new Error(`Backup helper exited ${code}: ${stderr.trim() || stdout.trim() || "no output"}`);
+    }
+    return { size: Number(match[1]), sha256: match[2]! };
   };
 }
 
-/** Folders the relay mounts itself: plain `tar` at low priority. */
-export const localDirectoryTar: TarRunner = async (directory, destination) => {
+/** Removes helper containers a crash left running (their `docker run` client died with the relay). */
+export async function removeOrphanedHelpers(dockerBin: string): Promise<number> {
+  const listed = await runCapture(dockerBin, ["ps", "-aq", "--filter", `label=${STORAGE_HELPER_LABEL}`]);
+  const ids = listed.stdout.split(/\s+/).filter(Boolean);
+  if (ids.length > 0) {
+    await runCapture(dockerBin, ["rm", "-f", ...ids]);
+  }
+  return ids.length;
+}
+
+/** Total bytes of regular files under `directory` (symlinks are not followed). */
+async function directorySize(directory: string): Promise<number> {
+  let total = 0;
+  for (const entry of await fs.promises.readdir(directory, { withFileTypes: true })) {
+    const full = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      total += await directorySize(full);
+    } else if (entry.isFile()) {
+      total += (await fs.promises.lstat(full)).size;
+    }
+  }
+  return total;
+}
+
+/** Packs a folder in the relay itself: development, tests, and relays without Docker. */
+export const localPacker: Packer = async (source, destination, maxBytes) => {
+  if (!("directory" in source)) {
+    throw new StoragePermanentError("Volumes can only be backed up through Docker");
+  }
+  const used = await directorySize(source.directory);
+  if (used > maxBytes) {
+    throw tooBig(source, used, maxBytes);
+  }
+  await localDirectoryTar(source.directory, destination);
+  return hashFile(destination);
+};
+
+/** Tars a small folder in the relay at low priority (a session archive the relay built itself). */
+export async function localDirectoryTar(directory: string, destination: string): Promise<void> {
   await runStreaming({
     command: "nice",
     args: ["-n", "10", "tar", "-czf", destination, "-C", directory, "."],
-    okCodes: TAR_OK_CODES
+    // GNU tar exits 1 when a file changed while being read: the archive is still usable.
+    okCodes: [0, 1]
   });
-};
+}
+
+/** Removes work folders a killed job left behind. */
+export async function removeStaleWorkDirs(parent: string): Promise<number> {
+  let entries: string[];
+  try {
+    entries = await fs.promises.readdir(parent);
+  } catch {
+    return 0;
+  }
+  // Exactly what mkdtemp makes: the folder may be shared (os.tmpdir()), so never match more.
+  const stale = entries.filter((name) => WORK_DIR_PATTERN.test(name));
+  for (const name of stale) {
+    await fs.promises.rm(path.join(parent, name), { recursive: true, force: true });
+  }
+  return stale.length;
+}
 
 // ---- backup_volume / backup_workspace -------------------------------------------------------
 
-export function createVolumeBackupHandler(options: { tar: TarRunner; tempDir?: string }): JobHandler {
+export function createVolumeBackupHandler(options: { pack: Packer; maxBytes?: number; tempDir?: string }): JobHandler {
   return (job, { upload, now }) =>
     withWorkDir(options.tempDir, async (dir) => {
       const volume = requireSafeTarget(job.target, "volume");
       const archive = path.join(dir, "volume.tar.gz");
-      await options.tar(volume, archive);
+      const packed = await options.pack({ volume }, archive, options.maxBytes ?? DEFAULT_PART_MAX_BYTES);
       const key = backupKey("volumes", volume, now(), "tar.gz");
-      const meta = await upload(key, archive);
+      const meta = await upload(key, archive, packed);
       return { key, size: meta.size };
     });
 }
@@ -130,10 +266,11 @@ export function createVolumeBackupHandler(options: { tar: TarRunner; tempDir?: s
 /** `parts` maps a part name (e.g. `skills`) to the folder it lives in. */
 export function createWorkspaceBackupHandler(options: {
   parts: () => Record<string, string>;
-  tar?: TarRunner;
+  pack?: Packer;
+  maxBytes?: number;
   tempDir?: string;
 }): JobHandler {
-  const tar = options.tar ?? localDirectoryTar;
+  const pack = options.pack ?? localPacker;
   return (job, { upload, now }) =>
     withWorkDir(options.tempDir, async (dir) => {
       const part = requireSafeTarget(job.target, "workspace part");
@@ -145,9 +282,9 @@ export function createWorkspaceBackupHandler(options: {
         return { skipped: "folder does not exist", folder };
       }
       const archive = path.join(dir, "part.tar.gz");
-      await tar(folder, archive);
+      const packed = await pack({ directory: folder }, archive, options.maxBytes ?? DEFAULT_PART_MAX_BYTES);
       const key = backupKey("workspace", part, now(), "tar.gz");
-      const meta = await upload(key, archive);
+      const meta = await upload(key, archive, packed);
       return { key, size: meta.size };
     });
 }

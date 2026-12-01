@@ -178,6 +178,12 @@ services:
       OCI_NAMESPACE: ${OCI_NAMESPACE:-}
       OCI_REGION: ${OCI_REGION:-}
       STORAGE_BACKUP_HOUR: ${STORAGE_BACKUP_HOUR:-3}
+      # The hour above is read in this time zone (the server is in Singapore): 03:00 there.
+      STORAGE_BACKUP_TIMEZONE: ${STORAGE_BACKUP_TIMEZONE:-Asia/Singapore}
+      # Plan 26: backups are packed in a helper container (own memory cap) that writes into the
+      # relay's data volume; a folder or volume over this size is skipped with an alert.
+      STORAGE_WORK_VOLUME: ${STORAGE_WORK_VOLUME:-system-relay-data}
+      STORAGE_PART_MAX_BYTES: ${STORAGE_PART_MAX_BYTES:-1GB}
       # Hard cap on the bucket (default 15GB, under the free 20 GB): larger uploads are skipped + alerted.
       STORAGE_MAX_BYTES: ${STORAGE_MAX_BYTES:-15GB}
       # OS push notifications (Phase 12). Keys are generated and stored in the DB when unset.
