@@ -1,4 +1,9 @@
-import type { TaskAutonomy, TaskFields, TaskVerify } from "../shared/chat.js";
+import {
+  MAX_IMAGES_PER_MESSAGE,
+  type TaskAutonomy,
+  type TaskFields,
+  type TaskVerify
+} from "../shared/chat.js";
 
 /**
  * PRD task files: Markdown with a small front-matter block. The parser understands the subset the
@@ -70,7 +75,7 @@ function optional(value: string | undefined): string | null {
 
 /** Pasted images live in tasks/_images/ under content-hash names; nothing else is accepted. */
 export const TASK_IMAGE_NAME = /^[a-f0-9]{16}\.(png|jpg|jpeg|webp|gif)$/;
-export const MAX_TASK_IMAGES = 4;
+export const MAX_TASK_IMAGES = MAX_IMAGES_PER_MESSAGE;
 
 /** Split a PRD into front-matter fields, the Markdown body, and its pasted images. */
 export function parsePrd(

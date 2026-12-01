@@ -1,8 +1,10 @@
+import { MAX_IMAGES_PER_MESSAGE } from "../shared/chat.js";
+
 export const CLIENT_MAX_RAW_IMAGE_BYTES = 15 * 1024 * 1024;
 export const CLIENT_MAX_UPLOAD_IMAGE_BYTES = 4 * 1024 * 1024;
 export const CLIENT_PASSTHROUGH_MAX_BYTES = 512 * 1024;
 export const CLIENT_MAX_IMAGE_EDGE_PX = 2560;
-export const CLIENT_MAX_IMAGES_PER_MESSAGE = 4;
+export const CLIENT_MAX_IMAGES_PER_MESSAGE = MAX_IMAGES_PER_MESSAGE;
 
 const DIRECT_ACP_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
 const DIRECT_ACP_IMAGE_EXTENSIONS = /\.(png|jpe?g|webp)$/i;

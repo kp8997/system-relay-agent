@@ -45,16 +45,17 @@ body {
   [aria-disabled="true"] {
     cursor: not-allowed;
   }
+
+  /* Keep keyboard focus rings globally while letting Tailwind v4 outline-none utilities win. */
+  :focus-visible {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: 2px;
+  }
 }
 
 ::selection {
   background: rgba(56, 189, 248, 0.28);
   color: #f4f4f5;
-}
-
-:focus-visible {
-  outline: 2px solid var(--accent-primary);
-  outline-offset: 2px;
 }
 
 * {

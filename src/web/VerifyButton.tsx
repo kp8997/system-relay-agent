@@ -63,7 +63,7 @@ export function VerifyButton({ disabled = false, onVerify }: VerifyButtonProps) 
         Verify
       </button>
       {open && (
-        <div role="menu" aria-label="Verify" className="absolute right-0 top-full z-30 mt-1 flex w-60 flex-col rounded-xl border border-zinc-700 bg-zinc-900 p-1 text-xs shadow-xl">
+        <div role="menu" aria-label="Verify" className="absolute left-0 top-full z-30 mt-1 flex w-60 flex-col rounded-xl border border-zinc-700 bg-zinc-900 p-1 text-xs shadow-xl sm:left-auto sm:right-0">
           <button type="button" role="menuitem" onClick={() => void start("screenshots")} className="flex min-h-10 flex-col items-start rounded-lg px-2.5 py-1.5 text-left hover:bg-zinc-800">
             <span className="font-medium text-zinc-100">Tests + screenshots</span>
             <span className="text-[11px] text-zinc-400">Typecheck, tests, then desktop and phone screenshots</span>
@@ -75,7 +75,7 @@ export function VerifyButton({ disabled = false, onVerify }: VerifyButtonProps) 
         </div>
       )}
       {status && (
-        <p role="status" className="absolute right-0 top-full z-30 mt-1 w-64 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] text-zinc-200 shadow-xl">
+        <p role="status" className="absolute left-0 top-full z-30 mt-1 w-64 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] text-zinc-200 shadow-xl sm:left-auto sm:right-0">
           {status}
         </p>
       )}

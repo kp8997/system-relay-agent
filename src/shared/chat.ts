@@ -322,6 +322,8 @@ export type ChatRole = "user" | "assistant";
 
 export type MessageAttachmentMimeType = "image/png" | "image/jpeg" | "image/webp";
 
+export const MAX_IMAGES_PER_MESSAGE = 20;
+
 export interface MessageAttachmentRecord {
   id: string;
   sessionId: string;
@@ -609,7 +611,7 @@ export interface UploadTaskImageResponse {
 export interface SaveTaskRequest {
   fields: TaskFields;
   body: string;
-  /** Pasted image names (TaskImageRef.name), at most 4. */
+  /** Pasted image names (TaskImageRef.name), at most MAX_IMAGES_PER_MESSAGE. */
   images?: string[];
 }
 

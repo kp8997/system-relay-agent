@@ -2,11 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import sharp from "sharp";
-import type { MessageAttachmentMimeType, MessageAttachmentRecord } from "../shared/chat.js";
+import {
+  MAX_IMAGES_PER_MESSAGE,
+  type MessageAttachmentMimeType,
+  type MessageAttachmentRecord
+} from "../shared/chat.js";
 
 export const MAX_RAW_UPLOAD_BYTES = 15 * 1024 * 1024;
 export const MAX_STORED_IMAGE_BYTES = 4 * 1024 * 1024;
-export const MAX_ATTACHMENTS_PER_MESSAGE = 4;
+export const MAX_ATTACHMENTS_PER_MESSAGE = MAX_IMAGES_PER_MESSAGE;
 export const PASSTHROUGH_MAX_BYTES = 512 * 1024;
 export const MAX_IMAGE_EDGE_PX = 2560;
 export const CONTAINER_SESSION_ATTACHMENTS_DIR = "/workspace/session_attachments";

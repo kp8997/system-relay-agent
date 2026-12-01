@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  ProviderSummary,
-  SkillRecord,
-  TaskImageRef,
-  RepoSummary,
-  TaskAutonomy,
-  TaskFields,
-  TaskRecord,
-  TaskRunRecord,
-  TaskState,
-  VerificationJobRecord,
-  TaskVerify
+import {
+  MAX_IMAGES_PER_MESSAGE as MAX_TASK_IMAGES,
+  type ProviderSummary,
+  type SkillRecord,
+  type TaskImageRef,
+  type RepoSummary,
+  type TaskAutonomy,
+  type TaskFields,
+  type TaskRecord,
+  type TaskRunRecord,
+  type TaskState,
+  type VerificationJobRecord,
+  type TaskVerify
 } from "../shared/chat.js";
 import { parseLeadingSlashCommand, setLeadingSlashCommand } from "../shared/slashCommand.js";
 import { suggestTaskAutonomy } from "../shared/taskAutonomy.js";
@@ -33,9 +34,6 @@ import { modelChoices } from "./AgentDefaultsPanel.js";
 import { ImageIcon, XIcon } from "./icons.js";
 import { formatBytesCompact } from "./imageMeta.js";
 import { defaultChoiceLabel, groupModelChoices, selectValue, withoutAgentDefault } from "./modelLabels.js";
-
-/** Same limit as images on a chat message: they're sent with the task's first prompt. */
-const MAX_TASK_IMAGES = 4;
 
 export interface TasksPanelProps {
   repos: readonly RepoSummary[];
@@ -703,7 +701,7 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                   />
                 </div>
                 {(draft.images.length > 0 || uploadingImages > 0) && (
-                  <div aria-label="PRD images" className="flex flex-wrap gap-2">
+                  <div aria-label="PRD images" className="flex max-h-32 flex-wrap gap-2 overflow-y-auto">
                     {draft.images.map((image) => (
                       <div
                         key={image.name}

@@ -937,11 +937,13 @@ function parseSseDataBlock<T>(block: string): T | null {
 async function consumeSseBody<T>(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
-  onEvent: (event: T) => void
+  onEvent: (event: T) => void,
+  onOpen?: () => void
 ): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let opened = false;
 
   const abortReader = () => {
     void reader.cancel().catch(() => {});
@@ -969,6 +971,11 @@ async function consumeSseBody<T>(
         buffer = buffer.slice(boundary + separatorLength);
         boundary = buffer.search(/\r?\n\r?\n/);
 
+        if (!opened && block.trim().length > 0) {
+          opened = true;
+          onOpen?.();
+        }
+
         const event = parseSseDataBlock<T>(block);
         if (event) {
           onEvent(event);
@@ -985,6 +992,7 @@ export interface SubscribeSessionEventsOptions {
   sessionId: string;
   afterEventId?: number;
   signal: AbortSignal;
+  onOpen?: () => void;
   onEvent: (event: SessionEvent) => void;
   onError?: (error: Error) => void;
 }
@@ -993,6 +1001,7 @@ export async function subscribeToSessionEvents({
   sessionId,
   afterEventId = 0,
   signal,
+  onOpen,
   onEvent,
   onError
 }: SubscribeSessionEventsOptions): Promise<void> {
@@ -1017,7 +1026,7 @@ export async function subscribeToSessionEvents({
       return;
     }
 
-    await consumeSseBody<SessionEvent>(response.body, signal, onEvent);
+    await consumeSseBody<SessionEvent>(response.body, signal, onEvent, onOpen);
   } catch (error) {
     if (signal.aborted || (error instanceof DOMException && error.name === "AbortError")) {
       return;

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChatWorkspace } from "./ChatWorkspace";
+import { ChatWorkspace, type SessionStreamIndicator } from "./ChatWorkspace";
 import { fetchHealth, type HealthState } from "./healthClient";
 import { IconButton } from "./IconButton";
 import { RefreshCwIcon } from "./icons";
@@ -122,6 +122,10 @@ function StatusAlert({ tone, title, message, hint, onRetry }: StatusAlertProps) 
 
 export function App() {
   const [state, setState] = useState<HealthState>({ kind: "loading" });
+  const [streamIndicator, setStreamIndicator] = useState<SessionStreamIndicator>({
+    status: "idle",
+    afterEventId: null
+  });
   const [tab, setTab] = useState<AppTab>(readStoredTab);
   const selectTab = useCallback((next: AppTab) => {
     setTab(next);
@@ -138,6 +142,7 @@ export function App() {
     const controller = new AbortController();
     activeControllerRef.current = controller;
     setState({ kind: "loading" });
+    setStreamIndicator({ status: "idle", afterEventId: null });
 
     const next = await fetchHealth(controller.signal);
     if (next && !controller.signal.aborted) {
@@ -158,15 +163,34 @@ export function App() {
     <div className="flex h-dvh flex-col overflow-hidden bg-[#141416] text-zinc-100">
       <header className="sticky top-0 z-20 shrink-0 border-b border-zinc-800/80 bg-[#141416]/95 px-3 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 backdrop-blur-md sm:px-5">
         <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-sm font-semibold tracking-tight text-zinc-100">
               System Relay Agent
             </h1>
-            <span
-              className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badge.className}`}
-            >
-              {badge.label}
-            </span>
+            {state.kind === "connected" && streamIndicator.status === "reconnecting" ? (
+              <span
+                role="status"
+                title="Relay server is reachable, but the live session stream dropped and is reconnecting"
+                className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-950/40 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 tabular-nums"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-400 motion-safe:animate-pulse" />
+                Relay OK · Stream reconnecting
+                {streamIndicator.afterEventId ? ` (#${streamIndicator.afterEventId})` : "…"}
+              </span>
+            ) : (
+              <span
+                title={
+                  state.kind === "connected"
+                    ? streamIndicator.status === "live"
+                      ? "Relay server and live session stream connected"
+                      : "Relay server connected"
+                    : undefined
+                }
+                className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badge.className}`}
+              >
+                {badge.label}
+              </span>
+            )}
           </div>
 
           {state.kind === "connected" && <AppTabs value={tab} onChange={selectTab} />}
@@ -235,7 +259,7 @@ export function App() {
               hidden={tab !== "agent"}
               className={tab === "agent" ? "flex min-h-0 flex-1 flex-col" : undefined}
             >
-              <ChatWorkspace />
+              <ChatWorkspace onStreamStatusChange={setStreamIndicator} />
             </div>
             {tab === "monitor" && <MonitorView />}
           </>
