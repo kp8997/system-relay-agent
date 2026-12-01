@@ -113,7 +113,7 @@ describe("cut-off turns", () => {
     expect(rebuilt.interruptedTurns).toEqual([]);
   });
 
-  it("drops a rebuilt turn when its message is reverted or retried", () => {
+  it("drops a rebuilt turn when its message is reverted, but keeps it when the message is retried", () => {
     const u1 = message("u1", "user", "hi");
     const base = [
       ev("user_message", 0, { message: u1 }),
@@ -126,11 +126,65 @@ describe("cut-off turns", () => {
     ]);
     expect(reverted.interruptedTurns).toEqual([]);
 
+    // Plan 26: a retry adds a new attempt; what the cut-off one did stays visible above it.
     const retried = reconstructTurnActivities([
       ...base,
       ev("session_reverted", 3, { removedMessageIds: [], reason: "retry", retryingMessageId: "u1" })
     ]);
-    expect(retried.interruptedTurns).toEqual([]);
+    expect(retried.interruptedTurns).toEqual([
+      expect.objectContaining({ afterMessageId: "u1", message: expect.objectContaining({ content: "partial" }) })
+    ]);
+  });
+
+  it("keeps a saved cut-off reply visible when Retry deletes it", () => {
+    const u1 = message("u1", "user", "deploy it");
+    const cut = { ...message("a1", "assistant", "Building..."), interrupted: "restart" as const };
+    const a2 = message("a2", "assistant", "Deployed.");
+    const rebuilt = reconstructTurnActivities([
+      ev("user_message", 0, { message: u1 }),
+      ev("tool_call", 1, { callId: "t1", title: "Run docker compose", status: "completed" }),
+      ev("turn_cancelled", 2, { reason: RESTART_REASON, message: cut }),
+      ev("session_reverted", 3, { removedMessageIds: ["a1"], reason: "retry", retryingMessageId: "u1" }),
+      ev("turn_done", 4, { message: a2 })
+    ]);
+    expect(rebuilt.interruptedMessageIds.has("a1")).toBe(false);
+    expect(rebuilt.interruptedTurns).toEqual([
+      expect.objectContaining({
+        afterMessageId: "u1",
+        message: expect.objectContaining({ content: "Building...", interrupted: "restart" })
+      })
+    ]);
+    const keptId = rebuilt.interruptedTurns[0]!.message.id;
+    expect(rebuilt.turnActivities[keptId]?.toolCalls.map((call) => call.callId)).toEqual(["t1"]);
+    expect(rebuilt.turnActivities.a1).toBeUndefined();
+  });
+
+  it("keeps a turn a crash left open when its message is retried, with its steps and plan", () => {
+    // Production, 2026-12-01: the relay was OOM-killed mid-turn (no end event), then the user
+    // pressed Retry. The turn's 7-step plan and tool calls vanished from the chat.
+    const u1 = message("u1", "user", "fix the UI");
+    const a1 = message("a1", "assistant", "Fixed.");
+    const events = [
+      ev("user_message", 0, { message: u1 }),
+      ev("tool_call", 1, { callId: "t1", title: "Read ChatWorkspace.tsx", status: "completed" }),
+      ev("plan_update", 2, { entries: [{ content: "Fix focus border", priority: "high", status: "in_progress" }] }),
+      ev("session_reverted", 30, { removedMessageIds: [], reason: "retry", retryingMessageId: "u1" }),
+      ev("tool_call", 31, { callId: "t2", title: "Edit index.css", status: "completed" }),
+      ev("turn_done", 40, { message: a1 })
+    ];
+    const rebuilt = reconstructTurnActivities(events);
+    expect(rebuilt.interruptedTurns).toHaveLength(1);
+    const cutOff = rebuilt.interruptedTurns[0]!;
+    expect(cutOff).toMatchObject({ afterMessageId: "u1", message: { interrupted: "restart" } });
+    const activity = rebuilt.turnActivities[cutOff.message.id]!;
+    expect(activity.toolCalls.map((call) => call.callId)).toEqual(["t1"]);
+    expect(activity.planSteps).toHaveLength(1);
+    expect(rebuilt.turnActivities.a1?.toolCalls.map((call) => call.callId)).toEqual(["t2"]);
+    expect(placeInterruptedTurns([u1, a1], rebuilt.interruptedTurns, rebuilt.interruptedMessageIds, ALL).map((m) => m.id)).toEqual([
+      "u1",
+      cutOff.message.id,
+      "a1"
+    ]);
   });
 
   it("leaves out turns whose message is on another page", () => {

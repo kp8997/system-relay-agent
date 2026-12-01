@@ -45,6 +45,7 @@ import {
   type TurnApprovalReceipt,
   type TurnInterruption,
   RESTART_PAUSE_REASON_PREFIX,
+  RELAY_CRASH_REASON,
   type TurnToolCallRecord,
   type TurnUsageRecord,
   type TurnUsageSummary,
@@ -319,6 +320,11 @@ export interface RelayDatabase {
   addPendingTurn(input: { sessionId: string; kind: PendingTurnKind; messageId?: string | null }): boolean;
   hasPendingTurn(sessionId: string): boolean;
   listPendingTurns(): PendingTurnRecord[];
+  /**
+   * Plan 26: chat sessions whose last turn started after `sinceIso` and never ended (no
+   * turn_done / turn_cancelled / turn_error): the relay died under them. Task sessions excluded.
+   */
+  listOpenTurns(sinceIso: string): string[];
   deletePendingTurn(sessionId: string): void;
   /** PRD tasks: the database owns state and the auto-run checkbox; the file owns the fields. */
   upsertTaskFromFile(path: string, fields: TaskFields): TaskRecord;
@@ -1437,7 +1443,7 @@ export interface RebuiltInterruptedTurn {
 }
 
 export function interruptionFromCancelReason(reason: string | undefined): TurnInterruption {
-  return reason?.startsWith(RESTART_PAUSE_REASON_PREFIX) ? "restart" : "cancelled";
+  return reason?.startsWith(RESTART_PAUSE_REASON_PREFIX) || reason === RELAY_CRASH_REASON ? "restart" : "cancelled";
 }
 
 export interface ReconstructOptions {
@@ -1465,6 +1471,8 @@ export function reconstructTurnActivities(
   const turnActivities: Record<string, TurnActivityRecord> = {};
   const interruptedTurns: RebuiltInterruptedTurn[] = [];
   const interruptedMessageIds = new Map<string, TurnInterruption>();
+  /** Saved cut-off replies, so a retry that deletes one can still show it (plan 26). */
+  const savedCutOffReplies = new Map<string, ChatMessage>();
   let current = createEmptyTurnActivity();
   let currentText = "";
   let lastTurnError: string | null = null;
@@ -1525,6 +1533,7 @@ export function reconstructTurnActivities(
     const activity = snapshot(kind === "error" ? "failed" : "cancelled", endEvent.createdAt);
     if (savedMessage) {
       interruptedMessageIds.set(savedMessage.id, kind);
+      savedCutOffReplies.set(savedMessage.id, { ...savedMessage, interrupted: kind });
       if (activity) {
         turnActivities[savedMessage.id] = activity;
       }
@@ -1628,15 +1637,31 @@ export function reconstructTurnActivities(
       }
       case "session_reverted": {
         const removed = new Set(event.payload.removedMessageIds ?? []);
+        // A retry keeps its user message and adds a new reply. What a cut-off attempt did stays
+        // visible above it (plan 26), rebuilt from events when Retry deleted its saved reply.
+        const retried = event.payload.reason === "retry" ? event.payload.retryingMessageId : undefined;
         for (const removedId of removed) {
+          const cutOff = retried ? savedCutOffReplies.get(removedId) : undefined;
+          if (cutOff) {
+            const kept: ChatMessage = { ...cutOff, id: `interrupted-${event.id}-${removedId}` };
+            const activity = turnActivities[removedId];
+            if (activity) {
+              turnActivities[kept.id] = activity;
+            }
+            interruptedTurns.push({ afterMessageId: retried!, message: kept });
+          }
           delete turnActivities[removedId];
           interruptedMessageIds.delete(removedId);
+          savedCutOffReplies.delete(removedId);
         }
-        // A retry keeps its user message but replaces the reply that followed it.
-        const retried = event.payload.reason === "retry" ? event.payload.retryingMessageId : undefined;
+        // A retry can only start when no turn is running, so a turn still open here was cut off
+        // by a relay crash.
+        if (retried && lastTurnEvent && hasTurnOutput()) {
+          closeInterrupted("restart", lastTurnEvent, undefined);
+        }
         for (let index = interruptedTurns.length - 1; index >= 0; index -= 1) {
           const anchor = interruptedTurns[index]!.afterMessageId;
-          if (anchor !== null && (removed.has(anchor) || anchor === retried)) {
+          if (anchor !== null && removed.has(anchor)) {
             delete turnActivities[interruptedTurns[index]!.message.id];
             interruptedTurns.splice(index, 1);
           }
@@ -2061,6 +2086,20 @@ export function createDatabase(dbPath: string): RelayDatabase {
     INSERT OR IGNORE INTO pending_turns (session_id, kind, message_id, created_at) VALUES (?, ?, ?, ?)
   `);
   const hasPendingTurnStmt = db.prepare(`SELECT 1 FROM pending_turns WHERE session_id = ?`);
+  // The latest turn boundary per session; a turn is open when that boundary starts one.
+  const listOpenTurnsStmt = db.prepare(`
+    SELECT e.session_id, e.type, e.payload_json
+    FROM events e
+    JOIN sessions s ON s.id = e.session_id
+    WHERE s.task_id IS NULL
+      AND e.created_at > ?
+      AND e.id = (
+        SELECT MAX(id) FROM events
+        WHERE session_id = e.session_id
+          AND type IN ('user_message', 'session_reverted', 'turn_done', 'turn_cancelled', 'turn_error')
+      )
+      AND e.type IN ('user_message', 'session_reverted')
+  `);
   const listPendingTurnsStmt = db.prepare(`
     SELECT session_id, kind, message_id, created_at FROM pending_turns ORDER BY created_at, session_id
   `);
@@ -3695,6 +3734,20 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     hasPendingTurn(sessionId: string): boolean {
       return Boolean(hasPendingTurnStmt.get(sessionId));
+    },
+    listOpenTurns(sinceIso: string): string[] {
+      const rows = listOpenTurnsStmt.all(sinceIso) as Array<{ session_id: string; type: string; payload_json: string }>;
+      return rows
+        .filter((row) => {
+          if (row.type === "user_message") return true;
+          // A retry starts a turn; a plain revert doesn't.
+          try {
+            return (JSON.parse(row.payload_json) as { reason?: string }).reason === "retry";
+          } catch {
+            return false;
+          }
+        })
+        .map((row) => row.session_id);
     },
     listPendingTurns(): PendingTurnRecord[] {
       const rows = listPendingTurnsStmt.all() as Array<{
