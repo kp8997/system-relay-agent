@@ -15,7 +15,9 @@ COPY public ./public
 COPY src ./src
 COPY scripts ./scripts
 
-RUN pnpm build && pnpm prune --prod
+# No `pnpm prune --prod`: in the image it appears to have dropped oci-common's opossum dependency
+# ("Cannot find module 'opossum'"), which broke backups. The full install is the layout that loads.
+RUN pnpm build
 
 FROM node:22-bookworm-slim AS runtime
 
