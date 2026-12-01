@@ -133,6 +133,8 @@ import { createOciObjectStore } from "./storage/ociObjectStore.js";
 import { createStorageService, DEFAULT_STORAGE_MAX_BYTES } from "./storage/storageService.js";
 import {
   createDatabaseBackupHandler,
+  createAttachmentBackupHandler,
+  attachmentKey,
   createDockerPacker,
   createPruneHandler,
   createRestoreTestHandler,
@@ -1022,6 +1024,7 @@ function createRelayAppWithResolvedRuntime(
     jobs: db.storageJobs,
     backupHour: storageConfig?.backupHour ?? DEFAULT_STORAGE_BACKUP_HOUR,
     backupTimeZone: storageConfig?.backupTimeZone ?? null,
+    databaseEveryHours: storageConfig?.databaseEveryHours ?? 0,
     maxBytes: storageConfig?.maxBytes ?? DEFAULT_STORAGE_MAX_BYTES,
     nightlyTargets: () => [
       ...backupVolumes().map((target) => ({ kind: "backup_volume" as const, target })),
@@ -1044,6 +1047,9 @@ function createRelayAppWithResolvedRuntime(
         tempDir: storageWorkDir
       }),
       prune: createPruneHandler(),
+      backup_attachment: createAttachmentBackupHandler({
+        filePath: (sessionId, storedName) => attachmentStore.attachmentFilePath(sessionId, storedName)
+      }),
       restore_test: createRestoreTestHandler(),
       archive_session: createArchiveSessionHandler({
         archive: db.sessionArchive,
@@ -1083,6 +1089,12 @@ function createRelayAppWithResolvedRuntime(
     }
   });
   storageService.start();
+  /** Plan 26: each image sent with a message is copied to the bucket once, right away. */
+  const backUpAttachments = (sessionId: string, rows: readonly { storedName: string }[]) => {
+    for (const row of rows) {
+      storageService.enqueue("backup_attachment", { target: `${sessionId}/${row.storedName}` });
+    }
+  };
 
   app.get("/api/storage/status", (c) => {
     c.header("Cache-Control", "no-store");
@@ -3155,6 +3167,18 @@ function createRelayAppWithResolvedRuntime(
         console.warn(`Couldn't delete archive ${archiveKey}:`, error);
       });
     }
+    if (objectStore && storageService.enabled) {
+      // Plan 26: the session's images in the bucket go with it.
+      const prefix = attachmentKey(sessionId, "");
+      void objectStore
+        .list(prefix)
+        .then(async (objects) => {
+          for (const object of objects) await objectStore.delete(object.key);
+        })
+        .catch((error: unknown) => {
+          console.warn(`Couldn't delete ${prefix} from the bucket:`, error);
+        });
+    }
     const payload: DeleteSessionResponse = { deleted: true, id: sessionId };
     return c.json(payload, 200);
   });
@@ -4777,6 +4801,7 @@ function createRelayAppWithResolvedRuntime(
       if (attachmentIds.length > 0) {
         const storedRows = db.listMessageAttachments(sessionId, userMessage.id);
         turnImages = attachmentStore.loadTurnImages(storedRows);
+        backUpAttachments(sessionId, storedRows);
       }
     } catch (error) {
       const message =

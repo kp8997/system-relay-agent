@@ -354,6 +354,8 @@ export interface SessionAttachmentStore {
   }): Promise<OptimizedAttachmentUpload>;
   writeOptimizedUpload(input: { sessionId: string; storedName: string; buffer: Buffer }): void;
   attachmentFileExists(sessionId: string, storedName: string): boolean;
+  /** Where an attachment lives on disk (plan 26: uploaded to the bucket once). */
+  attachmentFilePath(sessionId: string, storedName: string): string;
   prepareUpload(input: {
     sessionId: string;
     buffer: Buffer;
@@ -420,6 +422,9 @@ export function createSessionAttachmentStore(rootDirInput: string): SessionAttac
       fs.mkdirSync(safeSessionDir, { recursive: true });
       const targetPath = filePathFor(input.sessionId, input.storedName);
       fs.writeFileSync(targetPath, input.buffer);
+    },
+    attachmentFilePath(sessionId, storedName) {
+      return filePathFor(sessionId, storedName);
     },
     attachmentFileExists(sessionId, storedName) {
       try {

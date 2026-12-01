@@ -10,6 +10,8 @@ import { createDatabase, type RelayDatabase } from "../db.js";
 import {
   backupKey,
   createDatabaseBackupHandler,
+  attachmentKey,
+  createAttachmentBackupHandler,
   createDockerPacker,
   createPruneHandler,
   createRestoreTestHandler,
@@ -302,6 +304,31 @@ describe("volume and workspace backups", () => {
     expect(await removeStaleWorkDirs(dir)).toBe(1);
     expect(fs.readdirSync(dir).sort()).toEqual(["keep-me", "relay-backup-jobs-abc123"]);
     expect(await removeStaleWorkDirs(path.join(dir, "missing"))).toBe(0);
+  });
+});
+
+describe("image backups (plan 26)", () => {
+  it("uploads an image once, skips one already in the bucket or deleted, and refuses odd targets", async () => {
+    const dir = tempDir();
+    const file = path.join(dir, "img.webp");
+    fs.writeFileSync(file, "image-bytes");
+    const db = openDb();
+    const store = createFsObjectStore(path.join(dir, "bucket"));
+    const filePath = vi.fn((_sessionId: string, storedName: string) => path.join(dir, storedName));
+    const svc = service({ store, db, handlers: { backup_attachment: createAttachmentBackupHandler({ filePath }) } });
+
+    const first = svc.enqueue("backup_attachment", { target: "s-1/img.webp" })!;
+    await svc.kick();
+    expect(db.storageJobs.get(first.id)?.result).toMatchObject({ key: attachmentKey("s-1", "img.webp"), size: 11 });
+    expect(await store.head("attachments/s-1/img.webp")).toMatchObject({ size: 11 });
+
+    const again = svc.enqueue("backup_attachment", { target: "s-1/img.webp" })!;
+    const gone = svc.enqueue("backup_attachment", { target: "s-1/missing.webp" })!;
+    const odd = svc.enqueue("backup_attachment", { target: "s-1/../etc/passwd" })!;
+    await svc.kick();
+    expect(db.storageJobs.get(again.id)?.result).toMatchObject({ skipped: "already uploaded" });
+    expect(db.storageJobs.get(gone.id)?.result).toMatchObject({ skipped: "file no longer exists" });
+    expect(db.storageJobs.get(odd.id)).toMatchObject({ state: "failed", attempts: 1 });
   });
 });
 

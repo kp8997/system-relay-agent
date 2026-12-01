@@ -289,6 +289,40 @@ export function createWorkspaceBackupHandler(options: {
     });
 }
 
+// ---- backup_attachment ----------------------------------------------------------------------
+
+/** `attachments/<sessionId>/<storedName>`: one object per image, written once. */
+export function attachmentKey(sessionId: string, storedName: string): string {
+  return `attachments/${sessionId}/${storedName}`;
+}
+
+/**
+ * Plan 26: an image is uploaded once, when its message is sent, so it is safe off the VM right
+ * away (not only after the nightly backup). Images never change: one that is already in the
+ * bucket is skipped. Target: `<sessionId>/<storedName>`.
+ */
+export function createAttachmentBackupHandler(options: {
+  filePath: (sessionId: string, storedName: string) => string;
+}): JobHandler {
+  return async (job, { store, upload }) => {
+    const [sessionId = "", storedName = "", ...rest] = (job.target ?? "").split("/");
+    if (rest.length > 0 || !SAFE_NAME_PATTERN.test(sessionId) || !SAFE_NAME_PATTERN.test(storedName)) {
+      throw new StoragePermanentError(`Refusing attachment "${job.target ?? ""}"`);
+    }
+    const key = attachmentKey(sessionId, storedName);
+    if (await store.head(key)) {
+      return { key, skipped: "already uploaded" };
+    }
+    const file = options.filePath(sessionId, storedName);
+    if (!fs.existsSync(file)) {
+      // Deleted with its session before the upload ran: nothing to keep.
+      return { key, skipped: "file no longer exists" };
+    }
+    const meta = await upload(key, file);
+    return { key, size: meta.size };
+  };
+}
+
 // ---- prune ----------------------------------------------------------------------------------
 
 export interface RetentionPolicy {

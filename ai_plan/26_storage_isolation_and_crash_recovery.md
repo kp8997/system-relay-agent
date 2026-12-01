@@ -79,7 +79,15 @@ context).
 - **Each attachment uploaded once, when its message is sent**, to
   `attachments/<sessionId>/<storedName>`. Attachments never change, so this is a one-time copy,
   not a nightly tar.
-- **Retry re-sends the message's images** to the agent (locked in by a test).
+- **Retry re-sends the message's images** to the agent (already locked in by
+  `chat-and-sse.test.ts`: the retried reply carries `[IMAGES:1:image/png]`).
+
+As built (PR C): `STORAGE_DB_BACKUP_HOURS` (default 6) queues `backup_db` on a timer. Nightly
+catch-up after downtime now checks the last `prune` (only the nightly set runs it), since the
+database is backed up more often. `backup_attachment` (target `<sessionId>/<storedName>`) is
+queued when a chat message with images is sent, skips images already in the bucket, and deleting
+a session deletes `attachments/<sessionId>/`. Prune never touches `attachments/`; the bucket cap
+counts them.
 
 ## Delivery
 
