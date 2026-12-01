@@ -83,9 +83,8 @@ date. Dimension/model are set at implementation time; `model_id` makes a model c
 
 ### Embeddings
 
-Decide in implementation: (a) an ONNX embedding model loaded in the ADB (`VECTOR_EMBEDDING`, no
-external call, nothing leaves Oracle), or (b) an embeddings API from the relay. Default to (a)
-unless quality is poor. Never embed from the agent sandbox.
+In-ADB ONNX model (`VECTOR_EMBEDDING`), decided. No external call, nothing leaves Oracle. See
+"Decisions from review". Never embed from the agent sandbox.
 
 ### Jobs (storage_jobs kinds)
 
@@ -165,11 +164,31 @@ A personal tool produces far fewer than 1 M chunks. Add a size check to the nigh
 - History is append-only and written with an insert-only DB user.
 - No automatic ADB start/stop. Stopped ADB means degraded, not an error.
 
+## Decisions from review (2026-12-01)
+
+- **Embeddings: inside the ADB** with an ONNX model loaded via `DBMS_VECTOR` and
+  `VECTOR_EMBEDDING`. Nothing leaves Oracle and there is no per-call cost. The model file lives in
+  the database, so it counts against the 20 GB (pick a small model, ~100-400 MB; dimension in the
+  schema must match it).
+- **Redaction: yes.** Run a secret-redaction pass (tokens, keys, `Authorization` headers, PEM
+  blocks) on message text in the relay *before* it is sent for indexing. Redacted text is what the
+  ADB stores. Needs a small redactor with tests; do not index if redaction throws.
+- **Retention: size-driven, to avoid any charge.** History is tiny, so keep it for years. The
+  nightly size check is the control:
+  - history (`usage_*`, `audit_*`) is never pruned while total size < 12 GB;
+  - search chunks are pruned oldest-first (by session last activity) when total size passes 16 GB;
+  - at 18 GB, indexing stops and history writes continue until a hard stop at 19 GB.
+  `unindex_session` also runs when a session is deleted.
+- **No-charge guardrails.** Stay on the Always Free instance and never click "Upgrade to paid".
+  Always Free cannot auto-scale or exceed its limits, so overage means writes fail, not a bill.
+  The relay treats write failures as `degraded`. Keep the ADB in the home region.
+- **Network path: open, to verify in PR A.** We want the relay to reach the ADB over the VCN, but
+  as far as I know Always Free ADBs only offer the **public endpoint** (private endpoints need a
+  paid instance). If so: enable mTLS-required, add an access control list allowing only the VM's
+  public IP, and keep the wallet secret. Verify in the OCI console (Network section of the ADB)
+  before PR A; if a private endpoint is available, use it and drop the ACL step.
+
 ## Open questions
 
-- Embedding source: in-ADB ONNX vs external API (quality, cost, privacy).
-- Is the Always Free ADB on a region/network reachable from the VM's VCN, or only over the public
-  endpoint with an ACL? (Affects egress rules.)
-- Should message text sent to the ADB be redacted for secrets first? (Messages can contain pasted
-  tokens.) Suggested: run the existing redaction step, if any, before indexing.
-- Retention for history: keep forever (small) or cap at N years?
+- Which ONNX embedding model and dimension (set at PR C; update the `VECTOR(...)` size to match).
+- Network path result from the OCI console check above.
