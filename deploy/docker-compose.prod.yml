@@ -180,8 +180,8 @@ services:
       STORAGE_BACKUP_HOUR: ${STORAGE_BACKUP_HOUR:-3}
       # The hour above is read in this time zone (the server is in Singapore): 03:00 there.
       STORAGE_BACKUP_TIMEZONE: ${STORAGE_BACKUP_TIMEZONE:-Asia/Singapore}
-      # Plan 26: the database (sessions, messages, approvals) is also backed up every N hours.
-      STORAGE_DB_BACKUP_HOURS: ${STORAGE_DB_BACKUP_HOURS:-6}
+      # Plan 26: also back up the database every N hours. 0 (default) = once a day, nightly only.
+      STORAGE_DB_BACKUP_HOURS: ${STORAGE_DB_BACKUP_HOURS:-0}
       # Plan 26: backups are packed in a helper container (own memory cap) that writes into the
       # relay's data volume; a folder or volume over this size is skipped with an alert.
       STORAGE_WORK_VOLUME: ${STORAGE_WORK_VOLUME:-system-relay-data}

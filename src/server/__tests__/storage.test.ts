@@ -404,8 +404,8 @@ describe("storage helpers", () => {
       })
     ).toMatchObject({ backupTimeZone: "Asia/Singapore", partMaxBytes: 500 * 1024 ** 2, workVolume: "system-relay-data" });
     expect(() => loadStorageConfig({ STORAGE_BACKUP_TIMEZONE: "Mars/Olympus" })).toThrow(/STORAGE_BACKUP_TIMEZONE/);
-    expect(loadStorageConfig({}).databaseEveryHours).toBe(6);
-    expect(loadStorageConfig({ STORAGE_DB_BACKUP_HOURS: "0" }).databaseEveryHours).toBe(0);
+    expect(loadStorageConfig({}).databaseEveryHours).toBe(0);
+    expect(loadStorageConfig({ STORAGE_DB_BACKUP_HOURS: "6" }).databaseEveryHours).toBe(6);
   });
 });
 

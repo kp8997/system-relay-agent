@@ -974,7 +974,12 @@ function createRelayAppWithResolvedRuntime(
     providedBackupPacker !== undefined
       ? providedBackupPacker
       : dockerBackups && storageConfig?.workVolume
-        ? createDockerPacker({ ...dockerBackups, workDir: storageWorkDir, workVolume: storageConfig.workVolume })
+        ? createDockerPacker({
+            ...dockerBackups,
+            // The data volume is mounted at relay.db's folder; work folders live inside it.
+            volumeMountPath: path.dirname(path.resolve(config.dbPath)),
+            workVolume: storageConfig.workVolume
+          })
         : null;
   const partMaxBytes = storageConfig?.partMaxBytes ?? DEFAULT_PART_MAX_BYTES;
   /** Every agent home volume, once each (plan 20's adapter storage convention). */

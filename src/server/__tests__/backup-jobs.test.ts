@@ -193,7 +193,9 @@ describe("volume and workspace backups", () => {
 
   it("packs in a capped helper container that writes into the data volume and reports size and checksum", async () => {
     const dir = tempDir();
-    const workDir = path.join(dir, "data", "backup-work");
+    // As in production: the volume is mounted at the data folder, work folders sit inside it.
+    const dataDir = path.join(dir, "data");
+    const workDir = path.join(dataDir, "backup-work");
     fs.mkdirSync(path.join(workDir, "relay-backup-abc"), { recursive: true });
     const fakeDocker = path.join(dir, "docker");
     const argsFile = path.join(dir, "args");
@@ -204,7 +206,7 @@ describe("volume and workspace backups", () => {
       image: "system-relay-sandbox:latest",
       uid: 1001,
       gid: 1001,
-      workDir,
+      volumeMountPath: dataDir,
       workVolume: "system-relay-data"
     });
 
@@ -227,10 +229,10 @@ describe("volume and workspace backups", () => {
         "-v system-relay-gemini-oauth:/src:ro",
         "-v system-relay-data:/work",
         "-e MAX_BYTES=1024",
-        "-e OUT=/work/relay-backup-abc/volume.tar.gz"
+        "-e OUT=/work/backup-work/relay-backup-abc/volume.tar.gz"
       ])
     );
-    await expect(pack({ volume: "v" }, path.join(dir, "elsewhere.tar.gz"), 1024)).rejects.toThrow(/outside the work folder/);
+    await expect(pack({ volume: "v" }, path.join(dir, "elsewhere.tar.gz"), 1024)).rejects.toThrow(/outside the data volume/);
   });
 
   it("refuses a source over the size limit without retrying", async () => {
@@ -245,7 +247,7 @@ describe("volume and workspace backups", () => {
       now: () => at,
       handlers: {
         backup_volume: createVolumeBackupHandler({
-          pack: createDockerPacker({ dockerBin: fakeDocker, image: "img", uid: 1, gid: 1, workDir, workVolume: "data" }),
+          pack: createDockerPacker({ dockerBin: fakeDocker, image: "img", uid: 1, gid: 1, volumeMountPath: dir, workVolume: "data" }),
           tempDir: workDir
         })
       }

@@ -115,7 +115,9 @@ function tooBig(source: PackSource, bytes: number, maxBytes: number): StoragePer
  * Packs in a short-lived helper container, so the work never counts against the relay's memory
  * or CPU: a helper that runs out of memory dies alone. The sandbox image, no network, the source
  * read-only, its own memory and CPU caps. It writes the archive into the relay's data volume
- * (`workVolume`, mounted in the relay at `workDir`), then prints its size and checksum.
+ * (`workVolume`, mounted in the relay at `volumeMountPath`), then prints its size and checksum.
+ * The archive path is translated from the relay's view to the helper's: it must be inside the
+ * mount, and keeps its path below it (plan 26: `backup-work/relay-backup-XXXXXX/...`).
  *
  * Workspace folders are bind mounts at the same path on the host and in the relay, so a folder
  * path is also a valid host path for the helper.
@@ -125,17 +127,17 @@ export function createDockerPacker(options: {
   image: string;
   uid: number;
   gid: number;
-  /** Where the relay sees the data volume. */
-  workDir: string;
+  /** Where the relay mounts the data volume (the folder holding relay.db). */
+  volumeMountPath: string;
   /** The data volume's Docker name. */
   workVolume: string;
   memory?: string;
   cpus?: string;
 }): Packer {
   return async (source, destination, maxBytes) => {
-    const relative = path.relative(options.workDir, destination);
+    const relative = path.relative(options.volumeMountPath, destination);
     if (relative.startsWith("..") || path.isAbsolute(relative)) {
-      throw new Error(`Archive path ${destination} is outside the work folder ${options.workDir}`);
+      throw new Error(`Archive path ${destination} is outside the data volume ${options.volumeMountPath}`);
     }
     const mount = "volume" in source ? `${requireSafeTarget(source.volume, "volume")}:/src:ro` : `${source.directory}:/src:ro`;
     // Values go in through the environment, never into the script text.

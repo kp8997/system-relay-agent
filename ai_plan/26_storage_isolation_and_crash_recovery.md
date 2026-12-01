@@ -75,14 +75,16 @@ The data that matters: `relay.db` (sessions, messages, approvals, questions, eve
 session attachments (images an agent saw, needed to debug, ask about, or retry with the same
 context).
 
-- **Database every 6 hours** instead of nightly (≈2.4 MB compressed each).
+- **Database once a day** with the nightly set (owner's decision, 2026-12-01: the app isn't used
+  around the clock, and the free 20 GB bucket comes first). `STORAGE_DB_BACKUP_HOURS` can add
+  more frequent copies; default 0.
 - **Each attachment uploaded once, when its message is sent**, to
   `attachments/<sessionId>/<storedName>`. Attachments never change, so this is a one-time copy,
   not a nightly tar.
 - **Retry re-sends the message's images** to the agent (already locked in by
   `chat-and-sse.test.ts`: the retried reply carries `[IMAGES:1:image/png]`).
 
-As built (PR C): `STORAGE_DB_BACKUP_HOURS` (default 6) queues `backup_db` on a timer. Nightly
+As built (PR C): `STORAGE_DB_BACKUP_HOURS` (default 0 = off) queues `backup_db` on a timer. Nightly
 catch-up after downtime now checks the last `prune` (only the nightly set runs it), since the
 database is backed up more often. `backup_attachment` (target `<sessionId>/<storedName>`) is
 queued when a chat message with images is sent, skips images already in the bucket, and deleting
