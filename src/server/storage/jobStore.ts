@@ -23,7 +23,8 @@ export const STORAGE_JOBS_TABLE_SQL = `
     last_error TEXT,
     result_json TEXT,
     created_at TEXT NOT NULL,
-    finished_at TEXT
+    finished_at TEXT,
+    interruptions INTEGER NOT NULL DEFAULT 0
   );
 
   CREATE INDEX IF NOT EXISTS idx_storage_jobs_claim
@@ -48,8 +49,12 @@ export interface StorageJobStore {
   fail(id: string, error: string, retryAt: Date | null, now?: Date): StorageJobRecord | null;
   /** Make every queued job due now, so a manual run doesn't wait out a retry delay. */
   makeQueuedDue(now?: Date): number;
-  /** After a restart, jobs left running go back to the queue. Returns how many. */
-  requeueRunning(now?: Date): number;
+  /**
+   * After a restart, jobs left running go back to the queue, unless a restart already cut them
+   * off before: a job that keeps dying with the relay may be what kills it (plan 26), so the
+   * second time it fails instead.
+   */
+  requeueRunning(now?: Date): { requeued: number; failed: StorageJobRecord[] };
   get(id: string): StorageJobRecord | null;
   lastDone(kind: StorageJobKind): StorageJobRecord | null;
   counts(): Record<StorageJobState, number>;
@@ -59,6 +64,9 @@ export interface StorageJobStore {
   /** Forget finished jobs older than the cutoff, keeping the newest done one of each kind. */
   pruneFinished(cutoff: Date): number;
 }
+
+/** A job cut off by this many relay restarts fails instead of running again. */
+export const MAX_INTERRUPTIONS = 2;
 
 interface StorageJobRow {
   id: string;
@@ -72,6 +80,7 @@ interface StorageJobRow {
   result_json: string | null;
   created_at: string;
   finished_at: string | null;
+  interruptions: number;
 }
 
 function toRecord(row: StorageJobRow): StorageJobRecord {
@@ -100,6 +109,11 @@ function toRecord(row: StorageJobRow): StorageJobRecord {
 }
 
 export function createStorageJobStore(db: Database.Database): StorageJobStore {
+  // Plan 26: added after the table shipped.
+  const columns = db.prepare("PRAGMA table_info('storage_jobs')").all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === "interruptions")) {
+    db.exec("ALTER TABLE storage_jobs ADD COLUMN interruptions INTEGER NOT NULL DEFAULT 0;");
+  }
   const getStmt = db.prepare("SELECT * FROM storage_jobs WHERE id = ?");
   const findOpenStmt = db.prepare(`
     SELECT * FROM storage_jobs
@@ -131,9 +145,15 @@ export function createStorageJobStore(db: Database.Database): StorageJobStore {
     SET state = 'failed', attempts = attempts + 1, last_error = ?, finished_at = ?
     WHERE id = ?
   `);
+  const runningStmt = db.prepare("SELECT * FROM storage_jobs WHERE state = 'running'");
   const requeueStmt = db.prepare(
-    "UPDATE storage_jobs SET state = 'queued', next_attempt_at = ? WHERE state = 'running'"
+    "UPDATE storage_jobs SET state = 'queued', next_attempt_at = ?, interruptions = interruptions + 1 WHERE id = ?"
   );
+  const failInterruptedStmt = db.prepare(`
+    UPDATE storage_jobs
+    SET state = 'failed', interruptions = interruptions + 1, last_error = ?, finished_at = ?
+    WHERE id = ?
+  `);
   const makeDueStmt = db.prepare(
     "UPDATE storage_jobs SET next_attempt_at = ? WHERE state = 'queued' AND next_attempt_at > ?"
   );
@@ -186,6 +206,25 @@ export function createStorageJobStore(db: Database.Database): StorageJobStore {
     return toRecord({ ...row, state: "running" });
   });
 
+  const requeueTx = db.transaction((nowIso: string) => {
+    let requeued = 0;
+    const failed: StorageJobRecord[] = [];
+    for (const row of runningStmt.all() as StorageJobRow[]) {
+      if (row.interruptions + 1 >= MAX_INTERRUPTIONS) {
+        failInterruptedStmt.run(
+          `Stopped: a relay restart cut this job off ${row.interruptions + 1} times, so it may be what is crashing the relay`,
+          nowIso,
+          row.id
+        );
+        failed.push(get(row.id)!);
+      } else {
+        requeueStmt.run(nowIso, row.id);
+        requeued += 1;
+      }
+    }
+    return { requeued, failed };
+  });
+
   return {
     enqueue: (input, now = new Date()) => enqueueTx(input, now.toISOString()),
     claim: (lane, now = new Date()) => claimTx(lane, now.toISOString()),
@@ -200,7 +239,7 @@ export function createStorageJobStore(db: Database.Database): StorageJobStore {
       }
       return get(id);
     },
-    requeueRunning: (now = new Date()) => requeueStmt.run(now.toISOString()).changes,
+    requeueRunning: (now = new Date()) => requeueTx(now.toISOString()),
     get,
     lastDone(kind) {
       const row = lastDoneStmt.get(kind) as StorageJobRow | undefined;

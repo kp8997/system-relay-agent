@@ -10,13 +10,15 @@ import { createDatabase, type RelayDatabase } from "../db.js";
 import {
   backupKey,
   createDatabaseBackupHandler,
-  createDockerVolumeTar,
+  createDockerPacker,
   createPruneHandler,
   createRestoreTestHandler,
   createVolumeBackupHandler,
   createWorkspaceBackupHandler,
-  localDirectoryTar,
-  selectDatesToKeep
+  localPacker,
+  removeStaleWorkDirs,
+  selectDatesToKeep,
+  type Packer
 } from "../storage/backupJobs.js";
 import { createFsObjectStore, hashFile, type ObjectStore } from "../storage/objectStore.js";
 import { createStorageService, type JobHandler } from "../storage/storageService.js";
@@ -170,45 +172,98 @@ describe("volume and workspace backups", () => {
   it("uploads a volume archive under backups/volumes and refuses unsafe volume names", async () => {
     const db = openDb();
     const store = createFsObjectStore(tempDir());
-    const tar = vi.fn(async (_volume: string, destination: string) => {
+    const pack = vi.fn<Packer>(async (_source, destination) => {
       fs.writeFileSync(destination, gzipSync("tar bytes"));
+      return hashFile(destination);
     });
-    const svc = service({ store, db, now: () => at, handlers: { backup_volume: createVolumeBackupHandler({ tar }) } });
+    const svc = service({ store, db, now: () => at, handlers: { backup_volume: createVolumeBackupHandler({ pack }) } });
 
     svc.enqueue("backup_volume", { target: "system-relay-claude-config" });
     const unsafe = svc.enqueue("backup_volume", { target: "x; rm -rf /" })!;
     await svc.kick();
 
-    expect(tar).toHaveBeenCalledWith("system-relay-claude-config", expect.any(String));
-    expect(tar).toHaveBeenCalledTimes(1);
+    expect(pack).toHaveBeenCalledWith({ volume: "system-relay-claude-config" }, expect.any(String), 1024 ** 3);
+    expect(pack).toHaveBeenCalledTimes(1);
     expect(await store.head(backupKey("volumes", "system-relay-claude-config", at, "tar.gz"))).not.toBeNull();
     expect(backupKey("volumes", "v", at, "tar.gz")).toBe("backups/volumes/2026-11-30/v-030007Z.tar.gz");
     expect(db.storageJobs.get(unsafe.id)).toMatchObject({ state: "failed", attempts: 1 });
   });
 
-  it("tars a volume read-only in a helper container with no network", async () => {
+  it("packs in a capped helper container that writes into the data volume and reports size and checksum", async () => {
     const dir = tempDir();
+    const workDir = path.join(dir, "data", "backup-work");
+    fs.mkdirSync(path.join(workDir, "relay-backup-abc"), { recursive: true });
     const fakeDocker = path.join(dir, "docker");
     const argsFile = path.join(dir, "args");
-    fs.writeFileSync(fakeDocker, `#!/bin/sh\necho "$@" > "${argsFile}"\nprintf 'archive-bytes'\n`, { mode: 0o755 });
-    const tar = createDockerVolumeTar({ dockerBin: fakeDocker, image: "system-relay-sandbox:latest", uid: 1001, gid: 1001 });
+    const sha = "a".repeat(64);
+    fs.writeFileSync(fakeDocker, `#!/bin/sh\nprintf '%s\\n' "$@" > "${argsFile}"\necho "1234 ${sha}"\n`, { mode: 0o755 });
+    const pack = createDockerPacker({
+      dockerBin: fakeDocker,
+      image: "system-relay-sandbox:latest",
+      uid: 1001,
+      gid: 1001,
+      workDir,
+      workVolume: "system-relay-data"
+    });
 
-    const destination = path.join(dir, "out.tar.gz");
-    await tar("system-relay-gemini-oauth", destination);
+    const packed = await pack(
+      { volume: "system-relay-gemini-oauth" },
+      path.join(workDir, "relay-backup-abc", "volume.tar.gz"),
+      1024
+    );
 
-    expect(fs.readFileSync(destination, "utf8")).toBe("archive-bytes");
-    const args = fs.readFileSync(argsFile, "utf8");
-    expect(args).toContain("--network none");
-    expect(args).toContain("-v system-relay-gemini-oauth:/h:ro");
-    expect(args).toContain("--user 1001:1001");
-    expect(args).toContain("tar -czf - -C /h .");
+    expect(packed).toEqual({ size: 1234, sha256: sha });
+    const args = fs.readFileSync(argsFile, "utf8").split("\n");
+    const pairs = args.slice(0, -1).map((arg, index) => `${arg} ${args[index + 1]}`);
+    expect(pairs).toEqual(
+      expect.arrayContaining([
+        "--network none",
+        "--memory 512m",
+        "--cpus 1",
+        "--user 1001:1001",
+        "--label system-relay.storage-helper=1",
+        "-v system-relay-gemini-oauth:/src:ro",
+        "-v system-relay-data:/work",
+        "-e MAX_BYTES=1024",
+        "-e OUT=/work/relay-backup-abc/volume.tar.gz"
+      ])
+    );
+    await expect(pack({ volume: "v" }, path.join(dir, "elsewhere.tar.gz"), 1024)).rejects.toThrow(/outside the work folder/);
   });
 
-  it("archives workspace folders with tar, and skips a folder that doesn't exist", async () => {
+  it("refuses a source over the size limit without retrying", async () => {
+    const dir = tempDir();
+    const fakeDocker = path.join(dir, "docker");
+    fs.writeFileSync(fakeDocker, `#!/bin/sh\necho 7623566950\nexit 64\n`, { mode: 0o755 });
+    const workDir = path.join(dir, "work");
+    const db = openDb();
+    const svc = service({
+      store: createFsObjectStore(path.join(dir, "bucket")),
+      db,
+      now: () => at,
+      handlers: {
+        backup_volume: createVolumeBackupHandler({
+          pack: createDockerPacker({ dockerBin: fakeDocker, image: "img", uid: 1, gid: 1, workDir, workVolume: "data" }),
+          tempDir: workDir
+        })
+      }
+    });
+    const job = svc.enqueue("backup_volume", { target: "big-volume" })!;
+    await svc.kick();
+    const failed = db.storageJobs.get(job.id)!;
+    expect(failed).toMatchObject({ state: "failed", attempts: 1 });
+    expect(failed.lastError).toMatch(/big-volume: it is 7\.1 GiB, over the 1\.0 GiB limit/);
+    expect(fs.readdirSync(workDir)).toEqual([]);
+  });
+
+  it("archives workspace folders with tar, skips a missing folder, and refuses one over the limit", async () => {
     const dir = tempDir();
     const skills = path.join(dir, "skills");
     fs.mkdirSync(path.join(skills, "my-skill"), { recursive: true });
     fs.writeFileSync(path.join(skills, "my-skill", "SKILL.md"), "# skill");
+    const big = path.join(dir, "big");
+    fs.mkdirSync(big);
+    fs.writeFileSync(path.join(big, "file.bin"), Buffer.alloc(4096));
     const db = openDb();
     const store = createFsObjectStore(path.join(dir, "bucket"));
     const svc = service({
@@ -217,21 +272,36 @@ describe("volume and workspace backups", () => {
       now: () => at,
       handlers: {
         backup_workspace: createWorkspaceBackupHandler({
-          parts: () => ({ skills, context: path.join(dir, "missing") }),
-          tar: localDirectoryTar
+          parts: () => ({ skills, missing: path.join(dir, "missing"), big }),
+          pack: localPacker,
+          maxBytes: 1024
         })
       }
     });
 
     svc.enqueue("backup_workspace", { target: "skills" });
-    svc.enqueue("backup_workspace", { target: "context" });
+    svc.enqueue("backup_workspace", { target: "missing" });
+    const tooBig = svc.enqueue("backup_workspace", { target: "big" })!;
     await svc.kick();
 
     const key = backupKey("workspace", "skills", at, "tar.gz");
     const archive = path.join(dir, "bucket", ...key.split("/"));
     expect(execFileSync("tar", ["-tzf", archive], { encoding: "utf8" })).toContain("my-skill/SKILL.md");
-    expect(db.storageJobs.counts()).toMatchObject({ done: 2, failed: 0 });
-    expect(await store.list("backups/workspace/2026-11-30/context")).toEqual([]);
+    expect(db.storageJobs.counts()).toMatchObject({ done: 2, failed: 1 });
+    expect(db.storageJobs.get(tooBig.id)?.lastError).toMatch(/over the 1 MiB limit/);
+    expect(await store.list("backups/workspace/2026-11-30/missing")).toEqual([]);
+  });
+
+  it("removes work folders a killed job left behind, and nothing else", async () => {
+    const dir = tempDir();
+    fs.mkdirSync(path.join(dir, "relay-backup-x1Y2z3"));
+    fs.writeFileSync(path.join(dir, "relay-backup-x1Y2z3", "part.tar.gz"), "partial");
+    fs.mkdirSync(path.join(dir, "keep-me"));
+    // Shared temp folders hold other programs' files with similar names: leave them alone.
+    fs.mkdirSync(path.join(dir, "relay-backup-jobs-abc123"));
+    expect(await removeStaleWorkDirs(dir)).toBe(1);
+    expect(fs.readdirSync(dir).sort()).toEqual(["keep-me", "relay-backup-jobs-abc123"]);
+    expect(await removeStaleWorkDirs(path.join(dir, "missing"))).toBe(0);
   });
 });
 

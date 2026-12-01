@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { serve, type ServerType } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
@@ -131,12 +132,15 @@ import { createOciObjectStore } from "./storage/ociObjectStore.js";
 import { createStorageService, DEFAULT_STORAGE_MAX_BYTES } from "./storage/storageService.js";
 import {
   createDatabaseBackupHandler,
-  createDockerVolumeTar,
+  createDockerPacker,
   createPruneHandler,
   createRestoreTestHandler,
   createVolumeBackupHandler,
   createWorkspaceBackupHandler,
-  type TarRunner
+  DEFAULT_PART_MAX_BYTES,
+  removeOrphanedHelpers,
+  removeStaleWorkDirs,
+  type Packer
 } from "./storage/backupJobs.js";
 import {
   createArchiveSessionHandler,
@@ -315,8 +319,8 @@ export interface RelayAppDependencies {
   agentStorageRunner?: AgentStorageRunner | null;
   /** Plan 21: backup/archive store override (tests); null = storage off. */
   objectStore?: ObjectStore | null;
-  /** Plan 21: how agent volumes are tarred (tests); null = no volume backups. */
-  volumeTar?: TarRunner | null;
+  /** Plan 26: packs backups in a helper container (tests); null = no volume backups, folders in-process. */
+  backupPacker?: Packer | null;
   /** Plan 21 PR C: moves an agent session's files to/from an archive (tests); null = events only. */
   agentFilesArchiver?: AgentFilesArchiver | null;
   /** Plan 23 C: docker image operations for repo images (tests); default in docker-acp mode. */
@@ -726,7 +730,7 @@ function createRelayAppWithResolvedRuntime(
     serverMetrics: providedServerMetrics,
     agentStorageRunner: providedAgentStorageRunner,
     objectStore: providedObjectStore,
-    volumeTar: providedVolumeTar,
+    backupPacker: providedBackupPacker,
     agentFilesArchiver: providedAgentFilesArchiver,
     repoImageDocker: providedRepoImageDocker,
     repoServicesDocker: providedRepoServicesDocker
@@ -950,16 +954,24 @@ function createRelayAppWithResolvedRuntime(
 
   // ---- Plan 21: backups to object storage ------------------------------------------------
   const storageConfig = config.storage;
-  // Agent volumes are read through a helper container (docker mode only).
-  const volumeTar: TarRunner | null =
-    providedVolumeTar !== undefined
-      ? providedVolumeTar
-      : config.runtimeMode === "docker-acp" && config.sandbox
-        ? createDockerVolumeTar(config.sandbox)
+  // Plan 26: archives are built in the data folder, so a restart can find and remove leftovers.
+  const storageWorkDir =
+    config.dbPath === ":memory:"
+      ? path.join(os.tmpdir(), "relay-backup-work")
+      : path.join(path.dirname(path.resolve(config.dbPath)), "backup-work");
+  // Backups are packed in a helper container (docker mode), never in the relay's own memory.
+  const dockerBackups =
+    config.runtimeMode === "docker-acp" && config.sandbox && storageConfig?.workVolume ? config.sandbox : null;
+  const backupPacker: Packer | null =
+    providedBackupPacker !== undefined
+      ? providedBackupPacker
+      : dockerBackups && storageConfig?.workVolume
+        ? createDockerPacker({ ...dockerBackups, workDir: storageWorkDir, workVolume: storageConfig.workVolume })
         : null;
+  const partMaxBytes = storageConfig?.partMaxBytes ?? DEFAULT_PART_MAX_BYTES;
   /** Every agent home volume, once each (plan 20's adapter storage convention). */
   const backupVolumes = (): string[] =>
-    volumeTar
+    backupPacker
       ? [
           ...new Set(
             providerRegistry
@@ -969,12 +981,14 @@ function createRelayAppWithResolvedRuntime(
           )
         ]
       : [];
-  /** Workspace folders worth keeping. Repos are left out: they live on GitHub. */
+  /**
+   * Workspace folders worth keeping. Repos are left out: they live on GitHub. So is `context`:
+   * copies of the owner's own files, and large (plan 26).
+   */
   const workspaceBackupParts = (): Record<string, string> => {
     const parts: Record<string, string> = {
       uploaded_documents: workspaceRoots.uploadedDocsRoot,
-      session_attachments: resolveSessionAttachmentsRoot(config),
-      context: workspaceRoots.contextRoot
+      session_attachments: resolveSessionAttachmentsRoot(config)
     };
     const skillsRoot = config.sandbox?.skillsRoot?.trim();
     if (skillsRoot) {
@@ -1001,15 +1015,28 @@ function createRelayAppWithResolvedRuntime(
     store: objectStore,
     jobs: db.storageJobs,
     backupHour: storageConfig?.backupHour ?? DEFAULT_STORAGE_BACKUP_HOUR,
+    backupTimeZone: storageConfig?.backupTimeZone ?? null,
     maxBytes: storageConfig?.maxBytes ?? DEFAULT_STORAGE_MAX_BYTES,
     nightlyTargets: () => [
       ...backupVolumes().map((target) => ({ kind: "backup_volume" as const, target })),
       ...Object.keys(workspaceBackupParts()).map((target) => ({ kind: "backup_workspace" as const, target }))
     ],
     handlers: {
-      backup_db: createDatabaseBackupHandler({ backupTo: (destination) => db.backupTo(destination) }),
-      ...(volumeTar ? { backup_volume: createVolumeBackupHandler({ tar: volumeTar }) } : {}),
-      backup_workspace: createWorkspaceBackupHandler({ parts: workspaceBackupParts }),
+      backup_db: createDatabaseBackupHandler({
+        backupTo: (destination) => db.backupTo(destination),
+        tempDir: storageWorkDir
+      }),
+      ...(backupPacker
+        ? {
+            backup_volume: createVolumeBackupHandler({ pack: backupPacker, maxBytes: partMaxBytes, tempDir: storageWorkDir })
+          }
+        : {}),
+      backup_workspace: createWorkspaceBackupHandler({
+        parts: workspaceBackupParts,
+        ...(backupPacker ? { pack: backupPacker } : {}),
+        maxBytes: partMaxBytes,
+        tempDir: storageWorkDir
+      }),
       prune: createPruneHandler(),
       restore_test: createRestoreTestHandler(),
       archive_session: createArchiveSessionHandler({
@@ -1027,11 +1054,21 @@ function createRelayAppWithResolvedRuntime(
     },
     archiveCandidates: () =>
       archiveRetentionDays > 0 ? db.sessionArchive.listCandidates(archiveCutoff().toISOString()) : [],
+    cleanup: async () => {
+      // A crash leaves the helper running and its half-written archive on disk.
+      if (dockerBackups && providedBackupPacker === undefined) {
+        const removed = await removeOrphanedHelpers(dockerBackups.dockerBin);
+        if (removed > 0) console.log(`[storage] removed ${removed} backup helper(s) left by a crash`);
+      }
+      const stale =
+        (await removeStaleWorkDirs(storageWorkDir)) + (await removeStaleWorkDirs(os.tmpdir()));
+      if (stale > 0) console.log(`[storage] removed ${stale} unfinished backup folder(s)`);
+    },
     onGiveUp: (job) => {
       void pushNotifier
         .sendSystemAlert({
           title: "Backup failed",
-          body: `${job.kind} gave up after ${job.attempts} attempts: ${job.lastError ?? "unknown error"}`,
+          body: `${job.kind}${job.target ? ` ${job.target}` : ""} gave up after ${job.attempts} attempts: ${job.lastError ?? "unknown error"}`,
           tag: `storage:${job.kind}`
         })
         .catch(() => {
