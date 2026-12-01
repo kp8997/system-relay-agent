@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import type { Readable } from "node:stream";
 import { assertValidObjectKey, type ObjectInfo, type ObjectStore } from "./objectStore.js";
 
@@ -18,6 +19,8 @@ export interface OciObjectStoreOptions {
 /** Custom metadata key holding the SHA-256 we computed before upload. */
 const SHA_META_KEY = "sha256";
 
+const nodeRequire = createRequire(import.meta.url);
+
 type ObjectStorageClient = import("oci-objectstorage").ObjectStorageClient;
 
 export function createOciObjectStore(options: OciObjectStoreOptions): ObjectStore {
@@ -25,8 +28,10 @@ export function createOciObjectStore(options: OciObjectStoreOptions): ObjectStor
 
   const connect = () => {
     ready ??= (async () => {
-      const common = await import("oci-common");
-      const objectStorage = await import("oci-objectstorage");
+      // The OCI SDK is CommonJS. require() returns the real exports object; a dynamic import()
+      // can hide named exports behind `default` ("... is not a constructor").
+      const common = nodeRequire("oci-common") as typeof import("oci-common");
+      const objectStorage = nodeRequire("oci-objectstorage") as typeof import("oci-objectstorage");
       const provider = await new common.InstancePrincipalsAuthenticationDetailsProviderBuilder().build();
       const client = new objectStorage.ObjectStorageClient({ authenticationDetailsProvider: provider });
       if (options.region) {
