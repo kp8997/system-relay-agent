@@ -66,7 +66,9 @@ import {
   TASK_STATES,
   type PushSubscriptionRecord,
   PUSH_NOTIFICATION_KINDS,
-  type EgressHostGrant
+  type EgressHostGrant,
+  type BrokerGrant,
+  type BrokerGrantScope
 } from "../shared/chat.js";
 import { createStorageJobStore, STORAGE_JOBS_TABLE_SQL, type StorageJobStore } from "./storage/jobStore.js";
 import { createSessionArchiveStore, type SessionArchiveStore } from "./storage/sessionArchiveStore.js";
@@ -418,6 +420,9 @@ export interface RelayDatabase {
   hasEgressHostGrant(repoName: string, host: string): boolean;
   listEgressHostGrants(): EgressHostGrant[];
   deleteEgressHostGrant(repoName: string, host: string): boolean;
+  hasBrokerGrant(repoName: string, scope: BrokerGrantScope): boolean;
+  listBrokerGrants(): BrokerGrant[];
+  deleteBrokerGrant(repoName: string, scope: BrokerGrantScope): boolean;
   getRepoSandboxApproval(repoName: string, kind: RepoSandboxKind): { hash: string; content: string } | null;
   setRepoSandboxApproval(repoName: string, kind: RepoSandboxKind, hash: string, content: string): void;
   createQuestion(input: CreateQuestionInput): QuestionRecord;
@@ -663,6 +668,14 @@ const AUXILIARY_TABLES_SQL = `
     host TEXT NOT NULL,
     granted_at TEXT NOT NULL,
     PRIMARY KEY (repo_name, host)
+  );
+
+  -- Plan 28 C: relay-wide diagnostics scopes allowed for every session of a repo.
+  CREATE TABLE IF NOT EXISTS relay_broker_grants (
+    repo_name TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    granted_at TEXT NOT NULL,
+    PRIMARY KEY (repo_name, scope)
   );
 
   -- Plan 23 C/D: the .relay/ sandbox files the user approved, per repo and kind
@@ -3204,6 +3217,18 @@ export function createDatabase(dbPath: string): RelayDatabase {
   const deleteEgressGrantStmt = db.prepare(
     `DELETE FROM egress_host_grants WHERE repo_name = ? AND host = ?`
   );
+  const insertBrokerGrantStmt = db.prepare(
+    `INSERT OR IGNORE INTO relay_broker_grants (repo_name, scope, granted_at) VALUES (?, ?, ?)`
+  );
+  const getBrokerGrantStmt = db.prepare(
+    `SELECT 1 AS present FROM relay_broker_grants WHERE repo_name = ? AND scope = ?`
+  );
+  const listBrokerGrantsStmt = db.prepare(
+    `SELECT repo_name, scope, granted_at FROM relay_broker_grants ORDER BY repo_name, scope`
+  );
+  const deleteBrokerGrantStmt = db.prepare(
+    `DELETE FROM relay_broker_grants WHERE repo_name = ? AND scope = ?`
+  );
   const updateApprovalDetailStmt = db.prepare(
     `UPDATE approvals SET detail_json = ? WHERE id = ? AND session_id = ?`
   );
@@ -3217,18 +3242,23 @@ export function createDatabase(dbPath: string): RelayDatabase {
       if (existing.status !== "pending") {
         return { outcome: "already_resolved", approval: mapApprovalRow(existing) };
       }
-      // Tier 2 can't be approved for the session, except through a narrow grant (plan 23).
+      // Tier 2 can't be approved for the session, except through a narrow grant (plan 23 / plan 28).
       const parsedDetail = JSON.parse(existing.detail_json) as Record<string, unknown>;
       const narrowGrant = parsedDetail.sessionGrant;
       if (decision === "approve_session" && existing.tier >= 2 && typeof narrowGrant !== "string") {
         return { outcome: "session_not_allowed", approval: mapApprovalRow(existing) };
       }
-      // "Always for this repo" exists only on host prompts that name a repo (plan 23 B2).
-      const repoGrant = parsedDetail.repoGrant as { repoName?: unknown; host?: unknown } | undefined;
-      if (
-        decision === "approve_repo" &&
-        (typeof repoGrant?.repoName !== "string" || typeof repoGrant.host !== "string")
-      ) {
+      // "Always for this repo" exists only on host or relay-broker prompts that name a repo.
+      const repoGrant = parsedDetail.repoGrant as
+        | { repoName?: unknown; host?: unknown; scope?: unknown }
+        | undefined;
+      const isHostRepoGrant =
+        typeof repoGrant?.repoName === "string" && typeof repoGrant.host === "string";
+      const isBrokerRepoGrant =
+        parsedDetail.kind === "relay_broker" &&
+        typeof repoGrant?.repoName === "string" &&
+        repoGrant.scope === "admin_read";
+      if (decision === "approve_repo" && !isHostRepoGrant && !isBrokerRepoGrant) {
         return { outcome: "session_not_allowed", approval: mapApprovalRow(existing) };
       }
 
@@ -3241,7 +3271,11 @@ export function createDatabase(dbPath: string): RelayDatabase {
             : "denied";
 
       if (decision === "approve_repo") {
-        insertEgressGrantStmt.run(repoGrant!.repoName, repoGrant!.host, now);
+        if (isBrokerRepoGrant) {
+          insertBrokerGrantStmt.run(repoGrant!.repoName, repoGrant!.scope, now);
+        } else {
+          insertEgressGrantStmt.run(repoGrant!.repoName, repoGrant!.host, now);
+        }
         updateApprovalDetailStmt.run(
           JSON.stringify({ ...parsedDetail, resolvedScope: "repo" }),
           approvalId,
@@ -4255,6 +4289,21 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     deleteEgressHostGrant(repoName: string, host: string): boolean {
       return deleteEgressGrantStmt.run(repoName, host).changes > 0;
+    },
+    hasBrokerGrant(repoName: string, scope: BrokerGrantScope): boolean {
+      return Boolean(getBrokerGrantStmt.get(repoName, scope));
+    },
+    listBrokerGrants(): BrokerGrant[] {
+      return (
+        listBrokerGrantsStmt.all() as Array<{
+          repo_name: string;
+          scope: BrokerGrantScope;
+          granted_at: string;
+        }>
+      ).map((row) => ({ repoName: row.repo_name, scope: row.scope, grantedAt: row.granted_at }));
+    },
+    deleteBrokerGrant(repoName: string, scope: BrokerGrantScope): boolean {
+      return deleteBrokerGrantStmt.run(repoName, scope).changes > 0;
     },
     getRepoSandboxApproval(repoName: string, kind: RepoSandboxKind): { hash: string; content: string } | null {
       return (

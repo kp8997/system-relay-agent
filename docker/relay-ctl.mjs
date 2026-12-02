@@ -151,18 +151,18 @@ function resolveRoute(positionals, flags) {
           ["tail", flagStr("tail")],
           ["since", flagStr("since")]
         ])}`,
-        view: "json"
+        view: "logs"
       };
     case "monitor":
-      return { method: "GET", path: "/broker/monitor", view: "json" };
+      return { method: "GET", path: "/broker/monitor", view: "monitor" };
     case "backups":
       return {
         method: "GET",
         path: `/broker/backups${buildQuery([["limit", flagStr("limit")]])}`,
-        view: "json"
+        view: "backups"
       };
     case "providers":
-      return { method: "GET", path: "/broker/providers", view: "json" };
+      return { method: "GET", path: "/broker/providers", view: "providers" };
     default:
       throw new Error(`Unknown command "${cmd ?? ""}". Run "relay-ctl --help" for usage.`);
   }
@@ -296,6 +296,63 @@ function formatText(view, data) {
         }
       }
       return lines.join("\n");
+    }
+    case "logs": {
+      const lines = data.lines ?? [];
+      const header = `Container ${data.container} (${lines.length} lines${data.truncated ? ", truncated" : ""}):`;
+      return lines.length === 0 ? `${header}\n(no log lines)` : [header, ...lines].join("\n");
+    }
+    case "monitor": {
+      const m = data.metrics ?? {};
+      const host = m.host ?? {};
+      const mem = host.memory ?? {};
+      const toGiB = (b) => (typeof b === "number" ? `${(b / 1024 ** 3).toFixed(1)} GiB` : "?");
+      const lines = [
+        `Sampled: ${m.sampledAt ?? "?"}`,
+        `Host: cpu=${host.cpuPercent ?? "?"}% (${host.cpuCount ?? "?"} cores)  mem=${toGiB(mem.usedBytes)} / ${toGiB(mem.totalBytes)}`
+      ];
+      const disks = m.disks ?? [];
+      if (disks.length > 0) {
+        lines.push(
+          `Disks: ${disks.map((d) => `${d.label}=${toGiB(d.usedBytes)}/${toGiB(d.totalBytes)}`).join(", ")}`
+        );
+      }
+      const containers = m.containers?.items ?? [];
+      lines.push(`Containers (${containers.length}):`);
+      for (const c of containers) {
+        lines.push(`  - ${c.name} [${c.status}] cpu=${c.cpuPercent ?? "?"}% mem=${toGiB(c.memoryUsedBytes)}`);
+      }
+      for (const item of data.repoImages ?? []) {
+        lines.push(`Repo image: ${item.repoName} [${item.state}]${item.reason ? ` ${item.reason}` : ""}`);
+      }
+      for (const item of data.repoServices ?? []) {
+        lines.push(`Repo services: ${item.repoName} [${item.state}]${item.reason ? ` ${item.reason}` : ""}`);
+      }
+      return lines.join("\n");
+    }
+    case "backups": {
+      const s = data.status ?? {};
+      const jobs = data.jobs ?? [];
+      const lines = [
+        `Storage backend: ${s.backend ?? "off"} (${s.enabled ? "enabled" : "disabled"})`,
+        `Recent jobs (${jobs.length}):`
+      ];
+      for (const j of jobs) {
+        lines.push(
+          `  - ${j.kind}${j.target ? ` (${j.target})` : ""} [${j.state}] attempts=${j.attempts}${j.lastError ? ` error=${j.lastError}` : ""}`
+        );
+      }
+      return lines.join("\n");
+    }
+    case "providers": {
+      const providers = data.providers ?? [];
+      if (providers.length === 0) return "No providers registered.";
+      return providers
+        .map((p) => {
+          const auth = p.status?.authenticated ? "authenticated" : p.status?.error ? `error=${p.status.error}` : "not signed in";
+          return `${p.id}${p.isDefault ? " (default)" : ""}: ${auth}`;
+        })
+        .join("\n");
     }
     default:
       return JSON.stringify(data, null, 2);

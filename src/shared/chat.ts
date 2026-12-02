@@ -385,6 +385,20 @@ export interface EgressHostGrant {
   grantedAt: string;
 }
 
+/** Plan 28 C: relay-wide diagnostics permission granted for every session of a repo. */
+export type BrokerGrantScope = "admin_read";
+
+export interface BrokerGrant {
+  repoName: string;
+  scope: BrokerGrantScope;
+  grantedAt: string;
+}
+
+export interface ListBrokerGrantsResponse {
+  grants: BrokerGrant[];
+  envAdminRepos: string[];
+}
+
 export type QuestionStatus = "pending" | "answered" | "expired";
 
 export interface QuestionOption {

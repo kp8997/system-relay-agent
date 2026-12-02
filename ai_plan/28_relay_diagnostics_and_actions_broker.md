@@ -1,6 +1,6 @@
 # 28 — Relay diagnostics and safe actions broker
 
-Status: agreed (2026-12-02). PR B in progress. Builds on plans 22 (chat autonomy) and 23 (sandbox workbench, egress gate).
+Status: agreed (2026-12-02). PR B & PR C implemented; PR D next. Builds on plans 22 (chat autonomy) and 23 (sandbox workbench, egress gate).
 
 ## Problem
 
@@ -215,6 +215,13 @@ Common error responses: `401` invalid/missing HMAC token, `403` denied / scope v
 - `src/server/verification.ts`: raised `VERIFY_CRASH_TAIL_CHARS` from `600` to `8_000` when `report.json` is missing.
 - `docker/relay-ctl.mjs` & `docker/sandbox.Dockerfile`: installed `/usr/local/bin/relay-ctl` and `/run/relay-broker` mountpoint.
 - `src/server/pathGuard.ts` & `src/server/builtinSkills.ts`: Tier 0 classification for clean read-only `relay-ctl` commands (`isReadOnlyRelayCtlCommand`) and managed `relay-diagnostics` skill.
+
+### Implemented in PR C (`feat/plan-28-tier-c-diagnostics`)
+
+- `src/shared/chat.ts`, `src/server/db.ts`, `src/server/storage/jobStore.ts`: `relay_broker_grants` table, `hasBrokerGrant`/`listBrokerGrants`/`deleteBrokerGrant`, generalized `resolveApprovalTx` supporting `approve_repo` for `detail.kind === "relay_broker"`, and `storageJobs.recent(limit)`.
+- `src/server/dockerLogs.ts`: Docker stream demuxer (`demuxDockerLogStream`), `since` parser (`parseSinceToUnixSeconds`), allowlisted container log reader (`system-relay-app`, `system-relay-proxy`, `system-relay.verification=1`, `system-relay.storage-helper=1`) with `1000`-line and `128 KB` caps (`403` for non-allowlisted containers).
+- `src/server/relayBroker.ts` & `src/server/app.ts`: Tier 2 `relay_broker` interactive prompt (`Allow once` 10 min, `Allow for Session`, `Always for <repoName>`, `Deny` remembered per session; never answered by autonomy), `RELAY_BROKER_ADMIN_REPOS` auto-grant, Tier C routes (`GET /broker/logs`, `/broker/monitor`, `/broker/backups`, `/broker/providers`, `?all=1`), `/api/broker-grants` + `DELETE /api/broker-grants/:repoName/:scope`, and `--label system-relay.verification=1` on verification containers.
+- `docker/relay-ctl.mjs`, `src/web/InteractiveCards.tsx`, `src/web/MonitorView.tsx`: text formatters for `logs`/`monitor`/`backups`/`providers`, Tier 2 `relay_broker` permission card support (`Allow once`, `Allow for Session`, `Always for <repo>`), and Monitor **Relay access** card showing `.env` admin repos and revocable DB grants.
 
 ### Deferred / follow-up after deploy (when `.env` edit permission is available)
 

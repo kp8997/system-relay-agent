@@ -128,7 +128,30 @@ describe("relay-ctl CLI", () => {
     const broker = createRelayBroker({
       identity,
       db,
-      redactor: createSecretRedactor()
+      redactor: createSecretRedactor(),
+      adminRepos: new Set(["alpha"]),
+      readLogs: async () => ({
+        container: "system-relay-app",
+        lines: ["server listening", "Authorization: Bearer super_secret_line"],
+        truncated: false
+      }),
+      getMonitor: async () => ({
+        metrics: {
+          sampledAt: "2026-12-02T20:00:00.000Z",
+          host: { cpuCount: 4, cpuPercent: 12, memory: { usedBytes: 2 * 1024 ** 3, totalBytes: 8 * 1024 ** 3 } },
+          disks: [{ label: "System", usedBytes: 10 * 1024 ** 3, totalBytes: 50 * 1024 ** 3 }],
+          containers: { available: true, items: [{ name: "system-relay-app", status: "Up", cpuPercent: 1.5, memoryUsedBytes: 1024 ** 3 }] }
+        },
+        repoImages: [],
+        repoServices: []
+      }),
+      getBackups: async () => ({
+        status: { backend: "oci", enabled: true },
+        jobs: [{ kind: "backup_db", target: null, state: "done", attempts: 1, lastError: null }]
+      }),
+      getProviders: async () => ({
+        providers: [{ id: "agy", isDefault: true, status: { authenticated: true } }]
+      })
     });
     const server = await startBrokerSocketServer(socketPath, broker);
 
@@ -147,7 +170,7 @@ describe("relay-ctl CLI", () => {
         sessionId: alphaSession.id,
         repoName: "alpha",
         autonomy: "auto",
-        adminGranted: false
+        adminGranted: true
       });
 
       const tasksRes = await runCli(["tasks"], {
@@ -201,9 +224,42 @@ describe("relay-ctl CLI", () => {
       expect(noToken.code).toBe(1);
       expect(noToken.stderr).toContain("RELAY_BROKER_TOKEN is not set");
 
-      const crossRepo = await runCli(["task", betaTask.id], {
+      const logsRes = await runCli(["logs", "app", "--tail", "50"], {
         RELAY_BROKER_SOCKET: socketPath,
         RELAY_BROKER_TOKEN: token
+      });
+      expect(logsRes.code).toBe(0);
+      expect(logsRes.stdout).toContain("Container system-relay-app");
+      expect(logsRes.stdout).toContain("Bearer [REDACTED]");
+      expect(logsRes.stdout).not.toContain("super_secret_line");
+
+      const monitorRes = await runCli(["monitor"], {
+        RELAY_BROKER_SOCKET: socketPath,
+        RELAY_BROKER_TOKEN: token
+      });
+      expect(monitorRes.code).toBe(0);
+      expect(monitorRes.stdout).toContain("system-relay-app [Up]");
+
+      const backupsRes = await runCli(["backups"], {
+        RELAY_BROKER_SOCKET: socketPath,
+        RELAY_BROKER_TOKEN: token
+      });
+      expect(backupsRes.code).toBe(0);
+      expect(backupsRes.stdout).toContain("backup_db [done]");
+
+      const providersRes = await runCli(["providers"], {
+        RELAY_BROKER_SOCKET: socketPath,
+        RELAY_BROKER_TOKEN: token
+      });
+      expect(providersRes.code).toBe(0);
+      expect(providersRes.stdout).toContain("agy (default): authenticated");
+
+      // Context-only session cannot read cross-repo task (non-admin).
+      const ctxSession = db.createSession({ repoName: null, title: "Ctx" });
+      const ctxToken = identity.bearerFor(ctxSession.id);
+      const crossRepo = await runCli(["task", betaTask.id], {
+        RELAY_BROKER_SOCKET: socketPath,
+        RELAY_BROKER_TOKEN: ctxToken
       });
       expect(crossRepo.code).toBe(1);
       expect(crossRepo.stderr).toContain("HTTP 403");

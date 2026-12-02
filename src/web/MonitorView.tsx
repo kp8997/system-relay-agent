@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { ServerMetricsResponse } from "../shared/serverMetrics.js";
 import type { StorageStatusResponse } from "../shared/storage.js";
-import type { EgressHostGrant } from "../shared/chat.js";
+import type { BrokerGrant, EgressHostGrant, ListBrokerGrantsResponse } from "../shared/chat.js";
 
 /**
  * Monitor tab: the host's CPU, memory, disks and per-container usage, like a glance at htop.
@@ -286,6 +286,82 @@ function AllowedHostsCard() {
   );
 }
 
+/** Plan 28 C: repos granted relay-wide diagnostics (`admin_read`), from `.env` or UI approval. */
+function RelayAccessCard() {
+  const [data, setData] = useState<ListBrokerGrantsResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const response = await fetch("/api/broker-grants", { headers: { Accept: "application/json" } });
+      if (!response.ok) throw new Error(`Relay access failed (${response.status})`);
+      setData((await response.json()) as ListBrokerGrantsResponse);
+      setError(null);
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : "Relay access grants are unavailable.");
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const remove = async (grant: BrokerGrant) => {
+    const response = await fetch(
+      `/api/broker-grants/${encodeURIComponent(grant.repoName)}/${encodeURIComponent(grant.scope)}`,
+      { method: "DELETE" }
+    );
+    if (!response.ok) {
+      setError(`Remove failed (${response.status})`);
+    }
+    await load();
+  };
+
+  return (
+    <Card title="Relay access">
+      {!data ? (
+        <p className="text-xs text-zinc-500">{error ?? "Loading…"}</p>
+      ) : data.envAdminRepos.length === 0 && data.grants.length === 0 ? (
+        <p className="text-xs text-zinc-500">
+          None yet. Relay-wide diagnostics (logs, monitor, backups, cross-repo reads) ask once per repo;
+          "Always for this repo" answers and RELAY_BROKER_ADMIN_REPOS entries appear here.
+        </p>
+      ) : (
+        <ul className="flex flex-col gap-1.5 text-xs">
+          {data.envAdminRepos.map((repo) => (
+            <li key={`env/${repo}`} className="flex items-center justify-between gap-3">
+              <span className="min-w-0 truncate">
+                <span className="font-mono text-zinc-200">{repo}</span>
+                <span className="text-zinc-500"> · admin_read</span>
+              </span>
+              <span className="shrink-0 rounded-md border border-zinc-700/80 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-400">
+                from .env
+              </span>
+            </li>
+          ))}
+          {data.grants.map((grant) => (
+            <li key={`${grant.repoName}/${grant.scope}`} className="flex items-center justify-between gap-3">
+              <span className="min-w-0 truncate">
+                <span className="font-mono text-zinc-200">{grant.repoName}</span>
+                <span className="text-zinc-500"> · {grant.scope}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => void remove(grant)}
+                aria-label={`Remove ${grant.scope} for ${grant.repoName}`}
+                className="shrink-0 rounded-md border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-300 transition hover:border-rose-500/50 hover:text-rose-300"
+              >
+                Remove
+              </button>
+            </li>
+          ))}
+          {error && <li className="text-rose-300">{error}</li>}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
 const REPO_IMAGE_STATE_LABELS: Record<string, string> = {
   ready: "In use",
   running: "Running",
@@ -547,6 +623,7 @@ export function MonitorView() {
       )}
       <BackupsCard />
       <AllowedHostsCard />
+      <RelayAccessCard />
       <RepoImagesCard />
     </div>
   );
