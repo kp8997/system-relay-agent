@@ -335,7 +335,10 @@ describe("storage service", () => {
 
 describe("database every few hours (plan 26)", () => {
   it("queues a database backup every N hours, besides the nightly set", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "setTimeout", "clearInterval", "clearTimeout"] });
+    // The clock is faked too, and set well away from the nightly hour: with a real clock the
+    // nightly timer re-fires inside the faked 6 h when CI runs shortly before 03:00.
+    vi.useFakeTimers({ toFake: ["setInterval", "setTimeout", "clearInterval", "clearTimeout", "Date"] });
+    vi.setSystemTime(new Date("2026-12-01T05:00:00Z"));
     try {
       const db = openDb();
       const handler = vi.fn(async () => ({ key: "k", size: 1 }));
@@ -344,6 +347,7 @@ describe("database every few hours (plan 26)", () => {
         store: createFsObjectStore(tempDir()),
         jobs: db.storageJobs,
         backupHour: 3,
+        backupTimeZone: "UTC",
         databaseEveryHours: 6,
         handlers: { backup_db: handler, prune: async () => null }
       });
