@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import type { AgentRateLimitInfo } from "../../shared/chat.js";
 import { parseAgentRateLimit, parseUsageUpdate } from "../acpRuntime.js";
 import { createDatabase } from "../db.js";
 import { createProviderControl } from "../providerControl.js";
@@ -179,6 +180,59 @@ describe("Claude /usage probe", () => {
     expect(rest.join("\n")).toBe(USAGE_MARKDOWN);
   });
 
+  it("hands over the limit Claude reports during the warm-up turn", async () => {
+    const script = [
+      "const rl = require('node:readline').createInterface({ input: process.stdin });",
+      "const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');",
+      "rl.on('line', (line) => { const m = JSON.parse(line);",
+      "  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });",
+      "  else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'u1' } });",
+      "  else if (m.method === 'session/prompt') {",
+      "    if (m.params.prompt[0].text !== '/usage') send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'u1', update: {",
+      "      sessionUpdate: 'usage_update', used: 10, size: 200000,",
+      "      _meta: { '_claude/rateLimit': { rateLimitType: 'seven_day', utilization: 0.95, resetsAt: 1796219940, status: 'allowed_warning' } } } } });",
+      "    send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });",
+      "  }",
+      "});"
+    ].join("\n");
+    const reported: unknown[] = [];
+    await runClaudeUsageProbe({
+      command: process.execPath,
+      args: ["-e", script],
+      timeoutMs: 5_000,
+      warmUp: true,
+      onRateLimit: (info) => reported.push(info)
+    });
+    expect(reported).toEqual([
+      expect.objectContaining({ window: "weekly", label: "Weekly · all models", utilization: 95, status: "allowed_warning" })
+    ]);
+  });
+
+  it("shows the warm-up turn's limit as the current reading when /usage has none", async () => {
+    // Production, 2026-12-02: endpoint 403, /usage empty; the card showed an 18 h old 86%.
+    const probe = vi.fn(async (options: { onRateLimit?: (info: AgentRateLimitInfo) => void }) => {
+      options.onRateLimit?.({
+        window: "weekly",
+        label: "Weekly · all models",
+        utilization: 95,
+        resetsAt: "2026-12-02T11:59:00.000Z",
+        status: "allowed_warning"
+      });
+      return "## Usage\n\n### This session";
+    });
+    const snapshot = await withOAuthToken(() =>
+      createClaudeProviderAdapter({ usageProbe: probe, usageApi: refusedApi }).getQuotaSnapshot!({
+        runtimeMode: "docker-acp",
+        refresh: true
+      })
+    );
+    expect(snapshot.status).toBe("available");
+    expect(snapshot.groups[0]!.buckets).toEqual([
+      expect.objectContaining({ label: "Weekly · all models", usedValue: 95, remainingFraction: 0.05 })
+    ]);
+    expect(snapshot.summaryNote).toMatch(/one short Claude turn just now/);
+  });
+
   it("picks the Haiku model from flat or grouped choices, and nothing when there is none", () => {
     expect(
       pickWarmUpModel([{ id: "model", options: [{ value: "opus", name: "Opus" }, { value: "claude-haiku-4-5", name: "Haiku 4.5" }] }])
@@ -336,10 +390,11 @@ describe("live rate limits and estimates", () => {
         status: "allowed"
       });
       const noPercent = await control.getQuota("claude", { refresh: true });
-      expect(noPercent.groups[0]!.buckets[0]).toMatchObject({
-        remainingFraction: null,
-        description: "Within the limit (no percentage reported)"
-      });
+      expect(noPercent.groups[0]!.buckets[0]).toMatchObject({ remainingFraction: null });
+      // Plan 26: a report from a past turn says how old it is (it read 14% left at 95% used).
+      expect(noPercent.groups[0]!.buckets[0]!.description).toBe(
+        "Within the limit (no percentage reported). As of 1 min ago; press Refresh for now"
+      );
     } finally {
       db.close();
     }

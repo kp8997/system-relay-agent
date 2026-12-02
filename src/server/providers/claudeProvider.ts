@@ -3,8 +3,10 @@ import {
   ClaudeUsageApiError,
   fetchClaudeOAuthUsage,
   parseClaudeUsageMarkdown,
-  runClaudeUsageProbe
+  runClaudeUsageProbe,
+  rateLimitBuckets
 } from "./claudeUsage.js";
+import type { AgentRateLimitInfo } from "../../shared/chat.js";
 import type {
   AgentProviderAdapter,
   ProviderCredentialResolution,
@@ -231,15 +233,36 @@ export function createClaudeProviderAdapter(
         "claude-agent-acp"
       ];
       try {
+        const reported: AgentRateLimitInfo[] = [];
         const markdown = await (options.usageProbe ?? runClaudeUsageProbe)({
           command: ctx.dockerBin ?? "docker",
           args,
           env: { ...process.env, ...credentials.containerSecrets },
           // Only on Refresh: one short turn first, so Claude Code has plan limits to report.
           warmUp: Boolean(ctx.refresh),
-          timeoutMs: ctx.refresh ? 120_000 : 30_000
+          timeoutMs: ctx.refresh ? 120_000 : 30_000,
+          onRateLimit: (info) => reported.push(info)
         });
         const parsed = parseClaudeUsageMarkdown(markdown);
+        if (parsed.groups.length === 0 && reported.length > 0) {
+          // Plan 26: /usage had nothing, but the warm-up turn itself reported the limit nearest
+          // to running out. Those are current numbers: show them as the plan reading.
+          const buckets = rateLimitBuckets(reported);
+          const snapshot: ProviderQuotaSnapshot = {
+            status: "available",
+            tier: parsed.subscription
+              ? { id: `claude-${parsed.subscription}`, name: `Claude ${parsed.subscription}` }
+              : (ctx.cachedTier ?? null),
+            groups: [{ id: "claude-plan", name: "Claude plan", models: [], buckets }],
+            source: "cli_usage",
+            fetchedAt,
+            summaryNote: `From one short Claude turn just now. Claude reports only the window closest to its limit (${buckets
+              .map((bucket) => bucket.label)
+              .join(", ")}).`
+          };
+          lastPlan = { snapshot, at: Date.now() };
+          return snapshot;
+        }
         if (parsed.groups.length === 0) {
           // Claude Code learns plan limits from its own API responses, so a fresh probe session
           // (no requests yet) answers /usage without them. Limits reported during real turns

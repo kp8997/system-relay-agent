@@ -263,6 +263,13 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
    * When the agent's own usage source can't answer, show what we do know: plan windows the agent
    * reported during recent turns, plus this relay's own token totals (clearly labelled estimates).
    */
+  const formatAge = (ms: number): string => {
+    const minutes = Math.max(1, Math.round(ms / 60_000));
+    if (minutes < 60) return `${minutes} min`;
+    const hours = Math.round(minutes / 60);
+    return hours < 48 ? `${hours} h` : `${Math.round(hours / 24)} days`;
+  };
+
   const withUsageFallback = (response: ProviderQuotaResponse): ProviderQuotaResponse => {
     if (response.status === "available") {
       return response;
@@ -295,8 +302,9 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
           limitValue: info.utilization === null ? null : 100,
           unit: "%",
           resetAt: info.resetsAt,
-          // Turns don't always carry a percentage, but they always carry a status.
-          description:
+          // Turns don't always carry a percentage, but they always carry a status. Plan 26: say
+          // how old the report is; usage only grows until the reset, so an old one reads low.
+          description: [
             info.status === "rejected"
               ? "Limit reached"
               : info.utilization !== null
@@ -305,7 +313,11 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
                   ? "Close to the limit (no percentage reported)"
                   : info.status === "allowed"
                     ? "Within the limit (no percentage reported)"
-                    : undefined
+                    : undefined,
+            `As of ${formatAge(now - info.seenAt)} ago; press Refresh for now`
+          ]
+            .filter(Boolean)
+            .join(". ")
         }))
       });
     }
