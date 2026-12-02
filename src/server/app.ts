@@ -146,6 +146,7 @@ import {
   skillsBackupSelection,
   type Packer
 } from "./storage/backupJobs.js";
+import { createConversationBackupHandler } from "./storage/conversationBackups.js";
 import {
   createArchiveSessionHandler,
   createDockerAgentFilesArchiver,
@@ -1040,6 +1041,8 @@ function createRelayAppWithResolvedRuntime(
     databaseEveryHours: storageConfig?.databaseEveryHours ?? 0,
     maxBytes: storageConfig?.maxBytes ?? DEFAULT_STORAGE_MAX_BYTES,
     nightlyTargets: () => [
+      // Plan 27: changed conversations, one object each.
+      ...(agentStorageRunner && agentFilesArchiver ? [{ kind: "backup_conversations" as const, target: "agents" }] : []),
       ...backupVolumes().map((target) => ({ kind: "backup_volume" as const, target })),
       ...Object.keys(workspaceBackupParts()).map((target) => ({ kind: "backup_workspace" as const, target }))
     ],
@@ -1066,6 +1069,19 @@ function createRelayAppWithResolvedRuntime(
         tempDir: storageWorkDir
       }),
       prune: createPruneHandler(),
+      ...(agentStorageRunner && agentFilesArchiver
+        ? {
+            backup_conversations: createConversationBackupHandler({
+              store: db.conversationBackups,
+              agentStorageFor,
+              runner: agentStorageRunner,
+              agentFiles: agentFilesArchiver,
+              isBusy: (sessionId) => activeTurns.has(sessionId) || db.hasPendingTurn(sessionId),
+              maxBytes: partMaxBytes,
+              tempDir: storageWorkDir
+            })
+          }
+        : {}),
       backup_attachment: createAttachmentBackupHandler({
         filePath: (sessionId, storedName) => attachmentStore.attachmentFilePath(sessionId, storedName)
       }),
