@@ -4,6 +4,7 @@ import {
   fetchClaudeOAuthUsage,
   parseClaudeUsageMarkdown,
   runClaudeUsageProbe,
+  otherKnownWindows,
   rateLimitBuckets
 } from "./claudeUsage.js";
 import type { AgentRateLimitInfo } from "../../shared/chat.js";
@@ -260,7 +261,7 @@ export function createClaudeProviderAdapter(
         if (parsed.groups.length === 0 && reported.length > 0) {
           // Plan 26: /usage had nothing, but the warm-up turn itself reported the limit nearest
           // to running out. Those are current numbers: show them as the plan reading.
-          const buckets = rateLimitBuckets(reported);
+          const buckets = [...rateLimitBuckets(reported), ...otherKnownWindows(reported, ctx.knownRateLimits ?? [])];
           const snapshot: ProviderQuotaSnapshot = {
             status: "available",
             tier: parsed.subscription
@@ -269,7 +270,9 @@ export function createClaudeProviderAdapter(
             groups: [{ id: "claude-plan", name: "Claude plan", models: [], buckets }],
             source: "cli_usage",
             fetchedAt,
-            summaryNote: `From one short Claude turn just now. Claude reports only the window closest to its limit (${buckets
+            summaryNote: `From one short Claude turn just now. Claude reports only the window closest to its limit (${rateLimitBuckets(
+              reported
+            )
               .map((bucket) => bucket.label)
               .join(", ")}).`
           };

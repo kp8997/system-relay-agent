@@ -68,6 +68,35 @@ function makeAvailableQuota(overrides: Partial<ProviderQuotaResponse> = {}): Pro
 }
 
 describe("ProviderQuotaPanel & ProviderInspector quota integration", () => {
+  it("shows what a limit report says when it has no percentage, not Unknown", () => {
+    render(
+      <ProviderQuotaPanel
+        providerId="claude"
+        quota={makeAvailableQuota({
+          providerId: "claude",
+          groups: [
+            {
+              id: "claude-plan",
+              name: "Claude plan",
+              models: [],
+              buckets: [
+                { id: "c-5h", label: "5-hour limit", window: "5h", remainingFraction: null, statusLabel: "Within the limit" },
+                { id: "c-wk", label: "Weekly", window: "weekly", remainingFraction: null }
+              ]
+            }
+          ]
+        })}
+        loading={false}
+        refreshing={false}
+        error={null}
+        onRefresh={() => {}}
+      />
+    );
+    expect(screen.getByText("Within the limit")).toBeTruthy();
+    expect(screen.getAllByText("Unknown")).toHaveLength(1);
+    cleanup();
+  });
+
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();

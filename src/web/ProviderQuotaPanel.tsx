@@ -134,7 +134,7 @@ function QuotaBucketCard({ bucket }: { bucket: ProviderQuotaBucket }) {
             {formatUsedValue(bucket.usedValue, bucket.unit)} used
           </span>
         ) : (
-          <span className="font-mono text-[11px] text-zinc-400">Unknown</span>
+          <span className="font-mono text-[11px] text-zinc-400">{bucket.statusLabel ?? "Unknown"}</span>
         )}
       </div>
 

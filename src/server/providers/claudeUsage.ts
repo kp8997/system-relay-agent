@@ -392,25 +392,93 @@ export async function runClaudeUsageProbe(options: ClaudeUsageProbeOptions): Pro
   });
 }
 
+/**
+ * What a limit report says when it has no percentage. Claude gives one only once a window nears
+ * its limit, so "allowed" without one means the window is well within it.
+ */
+export function rateLimitStatusLabel(info: AgentRateLimitInfo): string | undefined {
+  if (info.status === "rejected") return "Limit reached";
+  if (info.utilization !== null) return undefined;
+  if (info.status === "allowed_warning") return "Near the limit";
+  if (info.status === "allowed") return "Within the limit";
+  return undefined;
+}
+
+const NO_PERCENT_NOTE = "Claude gives a percentage only when a window nears its limit.";
+
 /** Quota buckets from limit reports Claude attached to turns (one per window, newest wins). */
 export function rateLimitBuckets(infos: readonly AgentRateLimitInfo[]): ProviderQuotaBucket[] {
   const byLabel = new Map<string, AgentRateLimitInfo>();
   for (const info of infos) byLabel.set(info.label, info);
-  return [...byLabel.values()].map((info) => ({
-    id: `claude-${info.label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}`,
-    label: info.label,
-    window: info.window,
-    windowLabel: info.window === "5h" ? "5h" : "Weekly",
-    remainingFraction:
-      info.utilization === null ? null : Math.max(0, Math.round((100 - info.utilization) * 100) / 10_000),
-    usedValue: info.utilization,
-    limitValue: info.utilization === null ? null : 100,
-    unit: "%",
-    resetAt: info.resetsAt,
-    ...(info.status === "rejected"
-      ? { description: "Limit reached" }
-      : info.utilization === null && info.status === "allowed_warning"
-        ? { description: "Close to the limit (no percentage reported)" }
-        : {})
-  }));
+  return [...byLabel.values()].map((info) => {
+    const statusLabel = rateLimitStatusLabel(info);
+    return {
+      id: rateLimitBucketId(info),
+      label: info.label,
+      window: info.window,
+      windowLabel: info.window === "5h" ? "5h" : "Weekly",
+      remainingFraction:
+        info.utilization === null ? null : Math.max(0, Math.round((100 - info.utilization) * 100) / 10_000),
+      usedValue: info.utilization,
+      limitValue: info.utilization === null ? null : 100,
+      unit: "%",
+      resetAt: info.resetsAt,
+      ...(statusLabel ? { statusLabel } : {}),
+      ...(info.utilization === null && info.status !== "rejected" ? { description: NO_PERCENT_NOTE } : {})
+    };
+  });
+}
+
+function rateLimitBucketId(info: AgentRateLimitInfo): string {
+  return `claude-${info.label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}`;
+}
+
+/**
+ * Plan windows a Refresh turn didn't report, from earlier reports (Claude names only the window
+ * closest to its limit). A window whose reset has passed is a new, unreported window: since the
+ * turn's report wasn't a warning, it is within the limit. An older report still in its window is
+ * shown with its age.
+ */
+export function otherKnownWindows(
+  reported: readonly AgentRateLimitInfo[],
+  known: readonly (AgentRateLimitInfo & { seenAt: number })[],
+  now = Date.now()
+): ProviderQuotaBucket[] {
+  const reportedWindows = new Set(reported.map((info) => info.window));
+  const nearLimit = reported.some((info) => info.status !== "allowed");
+  const buckets: ProviderQuotaBucket[] = [];
+  for (const info of known) {
+    if (reportedWindows.has(info.window)) continue;
+    reportedWindows.add(info.window);
+    const resetMs = info.resetsAt ? Date.parse(info.resetsAt) : Number.NaN;
+    if (Number.isFinite(resetMs) && resetMs <= now) {
+      buckets.push({
+        id: rateLimitBucketId(info),
+        label: info.label,
+        window: info.window,
+        windowLabel: info.window === "5h" ? "5h" : "Weekly",
+        remainingFraction: null,
+        usedValue: null,
+        limitValue: null,
+        unit: "%",
+        resetAt: null,
+        ...(nearLimit ? {} : { statusLabel: "Within the limit" }),
+        description: `Reset ${formatAgo(now - resetMs)} ago; Claude reports it again when it nears the limit.`
+      });
+    } else {
+      const [bucket] = rateLimitBuckets([info]);
+      buckets.push({
+        ...bucket!,
+        description: [bucket!.description, `As of ${formatAgo(now - info.seenAt)} ago`].filter(Boolean).join(" ")
+      });
+    }
+  }
+  return buckets;
+}
+
+function formatAgo(ms: number): string {
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.round(minutes / 60);
+  return hours < 48 ? `${hours} h` : `${Math.round(hours / 24)} days`;
 }
