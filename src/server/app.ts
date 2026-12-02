@@ -5356,14 +5356,21 @@ function createRelayAppWithResolvedRuntime(
   if (config.staticDir && fs.existsSync(path.join(config.staticDir, "index.html"))) {
     const staticDir = config.staticDir;
     const relativeRoot = path.relative(process.cwd(), staticDir) || ".";
+    const STATIC_ASSET_EXTENSION_RE =
+      /\.(?:js|mjs|cjs|css|map|json|webmanifest|wasm|svg|png|jpe?g|webp|gif|ico|woff2?|ttf|otf)$/i;
     // The page, service worker and manifest must be checked on every load, or a browser (iOS
     // home screen apps especially) keeps running the old app after a deploy. Bundles are hashed.
     // Set after serveStatic builds its response: its onFound hook runs too late for headers.
     app.use("/*", async (c, next) => {
       await next();
+      if (c.res.status >= 400) {
+        return;
+      }
       const isHtml = c.res.headers.get("Content-Type")?.startsWith("text/html") ?? false;
       if (isHtml || /(^|\/)sw\.js$|\.webmanifest$/.test(c.req.path)) {
         c.res.headers.set("Cache-Control", "no-cache");
+      } else if (c.res.status === 200 && c.req.path.startsWith("/assets/")) {
+        c.res.headers.set("Cache-Control", "public, max-age=31536000, immutable");
       }
     });
     app.use(
@@ -5373,7 +5380,12 @@ function createRelayAppWithResolvedRuntime(
       })
     );
     app.get("*", (c) => {
-      if (c.req.path.startsWith("/api/")) {
+      if (
+        c.req.path.startsWith("/api/") ||
+        c.req.path.startsWith("/assets/") ||
+        STATIC_ASSET_EXTENSION_RE.test(c.req.path)
+      ) {
+        c.header("Cache-Control", "no-store");
         return c.notFound();
       }
       c.header("Cache-Control", "no-cache");

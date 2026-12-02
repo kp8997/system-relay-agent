@@ -448,4 +448,140 @@ describe("Chat image attachments UI & MessageTurnItem lightbox", () => {
     expect(sentIds).toHaveLength(6);
     expect(new Set(sentIds).size).toBe(6);
   });
+
+  it("clears Optimizing… state, surfaces error, and unblocks Send when image optimization fails", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : "";
+      if (url === "/api/repos") {
+        return new Response(JSON.stringify({ repos: [{ name: "alpha" }] }), { status: 200 });
+      }
+      if (url === "/api/providers") {
+        return new Response(
+          JSON.stringify({
+            defaultProviderId: "agy",
+            providers: [
+              {
+                id: "agy",
+                displayName: "Antigravity",
+                transport: "acp",
+                isDefault: true,
+                supportsSettings: false,
+                supportsSlashCommands: true
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/skills") {
+        return new Response(JSON.stringify({ skills: [] }), { status: 200 });
+      }
+      if (url === "/api/sessions") {
+        return new Response(
+          JSON.stringify({
+            sessions: [
+              {
+                id: "sess-img-err",
+                repoName: "alpha",
+                attachedResources: [],
+                providerId: "agy",
+                acpConfig: {},
+                mode: "plan",
+                model: null,
+                effort: null,
+                title: "Failed Image Session",
+                createdAt: "2026-12-01T08:00:00Z",
+                updatedAt: "2026-12-01T08:00:00Z"
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith("/api/sessions/sess-img-err?limit=")) {
+        return new Response(
+          JSON.stringify({
+            session: {
+              id: "sess-img-err",
+              repoName: "alpha",
+              attachedResources: [],
+              providerId: "agy",
+              acpConfig: {},
+              mode: "plan",
+              model: null,
+              effort: null,
+              title: "Failed Image Session",
+              createdAt: "2026-12-01T08:00:00Z",
+              updatedAt: "2026-12-01T08:00:00Z"
+            },
+            messages: [],
+            latestEventId: 0,
+            activeTurn: false,
+            pendingApprovals: [],
+            pendingQuestions: [],
+            hasMoreMessages: false,
+            totalMessageCount: 0,
+            artifactCount: 0
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/providers/agy/capabilities") {
+        return new Response(
+          JSON.stringify({
+            providerId: "agy",
+            agentInfo: null,
+            agentCapabilities: { promptCapabilities: { image: true } },
+            supportsImagePrompt: true,
+            authMethods: [],
+            configOptions: [],
+            modes: [],
+            currentModeId: null,
+            availableCommands: [],
+            providerMeta: null,
+            fetchedAt: "2026-12-01T08:00:00Z",
+            cached: true
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/git/status") || url.includes("/git/fetch")) {
+        return new Response(
+          JSON.stringify({
+            repoName: "alpha",
+            branch: "main",
+            upstream: null,
+            ahead: 0,
+            behind: 0,
+            clean: true,
+            files: []
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/api/sessions/sess-img-err/events")) {
+        return new Response(null, { status: 404 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    render(<ChatWorkspace />);
+
+    fireEvent.click(await screen.findByText("Failed Image Session"));
+
+    const fileInput = (await screen.findByLabelText("Upload image files")) as HTMLInputElement;
+    const emptyPng = new File([], "empty.png", { type: "image/png" });
+    fireEvent.change(fileInput, { target: { files: [emptyPng] } });
+
+    expect(await screen.findByText("empty.png")).toBeTruthy();
+    const errors = await screen.findAllByText('Image "empty.png" is empty.');
+    expect(errors.length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText("Optimizing…")).toBeNull();
+
+    const promptInput = screen.getByLabelText("Prompt");
+    fireEvent.change(promptInput, { target: { value: "Prompt without image" } });
+
+    const sendBtn = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+    expect(sendBtn.disabled).toBe(false);
+  });
 });

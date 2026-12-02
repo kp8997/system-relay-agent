@@ -91,8 +91,10 @@ import {
 import {
   CLIENT_MAX_IMAGES_PER_MESSAGE,
   formatBytesCompact,
+  isDirectAcpImageFile,
   isSupportedImageFile
 } from "./imageMeta.js";
+import { optimizeImageForUpload } from "./imageOptimizer.js";
 import { PermissionCard, QuestionCard } from "./InteractiveCards.js";
 import { isAssistantErrorReply, LiveTurnView, MessageTurnItem } from "./MessageTurnItem.js";
 import type { WorkspaceEditorTarget } from "./WorkspaceEditorView.js";
@@ -2021,14 +2023,6 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
           status: "uploading" as const
         }))
       ]);
-
-      const { optimizeImageForUpload, isDirectAcpImageFile } = await import("./imageOptimizer.js");
-      if (activeSessionIdRef.current !== targetSessionId) {
-        for (const entry of queuedEntries) {
-          revokeDraftBlobUrl(entry.previewUrl);
-        }
-        return;
-      }
 
       const seenAttachmentIds = new Set<string>(
         draftImagesRef.current

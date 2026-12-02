@@ -230,4 +230,58 @@ describe("TailscaleAuthGuard and GET /api/health", () => {
 
     expect(db.isHealthy()).toBe(false);
   });
+
+  it("returns 404 with no-store instead of HTML for missing static assets", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "relay-static-assets-test-"));
+    const db = createDatabase(":memory:");
+    try {
+      fs.mkdirSync(path.join(tempRoot, "assets"), { recursive: true });
+      fs.writeFileSync(
+        path.join(tempRoot, "index.html"),
+        "<!doctype html><html><body>PWA Shell</body></html>"
+      );
+      fs.writeFileSync(
+        path.join(tempRoot, "assets", "imageOptimizer-NEW12345.js"),
+        "export const ok = true;\n"
+      );
+
+      const config = createTestConfig({ port: 0, staticDir: tempRoot });
+      const app = createRelayApp({ config, db });
+
+      const existingAsset = await app.request("/assets/imageOptimizer-NEW12345.js");
+      expect(existingAsset.status).toBe(200);
+      expect(existingAsset.headers.get("Content-Type")).toMatch(/javascript/);
+      expect(existingAsset.headers.get("Cache-Control")).toBe(
+        "public, max-age=31536000, immutable"
+      );
+
+      const staleChunk = await app.request("/assets/imageOptimizer-C_pjfjCx.js");
+      expect(staleChunk.status).toBe(404);
+      expect(staleChunk.headers.get("Content-Type") ?? "").not.toMatch(/^text\/html/i);
+      expect(staleChunk.headers.get("Cache-Control")).toBe("no-store");
+
+      const missingScript = await app.request("/missing-script.js");
+      expect(missingScript.status).toBe(404);
+      expect(missingScript.headers.get("Content-Type") ?? "").not.toMatch(/^text\/html/i);
+      expect(missingScript.headers.get("Cache-Control")).toBe("no-store");
+
+      const missingStyle = await app.request("/missing-style.css");
+      expect(missingStyle.status).toBe(404);
+      expect(missingStyle.headers.get("Content-Type") ?? "").not.toMatch(/^text\/html/i);
+      expect(missingStyle.headers.get("Cache-Control")).toBe("no-store");
+
+      const rootResponse = await app.request("/");
+      expect(rootResponse.status).toBe(200);
+      expect(rootResponse.headers.get("Content-Type") ?? "").toMatch(/^text\/html/i);
+      expect(rootResponse.headers.get("Cache-Control")).toBe("no-cache");
+
+      const deepLink = await app.request("/sessions/abc");
+      expect(deepLink.status).toBe(200);
+      expect(deepLink.headers.get("Content-Type") ?? "").toMatch(/^text\/html/i);
+      expect(deepLink.headers.get("Cache-Control")).toBe("no-cache");
+    } finally {
+      db.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
 });
