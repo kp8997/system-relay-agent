@@ -325,6 +325,8 @@ export interface RelayDatabase {
   addPendingTurn(input: { sessionId: string; kind: PendingTurnKind; messageId?: string | null }): boolean;
   hasPendingTurn(sessionId: string): boolean;
   listPendingTurns(): PendingTurnRecord[];
+  /** Plan 27: images sent with a message (one per stored file), optionally created after `sinceIso`. */
+  listSentAttachments(sinceIso: string | null): Array<{ sessionId: string; storedName: string }>;
   /**
    * Plan 26: chat sessions whose last turn started after `sinceIso` and never ended (no
    * turn_done / turn_cancelled / turn_error): the relay died under them. Task sessions excluded.
@@ -3789,6 +3791,16 @@ export function createDatabase(dbPath: string): RelayDatabase {
           }
         })
         .map((row) => row.session_id);
+    },
+    listSentAttachments(sinceIso) {
+      const rows = db
+        .prepare(
+          `SELECT DISTINCT session_id, stored_name FROM message_attachments
+           WHERE message_id IS NOT NULL ${sinceIso ? "AND created_at > ?" : ""}
+           ORDER BY session_id, stored_name`
+        )
+        .all(...(sinceIso ? [sinceIso] : [])) as Array<{ session_id: string; stored_name: string }>;
+      return rows.map((row) => ({ sessionId: row.session_id, storedName: row.stored_name }));
     },
     listPendingTurns(): PendingTurnRecord[] {
       const rows = listPendingTurnsStmt.all() as Array<{

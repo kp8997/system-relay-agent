@@ -12,6 +12,7 @@ import {
   createDatabaseBackupHandler,
   attachmentKey,
   createAttachmentBackupHandler,
+  createAttachmentSweepHandler,
   createDockerPacker,
   createPruneHandler,
   createRestoreTestHandler,
@@ -417,6 +418,13 @@ describe("only what matters (plan 26)", () => {
     for (const bad of ["../etc", "a/../../b", "-rf", "/abs", "a b", "a;b"]) {
       expect(() => selectionArgs({ only: [bad] })).toThrow(/Refusing backup path/);
     }
+    // Plan 27: exclusions may use * (every conversation); paths to include may not.
+    expect(selectionArgs({ except: ["antigravity-cli/brain/*", "projects/*/*.jsonl"] }).args).toEqual([
+      "--exclude=./antigravity-cli/brain/*",
+      "--exclude=./projects/*/*.jsonl"
+    ]);
+    expect(() => selectionArgs({ only: ["skills/*"] })).toThrow(/Refusing backup path/);
+    expect(() => selectionArgs({ except: ["../*"] })).toThrow(/Refusing backup path/);
   });
 });
 
@@ -442,6 +450,48 @@ describe("image backups (plan 26)", () => {
     expect(db.storageJobs.get(again.id)?.result).toMatchObject({ skipped: "already uploaded" });
     expect(db.storageJobs.get(gone.id)?.result).toMatchObject({ skipped: "file no longer exists" });
     expect(db.storageJobs.get(odd.id)).toMatchObject({ state: "failed", attempts: 1 });
+  });
+});
+
+describe("image sweep (plan 27)", () => {
+  const at = new Date("2026-12-03T19:00:00Z");
+  it("uploads every sent image once on the first run, then checks only recent ones", async () => {
+    const dir = tempDir();
+    for (const name of ["a.webp", "b.webp", "c.webp"]) fs.writeFileSync(path.join(dir, name), name);
+    const db = openDb();
+    const store = createFsObjectStore(path.join(dir, "bucket"));
+    await store.put("attachments/s1/b.webp", Readable.from(["b.webp"]), { sha256: "", size: 6 });
+    let swept: string | null = null;
+    const asked: Array<string | null> = [];
+    const all = [
+      { sessionId: "s1", storedName: "a.webp" },
+      { sessionId: "s1", storedName: "b.webp" },
+      { sessionId: "s2", storedName: "gone.webp" }
+    ];
+    const handler = createAttachmentSweepHandler({
+      list: (since) => {
+        asked.push(since);
+        return since ? [{ sessionId: "s2", storedName: "c.webp" }] : all;
+      },
+      filePath: (_sessionId, storedName) => path.join(dir, storedName),
+      lastSweep: { get: () => swept, set: (iso) => (swept = iso) }
+    });
+    const svc = service({ store, db, now: () => at, handlers: { backup_attachments: handler } });
+
+    const first = svc.enqueue("backup_attachments", { target: "all" })!;
+    await svc.kick();
+    expect(db.storageJobs.get(first.id)?.result).toEqual({ uploaded: 1, present: 1, missing: 1, full: true });
+    expect(swept).toBe(at.toISOString());
+
+    const second = svc.enqueue("backup_attachments", { target: "all" })!;
+    await svc.kick();
+    expect(asked[1]).toBe(new Date(at.getTime() - 2 * 24 * 3_600_000).toISOString());
+    expect(db.storageJobs.get(second.id)?.result).toMatchObject({ uploaded: 1, full: false });
+    expect((await store.list("attachments/")).map((object) => object.key).sort()).toEqual([
+      "attachments/s1/a.webp",
+      "attachments/s1/b.webp",
+      "attachments/s2/c.webp"
+    ]);
   });
 });
 

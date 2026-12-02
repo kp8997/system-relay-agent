@@ -144,3 +144,16 @@ Today: about 110 MB instead of about 0.5 GB, and it grows with new conversations
   object.
 - Conversations over `STORAGE_PART_MAX_BYTES` are skipped with a warning.
 - Volume backups still include conversations until PR B.
+
+## As built (PR B)
+
+- Objects are named `conversations/<agent>/<sessionId>.tar.gz`, so the restore script knows the
+  volume without reading the database. Nothing had been uploaded under PR A's name yet.
+- Volume backups leave out every conversation file: the adapter's `sessionPaths` with `{id}`
+  replaced by `*`, passed as `--exclude` patterns (`*` is allowed in exclusions only). Measured
+  on production: agy 11.6 MB → 0.4 MB, Claude 8.0 MB → 7 KB.
+- `backup_attachments` (nightly) replaces the `session_attachments` folder copy. Its first run
+  uploads every sent image missing from the bucket (54 on 2026-12-02); later runs check images
+  from the last two days, which also covers task images. One bucket listing per run.
+- `restore-from-backup.sh` restores the newest `conversations/` copy into each agent's volume
+  after the volume remainder, and copies `attachments/` into `session_attachments`.

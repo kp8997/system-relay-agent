@@ -89,15 +89,17 @@ export interface PackSelection {
 export type PackSource = ({ volume: string } | { directory: string }) & PackSelection;
 
 const SAFE_RELATIVE_PATH = /^(?!-)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._][A-Za-z0-9._/-]*$/;
+/** Exclusions may also use `*` (e.g. every conversation): tar and du match it, the shell never sees it. */
+const SAFE_EXCLUDE_PATTERN = /^(?!-)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._*][A-Za-z0-9._/*-]*$/;
 
 /**
  * Arguments for `du` and `tar` run inside the source folder: the selected paths, or `.` with
  * `--exclude` options. Refuses anything that isn't a plain relative path.
  */
 export function selectionArgs(selection: PackSelection): { mode: "only" | "all"; args: string[] } {
-  const check = (paths: readonly string[]) => {
+  const check = (paths: readonly string[], pattern = SAFE_RELATIVE_PATH) => {
     for (const item of paths) {
-      if (!SAFE_RELATIVE_PATH.test(item)) {
+      if (!pattern.test(item)) {
         throw new StoragePermanentError(`Refusing backup path "${item}"`);
       }
     }
@@ -106,7 +108,10 @@ export function selectionArgs(selection: PackSelection): { mode: "only" | "all";
   if (selection.only) {
     return { mode: "only", args: check(selection.only).map((item) => `./${item}`) };
   }
-  return { mode: "all", args: check(selection.except ?? []).map((item) => `--exclude=./${item}`) };
+  return {
+    mode: "all",
+    args: check(selection.except ?? [], SAFE_EXCLUDE_PATTERN).map((item) => `--exclude=./${item}`)
+  };
 }
 
 /** Size and checksum of a finished archive, so the upload doesn't read it twice. */
@@ -391,6 +396,49 @@ export function createAttachmentBackupHandler(options: {
     }
     const meta = await upload(key, file);
     return { key, size: meta.size };
+  };
+}
+
+/**
+ * Plan 27: nightly, make sure every sent image is in the bucket (one object each). The first run
+ * covers all images (those sent before per-image uploads existed); later runs only the last two
+ * days, which also catches images added outside the chat send path (task images). Replaces the
+ * nightly copy of the whole attachments folder.
+ */
+export function createAttachmentSweepHandler(options: {
+  /** Sent images, optionally only those created after `sinceIso`. */
+  list: (sinceIso: string | null) => Array<{ sessionId: string; storedName: string }>;
+  filePath: (sessionId: string, storedName: string) => string;
+  lastSweep: { get(): string | null; set(iso: string): void };
+}): JobHandler {
+  return async (_job, { store, upload, now }) => {
+    const startedAt = now();
+    const last = options.lastSweep.get();
+    const since = last ? new Date(Date.parse(last) - 2 * 24 * 3_600_000).toISOString() : null;
+    let uploaded = 0;
+    let present = 0;
+    let missing = 0;
+    const existing = new Set((await store.list("attachments/")).map((object) => object.key));
+    for (const { sessionId, storedName } of options.list(since)) {
+      if (!SAFE_NAME_PATTERN.test(sessionId) || !SAFE_NAME_PATTERN.test(storedName)) {
+        continue;
+      }
+      const key = attachmentKey(sessionId, storedName);
+      if (existing.has(key)) {
+        present += 1;
+        continue;
+      }
+      const file = options.filePath(sessionId, storedName);
+      if (!fs.existsSync(file)) {
+        missing += 1;
+        continue;
+      }
+      await upload(key, file);
+      existing.add(key);
+      uploaded += 1;
+    }
+    options.lastSweep.set(startedAt.toISOString());
+    return { uploaded, present, missing, full: since === null };
   };
 }
 

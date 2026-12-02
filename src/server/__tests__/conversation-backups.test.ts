@@ -108,8 +108,8 @@ describe("conversation backups (plan 27)", () => {
     // Night 1: everything is new.
     expect((await night()).result).toMatchObject({ uploaded: 2, unchanged: 0, removed: 0 });
     expect((await store.list("conversations/")).map((object) => object.key).sort()).toEqual([
-      conversationKey("s1"),
-      conversationKey("s2")
+      conversationKey("agy", "s1"),
+      conversationKey("agy", "s2")
     ]);
 
     // Night 2: nothing changed, nothing uploaded.
@@ -142,8 +142,42 @@ describe("conversation backups (plan 27)", () => {
     // s2 deleted or archived (no longer a source): its object goes.
     setSources([{ sessionId: "s1", providerId: "agy", agentSessionId: "agy-1b" }]);
     expect((await night()).result).toMatchObject({ removed: 1 });
-    expect((await store.list("conversations/")).map((object) => object.key)).toEqual([conversationKey("s1")]);
+    expect((await store.list("conversations/")).map((object) => object.key)).toEqual([conversationKey("agy", "s1")]);
     expect(db.conversationBackups.get("s2")).toBeNull();
+  });
+
+  it("names objects by agent so a restore knows which volume they go to", () => {
+    expect(conversationKey("agy", "s-1")).toBe("conversations/agy/s-1.tar.gz");
+    expect(() => conversationKey("agy", "../x")).toThrow(/Refusing/);
+    expect(() => conversationKey("a/b", "s-1")).toThrow(/Refusing/);
+  });
+
+  it("lists sent images once per stored file, and only recent ones when asked", () => {
+    const db = createDatabase(":memory:");
+    dbs.push(db);
+    const session = db.createSession({ repoName: "alpha" });
+    const image = (id: string, storedName: string, createdAt: string) =>
+      db.createPendingAttachment({
+        id,
+        sessionId: session.id,
+        filename: `${id}.png`,
+        storedName,
+        mimeType: "image/webp",
+        sizeBytes: 10,
+        sha256: id,
+        createdAt
+      });
+    image("a1", "a1.webp", "2026-11-30T10:00:00.000Z");
+    image("a2", "a2.webp", "2026-12-02T10:00:00.000Z");
+    image("a3", "a3.webp", "2026-12-02T11:00:00.000Z"); // never sent
+    db.addMessage({ sessionId: session.id, role: "user", content: "look", attachmentIds: ["a1", "a2"] });
+    expect(db.listSentAttachments(null)).toEqual([
+      { sessionId: session.id, storedName: "a1.webp" },
+      { sessionId: session.id, storedName: "a2.webp" }
+    ]);
+    expect(db.listSentAttachments("2026-12-01T00:00:00.000Z")).toEqual([
+      { sessionId: session.id, storedName: "a2.webp" }
+    ]);
   });
 
   it("lists only sessions with an agent conversation that aren't archived", () => {
