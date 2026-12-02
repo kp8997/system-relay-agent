@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import type { ProviderQuotaBucket, ProviderQuotaGroup } from "../../shared/chat.js";
+import type { AgentRateLimitInfo, ProviderQuotaBucket, ProviderQuotaGroup } from "../../shared/chat.js";
+import { parseAgentRateLimit } from "../acpRuntime.js";
 
 /**
  * Claude plan usage (5-hour and weekly windows).
@@ -208,6 +209,11 @@ export interface ClaudeUsageProbeOptions {
    * one small turn of the user's quota: only on an explicit Refresh.
    */
   warmUp?: boolean;
+  /**
+   * Limit reports Claude attaches to the warm-up turn (`_meta["_claude/rateLimit"]` on usage
+   * updates). Fresh numbers even when `/usage` and the usage endpoint can't answer.
+   */
+  onRateLimit?: (info: AgentRateLimitInfo) => void;
 }
 
 export const CLAUDE_WARM_UP_PROMPT = "Reply with just the word: ok";
@@ -325,6 +331,11 @@ export async function runClaudeUsageProbe(options: ClaudeUsageProbeOptions): Pro
         if (message.method === "session/update") {
           const update = (message.params as { update?: Record<string, unknown> } | undefined)?.update;
           const content = update?.content as { type?: string; text?: string } | undefined;
+          const meta = update?._meta as Record<string, unknown> | undefined;
+          const rateLimit = meta ? parseAgentRateLimit(meta["_claude/rateLimit"]) : null;
+          if (rateLimit) {
+            options.onRateLimit?.(rateLimit);
+          }
           if (update?.sessionUpdate === "agent_message_chunk" && content?.type === "text") {
             text += content.text ?? "";
           }
@@ -379,4 +390,27 @@ export async function runClaudeUsageProbe(options: ClaudeUsageProbeOptions): Pro
     });
     send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } });
   });
+}
+
+/** Quota buckets from limit reports Claude attached to turns (one per window, newest wins). */
+export function rateLimitBuckets(infos: readonly AgentRateLimitInfo[]): ProviderQuotaBucket[] {
+  const byLabel = new Map<string, AgentRateLimitInfo>();
+  for (const info of infos) byLabel.set(info.label, info);
+  return [...byLabel.values()].map((info) => ({
+    id: `claude-${info.label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}`,
+    label: info.label,
+    window: info.window,
+    windowLabel: info.window === "5h" ? "5h" : "Weekly",
+    remainingFraction:
+      info.utilization === null ? null : Math.max(0, Math.round((100 - info.utilization) * 100) / 10_000),
+    usedValue: info.utilization,
+    limitValue: info.utilization === null ? null : 100,
+    unit: "%",
+    resetAt: info.resetsAt,
+    ...(info.status === "rejected"
+      ? { description: "Limit reached" }
+      : info.utilization === null && info.status === "allowed_warning"
+        ? { description: "Close to the limit (no percentage reported)" }
+        : {})
+  }));
 }

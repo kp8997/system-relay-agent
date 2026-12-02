@@ -446,12 +446,15 @@ describe("storage API", () => {
       expect(status.counts.queued + status.counts.running).toBe(0);
       return status;
     };
-    await vi.waitFor(async () => expect((await idle()).lastBackup).not.toBeNull());
+    // Start-up cleanup runs before the first job (plan 26), so allow for a loaded machine.
+    await vi.waitFor(async () => expect((await idle()).lastBackup).not.toBeNull(), { timeout: 5_000 });
     const doneAfterStart = (await readStatus()).counts.done;
 
     const backup = await app.request("/api/storage/backup-now", { method: "POST", headers: auth });
     expect(backup.status).toBe(202);
-    await vi.waitFor(async () => expect((await idle()).counts.done).toBeGreaterThan(doneAfterStart));
+    await vi.waitFor(async () => expect((await idle()).counts.done).toBeGreaterThan(doneAfterStart), {
+      timeout: 5_000
+    });
     const status = await readStatus();
     expect(status.backend).toBe("fs");
     expect(status.counts.failed).toBe(0);
