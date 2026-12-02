@@ -8,7 +8,8 @@ import type { AgentFilesArchiver } from "./sessionArchive.js";
 import { StoragePermanentError, type JobHandler } from "./storageService.js";
 
 /**
- * Plan 27: each conversation is stored once in the bucket, at `conversations/<sessionId>.tar.gz`,
+ * Plan 27: each conversation is stored once in the bucket, at
+ * `conversations/<providerId>/<sessionId>.tar.gz`,
  * and replaced (old + new) only on nights it changed. No per-day copies.
  *
  * The object holds the agent's own files for the session (adapter `sessionPaths`, relative to its
@@ -18,11 +19,15 @@ import { StoragePermanentError, type JobHandler } from "./storageService.js";
 
 const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
-export function conversationKey(sessionId: string): string {
-  if (!SESSION_ID_PATTERN.test(sessionId)) {
-    throw new StoragePermanentError(`Refusing unsafe session ID "${sessionId}"`);
+/**
+ * `conversations/<providerId>/<sessionId>.tar.gz`. The provider is in the name so the restore
+ * script knows which agent volume to put it in without reading the database.
+ */
+export function conversationKey(providerId: string, sessionId: string): string {
+  if (!SESSION_ID_PATTERN.test(sessionId) || !SESSION_ID_PATTERN.test(providerId)) {
+    throw new StoragePermanentError(`Refusing unsafe conversation "${providerId}/${sessionId}"`);
   }
-  return `conversations/${sessionId}.tar.gz`;
+  return `conversations/${providerId}/${sessionId}.tar.gz`;
 }
 
 export interface ConversationBackupRecord {
@@ -230,7 +235,10 @@ export function createConversationBackupHandler(deps: ConversationBackupDeps): J
             kept.delete(source.sessionId);
             continue;
           }
-          const key = conversationKey(source.sessionId);
+          const key = conversationKey(providerId, source.sessionId);
+          if (previous && previous.providerId !== providerId) {
+            await store.delete(conversationKey(previous.providerId, source.sessionId));
+          }
           const meta = await upload(key, archive);
           deps.store.upsert({
             sessionId: source.sessionId,
@@ -252,7 +260,7 @@ export function createConversationBackupHandler(deps: ConversationBackupDeps): J
     let removed = 0;
     for (const record of deps.store.list()) {
       if (!kept.has(record.sessionId)) {
-        await store.delete(conversationKey(record.sessionId));
+        await store.delete(conversationKey(record.providerId, record.sessionId));
         deps.store.delete(record.sessionId);
         removed += 1;
       }

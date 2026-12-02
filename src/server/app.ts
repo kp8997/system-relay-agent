@@ -134,6 +134,7 @@ import { createStorageService, DEFAULT_STORAGE_MAX_BYTES } from "./storage/stora
 import {
   createDatabaseBackupHandler,
   createAttachmentBackupHandler,
+  createAttachmentSweepHandler,
   attachmentKey,
   createDockerPacker,
   createPruneHandler,
@@ -990,7 +991,11 @@ function createRelayAppWithResolvedRuntime(
       .list()
       .map((summary) => agentStorageFor(summary.id))
       .filter((storage) => storage?.volume === volume)
-      .flatMap((storage) => storage?.backupExclude ?? []);
+      .flatMap((storage) => [
+        ...(storage?.backupExclude ?? []),
+        // Plan 27: conversations are backed up one by one (conversations/), not in the volume.
+        ...(agentFilesArchiver ? (storage?.sessionPaths ?? []).map((pattern) => pattern.replaceAll("{id}", "*")) : [])
+      ]);
   /** Every agent home volume, once each (plan 20's adapter storage convention). */
   const backupVolumes = (): string[] =>
     backupPacker
@@ -1008,9 +1013,9 @@ function createRelayAppWithResolvedRuntime(
    * copies of the owner's own files, and large (plan 26).
    */
   const workspaceBackupParts = (): Record<string, string> => {
+    // Session images are one object each (backup_attachments, plan 27), not a nightly folder copy.
     const parts: Record<string, string> = {
-      uploaded_documents: workspaceRoots.uploadedDocsRoot,
-      session_attachments: resolveSessionAttachmentsRoot(config)
+      uploaded_documents: workspaceRoots.uploadedDocsRoot
     };
     const skillsRoot = config.sandbox?.skillsRoot?.trim();
     if (skillsRoot) {
@@ -1041,8 +1046,9 @@ function createRelayAppWithResolvedRuntime(
     databaseEveryHours: storageConfig?.databaseEveryHours ?? 0,
     maxBytes: storageConfig?.maxBytes ?? DEFAULT_STORAGE_MAX_BYTES,
     nightlyTargets: () => [
-      // Plan 27: changed conversations, one object each.
+      // Plan 27: changed conversations, one object each; images not yet in the bucket.
       ...(agentStorageRunner && agentFilesArchiver ? [{ kind: "backup_conversations" as const, target: "agents" }] : []),
+      { kind: "backup_attachments" as const, target: "all" },
       ...backupVolumes().map((target) => ({ kind: "backup_volume" as const, target })),
       ...Object.keys(workspaceBackupParts()).map((target) => ({ kind: "backup_workspace" as const, target }))
     ],
@@ -1082,6 +1088,14 @@ function createRelayAppWithResolvedRuntime(
             })
           }
         : {}),
+      backup_attachments: createAttachmentSweepHandler({
+        list: (sinceIso) => db.listSentAttachments(sinceIso),
+        filePath: (sessionId, storedName) => attachmentStore.attachmentFilePath(sessionId, storedName),
+        lastSweep: {
+          get: () => db.getRelaySetting("storage:attachments_swept_at"),
+          set: (iso) => db.setRelaySetting("storage:attachments_swept_at", iso)
+        }
+      }),
       backup_attachment: createAttachmentBackupHandler({
         filePath: (sessionId, storedName) => attachmentStore.attachmentFilePath(sessionId, storedName)
       }),

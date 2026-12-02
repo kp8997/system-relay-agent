@@ -10,6 +10,9 @@
 #   backups/db/<date>/relay-*.db.gz            -> relay.db in the system-relay-data volume
 #   backups/volumes/<date>/<volume>-*.tar.gz   -> that Docker volume (agent homes)
 #   backups/workspace/<date>/<part>-*.tar.gz   -> the matching folder under WORKSPACE_HOST_ROOT
+# Plus, whatever the date (plan 27: one current copy each, no history):
+#   conversations/<agent>/<sessionId>.tar.gz    -> that agent's volume (agy, claude)
+#   attachments/<sessionId>/<file>              -> WORKSPACE_HOST_ROOT/session_attachments
 # Repos are not in the backup: clone them from GitHub again. Archived sessions stay in the bucket.
 #
 # Needs: docker, and the VM in the dynamic group allowed into the bucket (instance principal).
@@ -24,7 +27,7 @@ DATA_VOLUME="system-relay-data"
 RELAY_CONTAINER="system-relay-app"
 
 usage() {
-  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 env_value() {
@@ -62,7 +65,7 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/relay-restore.XXXXXX")"
 chmod 777 "$WORK_DIR" # the CLI container writes as its own user
 cleanup() {
   # Downloaded files belong to the CLI container's user: remove them from a container too.
-  docker run --rm -v "${WORK_DIR}:/w" "$HELPER_IMAGE" rm -rf /w/backups >/dev/null 2>&1 || true
+  docker run --rm -v "${WORK_DIR}:/w" "$HELPER_IMAGE" rm -rf /w/backups /w/conversations /w/attachments >/dev/null 2>&1 || true
   rm -rf "$WORK_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -87,6 +90,10 @@ echo "Downloading backups for ${DATE} from ${BUCKET}…"
 for folder in db volumes workspace; do
   oci os object bulk-download --bucket-name "$BUCKET" --prefix "backups/${folder}/${DATE}/" \
     --download-dir /out --overwrite >/dev/null
+done
+# Conversations and images are kept as one current copy each (plan 27), not per date.
+for prefix in conversations/ attachments/; do
+  oci os object bulk-download --bucket-name "$BUCKET" --prefix "$prefix" --download-dir /out --overwrite >/dev/null
 done
 
 # The newest copy of each item: names end in -HHMMSSZ.<ext>, so a sort puts it last.
@@ -165,6 +172,42 @@ while IFS=$'\t' read -r part file; do
   echo "✓ workspace     ${file} -> ${target}"
   restored=$((restored + 1))
 done < <(newest "${WORK_DIR}/backups/workspace/${DATE}" tar.gz)
+
+# 4. Conversations: each into its agent's volume (after the volume itself, which no longer holds them)
+volume_for_agent() {
+  case "$1" in
+    agy) env_value SANDBOX_OAUTH_VOLUME system-relay-gemini-oauth ;;
+    claude) printf '%s' system-relay-claude-config ;;
+    *) return 1 ;;
+  esac
+}
+conversations=0
+if [[ -d "${WORK_DIR}/conversations" ]]; then
+  while IFS= read -r file; do
+    agent="$(basename "$(dirname "$file")")"
+    if ! volume="$(volume_for_agent "$agent")"; then
+      echo "! skipping conversation for unknown agent ${agent}" >&2
+      continue
+    fi
+    docker volume create "$volume" >/dev/null
+    helper -v "${volume}:/v" -v "${WORK_DIR}:/b:ro" "$HELPER_IMAGE" \
+      tar -xzf "/b/conversations/${agent}/$(basename "$file")" -C /v
+    conversations=$((conversations + 1))
+  done < <(find "${WORK_DIR}/conversations" -mindepth 2 -maxdepth 2 -type f -name '*.tar.gz' | sort)
+fi
+if [[ "$conversations" -gt 0 ]]; then
+  echo "✓ conversations ${conversations} -> agent volumes"
+  restored=$((restored + 1))
+fi
+
+# 5. Images sent in chats
+if [[ -d "${WORK_DIR}/attachments" ]]; then
+  images="$(find "${WORK_DIR}/attachments" -type f | wc -l | tr -d ' ')"
+  helper -v "${WORKSPACE_ROOT}:/w" -v "${WORK_DIR}:/b:ro" "$HELPER_IMAGE" sh -c \
+    "mkdir -p /w/session_attachments && cp -a /b/attachments/. /w/session_attachments/ && chown -R ${OWNER} /w/session_attachments"
+  echo "✓ images        ${images} -> ${WORKSPACE_ROOT}/session_attachments"
+  restored=$((restored + 1))
+fi
 
 if [[ "$restored" == 0 ]]; then
   echo "Nothing found for ${DATE}. Available dates: bash scripts/restore-from-backup.sh --list" >&2
