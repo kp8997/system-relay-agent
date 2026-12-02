@@ -95,11 +95,11 @@ function resolveRoute(positionals, flags) {
       if (!sub) throw new Error("Usage: relay-ctl task <id> | task run <id> | task stop <id>");
       if (sub === "run") {
         if (!rest) throw new Error("Usage: relay-ctl task run <id>");
-        return { method: "POST", path: `/broker/tasks/${encodeURIComponent(rest)}/run`, view: "json" };
+        return { method: "POST", path: `/broker/tasks/${encodeURIComponent(rest)}/run`, view: "task_run" };
       }
       if (sub === "stop") {
         if (!rest) throw new Error("Usage: relay-ctl task stop <id>");
-        return { method: "POST", path: `/broker/tasks/${encodeURIComponent(rest)}/stop`, view: "json" };
+        return { method: "POST", path: `/broker/tasks/${encodeURIComponent(rest)}/stop`, view: "task_stop" };
       }
       return { method: "GET", path: `/broker/tasks/${encodeURIComponent(sub)}`, view: "task" };
     case "verifications":
@@ -123,7 +123,7 @@ function resolveRoute(positionals, flags) {
         method: "POST",
         path: "/broker/verify/run",
         body: { kind: flags.get("video") ? "video" : "screenshots" },
-        view: "json"
+        view: "verify_run"
       };
     case "sessions":
       return {
@@ -353,6 +353,18 @@ function formatText(view, data) {
           return `${p.id}${p.isDefault ? " (default)" : ""}: ${auth}`;
         })
         .join("\n");
+    }
+    case "verify_run": {
+      const j = data.job ?? {};
+      return `Started verification ${j.id} [${j.state}] (${j.kind}) for ${j.repoName}`;
+    }
+    case "task_run": {
+      const t = data.task ?? {};
+      return `Queued task ${t.id} [${t.state}]: ${t.title}`;
+    }
+    case "task_stop": {
+      const t = data.task ?? {};
+      return `Stopped task ${t.id} [${t.state}]: ${t.title}`;
     }
     default:
       return JSON.stringify(data, null, 2);

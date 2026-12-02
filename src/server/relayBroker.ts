@@ -2,7 +2,16 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import type { BrokerGrantScope, SessionRecord, VerificationState } from "../shared/chat.js";
+import type {
+  BrokerGrantScope,
+  SessionAutonomy,
+  SessionRecord,
+  TaskAutonomy,
+  TaskRecord,
+  VerificationJobRecord,
+  VerificationKind,
+  VerificationState
+} from "../shared/chat.js";
 import type { RelayDatabase } from "./db.js";
 import {
   DEFAULT_LOG_TAIL,
@@ -29,11 +38,23 @@ export const CONTAINER_BROKER_SOCKET = "/run/relay-broker/broker.sock";
 
 export const BROKER_ADMIN_SCOPE: BrokerGrantScope = "admin_read";
 export const BROKER_ADMIN_SESSION_GRANT = "broker:admin_read";
+export const BROKER_ACTIONS_SESSION_GRANT = "broker:actions";
 export const BROKER_PROMPT_TIMEOUT_MS = 120_000;
 export const BROKER_ONCE_GRANT_MS = 10 * 60_000;
 export const MAX_OPEN_BROKER_PROMPTS = 3;
+export const VERIFY_COOLDOWN_MS = 30_000;
+export const VERIFY_HOURLY_LIMIT = 10;
+export const TASK_RUN_WINDOW_MS = 10 * 60_000;
+export const TASK_RUN_WINDOW_LIMIT = 5;
+export const PENDING_ACTION_ALLOWANCE_TTL_MS = 60_000;
 
 export type BrokerPromptDecision = "approve" | "approve_session" | "approve_repo" | "deny" | "timeout";
+
+export function autonomyRank(level: SessionAutonomy | TaskAutonomy): 0 | 1 | 2 {
+  if (level === "full") return 2;
+  if (level === "auto" || level === "auto_edits") return 1;
+  return 0;
+}
 
 const VERIFICATION_STATES = new Set<VerificationState>([
   "queued",
@@ -119,12 +140,40 @@ export interface RelayBrokerDeps {
   getMonitor?: () => Promise<{ metrics: unknown; repoImages: unknown[]; repoServices: unknown[] }>;
   getBackups?: (limit: number) => Promise<{ status: unknown; jobs: unknown[] }>;
   getProviders?: () => Promise<{ providers: unknown[] }>;
+  startVerification?: (input: {
+    sessionId: string;
+    repoName: string;
+    kind: VerificationKind;
+    taskId: string | null;
+  }) => VerificationJobRecord;
+  runTask?: (taskId: string) => TaskRecord | null;
+  isTaskRunning?: (taskId: string) => boolean;
+  stopTask?: (taskId: string) => Promise<TaskRecord | null>;
+  promptAction?: (input: {
+    sessionId: string;
+    repoName: string | null;
+    action: string;
+    summary: string;
+  }) => Promise<BrokerPromptDecision>;
+  promptTaskEscalation?: (input: {
+    sessionId: string;
+    repoName: string;
+    taskId: string;
+    taskTitle: string;
+    taskAutonomy: TaskAutonomy;
+    sessionAutonomy: SessionAutonomy | TaskAutonomy;
+  }) => Promise<"approve" | "deny" | "timeout">;
   now?: () => number;
 }
 
 export interface RelayBroker {
   handle(request: BrokerRequest): Promise<BrokerResponse>;
-  recordDecision(sessionId: string, scope: BrokerGrantScope, decision: BrokerPromptDecision): void;
+  recordDecision(
+    sessionId: string,
+    scope: BrokerGrantScope | "actions",
+    decision: BrokerPromptDecision
+  ): void;
+  allowPendingAction(sessionId: string, actionKey: string): void;
 }
 
 interface CallerContext {
@@ -178,7 +227,116 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
   const onceUntil = new Map<string, number>();
   const denied = new Set<string>();
   const inflight = new Map<string, Promise<BrokerPromptDecision>>();
-  const keyOf = (sessionId: string, scope: BrokerGrantScope) => `${sessionId}\n${scope}`;
+  const pendingActions = new Map<string, number>();
+  const verifyHistory = new Map<string, number[]>();
+  const taskRunHistory = new Map<string, number[]>();
+  const keyOf = (sessionId: string, scope: BrokerGrantScope | "actions") => `${sessionId}\n${scope}`;
+
+  function allowPendingAction(sessionId: string, actionKey: string): void {
+    pendingActions.set(`${sessionId}\n${actionKey}`, now() + PENDING_ACTION_ALLOWANCE_TTL_MS);
+  }
+
+  function consumePendingAction(sessionId: string, actionKey: string): boolean {
+    const key = `${sessionId}\n${actionKey}`;
+    const expiresAt = pendingActions.get(key);
+    pendingActions.delete(key);
+    return expiresAt !== undefined && expiresAt > now();
+  }
+
+  function effectiveCallerAutonomy(session: SessionRecord): SessionAutonomy | TaskAutonomy {
+    if (session.origin === "auto" && session.taskId) {
+      return deps.db.getTask(session.taskId)?.autonomy ?? "ask";
+    }
+    return session.autonomy ?? "ask";
+  }
+
+  function pruneWindow(map: Map<string, number[]>, sessionId: string, windowMs: number): number[] {
+    const cutoff = now() - windowMs;
+    const pruned = (map.get(sessionId) ?? []).filter((ts) => ts > cutoff);
+    if (pruned.length === 0) {
+      map.delete(sessionId);
+    } else {
+      map.set(sessionId, pruned);
+    }
+    return pruned;
+  }
+
+  function checkVerifyRateLimit(
+    sessionId: string
+  ): { retryAfterSeconds: number; message: string } | null {
+    const stamps = pruneWindow(verifyHistory, sessionId, 3_600_000);
+    const current = now();
+    const latest = stamps.at(-1);
+    if (latest !== undefined && current - latest < VERIFY_COOLDOWN_MS) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((VERIFY_COOLDOWN_MS - (current - latest)) / 1000));
+      return {
+        retryAfterSeconds,
+        message: `Verification cooldown active; retry in ${retryAfterSeconds}s`
+      };
+    }
+    if (stamps.length >= VERIFY_HOURLY_LIMIT) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((stamps[0]! + 3_600_000 - current) / 1000));
+      return {
+        retryAfterSeconds,
+        message: `Verification hourly limit (${VERIFY_HOURLY_LIMIT}/hr) reached; retry in ${retryAfterSeconds}s`
+      };
+    }
+    return null;
+  }
+
+  function checkTaskRunRateLimit(
+    sessionId: string
+  ): { retryAfterSeconds: number; message: string } | null {
+    const stamps = pruneWindow(taskRunHistory, sessionId, TASK_RUN_WINDOW_MS);
+    if (stamps.length >= TASK_RUN_WINDOW_LIMIT) {
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((stamps[0]! + TASK_RUN_WINDOW_MS - now()) / 1000)
+      );
+      return {
+        retryAfterSeconds,
+        message: `Task run limit (${TASK_RUN_WINDOW_LIMIT} per 10m) reached; retry in ${retryAfterSeconds}s`
+      };
+    }
+    return null;
+  }
+
+  function recordStamp(map: Map<string, number[]>, sessionId: string): void {
+    const list = map.get(sessionId) ?? [];
+    list.push(now());
+    map.set(sessionId, list);
+  }
+
+  async function ensureActionAuthorized(
+    caller: CallerContext,
+    actionKey: string,
+    summary: string
+  ): Promise<boolean> {
+    if (autonomyRank(effectiveCallerAutonomy(caller.session)) >= 1) {
+      return true;
+    }
+    if (consumePendingAction(caller.session.id, actionKey)) {
+      return true;
+    }
+    if (deps.db.isToolApprovedForSession(caller.session.id, BROKER_ACTIONS_SESSION_GRANT)) {
+      return true;
+    }
+    if (!deps.promptAction) {
+      return false;
+    }
+    try {
+      const decision = await deps.promptAction({
+        sessionId: caller.session.id,
+        repoName: caller.repoName,
+        action: actionKey,
+        summary
+      });
+      recordDecision(caller.session.id, "actions", decision);
+      return decision === "approve" || decision === "approve_session";
+    } catch {
+      return false;
+    }
+  }
 
   function hasStoredAdminRead(sessionId: string, repoName: string | null): boolean {
     if (repoName !== null && deps.adminRepos?.has(repoName)) {
@@ -199,7 +357,7 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
 
   function recordDecision(
     sessionId: string,
-    scope: BrokerGrantScope,
+    scope: BrokerGrantScope | "actions",
     decision: BrokerPromptDecision
   ): void {
     const key = keyOf(sessionId, scope);
@@ -307,7 +465,8 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
   async function routeRequest(
     caller: CallerContext,
     method: string,
-    url: URL
+    url: URL,
+    rawBody?: string
   ): Promise<BrokerResponse> {
     const pathname = url.pathname;
     const action = `${method} ${pathname}`;
@@ -626,18 +785,251 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
       return respond(caller, action, 200, "admin_read", "ok", await deps.getProviders());
     }
 
+    if (method === "POST" && pathname === "/broker/verify/run") {
+      if (caller.repoName === null) {
+        return respond(caller, action, 403, "repo_action", "denied", {
+          error: "forbidden",
+          message: "Verification requires a session with a repository"
+        });
+      }
+      if (!deps.startVerification) {
+        return respond(caller, action, 503, "repo_action", "unavailable", {
+          error: "unavailable",
+          message: "Verification runner is unavailable"
+        });
+      }
+      let kind: VerificationKind = "screenshots";
+      if (rawBody && rawBody.trim()) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawBody);
+        } catch {
+          return respond(caller, action, 400, "repo_action", "bad_request", {
+            error: "bad_request",
+            message: "Invalid JSON body"
+          });
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return respond(caller, action, 400, "repo_action", "bad_request", {
+            error: "bad_request",
+            message: "Expected JSON object"
+          });
+        }
+        const rawKind = (parsed as { kind?: unknown }).kind;
+        if (rawKind !== undefined && rawKind !== "screenshots" && rawKind !== "video") {
+          return respond(caller, action, 400, "repo_action", "bad_request", {
+            error: "bad_request",
+            message: 'kind must be "screenshots" or "video"'
+          });
+        }
+        if (rawKind === "video") {
+          kind = "video";
+        }
+      }
+      const activeJobs = deps.db.listVerificationJobs({
+        repoName: caller.repoName,
+        states: ["queued", "running"],
+        limit: 1
+      });
+      if (activeJobs.length > 0) {
+        return respond(caller, action, 409, "repo_action", "conflict", {
+          error: "conflict",
+          message: `Verification job ${activeJobs[0]!.id} is already ${activeJobs[0]!.state}`
+        });
+      }
+      const rateLimit = checkVerifyRateLimit(caller.session.id);
+      if (rateLimit) {
+        return respond(caller, action, 429, "repo_action", "rate_limited", {
+          error: "rate_limited",
+          ...rateLimit
+        });
+      }
+      const ok = await ensureActionAuthorized(
+        caller,
+        "verify:run",
+        `Start verification (${kind}) for ${caller.repoName}`
+      );
+      if (!ok) {
+        return respond(caller, action, 403, "repo_action", "denied", {
+          error: "forbidden",
+          message: "Verification start was not approved"
+        });
+      }
+      const recheckActive = deps.db.listVerificationJobs({
+        repoName: caller.repoName,
+        states: ["queued", "running"],
+        limit: 1
+      });
+      if (recheckActive.length > 0) {
+        return respond(caller, action, 409, "repo_action", "conflict", {
+          error: "conflict",
+          message: `Verification job ${recheckActive[0]!.id} is already ${recheckActive[0]!.state}`
+        });
+      }
+      recordStamp(verifyHistory, caller.session.id);
+      const job = deps.startVerification({
+        sessionId: caller.session.id,
+        repoName: caller.repoName,
+        kind,
+        taskId: caller.session.taskId ?? null
+      });
+      return respond(caller, action, 202, "repo_action", "ok", { job }, { jobId: job.id, kind });
+    }
+
     if (
       method === "POST" &&
-      (pathname === "/broker/verify/run" ||
-        (segments.length === 4 &&
-          segments[0] === "broker" &&
-          segments[1] === "tasks" &&
-          (segments[3] === "run" || segments[3] === "stop")))
+      segments.length === 4 &&
+      segments[0] === "broker" &&
+      segments[1] === "tasks" &&
+      segments[3] === "run"
     ) {
-      return respond(caller, action, 501, "repo_action", "not_implemented", {
-        error: "not_implemented",
-        message: "This broker action is scheduled for Plan 28 PR D"
-      });
+      if (caller.repoName === null) {
+        return respond(caller, action, 403, "repo_action", "denied", {
+          error: "forbidden",
+          message: "Running a task requires a session with a repository"
+        });
+      }
+      if (!deps.runTask) {
+        return respond(caller, action, 503, "repo_action", "unavailable", {
+          error: "unavailable",
+          message: "Task runner is unavailable"
+        });
+      }
+      const taskId = decodeSegment(segments[2]!);
+      const task = deps.db.getTask(taskId);
+      if (!task) {
+        return respond(caller, action, 404, "repo_action", "not_found", {
+          error: "not_found",
+          message: "Task not found"
+        });
+      }
+      if (task.repo !== caller.repoName) {
+        return respond(caller, action, 403, "repo_action", "denied", {
+          error: "forbidden",
+          message: "Task belongs to another repository"
+        });
+      }
+      if (deps.isTaskRunning?.(task.id) || task.state === "running") {
+        return respond(caller, action, 409, "repo_action", "conflict", {
+          error: "conflict",
+          message: "This task is already running"
+        });
+      }
+      const rateLimit = checkTaskRunRateLimit(caller.session.id);
+      if (rateLimit) {
+        return respond(caller, action, 429, "repo_action", "rate_limited", {
+          error: "rate_limited",
+          ...rateLimit
+        });
+      }
+
+      const sessionAutonomy = effectiveCallerAutonomy(caller.session);
+      if (autonomyRank(task.autonomy) > autonomyRank(sessionAutonomy)) {
+        // Clear any leftover Tier 1 ACP allowance: task escalation always needs Tier 2 consent.
+        consumePendingAction(caller.session.id, `task:run:${task.id}`);
+        if (!deps.promptTaskEscalation) {
+          return respond(caller, action, 403, "repo_action", "denied", {
+            error: "forbidden",
+            message: "Starting a higher-autonomy task requires user approval"
+          });
+        }
+        const escDecision = await deps.promptTaskEscalation({
+          sessionId: caller.session.id,
+          repoName: caller.repoName,
+          taskId: task.id,
+          taskTitle: task.title,
+          taskAutonomy: task.autonomy,
+          sessionAutonomy
+        }).catch(() => "deny" as const);
+        if (escDecision !== "approve") {
+          return respond(caller, action, 403, "repo_action", "denied", {
+            error: "forbidden",
+            message: "Task autonomy escalation was not approved"
+          });
+        }
+      } else {
+        const ok = await ensureActionAuthorized(
+          caller,
+          `task:run:${task.id}`,
+          `Run task "${task.title}" (${task.id})`
+        );
+        if (!ok) {
+          return respond(caller, action, 403, "repo_action", "denied", {
+            error: "forbidden",
+            message: "Task run was not approved"
+          });
+        }
+      }
+
+      if (deps.isTaskRunning?.(task.id) || deps.db.getTask(task.id)?.state === "running") {
+        return respond(caller, action, 409, "repo_action", "conflict", {
+          error: "conflict",
+          message: "This task is already running"
+        });
+      }
+      recordStamp(taskRunHistory, caller.session.id);
+      const updated = deps.runTask(task.id);
+      if (!updated) {
+        return respond(caller, action, 404, "repo_action", "not_found", {
+          error: "not_found",
+          message: "Task not found"
+        });
+      }
+      return respond(caller, action, 202, "repo_action", "ok", { task: updated }, { taskId: task.id });
+    }
+
+    if (
+      method === "POST" &&
+      segments.length === 4 &&
+      segments[0] === "broker" &&
+      segments[1] === "tasks" &&
+      segments[3] === "stop"
+    ) {
+      if (caller.repoName === null) {
+        return respond(caller, action, 403, "repo_action", "denied", {
+          error: "forbidden",
+          message: "Stopping a task requires a session with a repository"
+        });
+      }
+      if (!deps.stopTask) {
+        return respond(caller, action, 503, "repo_action", "unavailable", {
+          error: "unavailable",
+          message: "Task runner is unavailable"
+        });
+      }
+      const taskId = decodeSegment(segments[2]!);
+      const task = deps.db.getTask(taskId);
+      if (!task) {
+        return respond(caller, action, 404, "repo_action", "not_found", {
+          error: "not_found",
+          message: "Task not found"
+        });
+      }
+      if (task.repo !== caller.repoName) {
+        return respond(caller, action, 403, "repo_action", "denied", {
+          error: "forbidden",
+          message: "Task belongs to another repository"
+        });
+      }
+      const ok = await ensureActionAuthorized(
+        caller,
+        `task:stop:${task.id}`,
+        `Stop task "${task.title}" (${task.id})`
+      );
+      if (!ok) {
+        return respond(caller, action, 403, "repo_action", "denied", {
+          error: "forbidden",
+          message: "Task stop was not approved"
+        });
+      }
+      const updated = await deps.stopTask(task.id);
+      if (!updated) {
+        return respond(caller, action, 404, "repo_action", "not_found", {
+          error: "not_found",
+          message: "Task not found"
+        });
+      }
+      return respond(caller, action, 200, "repo_action", "ok", { task: updated }, { taskId: task.id });
     }
 
     return respond(caller, action, 404, "repo_read", "not_found", {
@@ -648,6 +1040,7 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
 
   return {
     recordDecision,
+    allowPendingAction,
     async handle(request: BrokerRequest): Promise<BrokerResponse> {
       const parsed = deps.identity.parseBearer(request.authorization);
       if (!parsed || !deps.identity.verify(parsed.sessionId, parsed.token)) {
@@ -677,7 +1070,8 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
       return await routeRequest(
         { session: detail.session, repoName: callerRepo, adminGranted },
         request.method.toUpperCase(),
-        url
+        url,
+        request.body
       );
     }
   };

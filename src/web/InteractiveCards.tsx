@@ -229,11 +229,15 @@ export function PermissionCard({
   const { command, targetPaths, noteProposal } = readDetailStrings(approval.detail);
   const isHighRisk = approval.tier >= 2;
   const sessionOption = approvalSessionOption(approval);
-  // Plan 23 B2 / Plan 28 C: host or relay-broker prompt; "Always for <repo>" when the session has a repo.
+  // Plan 23 B2 / Plan 28: host or relay-broker prompt; "Always for <repo>" when the session has a repo.
   const isHostPrompt = approval.detail.kind === "network_host";
   const isBrokerPrompt = approval.detail.kind === "relay_broker";
+  const isBrokerReasonCard =
+    isBrokerPrompt ||
+    approval.detail.kind === "relay_broker_action" ||
+    approval.detail.kind === "relay_broker_escalation";
   const brokerReason =
-    isBrokerPrompt && typeof approval.detail.reason === "string" ? approval.detail.reason : null;
+    isBrokerReasonCard && typeof approval.detail.reason === "string" ? approval.detail.reason : null;
   const repoGrant = approval.detail.repoGrant as { repoName?: unknown } | undefined;
   const repoGrantName =
     (isHostPrompt || isBrokerPrompt) && typeof repoGrant?.repoName === "string"

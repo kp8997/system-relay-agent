@@ -9,7 +9,7 @@ import path from "node:path";
 const MARKER = "relay-managed: true";
 
 export const VERIFY_FEATURE_SKILL_VERSION = 1;
-export const RELAY_DIAGNOSTICS_SKILL_VERSION = 1;
+export const RELAY_DIAGNOSTICS_SKILL_VERSION = 2;
 
 export const VERIFY_FEATURE_SKILL = `---
 name: verify-feature
@@ -75,23 +75,30 @@ relay-managed: true
 relay-version: ${RELAY_DIAGNOSTICS_SKILL_VERSION}
 ---
 
-# Relay diagnostics (\`relay-ctl\`)
+# Relay diagnostics and safe actions (\`relay-ctl\`)
 
 Inside a relay sandbox, use \`relay-ctl\` instead of asking the user to inspect the UI and paste errors back:
 
 \`\`\`sh
 relay-ctl status                 # session scope, autonomy, and broker permissions
-relay-ctl tasks                  # tasks for the active repo
+relay-ctl tasks [--all]          # tasks for the active repo (or all with admin permission)
 relay-ctl task <id>              # task details and run history/errors
-relay-ctl verifications          # verification jobs for the active repo
+relay-ctl verifications [--all]  # verification jobs for the active repo
 relay-ctl verification <id>      # step outputs, crash errors, and media metadata
-relay-ctl sessions               # recent sessions for the active repo
+relay-ctl sessions [--all]       # recent sessions for the active repo
 relay-ctl session <id>           # recent messages and approval decisions
+relay-ctl verify run [--video]   # trigger verification for the active session
+relay-ctl task run <id>          # re-run a task in the active repo
+relay-ctl task stop <id>         # stop a running task in the active repo
+relay-ctl logs [app|proxy|verify|storage] [--tail N] [--since 15m]
+relay-ctl monitor                # host/container metrics and sandbox image statuses
+relay-ctl backups                # backup status and recent storage jobs
+relay-ctl providers              # non-secret provider status and cached quota
 \`\`\`
 
 - Pass \`--json\` to any command for machine-readable JSON output.
 - Responses are scoped to the active repository by default and scrubbed server-side for secrets.
-- Additional relay-wide diagnostics (\`logs\`, \`monitor\`, \`backups\`, \`providers\`, \`--all\`) and safe repo actions (\`verify run\`, \`task run <id>\`, \`task stop <id>\`) use the same CLI once enabled on the relay.
+- \`logs\`, \`monitor\`, \`backups\`, \`providers\`, and \`--all\` require \`RELAY_BROKER_ADMIN_REPOS\` or a one-time UI approval.
 `;
 
 const BUILTIN_SKILLS: ReadonlyArray<{ name: string; version: number; content: string }> = [

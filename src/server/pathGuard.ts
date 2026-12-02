@@ -449,6 +449,30 @@ export function isReadOnlyRelayCtlCommand(command: string): boolean {
   return /^relay-ctl\s+task\s+(?!(?:run|stop)(?:\s|$))[A-Za-z0-9._-]+(?:\s+--json)?$/.test(trimmed);
 }
 
+/**
+ * Plan 28 D: identifies clean single-command mutating `relay-ctl` actions (`verify run`,
+ * `task run <id>`, `task stop <id>`) so ACP approval can avoid double-prompting `Ask first`
+ * sessions without letting raw shell/socket calls bypass approval.
+ */
+export function parseMutatingRelayCtlAction(command: string): string | null {
+  const trimmed = command.trim();
+  if (/[;&|><`$\n\r()]/.test(trimmed) || /\.\.(?:\/|\s|$)/.test(trimmed)) {
+    return null;
+  }
+  if (/^relay-ctl\s+verify\s+run(?:\s+(?:--video|--json))*$/.test(trimmed)) {
+    return "verify:run";
+  }
+  const runMatch = /^relay-ctl\s+task\s+run\s+([A-Za-z0-9._-]+)(?:\s+--json)?$/.exec(trimmed);
+  if (runMatch) {
+    return `task:run:${runMatch[1]}`;
+  }
+  const stopMatch = /^relay-ctl\s+task\s+stop\s+([A-Za-z0-9._-]+)(?:\s+--json)?$/.exec(trimmed);
+  if (stopMatch) {
+    return `task:stop:${stopMatch[1]}`;
+  }
+  return null;
+}
+
 function isMutatingShellCommand(command: string): boolean {
   return /(^|[;&|\s])(touch|mkdir|tee|cp|mv|chmod|chown|truncate|sed\s+-i|perl\s+-i)\s|[>]{1,2}/i.test(
     command

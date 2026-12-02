@@ -35,4 +35,9 @@ describe("approvalSessionOption (plan 23)", () => {
     const broker = approval(2, { kind: "relay_broker", scope: "admin_read", sessionGrant: "broker:admin_read" });
     expect(approvalSessionOption(broker)).toEqual({ allowed: true, label: "Allow for Session" });
   });
+
+  it("task autonomy escalation requires explicit per-call approval (plan 28 D)", () => {
+    const escalation = approval(2, { kind: "relay_broker_escalation", taskId: "t1", taskAutonomy: "full" });
+    expect(approvalSessionOption(escalation).allowed).toBe(false);
+  });
 });

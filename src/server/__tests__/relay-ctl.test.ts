@@ -151,7 +151,16 @@ describe("relay-ctl CLI", () => {
       }),
       getProviders: async () => ({
         providers: [{ id: "agy", isDefault: true, status: { authenticated: true } }]
-      })
+      }),
+      startVerification: (input) =>
+        db.createVerificationJob({
+          sessionId: input.sessionId,
+          repoName: input.repoName,
+          kind: input.kind,
+          taskId: input.taskId
+        }),
+      runTask: (id) => db.updateTaskState(id, { state: "queued" }),
+      stopTask: async (id) => db.updateTaskState(id, { state: "failed", lastError: "Stopped" })
     });
     const server = await startBrokerSocketServer(socketPath, broker);
 
@@ -253,6 +262,28 @@ describe("relay-ctl CLI", () => {
       });
       expect(providersRes.code).toBe(0);
       expect(providersRes.stdout).toContain("agy (default): authenticated");
+
+      db.updateVerificationJob(job.id, { state: "passed" });
+      const verifyRunRes = await runCli(["verify", "run"], {
+        RELAY_BROKER_SOCKET: socketPath,
+        RELAY_BROKER_TOKEN: token
+      });
+      expect(verifyRunRes.code).toBe(0);
+      expect(verifyRunRes.stdout).toContain("Started verification");
+
+      const taskRunRes = await runCli(["task", "run", alphaTask.id], {
+        RELAY_BROKER_SOCKET: socketPath,
+        RELAY_BROKER_TOKEN: token
+      });
+      expect(taskRunRes.code).toBe(0);
+      expect(taskRunRes.stdout).toContain(`Queued task ${alphaTask.id}`);
+
+      const taskStopRes = await runCli(["task", "stop", alphaTask.id], {
+        RELAY_BROKER_SOCKET: socketPath,
+        RELAY_BROKER_TOKEN: token
+      });
+      expect(taskStopRes.code).toBe(0);
+      expect(taskStopRes.stdout).toContain(`Stopped task ${alphaTask.id}`);
 
       // Context-only session cannot read cross-repo task (non-admin).
       const ctxSession = db.createSession({ repoName: null, title: "Ctx" });

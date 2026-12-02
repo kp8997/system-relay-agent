@@ -470,11 +470,11 @@ describe("relay broker Tier A reads & security boundaries", () => {
       const okBroker = createRelayBroker({ identity, db, redactor: createSecretRedactor() });
       await okBroker.handle({ method: "GET", url: "/broker/health", authorization: auth });
       await okBroker.handle({ method: "GET", url: `/broker/tasks/${betaTask.id}`, authorization: auth });
-      await okBroker.handle({ method: "POST", url: "/broker/verify/run", authorization: auth });
+      await okBroker.handle({ method: "GET", url: "/broker/unknown-route", authorization: auth });
 
       const audit = db.listBrokerAudit({ sessionId: alphaSession.id, limit: 10 });
       expect(audit.map((row) => row.outcome)).toEqual([
-        "not_implemented",
+        "not_found",
         "denied",
         "ok",
         "redaction_error"
@@ -733,6 +733,249 @@ describe("relay broker Tier A reads & security boundaries", () => {
         });
       }
       expect((await monitorRes).status).toBe(403);
+    } finally {
+      handle.dispose();
+      db.close();
+    }
+  });
+
+  it("enforces Tier B repo scoping, conflicts, cooldowns/rate limits, anti-bypass, and escalation prompts", async () => {
+    const { db, alphaSession, betaSession, contextSession, alphaTask, betaTask, contextVerify } = seedFixtureDb();
+    try {
+      db.updateVerificationJob(contextVerify.id, { state: "passed" });
+      let now = 2_000_000;
+      const fullTask = db.upsertTaskFromFile("tasks/alpha-full.md", {
+        title: "Full autonomy task",
+        agent: "claude",
+        model: null,
+        repo: "alpha",
+        branch: null,
+        context: [],
+        labels: [],
+        verify: "none",
+        autonomy: "full"
+      });
+      const askTask = db.upsertTaskFromFile("tasks/alpha-ask.md", {
+        title: "Ask autonomy task",
+        agent: "claude",
+        model: null,
+        repo: "alpha",
+        branch: null,
+        context: [],
+        labels: [],
+        verify: "none",
+        autonomy: "ask"
+      });
+      const askSession = db.createSession({ repoName: "alpha", title: "Ask session" });
+
+      let running = false;
+      let escalationDecision: "approve" | "deny" = "deny";
+      let actionDecision: BrokerPromptDecision = "deny";
+      const promptAction = vi.fn(async () => actionDecision);
+      const promptTaskEscalation = vi.fn(async () => escalationDecision);
+
+      const identity = createBrokerIdentity("secret-tier-b");
+      const broker = createRelayBroker({
+        identity,
+        db,
+        redactor: createSecretRedactor(),
+        now: () => now,
+        startVerification: (input) =>
+          db.createVerificationJob({
+            sessionId: input.sessionId,
+            repoName: input.repoName,
+            kind: input.kind,
+            taskId: input.taskId
+          }),
+        runTask: (id) => db.updateTaskState(id, { state: "queued" }),
+        isTaskRunning: () => running,
+        stopTask: async (id) => db.updateTaskState(id, { state: "failed", lastError: "Stopped" }),
+        promptAction,
+        promptTaskEscalation
+      });
+
+      const autoAuth = `Bearer ${identity.bearerFor(alphaSession.id)}`;
+      const askAuth = `Bearer ${identity.bearerFor(askSession.id)}`;
+      const ctxAuth = `Bearer ${identity.bearerFor(contextSession.id)}`;
+      const betaAuth = `Bearer ${identity.bearerFor(betaSession.id)}`;
+
+      // Context-only blocked on all Tier B actions.
+      expect((await broker.handle({ method: "POST", url: "/broker/verify/run", authorization: ctxAuth })).status).toBe(403);
+      expect((await broker.handle({ method: "POST", url: `/broker/tasks/${alphaTask.id}/run`, authorization: ctxAuth })).status).toBe(403);
+      expect((await broker.handle({ method: "POST", url: `/broker/tasks/${alphaTask.id}/stop`, authorization: ctxAuth })).status).toBe(403);
+
+      // Existing failed alphaVerify isn't queued/running, so first verify/run succeeds in Auto.
+      const v1 = await broker.handle({
+        method: "POST",
+        url: "/broker/verify/run",
+        authorization: autoAuth,
+        body: JSON.stringify({ kind: "video" })
+      });
+      expect(v1.status).toBe(202);
+      const v1Job = (v1.body as { job: { id: string; kind: string } }).job;
+      expect(v1Job.kind).toBe("video");
+
+      // Concurrent active verification returns 409.
+      expect((await broker.handle({ method: "POST", url: "/broker/verify/run", authorization: autoAuth })).status).toBe(409);
+
+      // Mark finished; within 30s cooldown returns 429.
+      db.updateVerificationJob(v1Job.id, { state: "passed" });
+      expect((await broker.handle({ method: "POST", url: "/broker/verify/run", authorization: autoAuth })).status).toBe(429);
+
+      // Advance 31s -> succeeds; verify hourly cap (10/hr).
+      for (let i = 0; i < 9; i += 1) {
+        now += 31_000;
+        const r = await broker.handle({ method: "POST", url: "/broker/verify/run", authorization: autoAuth });
+        expect(r.status).toBe(202);
+        db.updateVerificationJob((r.body as { job: { id: string } }).job.id, { state: "passed" });
+      }
+      now += 31_000;
+      expect((await broker.handle({ method: "POST", url: "/broker/verify/run", authorization: autoAuth })).status).toBe(429);
+
+      // Cross-repo task run/stop refused (403).
+      expect((await broker.handle({ method: "POST", url: `/broker/tasks/${betaTask.id}/run`, authorization: autoAuth })).status).toBe(403);
+      expect((await broker.handle({ method: "POST", url: `/broker/tasks/${betaTask.id}/stop`, authorization: autoAuth })).status).toBe(403);
+      expect((await broker.handle({ method: "POST", url: `/broker/tasks/${alphaTask.id}/run`, authorization: betaAuth })).status).toBe(403);
+
+      // Running task conflict -> 409.
+      running = true;
+      expect((await broker.handle({ method: "POST", url: `/broker/tasks/${alphaTask.id}/run`, authorization: autoAuth })).status).toBe(409);
+      running = false;
+
+      // Task autonomy escalation (`auto` session starting `full` task): Tier 2 prompt required!
+      // Even a pending Tier 1 ACP allowance must not bypass Tier 2 escalation.
+      broker.allowPendingAction(alphaSession.id, `task:run:${fullTask.id}`);
+      escalationDecision = "deny";
+      expect((await broker.handle({ method: "POST", url: `/broker/tasks/${fullTask.id}/run`, authorization: autoAuth })).status).toBe(403);
+      expect(promptTaskEscalation).toHaveBeenCalledTimes(1);
+
+      escalationDecision = "approve";
+      expect((await broker.handle({ method: "POST", url: `/broker/tasks/${fullTask.id}/run`, authorization: autoAuth })).status).toBe(202);
+      expect(promptTaskEscalation).toHaveBeenCalledTimes(2);
+
+      // Ask first anti-bypass: raw socket call without ACP allowance prompts via promptAction.
+      actionDecision = "deny";
+      expect((await broker.handle({ method: "POST", url: `/broker/tasks/${askTask.id}/run`, authorization: askAuth })).status).toBe(403);
+      expect(promptAction).toHaveBeenCalledTimes(1);
+
+      // Clean ACP allowance lets one matching call pass without double prompting, then expires/consumes.
+      broker.allowPendingAction(askSession.id, `task:run:${askTask.id}`);
+      expect((await broker.handle({ method: "POST", url: `/broker/tasks/${askTask.id}/run`, authorization: askAuth })).status).toBe(202);
+      expect(promptAction).toHaveBeenCalledTimes(1);
+
+      // Second call without new allowance prompts again.
+      expect((await broker.handle({ method: "POST", url: `/broker/tasks/${askTask.id}/run`, authorization: askAuth })).status).toBe(403);
+      expect(promptAction).toHaveBeenCalledTimes(2);
+
+      // Rate limit on task run (5 per 10 min for alphaSession: 1 fullTask already ran, 4 more allowed, 6th -> 429).
+      for (let i = 0; i < 4; i += 1) {
+        expect((await broker.handle({ method: "POST", url: `/broker/tasks/${askTask.id}/run`, authorization: autoAuth })).status).toBe(202);
+      }
+      expect((await broker.handle({ method: "POST", url: `/broker/tasks/${askTask.id}/run`, authorization: autoAuth })).status).toBe(429);
+
+      // Task stop in Auto succeeds.
+      const stopRes = await broker.handle({ method: "POST", url: `/broker/tasks/${askTask.id}/stop`, authorization: autoAuth });
+      expect(stopRes.status).toBe(200);
+      expect((stopRes.body as { task: { state: string } }).task.state).toBe("failed");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("wires Tier B verify/run, task escalation prompt, and task stop through createRelayAppHandle", async () => {
+    const dir = makeTempDir("relay-broker-tierb-app-");
+    const reposRoot = path.join(dir, "repos");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git", "info"), { recursive: true });
+    const db = createDatabase(":memory:");
+    const secret = "broker-tierb-secret-123456";
+    const config: ServerConfig = {
+      host: "127.0.0.1",
+      port: 8787,
+      dbPath: ":memory:",
+      reposRoot,
+      broker: { socketPath: path.join(dir, "broker.sock"), secret, adminRepos: [] },
+      auth: {
+        allowedTailscaleUser: "owner@example.com",
+        isProduction: false,
+        devAuthBypass: false,
+        devAuthUser: "dev@local.tailnet"
+      },
+      runtimeMode: "fake-acp"
+    };
+    const handle = createRelayAppHandle({
+      config,
+      db,
+      verificationContainerRunner: async () => ({ code: 0, output: "" })
+    });
+    const authHeaders = { "Tailscale-User-Login": "owner@example.com" };
+    try {
+      const session = db.createSession({ repoName: "alpha", title: "Tier B app" });
+      db.setSessionAutonomy(session.id, "auto");
+      const token = createBrokerIdentity(secret).bearerFor(session.id);
+
+      const fullTask = db.upsertTaskFromFile("tasks/alpha-full.md", {
+        title: "Deploy check",
+        agent: "agy",
+        model: null,
+        repo: "alpha",
+        branch: null,
+        context: [],
+        labels: [],
+        verify: "none",
+        autonomy: "full"
+      });
+
+      const verifyRes = await handle.relayBroker!.handle({
+        method: "POST",
+        url: "/broker/verify/run",
+        authorization: `Bearer ${token}`
+      });
+      expect(verifyRes.status).toBe(202);
+      const jobId = (verifyRes.body as { job: { id: string } }).job.id;
+
+      // Trigger Tier 2 escalation prompt for full-autonomy task from Auto chat session.
+      const pendingRun = handle.relayBroker!.handle({
+        method: "POST",
+        url: `/broker/tasks/${fullTask.id}/run`,
+        authorization: `Bearer ${token}`
+      });
+      let escApprovalId: string | undefined;
+      for (let i = 0; i < 40; i += 1) {
+        const pending = db.listPendingApprovals(session.id);
+        if (pending.length > 0) {
+          escApprovalId = pending[0]!.id;
+          expect(pending[0]!.tier).toBe(2);
+          expect(pending[0]!.detail.kind).toBe("relay_broker_escalation");
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(escApprovalId).toBeDefined();
+
+      const approveEsc = await handle.app.request(
+        `/api/sessions/${session.id}/approvals/${escApprovalId}`,
+        {
+          method: "POST",
+          headers: { ...authHeaders, "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "approve" })
+        }
+      );
+      expect(approveEsc.status).toBe(200);
+      expect((await pendingRun).status).toBe(202);
+
+      const stopRes = await handle.relayBroker!.handle({
+        method: "POST",
+        url: `/broker/tasks/${fullTask.id}/stop`,
+        authorization: `Bearer ${token}`
+      });
+      expect(stopRes.status).toBe(200);
+
+      // Let the verification container finish cleanly before closing db.
+      for (let i = 0; i < 60; i += 1) {
+        const j = db.getVerificationJob(jobId);
+        if (j && ["passed", "failed", "error"].includes(j.state)) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
     } finally {
       handle.dispose();
       db.close();

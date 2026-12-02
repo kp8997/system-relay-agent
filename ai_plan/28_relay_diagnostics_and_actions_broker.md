@@ -1,6 +1,6 @@
 # 28 — Relay diagnostics and safe actions broker
 
-Status: agreed (2026-12-02). PR B & PR C implemented; PR D next. Builds on plans 22 (chat autonomy) and 23 (sandbox workbench, egress gate).
+Status: built (2026-12-02: PR B, C, and D complete; `.env.production.example` follow-up noted). Builds on plans 22 (chat autonomy) and 23 (sandbox workbench, egress gate).
 
 ## Problem
 
@@ -222,6 +222,12 @@ Common error responses: `401` invalid/missing HMAC token, `403` denied / scope v
 - `src/server/dockerLogs.ts`: Docker stream demuxer (`demuxDockerLogStream`), `since` parser (`parseSinceToUnixSeconds`), allowlisted container log reader (`system-relay-app`, `system-relay-proxy`, `system-relay.verification=1`, `system-relay.storage-helper=1`) with `1000`-line and `128 KB` caps (`403` for non-allowlisted containers).
 - `src/server/relayBroker.ts` & `src/server/app.ts`: Tier 2 `relay_broker` interactive prompt (`Allow once` 10 min, `Allow for Session`, `Always for <repoName>`, `Deny` remembered per session; never answered by autonomy), `RELAY_BROKER_ADMIN_REPOS` auto-grant, Tier C routes (`GET /broker/logs`, `/broker/monitor`, `/broker/backups`, `/broker/providers`, `?all=1`), `/api/broker-grants` + `DELETE /api/broker-grants/:repoName/:scope`, and `--label system-relay.verification=1` on verification containers.
 - `docker/relay-ctl.mjs`, `src/web/InteractiveCards.tsx`, `src/web/MonitorView.tsx`: text formatters for `logs`/`monitor`/`backups`/`providers`, Tier 2 `relay_broker` permission card support (`Allow once`, `Allow for Session`, `Always for <repo>`), and Monitor **Relay access** card showing `.env` admin repos and revocable DB grants.
+
+### Implemented in PR D (`feat/plan-28-tier-b-actions`)
+
+- `src/server/pathGuard.ts`: `parseMutatingRelayCtlAction` identifies clean `relay-ctl verify run`, `task run <id>`, and `task stop <id>` invocations so ACP approval prevents double prompts under `Ask first`.
+- `src/server/relayBroker.ts` & `src/server/app.ts`: implemented `POST /broker/verify/run`, `POST /broker/tasks/:id/run`, and `POST /broker/tasks/:id/stop` with repo scoping, `409` active conflict checks, sliding-window rate limits (`30 s` cooldown / `10/hr` verify; `5/10 min` task run), `Ask first` anti-bypass verification, and Tier 2 `relay_broker_escalation` approval cards (`Allow once` / `Deny`, never auto-approved by autonomy) when starting a higher-autonomy task.
+- `docker/relay-ctl.mjs`, `src/web/InteractiveCards.tsx`, `src/server/builtinSkills.ts`: formatted CLI output for `verify run`/`task run`/`task stop`, reason display on `relay_broker_action`/`relay_broker_escalation` cards, and `relay-diagnostics` skill v2.
 
 ### Deferred / follow-up after deploy (when `.env` edit permission is available)
 

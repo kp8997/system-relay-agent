@@ -185,6 +185,7 @@ import {
 } from "./dockerLogs.js";
 import { collectSecretValues, createSecretRedactor } from "./redactor.js";
 import {
+  BROKER_ACTIONS_SESSION_GRANT,
   BROKER_ADMIN_SESSION_GRANT,
   BROKER_PROMPT_TIMEOUT_MS,
   createBrokerIdentity,
@@ -214,7 +215,11 @@ import {
   type AgentStorageRunner
 } from "./agentStorage.js";
 import { extractMarkdownPathsFromToolText, extractTurnArtifacts } from "./artifacts.js";
-import { classifyPermissionRequest, type SessionPathScope } from "./pathGuard.js";
+import {
+  classifyPermissionRequest,
+  parseMutatingRelayCtlAction,
+  type SessionPathScope
+} from "./pathGuard.js";
 import {
   listRepoTree,
   readRepoFile,
@@ -3675,6 +3680,54 @@ function createRelayAppWithResolvedRuntime(
     return awaitApprovalDecision(approval, BROKER_PROMPT_TIMEOUT_MS);
   }
 
+  function promptForBrokerAction(input: {
+    sessionId: string;
+    repoName: string | null;
+    action: string;
+    summary: string;
+  }): Promise<BrokerPromptDecision> {
+    const approval = db.createApproval({
+      sessionId: input.sessionId,
+      toolName: "relay_broker",
+      tier: 1,
+      title: `${input.summary}?`,
+      detail: {
+        kind: "relay_broker_action",
+        action: input.action,
+        reason: input.summary,
+        accessMode: "write",
+        sessionGrant: BROKER_ACTIONS_SESSION_GRANT
+      }
+    });
+    return awaitApprovalDecision(approval, BROKER_PROMPT_TIMEOUT_MS);
+  }
+
+  function promptForTaskEscalation(input: {
+    sessionId: string;
+    repoName: string;
+    taskId: string;
+    taskTitle: string;
+    taskAutonomy: TaskAutonomy;
+    sessionAutonomy: SessionAutonomy | TaskAutonomy;
+  }): Promise<"approve" | "deny" | "timeout"> {
+    const approval = db.createApproval({
+      sessionId: input.sessionId,
+      toolName: "relay_broker",
+      tier: 2,
+      title: `Allow starting higher-autonomy task "${input.taskTitle}"?`,
+      detail: {
+        kind: "relay_broker_escalation",
+        taskId: input.taskId,
+        taskAutonomy: input.taskAutonomy,
+        sessionAutonomy: input.sessionAutonomy,
+        reason: `Task autonomy (${input.taskAutonomy}) exceeds current session (${input.sessionAutonomy})`
+      }
+    });
+    return awaitApprovalDecision(approval, BROKER_PROMPT_TIMEOUT_MS).then((decision) =>
+      decision === "approve" ? "approve" : decision === "timeout" ? "timeout" : "deny"
+    );
+  }
+
   const egressGate: EgressGate | null = config.egress
     ? createEgressGate({
         identity: createProxyIdentity(config.egress.secret),
@@ -3709,6 +3762,12 @@ function createRelayAppWithResolvedRuntime(
           }),
           adminRepos: new Set(config.broker.adminRepos),
           promptAdminRead: promptForBrokerAdmin,
+          promptAction: promptForBrokerAction,
+          promptTaskEscalation: promptForTaskEscalation,
+          startVerification: (input) => verificationRunnerRef.current!.enqueue(input),
+          runTask: (taskId) => taskRunnerProxy.runAgain(taskId),
+          isTaskRunning: (taskId) => taskRunnerProxy.isRunning(taskId),
+          stopTask: (taskId) => taskRunnerProxy.stop(taskId),
           ...(brokerLogs ? { readLogs: (input) => brokerLogs.readLogs(input) } : {}),
           getMonitor: async () => ({
             metrics: await serverMetrics.snapshot(),
@@ -4384,6 +4443,12 @@ function createRelayAppWithResolvedRuntime(
             }
 
             if (decision === "approve" || decision === "approve_session") {
+              if (classification.command) {
+                const brokerAction = parseMutatingRelayCtlAction(classification.command);
+                if (brokerAction) {
+                  relayBroker?.allowPendingAction(sessionId, brokerAction);
+                }
+              }
               if (classification.accessMode === "write") {
                 recordWrittenPaths(classification.targetPaths);
                 recordWrittenPaths(classification.resolvedPaths);
@@ -5266,6 +5331,9 @@ function createRelayAppWithResolvedRuntime(
     }
     if (resolvedDetail.kind === "relay_broker" && resolvedDetail.scope === "admin_read") {
       relayBroker?.recordDecision(sessionId, "admin_read", body.decision);
+    }
+    if (resolvedDetail.kind === "relay_broker_action") {
+      relayBroker?.recordDecision(sessionId, "actions", body.decision);
     }
     if (
       (resolvedDetail.kind === "repo_image" || resolvedDetail.kind === "repo_services") &&
