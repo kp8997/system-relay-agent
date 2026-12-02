@@ -4,7 +4,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { VerificationJobRecord } from "../../shared/chat.js";
 import { createRelayApp } from "../app.js";
-import { installBuiltinSkills, VERIFY_FEATURE_SKILL } from "../builtinSkills.js";
+import {
+  installBuiltinSkills,
+  RELAY_DIAGNOSTICS_SKILL,
+  VERIFY_FEATURE_SKILL
+} from "../builtinSkills.js";
 import type { ServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
 import { createSessionEventBus } from "../eventBus.js";
@@ -150,6 +154,52 @@ describe("verification jobs", () => {
     }
   });
 
+  it("retains up to 8,000 trailing chars of crash output when no report.json is written", async () => {
+    const earlyPrefix = "EARLY_PREFIX_DROPPED:";
+    const midMarker = "MID_MARKER_KEPT:";
+    const endMarker = ":END_MARKER_KEPT";
+    const fullOutput = `${earlyPrefix}${"a".repeat(6000)}${midMarker}${"b".repeat(5900)}${endMarker}`;
+    expect(fullOutput.length).toBeGreaterThan(11_900);
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "relay-verify-crash-"));
+    tempDirs.push(base);
+    const reposRoot = path.join(base, "repos");
+    fs.mkdirSync(path.join(reposRoot, "intro-hub", ".git", "info"), { recursive: true });
+    const db = createDatabase(":memory:");
+    try {
+      const app = createRelayApp({
+        config: {
+          host: "127.0.0.1",
+          port: 8787,
+          dbPath: ":memory:",
+          reposRoot,
+          auth: { allowedTailscaleUser: "owner@example.com", isProduction: false, devAuthBypass: false, devAuthUser: "dev@local.tailnet" },
+          runtimeMode: "fake-acp"
+        },
+        db,
+        eventBus: createSessionEventBus(),
+        verificationContainerRunner: async () => ({ code: 137, output: fullOutput })
+      });
+      const session = db.createSession({ repoName: "intro-hub", title: "Crash test" });
+      db.addMessage({ sessionId: session.id, role: "user", content: "verify" });
+      const res = await app.request(`/api/sessions/${session.id}/verify`, {
+        method: "POST",
+        headers: JSON_AUTH,
+        body: "{}"
+      });
+      expect(res.status).toBe(202);
+      const job = await waitForJob(db, session.id);
+      expect(job.state).toBe("error");
+      expect(job.error).toContain("Verification didn't produce a report (exit 137):");
+      expect(job.error).toContain(midMarker);
+      expect(job.error).toContain(endMarker);
+      expect(job.error).not.toContain(earlyPrefix);
+      const tailPayload = job.error!.slice(job.error!.indexOf(": ") + 2);
+      expect(tailPayload.length).toBe(8_000);
+    } finally {
+      db.close();
+    }
+  });
+
   it("reports failures with the failing step's output", () => {
     const message = formatVerificationMessage({
       id: "j",
@@ -183,16 +233,20 @@ describe("verification jobs", () => {
     expect(resolveVerifyEnv(repo, { VERIFY_USER: "demo", GITHUB_PAT: "ghp_secret" })).toEqual({ VERIFY_USER: "demo" });
   });
 
-  it("installs the verify-feature skill but never overwrites a user's edit", () => {
+  it("installs relay-managed skills without overwriting user edits", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-skills-"));
     tempDirs.push(root);
-    expect(installBuiltinSkills(root)).toEqual(["verify-feature"]);
-    const file = path.join(root, "verify-feature", "SKILL.md");
-    expect(fs.readFileSync(file, "utf8")).toBe(VERIFY_FEATURE_SKILL);
+    expect(installBuiltinSkills(root)).toEqual(["verify-feature", "relay-diagnostics"]);
+    const verifyFile = path.join(root, "verify-feature", "SKILL.md");
+    const diagFile = path.join(root, "relay-diagnostics", "SKILL.md");
+    expect(fs.readFileSync(verifyFile, "utf8")).toBe(VERIFY_FEATURE_SKILL);
+    expect(fs.readFileSync(diagFile, "utf8")).toBe(RELAY_DIAGNOSTICS_SKILL);
     expect(installBuiltinSkills(root)).toEqual([]);
-    fs.writeFileSync(file, "---\nname: verify-feature\n---\nMy own version\n");
+    fs.writeFileSync(verifyFile, "---\nname: verify-feature\n---\nMy own version\n");
+    fs.writeFileSync(diagFile, "---\nname: relay-diagnostics\n---\nCustom diagnostics\n");
     expect(installBuiltinSkills(root)).toEqual([]);
-    expect(fs.readFileSync(file, "utf8")).toContain("My own version");
+    expect(fs.readFileSync(verifyFile, "utf8")).toContain("My own version");
+    expect(fs.readFileSync(diagFile, "utf8")).toContain("Custom diagnostics");
   });
 });
 

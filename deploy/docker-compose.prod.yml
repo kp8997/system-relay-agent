@@ -17,6 +17,9 @@ volumes:
   # only, never by sandboxes.
   egress_control:
     name: system-relay-egress-control
+  # Plan 28: brokered diagnostics and safe actions for sandboxes (relay rw, sandboxes ro).
+  agent_broker:
+    name: system-relay-agent-broker
 
 services:
   tailscale:
@@ -171,6 +174,10 @@ services:
       # Plan 23 B2: answer the proxy's questions about hosts outside its list (prompts the user).
       # Empty = off (the proxy then refuses those hosts, as before).
       RELAY_EGRESS_SOCKET: ${RELAY_EGRESS_SOCKET-/run/relay-egress/relay.sock}
+      # Plan 28: brokered diagnostics and safe actions over a separate Unix socket. Empty = off.
+      RELAY_BROKER_SOCKET: ${RELAY_BROKER_SOCKET-/run/relay-broker/broker.sock}
+      SANDBOX_BROKER_VOLUME: ${SANDBOX_BROKER_VOLUME:-system-relay-agent-broker}
+      RELAY_BROKER_ADMIN_REPOS: ${RELAY_BROKER_ADMIN_REPOS:-}
       # Plan 21: nightly backups to OCI Object Storage (instance-principal auth, no keys).
       # off (default) | oci | fs. See deploy/README.md "Step 6: Backups".
       STORAGE_BACKEND: ${STORAGE_BACKEND:-off}
@@ -201,6 +208,7 @@ services:
       - ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}:${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}:rw
       - gemini_oauth:/var/lib/system-relay-agent/providers/agy:rw
       - egress_control:/run/relay-egress:rw
+      - agent_broker:/run/relay-broker:rw
       # Optional: bind-mount host SSH-installed skill directories read-only and list them in EXTRA_SKILLS_DIRS:
       # - /home/ubuntu/.agents/skills:/srv/host-skills/agents:ro
       - /var/run/docker.sock:/var/run/docker.sock

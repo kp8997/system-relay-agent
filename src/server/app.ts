@@ -176,6 +176,14 @@ import {
   type EgressGate,
   type HostDecision
 } from "./egressGate.js";
+import { collectSecretValues, createSecretRedactor } from "./redactor.js";
+import {
+  createBrokerIdentity,
+  createRelayBroker,
+  DEFAULT_SANDBOX_BROKER_VOLUME,
+  startBrokerSocketServer,
+  type RelayBroker
+} from "./relayBroker.js";
 import {
   createDockerImageOps,
   createRepoImageService,
@@ -632,6 +640,15 @@ function resolveActiveRuntime(
     return createDockerAcpRuntime({
       ...sandbox,
       ...(config.egress ? { proxyIdentity: createProxyIdentity(config.egress.secret) } : {}),
+      ...(config.broker
+        ? {
+            brokerIdentity: createBrokerIdentity(config.broker.secret),
+            brokerVolume:
+              sandbox.brokerVolume === undefined
+                ? DEFAULT_SANDBOX_BROKER_VOLUME
+                : sandbox.brokerVolume
+          }
+        : {}),
       imageForRepo: (repoName) => repoImageServices.get(config)?.imageFor(repoName) ?? null,
       extraNetworksFor: (sessionId) => repoServicesManagers.get(config)?.networksFor(sessionId) ?? [],
       reposRoot: config.reposRoot,
@@ -705,6 +722,7 @@ export function createRelayAppHandle(dependencies: RelayAppDependencies): {
   dispose: () => void;
   drain: (timeoutMs: number) => Promise<DrainResult>;
   egressGate: EgressGate | null;
+  relayBroker: RelayBroker | null;
 } {
   const providerRegistry = resolveProviderRegistry(dependencies.config, dependencies.providerRegistry);
   const activeRuntime = resolveActiveRuntime(dependencies.config, dependencies.runtime, providerRegistry);
@@ -752,6 +770,7 @@ function createRelayAppWithResolvedRuntime(
   dispose: () => void;
   drain: (timeoutMs: number) => Promise<DrainResult>;
   egressGate: EgressGate | null;
+  relayBroker: RelayBroker | null;
 } {
   const app = new Hono<{ Variables: AuthVariables }>();
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
@@ -3623,6 +3642,25 @@ function createRelayAppWithResolvedRuntime(
       })
     : null;
 
+  const relayBroker: RelayBroker | null = config.broker
+    ? (() => {
+        const vapidPrivate = db.getRelaySetting("vapid_private_key");
+        const extraSecrets = [
+          config.broker.secret,
+          ...(config.egress ? [config.egress.secret] : []),
+          ...(vapidPrivate ? [vapidPrivate] : [])
+        ];
+        return createRelayBroker({
+          identity: createBrokerIdentity(config.broker.secret),
+          db,
+          redactor: createSecretRedactor({
+            secretValues: collectSecretValues(process.env, extraSecrets)
+          }),
+          adminRepos: new Set(config.broker.adminRepos)
+        });
+      })()
+    : null;
+
   /** Plan 23 C: repos' `.relay/sandbox.Dockerfile`, approved per content and built in the background. */
   const repoServicesDocker =
     providedRepoServicesDocker !== undefined
@@ -4603,6 +4641,7 @@ function createRelayAppWithResolvedRuntime(
   queueMicrotask(() => {
     try {
       verificationRunner.recover();
+      db.pruneBrokerAuditBefore(new Date(Date.now() - 30 * 86_400_000).toISOString());
     } catch {
       // The database may already be closed (shutdown, or an app created only briefly).
     }
@@ -5397,6 +5436,7 @@ function createRelayAppWithResolvedRuntime(
     app,
     drain,
     egressGate,
+    relayBroker,
     dispose: () => {
       for (const timer of agentStorageTimers) {
         clearTimeout(timer);
@@ -5422,7 +5462,7 @@ export async function startRelayServer({
 }: RelayAppDependencies): Promise<RunningRelayServer> {
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
   const activeRuntime = resolveActiveRuntime(config, runtime, providerRegistry);
-  const { app, dispose, drain, egressGate } = createRelayAppWithResolvedRuntime(
+  const { app, dispose, drain, egressGate, relayBroker } = createRelayAppWithResolvedRuntime(
     { config, db, runtime: activeRuntime, providerRegistry, eventBus, githubTransport },
     activeRuntime
   );
@@ -5431,6 +5471,14 @@ export async function startRelayServer({
     config.egress && egressGate
       ? await startEgressSocketServer(config.egress.socketPath, egressGate).catch((error: unknown) => {
           console.error(`Host prompts are off: could not listen on ${config.egress!.socketPath}`, error);
+          return null;
+        })
+      : null;
+  // Plan 28: brokered diagnostics and safe actions for sandboxes (separate socket from egress).
+  const brokerServer =
+    config.broker && relayBroker
+      ? await startBrokerSocketServer(config.broker.socketPath, relayBroker).catch((error: unknown) => {
+          console.error(`Relay broker is off: could not listen on ${config.broker!.socketPath}`, error);
           return null;
         })
       : null;
@@ -5457,6 +5505,7 @@ export async function startRelayServer({
             new Promise<void>((resolveClose) => {
               const finishClose = () => {
                 void egressServer?.close();
+                void brokerServer?.close();
                 try {
                   dispose();
                 } catch {

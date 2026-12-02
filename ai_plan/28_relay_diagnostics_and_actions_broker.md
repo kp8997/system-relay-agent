@@ -1,6 +1,6 @@
 # 28 — Relay diagnostics and safe actions broker
 
-Status: proposed (2026-12-02). Builds on plans 22 (chat autonomy) and 23 (sandbox workbench, egress gate).
+Status: agreed (2026-12-02). PR B in progress. Builds on plans 22 (chat autonomy) and 23 (sandbox workbench, egress gate).
 
 ## Problem
 
@@ -55,7 +55,7 @@ All actions require an active `session.repoName` (`403` for context-only session
 | Action | Behavior & Guardrails |
 | --- | --- |
 | `verify run` | Enqueues a verification job (`screenshots` or `video`) for the calling session via the same `verificationRunner.enqueue(...)` path as `POST /api/sessions/:id/verify`. Rejects `409` if a verification job is already `queued` or `running` for that session/repo. Rate-limited (e.g. 30 s cooldown, max 10/hour per session). |
-| `task run <taskId>` | Triggers `taskRunner.runAgain(taskId)` for a task strictly matching `task.repo === session.repoName` (`403` on mismatch). Rejects `409` if already running (`taskRunner.isRunning`). **Autonomy ceiling check:** refuses (`403`) if the task's autonomy exceeds the calling session's autonomy (`ask < auto < full`, mapping task `auto_edits` to `auto`), preventing privilege escalation. Rate-limited (max 5/10 min per session). |
+| `task run <taskId>` | Triggers `taskRunner.runAgain(taskId)` for a task strictly matching `task.repo === session.repoName` (`403` on mismatch). Rejects `409` if already running (`taskRunner.isRunning`). **Autonomy ceiling check:** if the task's autonomy exceeds the calling session's autonomy (`ask < auto < full`, mapping task `auto_edits` to `auto`), the broker holds the request (up to `120 s`) and emits a **Tier 2 approval card** (`Allow once` / `Deny`, never auto-approved by autonomy) so the user can confirm in one tap while silent prompt-injection escalation stays impossible. Rate-limited (max 5/10 min per session). |
 | `task stop <taskId>` | Calls `taskRunner.stop(taskId)` for a task strictly matching `task.repo === session.repoName` (`403` on mismatch). |
 
 **Interaction with `pathGuard.ts`, `autonomy.ts`, and `Ask first` anti-bypass:**
@@ -106,7 +106,7 @@ Every request requires `Authorization: Bearer <sessionId>:<hmac>` over `/run/rel
 | `GET /broker/sessions` | A / C | `?limit=&all=1` | `200` `{ sessions }` |
 | `GET /broker/sessions/:id/messages` | A / C | `?limit=50` | `200` `{ session, messages, approvals }` |
 | `POST /broker/verify/run` | B | `{ kind?: "screenshots" \| "video" }` | `202` `{ job }` / `403` / `409` active job / `429` rate limit |
-| `POST /broker/tasks/:id/run` | B | — | `202` `{ task }` / `403` cross-repo or autonomy ceiling / `409` running / `429` |
+| `POST /broker/tasks/:id/run` | B | — | `202` `{ task }` / `403` cross-repo or escalation denied / `409` running / `429` |
 | `POST /broker/tasks/:id/stop` | B | — | `200` `{ task }` / `403` cross-repo / `404` |
 | `GET /broker/logs` | C | `?target=app\|proxy\|verify\|<name>&tail=200&since=...` | `200` `{ container, lines }` / `403` disallowed target or denied / `500` redaction error |
 | `GET /broker/monitor` | C | — | `200` `{ metrics, repoImages, repoServices }` |
@@ -180,28 +180,44 @@ Common error responses: `401` invalid/missing HMAC token, `403` denied / scope v
 
 | PR | Scope |
 | --- | --- |
-| **A (this branch)** | `ai_plan/28_relay_diagnostics_and_actions_broker.md` design spec for review. |
-| **B** | `src/server/redactor.ts`; `src/server/relayBroker.ts` (HMAC identity, Unix socket server, Tier A repo-scoped reads, `broker_audit`); `config.ts` & `sandboxLauncher.ts` broker socket/token wiring; `docker/relay-ctl.mjs` + `docker/sandbox.Dockerfile`; `deploy/docker-compose.prod.yml` & `deploy/.env.production.example`; `pathGuard.ts` Tier 0/1 `relay-ctl` rules; `builtinSkills.ts` `relay-diagnostics` skill; unit + integration tests. |
+| **A (merged into branch)** | `ai_plan/28_relay_diagnostics_and_actions_broker.md` design spec for review. |
+| **B** | `src/server/redactor.ts`; `src/server/relayBroker.ts` (HMAC identity, Unix socket server, Tier A repo-scoped reads, `broker_audit`); `config.ts` & `sandboxLauncher.ts` broker socket/token wiring; `verification.ts` `VERIFY_CRASH_TAIL_CHARS = 8_000` (keep `--rm`); `docker/relay-ctl.mjs` + `docker/sandbox.Dockerfile`; `deploy/docker-compose.prod.yml` & `deploy/.env.production.example`; `pathGuard.ts` Tier 0/1 `relay-ctl` rules; `builtinSkills.ts` `relay-diagnostics` skill; unit + integration tests. |
 | **C** | `relay_broker_grants` table + generalized `resolveApprovalTx`; Tier C endpoints (`/broker/logs` with Docker multiplexed stream demux and `system-relay.verification=1` / `STORAGE_HELPER_LABEL` allowlist, `/broker/monitor`, `/broker/backups`, `/broker/providers`, `?all=1`); `RELAY_BROKER_ADMIN_REPOS`; `InteractiveCards.tsx` broker prompt card; `/api/broker-grants` + `MonitorView.tsx` "Relay access" card; tests. |
-| **D** | Tier B safe repo actions (`/broker/verify/run`, `/broker/tasks/:id/run`, `/broker/tasks/:id/stop`); autonomy ceiling enforcement; `Ask first` anti-bypass prompt gating; per-session rate limiting; end-to-end tests. |
+| **D** | Tier B safe repo actions (`/broker/verify/run`, `/broker/tasks/:id/run`, `/broker/tasks/:id/stop`); Tier 2 prompt on task autonomy escalation; `Ask first` anti-bypass prompt gating; per-session rate limiting; end-to-end tests. |
 
 ## Testing
 
 - **Identity & fail-closed:** missing/forged/mismatched HMAC tokens return `401`; disabled `RELAY_BROKER_SOCKET` does not mount socket or expose endpoints.
 - **Repo scoping:** session in Repo A cannot read Repo B's tasks, verifications, or sessions (`403`) without `admin_read`; context-only session cannot read other sessions.
+- **Verification crash tail:** missing `report.json` preserves up to `VERIFY_CRASH_TAIL_CHARS` (`8_000` chars) of container output in `job.error` while keeping `--rm` cleanup.
 - **Redactor:** strips `Authorization`/`Bearer`/`Cookie`, GitHub/Anthropic/Google tokens, PEM keys, proxy URL credentials, and exact relay secret env values; throwing inside redactor fails closed with `500`.
 - **Logs allowlist:** allows `system-relay-app`, `system-relay-proxy`, `system-relay.verification=1`, and `system-relay.storage-helper=1`; demuxes Docker frames cleanly; refuses arbitrary container names or other sessions' sandboxes (`403`); enforces `tail` and byte caps.
 - **Tier C grants:** repo listed in `RELAY_BROKER_ADMIN_REPOS` succeeds without prompting; non-admin repo triggers Tier 2 `relay_broker` prompt that `Auto` / `Full auto` never auto-approves; `Allow once` expires after 10 min, `Allow for Session` stays in `session_approved_tools`, `Allow for <repo>` persists in `relay_broker_grants`, `Deny` remembers for session, and `DELETE /api/broker-grants/:repo/:scope` revokes it.
-- **Tier B safety & anti-bypass:** `verify run` rejects concurrent jobs (`409`) and enforces cooldown (`429`); `task run` rejects cross-repo tasks (`403`), rejects running tasks (`409`), and enforces autonomy ceiling (`ask`/`auto` cannot start a `full` task -> `403`); raw-socket `POST` under `Ask first` without ACP approval prompts instead of bypassing; clean ACP `relay-ctl` approval does not double-prompt.
+- **Tier B safety & anti-bypass:** `verify run` rejects concurrent jobs (`409`) and enforces cooldown (`429`); `task run` rejects cross-repo tasks (`403`), rejects running tasks (`409`), and triggers a Tier 2 `Allow once` / `Deny` approval card (never auto-approved by autonomy) when `task.autonomy` exceeds session autonomy; raw-socket `POST` under `Ask first` without ACP approval prompts instead of bypassing; clean ACP `relay-ctl` approval does not double-prompt.
 - **Path Guard:** clean `relay-ctl status|tasks|verifications|logs|monitor` classify as Tier 0 (`read`), clean `relay-ctl verify run|task run|task stop` classify as Tier 1 (`write`), and chained/subshell invocations fall back to standard shell rules.
 
 ## Decided
 
 - **Scope (user, 2026-12-02):** Option 2 (brokered diagnostics + safe repo actions), plus `RELAY_BROKER_ADMIN_REPOS` in `.env` so trusted repos (such as `system-relay-agent`) can read relay-wide diagnostics without repeated prompts.
-- **Process (user, 2026-12-02):** Spec first on a dedicated PR/branch (`docs/plan-28-relay-diagnostics-broker`), then implement Option 2 after review.
+- **Task autonomy escalation (user, 2026-12-02):** Instead of a hard `403`, starting a higher-autonomy task via `task run` prompts with a Tier 2 approval card (`Allow once` / `Deny`, never auto-approved by autonomy).
+- **Rate limits (user, 2026-12-02):** Keep default cooldown/caps (`verify run`: 30 s cooldown, 10/hr; `task run`: 5/10 min) as runaway-loop / quota-burn seatbelts, with optional `.env` tuning later if needed.
+- **Verification logs & crash capture (user, 2026-12-02):** Keep `--rm` on verification containers; raise the no-report crash tail in `src/server/verification.ts` from `600` to `8_000` chars in PR B; add `--label system-relay.verification=1` in PR C so `relay-ctl logs verify` can tail live runs.
+- **Process (user, 2026-12-02):** Spec first on a dedicated PR/branch (`docs/plan-28-relay-diagnostics-broker`), then implement Option 2 across PR B/C/D.
 
-## Open questions (before PR B)
+## As built (PR B) & deferred follow-ups
 
-1. **Autonomy ceiling behavior on `task run`:** when an `Auto` chat session runs `relay-ctl task run <id>` for a `full`-autonomy task, should the broker return a hard `403`, or hold for an explicit Tier 2 user confirmation? (Spec defaults to hard `403` for simplicity and strict non-escalation.)
-2. **Default rate limits:** confirm `verify run` cooldown (`30 s`, max `10/hour`) and `task run` limit (`5/10 min`) fit normal debugging loops.
-3. **Verification logs target:** `verificationRunner` (`src/server/app.ts`) currently creates `--rm` verification containers without a Docker `--label`. PR C proposes adding `--label system-relay.verification=1` (and keeping/identifying the job ID via label) so `relay-ctl logs verify` can find the active or most recent verification container cleanly — confirm if short-lived `--rm` containers also need a brief retention or if `verification_jobs.steps_json` / `error` (already in Tier A) covers finished runs while `logs verify` tails live ones.
+### Implemented in PR B (`feat/plan-28-relay-broker-core`)
+
+- `src/server/redactor.ts`: fail-closed secret redactor scrubbing PEM keys, literal process/runtime secrets, sensitive headers, `Bearer` tokens, URL credentials, and common API/PAT/JWT formats.
+- `src/server/db.ts`: `broker_audit` table + `recordBrokerAudit`, `listBrokerAudit`, `pruneBrokerAuditBefore` (30-day startup prune), `listSessionApprovals`, and repo/limit filters on `listVerificationJobs`.
+- `src/server/relayBroker.ts`: per-session HMAC identity (`createBrokerIdentity`), `createRelayBroker` with Tier A repo-scoped reads (`health`, `tasks`, `tasks/:id`, `verifications`, `verifications/:id`, `sessions`, `sessions/:id/messages`) + `RELAY_BROKER_ADMIN_REPOS` cross-repo support + fail-closed `500` redaction guard, and `startBrokerSocketServer` (`0o666` Unix socket).
+- `src/server/config.ts`, `src/server/sandboxLauncher.ts`, `src/server/app.ts`, `deploy/docker-compose.prod.yml`: `agent_broker` volume (`/run/relay-broker:ro` in sandboxes, `:rw` in `relay`), env-only `RELAY_BROKER_TOKEN` injection, `RELAY_BROKER_SOCKET` / `SANDBOX_BROKER_VOLUME` / `RELAY_BROKER_ADMIN_REPOS` config parsing.
+- `src/server/verification.ts`: raised `VERIFY_CRASH_TAIL_CHARS` from `600` to `8_000` when `report.json` is missing.
+- `docker/relay-ctl.mjs` & `docker/sandbox.Dockerfile`: installed `/usr/local/bin/relay-ctl` and `/run/relay-broker` mountpoint.
+- `src/server/pathGuard.ts` & `src/server/builtinSkills.ts`: Tier 0 classification for clean read-only `relay-ctl` commands (`isReadOnlyRelayCtlCommand`) and managed `relay-diagnostics` skill.
+
+### Deferred / follow-up after deploy (when `.env` edit permission is available)
+
+1. **`deploy/.env.production.example`:** Add documentation lines for `RELAY_BROKER_SOCKET=/run/relay-broker/broker.sock`, `SANDBOX_BROKER_VOLUME=system-relay-agent-broker`, and `# RELAY_BROKER_ADMIN_REPOS=system-relay-agent` (editing `deploy/.env.production.example` was skipped in PR B due to sandbox permission restriction on `.env*` files).
+2. **Host production `.env` + image rebuild:** After deploying PR B, rebuild both `relay` and `sandbox` images (`docker compose build` and `docker build -f docker/sandbox.Dockerfile -t system-relay-sandbox:latest .`) and add `RELAY_BROKER_ADMIN_REPOS=system-relay-agent` (plus `RELAY_BROKER_SOCKET` / `SANDBOX_BROKER_VOLUME` if overriding compose defaults) to the host `.env`.
+3. **Next PRs:** Implement **PR C** (Tier C `logs`/`monitor`/`backups`/`providers`, `relay_broker_grants`, `system-relay.verification=1` label, approval card + Monitor UI) and **PR D** (Tier B `verify run`, `task run`, `task stop`, Tier 2 escalation prompt, anti-bypass, rate limits).

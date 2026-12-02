@@ -42,6 +42,8 @@ export interface VerificationRunner {
 const MAX_SCREENSHOT_BYTES = 20 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
 const VERIFY_ENV_NAME = /^VERIFY_[A-Z0-9_]+$/;
+/** Plan 28: keep enough container output on startup/OOM crashes where report.json wasn't written. */
+export const VERIFY_CRASH_TAIL_CHARS = 8_000;
 
 export const defaultRunContainer = (spec: ContainerSpec, timeoutMs: number) =>
   new Promise<{ code: number; output: string }>((resolve) => {
@@ -154,7 +156,7 @@ export function createVerificationRunner(deps: VerificationRunnerDeps): Verifica
       if (!fs.existsSync(reportPath)) {
         deps.db.updateVerificationJob(job.id, {
           state: "error",
-          error: `Verification didn't produce a report (exit ${result.code}): ${result.output.slice(-600)}`,
+          error: `Verification didn't produce a report (exit ${result.code}): ${result.output.slice(-VERIFY_CRASH_TAIL_CHARS)}`,
           endedAt: new Date().toISOString()
         });
         return;

@@ -3,6 +3,8 @@ import fs from "node:fs";
 import type { RuntimeMode } from "../shared/health.js";
 import type { StorageBackend } from "../shared/storage.js";
 import { DEFAULT_STORAGE_MAX_BYTES } from "./storage/storageService.js";
+import { DEFAULT_SANDBOX_BROKER_VOLUME } from "./relayBroker.js";
+import { assertValidRepoName } from "./repos.js";
 import {
   DEFAULT_DEV_AUTH_USER,
   normalizeTailscaleUser,
@@ -178,6 +180,11 @@ export interface ServerConfig {
    * signs each sandbox's proxy identity with `secret` (random per start). Absent = off.
    */
   egress?: { socketPath: string; secret: string };
+  /**
+   * Plan 28: brokered diagnostics and safe actions. The relay listens on `socketPath` and signs
+   * each sandbox's bearer token with `secret` (random per start). Absent = off.
+   */
+  broker?: { socketPath: string; secret: string; adminRepos: string[] };
   auth: TailscaleAuthOptions;
   runtimeMode: RuntimeMode;
   staticDir?: string;
@@ -264,6 +271,37 @@ function packageStoreVolumeFrom(env: NodeJS.ProcessEnv): { packageStoreVolume?: 
   return { packageStoreVolume: raw || DEFAULT_SANDBOX_PACKAGE_STORE_VOLUME };
 }
 
+/** SANDBOX_BROKER_VOLUME: a volume name, "off" for disabled (null), or default when RELAY_BROKER_SOCKET is set. */
+function brokerVolumeFrom(env: NodeJS.ProcessEnv): { brokerVolume?: string | null } {
+  const raw = env.SANDBOX_BROKER_VOLUME?.trim();
+  if (raw?.toLowerCase() === "off") {
+    return { brokerVolume: null };
+  }
+  if (raw) {
+    return { brokerVolume: raw };
+  }
+  if (env.RELAY_BROKER_SOCKET?.trim()) {
+    return { brokerVolume: DEFAULT_SANDBOX_BROKER_VOLUME };
+  }
+  return {};
+}
+
+/** Validates comma-separated repository names from RELAY_BROKER_ADMIN_REPOS. */
+export function parseBrokerAdminRepos(raw: string | undefined): string[] {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return [];
+  }
+  const unique = new Set<string>();
+  for (const part of trimmed.split(",")) {
+    const repo = part.trim();
+    if (!repo) continue;
+    assertValidRepoName(repo);
+    unique.add(repo);
+  }
+  return [...unique];
+}
+
 export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): SandboxConfig {
   const configuredSkillsRoot = env.SANDBOX_SKILLS_ROOT?.trim();
   const localSkillsFallback =
@@ -302,6 +340,7 @@ export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): Sandbox
     ),
     oauthVolume: env.SANDBOX_OAUTH_VOLUME?.trim() || DEFAULT_SANDBOX_OAUTH_VOLUME,
     ...packageStoreVolumeFrom(env),
+    ...brokerVolumeFrom(env),
     ...(env.SANDBOX_TMP_SIZE?.trim()
       ? { tmpSize: assertValidMemoryLimit(env.SANDBOX_TMP_SIZE.trim(), "SANDBOX_TMP_SIZE") }
       : {}),
@@ -372,6 +411,15 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): LoadedSe
     storage: loadStorageConfig(env),
     ...(env.RELAY_EGRESS_SOCKET?.trim()
       ? { egress: { socketPath: env.RELAY_EGRESS_SOCKET.trim(), secret: randomBytes(32).toString("hex") } }
+      : {}),
+    ...(env.RELAY_BROKER_SOCKET?.trim()
+      ? {
+          broker: {
+            socketPath: env.RELAY_BROKER_SOCKET.trim(),
+            secret: randomBytes(32).toString("hex"),
+            adminRepos: parseBrokerAdminRepos(env.RELAY_BROKER_ADMIN_REPOS)
+          }
+        }
       : {}),
     auth: {
       allowedTailscaleUser,

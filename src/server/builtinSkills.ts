@@ -9,6 +9,7 @@ import path from "node:path";
 const MARKER = "relay-managed: true";
 
 export const VERIFY_FEATURE_SKILL_VERSION = 1;
+export const RELAY_DIAGNOSTICS_SKILL_VERSION = 1;
 
 export const VERIFY_FEATURE_SKILL = `---
 name: verify-feature
@@ -67,6 +68,37 @@ Commit \`.relay/verify/*.spec.ts\` and \`.relay/verify.json\` with your change. 
 (\`.relay/verify/out-*\`) is ignored automatically.
 `;
 
+export const RELAY_DIAGNOSTICS_SKILL = `---
+name: relay-diagnostics
+description: Use when a task run, verification job, or session failed in the relay, or when you need to inspect recent tasks, verification step outputs/errors, or sessions directly from the sandbox via relay-ctl.
+relay-managed: true
+relay-version: ${RELAY_DIAGNOSTICS_SKILL_VERSION}
+---
+
+# Relay diagnostics (\`relay-ctl\`)
+
+Inside a relay sandbox, use \`relay-ctl\` instead of asking the user to inspect the UI and paste errors back:
+
+\`\`\`sh
+relay-ctl status                 # session scope, autonomy, and broker permissions
+relay-ctl tasks                  # tasks for the active repo
+relay-ctl task <id>              # task details and run history/errors
+relay-ctl verifications          # verification jobs for the active repo
+relay-ctl verification <id>      # step outputs, crash errors, and media metadata
+relay-ctl sessions               # recent sessions for the active repo
+relay-ctl session <id>           # recent messages and approval decisions
+\`\`\`
+
+- Pass \`--json\` to any command for machine-readable JSON output.
+- Responses are scoped to the active repository by default and scrubbed server-side for secrets.
+- Additional relay-wide diagnostics (\`logs\`, \`monitor\`, \`backups\`, \`providers\`, \`--all\`) and safe repo actions (\`verify run\`, \`task run <id>\`, \`task stop <id>\`) use the same CLI once enabled on the relay.
+`;
+
+const BUILTIN_SKILLS: ReadonlyArray<{ name: string; version: number; content: string }> = [
+  { name: "verify-feature", version: VERIFY_FEATURE_SKILL_VERSION, content: VERIFY_FEATURE_SKILL },
+  { name: "relay-diagnostics", version: RELAY_DIAGNOSTICS_SKILL_VERSION, content: RELAY_DIAGNOSTICS_SKILL }
+];
+
 /** Install or update relay-managed skills; returns the names written. */
 export function installBuiltinSkills(skillsRoot: string | undefined): string[] {
   const root = skillsRoot?.trim();
@@ -74,14 +106,16 @@ export function installBuiltinSkills(skillsRoot: string | undefined): string[] {
     return [];
   }
   const written: string[] = [];
-  const target = path.join(root, "verify-feature", "SKILL.md");
-  const existing = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : null;
-  const existingVersion = existing ? Number(/relay-version:\s*(\d+)/.exec(existing)?.[1] ?? 0) : 0;
-  const userEdited = existing !== null && !existing.includes(MARKER);
-  if (!userEdited && (existing === null || existingVersion < VERIFY_FEATURE_SKILL_VERSION)) {
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, VERIFY_FEATURE_SKILL, { mode: 0o644 });
-    written.push("verify-feature");
+  for (const skill of BUILTIN_SKILLS) {
+    const target = path.join(root, skill.name, "SKILL.md");
+    const existing = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : null;
+    const existingVersion = existing ? Number(/relay-version:\s*(\d+)/.exec(existing)?.[1] ?? 0) : 0;
+    const userEdited = existing !== null && !existing.includes(MARKER);
+    if (!userEdited && (existing === null || existingVersion < skill.version)) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, skill.content, { mode: 0o644 });
+      written.push(skill.name);
+    }
   }
   return written;
 }

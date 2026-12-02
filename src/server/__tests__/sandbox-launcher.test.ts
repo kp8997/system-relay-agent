@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createRelayApp } from "../app.js";
 import { loadServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
+import { createBrokerIdentity } from "../relayBroker.js";
 import { buildDockerSandboxArgs, createDockerAcpRuntime, toolboxVolumeName } from "../sandboxLauncher.js";
 import { discoverSkills } from "../skills.js";
 
@@ -31,7 +32,7 @@ function createFakeDockerBinary(
     `fs.writeFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(args));`,
     ...(options.envLogPath
       ? [
-          `fs.writeFileSync(${JSON.stringify(options.envLogPath)}, JSON.stringify({ GH_TOKEN: process.env.GH_TOKEN ?? null }));`
+          `fs.writeFileSync(${JSON.stringify(options.envLogPath)}, JSON.stringify({ GH_TOKEN: process.env.GH_TOKEN ?? null, RELAY_BROKER_TOKEN: process.env.RELAY_BROKER_TOKEN ?? null }));`
         ]
       : [])
   ];
@@ -878,5 +879,103 @@ describe("Docker Sandbox Launcher", () => {
         }
       )
     ).toThrow(/Invalid sessionId/);
+  });
+
+  it("mounts the relay broker socket read-only and forwards RELAY_BROKER_TOKEN via env only (plan 28)", async () => {
+    const baseDir = makeTempDir("relay-sandbox-broker-");
+    const reposRoot = path.join(baseDir, "repos");
+    fs.mkdirSync(path.join(reposRoot, "alpha"), { recursive: true });
+
+    const cfgOff = loadServerConfig({ RELAY_BROKER_ADMIN_REPOS: "alpha" });
+    expect(cfgOff.broker).toBeUndefined();
+    expect(cfgOff.sandbox.brokerVolume).toBeUndefined();
+
+    const cfgDisabledVol = loadServerConfig({
+      RELAY_BROKER_SOCKET: "/run/relay-broker/broker.sock",
+      SANDBOX_BROKER_VOLUME: "off",
+      RELAY_BROKER_ADMIN_REPOS: "alpha, system-relay-agent, alpha"
+    });
+    expect(cfgDisabledVol.broker?.adminRepos).toEqual(["alpha", "system-relay-agent"]);
+    expect(cfgDisabledVol.sandbox.brokerVolume).toBeNull();
+
+    expect(() =>
+      loadServerConfig({
+        RELAY_BROKER_SOCKET: "/run/relay-broker/broker.sock",
+        RELAY_BROKER_ADMIN_REPOS: "../escape"
+      })
+    ).toThrow();
+
+    const cfgOn = loadServerConfig({
+      RELAY_BROKER_SOCKET: "/run/relay-broker/broker.sock"
+    });
+    expect(cfgOn.sandbox.brokerVolume).toBe("system-relay-agent-broker");
+
+    const brokerIdentity = createBrokerIdentity(cfgOn.broker!.secret);
+    const expectedBearer = brokerIdentity.bearerFor("sess-broker-1");
+
+    const argsWithBroker = buildDockerSandboxArgs(
+      {
+        ...cfgOn.sandbox,
+        reposRoot,
+        brokerIdentity
+      },
+      { sessionId: "sess-broker-1", repoName: "alpha", mode: "plan" }
+    );
+    expect(argsWithBroker).toEqual(
+      expect.arrayContaining([
+        "-v",
+        "system-relay-agent-broker:/run/relay-broker:ro",
+        "-e",
+        "RELAY_BROKER_SOCKET=/run/relay-broker/broker.sock",
+        "-e",
+        "RELAY_BROKER_TOKEN"
+      ])
+    );
+    expect(argsWithBroker.join(" ")).not.toContain(expectedBearer);
+
+    const argsDisabled = buildDockerSandboxArgs(
+      {
+        ...cfgDisabledVol.sandbox,
+        reposRoot,
+        brokerIdentity
+      },
+      { sessionId: "sess-broker-1", repoName: "alpha", mode: "plan" }
+    );
+    expect(argsDisabled.join(" ")).not.toContain("/run/relay-broker");
+    expect(argsDisabled.join(" ")).not.toContain("RELAY_BROKER_TOKEN");
+
+    const argsLogPath = path.join(baseDir, "broker-docker-args.json");
+    const envLogPath = path.join(baseDir, "broker-docker-env.json");
+    const fakeDockerBin = createFakeDockerBinary(baseDir, argsLogPath, { envLogPath });
+
+    const runtime = createDockerAcpRuntime({
+      dockerBin: fakeDockerBin,
+      reposRoot,
+      contextRoot: path.join(baseDir, "context"),
+      uploadedDocsRoot: path.join(baseDir, "uploaded_documents"),
+      brokerVolume: "system-relay-agent-broker",
+      brokerIdentity,
+      warmIdleMs: 0
+    });
+
+    await runtime.runTurn({
+      sessionId: "sess-broker-1",
+      repoPath: path.join(reposRoot, "alpha"),
+      repoName: "alpha",
+      prompt: "Check broker",
+      mode: "plan",
+      attachedResources: [],
+      priorMessages: [],
+      onDelta() {}
+    });
+
+    const recordedArgs = JSON.parse(fs.readFileSync(argsLogPath, "utf8")) as string[];
+    expect(recordedArgs).toContain("RELAY_BROKER_TOKEN");
+    expect(recordedArgs.join(" ")).not.toContain(expectedBearer);
+
+    const recordedEnv = JSON.parse(fs.readFileSync(envLogPath, "utf8")) as {
+      RELAY_BROKER_TOKEN: string | null;
+    };
+    expect(recordedEnv.RELAY_BROKER_TOKEN).toBe(expectedBearer);
   });
 });
