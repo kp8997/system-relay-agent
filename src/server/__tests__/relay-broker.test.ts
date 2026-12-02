@@ -646,8 +646,6 @@ describe("relay broker Tier A reads & security boundaries", () => {
     const authHeaders = { "Tailscale-User-Login": "owner@example.com" };
     try {
       const session = db.createSession({ repoName: "alpha", title: "Logs test" });
-      // Even in Full auto, Tier 2 relay_broker prompts wait for explicit UI confirmation.
-      db.setSessionAutonomy(session.id, "full");
       const token = createBrokerIdentity(secret).bearerFor(session.id);
 
       const pendingLogs = handle.relayBroker!.handle({
@@ -668,6 +666,15 @@ describe("relay broker Tier A reads & security boundaries", () => {
         await new Promise((r) => setTimeout(r, 15));
       }
       expect(approvalId).toBeDefined();
+
+      // Raising autonomy mid-turn to Full auto must NOT auto-resolve a pending relay_broker prompt.
+      const raiseRes = await handle.app.request(`/api/sessions/${session.id}`, {
+        method: "PATCH",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ autonomy: "full" })
+      });
+      expect(raiseRes.status).toBe(200);
+      expect(db.listPendingApprovals(session.id).map((a) => a.id)).toEqual([approvalId]);
 
       const approveRes = await handle.app.request(
         `/api/sessions/${session.id}/approvals/${approvalId}`,

@@ -5188,8 +5188,14 @@ function createRelayAppWithResolvedRuntime(
   function approvePendingByAutonomy(sessionId: string, autonomy: SessionAutonomy): void {
     for (const approval of db.getSession(sessionId, { limit: 1 })?.pendingApprovals ?? []) {
       const detail = approval.detail ?? {};
-      if (detail.kind === "network_host" || detail.kind === "repo_image" || detail.kind === "repo_services") {
-        continue; // Hosts and sandbox images are always the user's call (plan 23).
+      if (
+        detail.kind === "network_host" ||
+        detail.kind === "repo_image" ||
+        detail.kind === "repo_services" ||
+        detail.kind === "relay_broker" ||
+        detail.kind === "relay_broker_escalation"
+      ) {
+        continue; // Hosts, sandbox images, and Tier 2 broker prompts are always the user's call.
       }
       const request = {
         tier: approval.tier,
