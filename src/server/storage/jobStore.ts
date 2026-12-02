@@ -57,6 +57,8 @@ export interface StorageJobStore {
   requeueRunning(now?: Date): { requeued: number; failed: StorageJobRecord[] };
   get(id: string): StorageJobRecord | null;
   lastDone(kind: StorageJobKind): StorageJobRecord | null;
+  /** The newest finished job for each (kind, target) of these kinds. */
+  lastDoneEach(kinds: readonly StorageJobKind[]): StorageJobRecord[];
   counts(): Record<StorageJobState, number>;
   recentFailed(limit: number): StorageJobRecord[];
   /** The newest error of a job that is still retrying. */
@@ -241,6 +243,20 @@ export function createStorageJobStore(db: Database.Database): StorageJobStore {
     },
     requeueRunning: (now = new Date()) => requeueTx(now.toISOString()),
     get,
+    lastDoneEach(kinds) {
+      if (kinds.length === 0) return [];
+      const rows = db
+        .prepare(
+          `SELECT * FROM storage_jobs j
+           WHERE j.state = 'done' AND j.kind IN (${kinds.map(() => "?").join(", ")})
+             AND j.finished_at = (
+               SELECT MAX(k.finished_at) FROM storage_jobs k
+               WHERE k.state = 'done' AND k.kind = j.kind AND k.target IS j.target
+             )`
+        )
+        .all(...kinds) as StorageJobRow[];
+      return rows.map(toRecord);
+    },
     lastDone(kind) {
       const row = lastDoneStmt.get(kind) as StorageJobRow | undefined;
       return row ? toRecord(row) : null;

@@ -367,6 +367,11 @@ export function selectDatesToKeep(dates: Iterable<string>, policy: RetentionPoli
 
 const BACKUP_FOLDERS = ["db", "volumes", "workspace"] as const;
 
+/** `backups/volumes/2026-12-01/system-relay-gemini-oauth-190004Z.tar.gz` → its part name. */
+function backupPartName(key: string): string {
+  return (key.split("/").at(-1) ?? "").replace(/-\d{6}Z\..+$/, "");
+}
+
 /** Deletes backups outside the retention policy, per folder. Never touches `archive/`. */
 export function createPruneHandler(policy: RetentionPolicy = DEFAULT_RETENTION): JobHandler {
   return async (_job, { store }) => {
@@ -380,8 +385,17 @@ export function createPruneHandler(policy: RetentionPolicy = DEFAULT_RETENTION):
         .filter((object) => DATE_PATTERN.test(object.date));
       const keep = selectDatesToKeep(dated.map((object) => object.date), policy);
       if (keep.size === 0) continue;
+      // Plan 26: one copy per part per day. Retries and manual runs add same-day copies; keep
+      // the newest (keys end in the UTC time, so they sort by time).
+      const newestOfDay = new Map<string, string>();
       for (const object of dated) {
-        if (!keep.has(object.date)) {
+        const slot = `${object.date}/${backupPartName(object.key)}`;
+        const current = newestOfDay.get(slot);
+        if (!current || object.key > current) newestOfDay.set(slot, object.key);
+      }
+      for (const object of dated) {
+        const slot = `${object.date}/${backupPartName(object.key)}`;
+        if (!keep.has(object.date) || newestOfDay.get(slot) !== object.key) {
           await store.delete(object.key);
           deleted += 1;
           freedBytes += object.size;

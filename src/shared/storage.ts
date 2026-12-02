@@ -37,7 +37,11 @@ export interface StorageStatusResponse {
   backend: StorageBackend;
   /** Bucket name (oci) or folder (fs); null when off. */
   location: string | null;
-  lastBackup: { finishedAt: string; key: string; sizeBytes: number } | null;
+  /**
+   * `sizeBytes` is the database copy; `setSizeBytes` (plan 26) the newest copy of every part
+   * (database, volumes, workspace folders), i.e. what one full backup takes in the bucket.
+   */
+  lastBackup: { finishedAt: string; key: string; sizeBytes: number; setSizeBytes?: number } | null;
   /** When the next nightly backup is due (server time). Null when off. */
   nextBackupAt: string | null;
   counts: Record<StorageJobState, number>;

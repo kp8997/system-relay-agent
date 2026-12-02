@@ -131,6 +131,30 @@ describe("retention", () => {
     expect(await store.head("archive/sessions/s1.tar.gz")).not.toBeNull();
     expect(db.storageJobs.lastDone("prune")?.result).toMatchObject({ deleted: 2 * (40 - remainingDb.length) });
   });
+
+  it("keeps only the newest copy of each part per day (plan 26: retries filled one day 4-5 times)", async () => {
+    const db = openDb();
+    const store = createFsObjectStore(tempDir());
+    for (const time of ["030000", "075246", "091614", "190001"]) {
+      await putText(store, `backups/db/2026-12-01/relay-${time}Z.db.gz`, "db");
+      await putText(store, `backups/volumes/2026-12-01/system-relay-gemini-oauth-${time}Z.tar.gz`, "vol");
+    }
+    await putText(store, "backups/volumes/2026-12-01/system-relay-claude-config-092426Z.tar.gz", "vol");
+    await putText(store, "backups/db/2026-11-30/relay-085036Z.db.gz", "db");
+    await putText(store, "backups/db/2026-11-30/relay-030000Z.db.gz", "db");
+
+    const svc = service({ store, db, handlers: { prune: createPruneHandler() } });
+    svc.enqueue("prune");
+    await svc.kick();
+
+    expect((await store.list("backups/")).map((object) => object.key).sort()).toEqual([
+      "backups/db/2026-11-30/relay-085036Z.db.gz",
+      "backups/db/2026-12-01/relay-190001Z.db.gz",
+      "backups/volumes/2026-12-01/system-relay-claude-config-092426Z.tar.gz",
+      "backups/volumes/2026-12-01/system-relay-gemini-oauth-190001Z.tar.gz"
+    ]);
+    expect(db.storageJobs.lastDone("prune")?.result).toMatchObject({ deleted: 7 });
+  });
 });
 
 describe("size cap", () => {

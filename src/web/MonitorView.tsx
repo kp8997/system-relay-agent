@@ -404,7 +404,13 @@ function BackupsCard() {
             <dt className="text-zinc-500">Last backup</dt>
             <dd className="text-zinc-200">
               {status.lastBackup
-                ? `${formatWhen(status.lastBackup.finishedAt)} · ${formatBytes(status.lastBackup.sizeBytes)}`
+                ? `${formatWhen(status.lastBackup.finishedAt)} · ${formatBytes(
+                    status.lastBackup.setSizeBytes ?? status.lastBackup.sizeBytes
+                  )}${
+                    status.lastBackup.setSizeBytes && status.lastBackup.setSizeBytes > status.lastBackup.sizeBytes
+                      ? ` (database ${formatBytes(status.lastBackup.sizeBytes)})`
+                      : ""
+                  }`
                 : "None yet"}
             </dd>
             <dt className="text-zinc-500">Next</dt>

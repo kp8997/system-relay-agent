@@ -465,6 +465,31 @@ describe("storage API", () => {
     expect(status.usage?.bytes).toBeGreaterThan(0);
   });
 
+  it("reports the last backup as the whole set, not just the database", async () => {
+    // Plan 26: the Monitor said "4.1 MiB" for a backup that put about 27 MiB in the bucket.
+    const db = openDb();
+    const sizes: Record<string, number> = { db: 4_300_000, vol: 15_700_000, ws: 7_800_000 };
+    const service = createStorageService({
+      backend: "fs",
+      store: createFsObjectStore(tempDir()),
+      jobs: db.storageJobs,
+      backupHour: 3,
+      nightlyTargets: () => [
+        { kind: "backup_volume", target: "agy" },
+        { kind: "backup_workspace", target: "skills" }
+      ],
+      handlers: {
+        backup_db: async () => ({ key: "backups/db/x", size: sizes.db }),
+        backup_volume: async () => ({ key: "backups/volumes/x", size: sizes.vol }),
+        backup_workspace: async () => ({ key: "backups/workspace/x", size: sizes.ws }),
+        prune: async () => null
+      }
+    });
+    service.backupNow();
+    await service.kick();
+    expect(service.status().lastBackup).toMatchObject({ sizeBytes: 4_300_000, setSizeBytes: 27_800_000 });
+  });
+
   it("copies an image to the bucket when its message is sent, once, and deletes it with the session", async () => {
     const dir = tempDir();
     const reposRoot = path.join(dir, "repos");

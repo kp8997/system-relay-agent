@@ -367,12 +367,21 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
       const last = enabled ? jobs.lastDone("backup_db") : null;
       const key = typeof last?.result?.key === "string" ? last.result.key : null;
       const size = typeof last?.result?.size === "number" ? last.result.size : null;
+      // One full backup: the newest copy of each part from around the same run (a part that
+      // stopped being backed up long ago doesn't count).
+      const since = last?.finishedAt ? Date.parse(last.finishedAt) - DAY_MS : 0;
+      const setSize = enabled
+        ? jobs
+            .lastDoneEach(["backup_db", "backup_volume", "backup_workspace"])
+            .filter((job) => job.finishedAt && Date.parse(job.finishedAt) >= since)
+            .reduce((total, job) => total + (typeof job.result?.size === "number" ? job.result.size : 0), 0)
+        : 0;
       return {
         backend: enabled ? options.backend : "off",
         location: enabled ? store!.location : null,
         lastBackup:
           last?.finishedAt && key !== null && size !== null
-            ? { finishedAt: last.finishedAt, key, sizeBytes: size }
+            ? { finishedAt: last.finishedAt, key, sizeBytes: size, setSizeBytes: Math.max(setSize, size) }
             : null,
         nextBackupAt: enabled && nextBackupAt ? nextBackupAt.toISOString() : null,
         counts: jobs.counts(),
