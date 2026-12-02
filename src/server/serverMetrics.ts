@@ -194,8 +194,10 @@ export function readDisks(targets: readonly DiskTarget[]): DiskUsage[] {
     if (totalBytes <= 0) {
       continue;
     }
-    // Overlay and bind mounts of one disk report the same block counts.
-    const key = `${stats.blocks}:${stats.bsize}:${stats.bfree}`;
+    // Overlay and bind mounts of one disk report the same block counts. Only fixed properties of
+    // the filesystem: free space changes between two reads while anything writes (it made one
+    // disk show twice).
+    const key = `${stats.blocks}:${stats.bsize}:${stats.files}`;
     if (seen.has(key)) {
       continue;
     }
