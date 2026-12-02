@@ -60,6 +60,7 @@ export interface StorageJobStore {
   /** The newest finished job for each (kind, target) of these kinds. */
   lastDoneEach(kinds: readonly StorageJobKind[]): StorageJobRecord[];
   counts(): Record<StorageJobState, number>;
+  recent(limit: number): StorageJobRecord[];
   recentFailed(limit: number): StorageJobRecord[];
   /** The newest error of a job that is still retrying. */
   lastRetryError(): string | null;
@@ -164,6 +165,11 @@ export function createStorageJobStore(db: Database.Database): StorageJobStore {
     ORDER BY finished_at DESC LIMIT 1
   `);
   const countsStmt = db.prepare("SELECT state, COUNT(*) AS n FROM storage_jobs GROUP BY state");
+  const recentStmt = db.prepare(`
+    SELECT * FROM storage_jobs
+    ORDER BY COALESCE(finished_at, created_at) DESC, rowid DESC
+    LIMIT ?
+  `);
   const recentFailedStmt = db.prepare(`
     SELECT * FROM storage_jobs WHERE state = 'failed' ORDER BY finished_at DESC LIMIT ?
   `);
@@ -272,6 +278,8 @@ export function createStorageJobStore(db: Database.Database): StorageJobStore {
       const iso = now.toISOString();
       return makeDueStmt.run(iso, iso).changes;
     },
+    recent: (limit) =>
+      (recentStmt.all(Math.min(100, Math.max(1, Math.trunc(limit)))) as StorageJobRow[]).map(toRecord),
     recentFailed: (limit) => (recentFailedStmt.all(limit) as StorageJobRow[]).map(toRecord),
     lastRetryError() {
       const row = lastRetryErrorStmt.get() as { last_error: string } | undefined;

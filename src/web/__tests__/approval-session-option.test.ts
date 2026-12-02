@@ -30,4 +30,9 @@ describe("approvalSessionOption (plan 23)", () => {
     const host = approval(1, { kind: "network_host", host: "docs.example.dev", sessionGrant: "host:docs.example.dev" });
     expect(approvalSessionOption(host)).toEqual({ allowed: true, label: "Allow for Session" });
   });
+
+  it("relay broker prompts offer 'Allow for Session' even at tier 2 (plan 28 C)", () => {
+    const broker = approval(2, { kind: "relay_broker", scope: "admin_read", sessionGrant: "broker:admin_read" });
+    expect(approvalSessionOption(broker)).toEqual({ allowed: true, label: "Allow for Session" });
+  });
 });

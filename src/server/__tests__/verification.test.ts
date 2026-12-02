@@ -125,7 +125,20 @@ describe("verification jobs", () => {
       expect(job.media.map((m) => m.kind)).toEqual(["screenshot", "video"]);
 
       const args = container.calls[0]!.args;
-      expect(args).toEqual(expect.arrayContaining(["--read-only", "--cap-drop=ALL", "--cpus", "1", "--cpu-shares", "128"]));
+      expect(args).toEqual(
+        expect.arrayContaining([
+          "--label",
+          "system-relay.verification=1",
+          "--label",
+          `system-relay.verification-job=${job.id}`,
+          "--read-only",
+          "--cap-drop=ALL",
+          "--cpus",
+          "1",
+          "--cpu-shares",
+          "128"
+        ])
+      );
       // Test suites run scripts they write to the temp folder: /tmp must be executable.
       expect(args[args.indexOf("--tmpfs") + 1]).toBe("/tmp:rw,exec,nosuid,size=1g");
       expect(args).toContain("HTTPS_PROXY=http://relay-proxy:3129");

@@ -12,6 +12,7 @@ import type {
   AnswerQuestionRequest,
   AnswerQuestionResponse,
   ApprovalDecision,
+  ApprovalRecord,
   ArtifactKind,
   AttachedResource,
   CancelTurnResponse,
@@ -36,6 +37,7 @@ import type {
   ImportExternalSkillResponse,
   InstallGitHubSkillsRequest,
   ListArtifactsResponse,
+  ListBrokerGrantsResponse,
   ListDocumentsResponse,
   ListNotificationsResponse,
   ListProvidersResponse,
@@ -176,12 +178,20 @@ import {
   type EgressGate,
   type HostDecision
 } from "./egressGate.js";
+import {
+  createDockerSocketLogReader,
+  VERIFICATION_CONTAINER_LABEL,
+  type DockerLogReader
+} from "./dockerLogs.js";
 import { collectSecretValues, createSecretRedactor } from "./redactor.js";
 import {
+  BROKER_ADMIN_SESSION_GRANT,
+  BROKER_PROMPT_TIMEOUT_MS,
   createBrokerIdentity,
   createRelayBroker,
   DEFAULT_SANDBOX_BROKER_VOLUME,
   startBrokerSocketServer,
+  type BrokerPromptDecision,
   type RelayBroker
 } from "./relayBroker.js";
 import {
@@ -341,6 +351,8 @@ export interface RelayAppDependencies {
   repoImageDocker?: DockerImageOps | null;
   /** Plan 23 D: docker operations for repo services (tests); default in docker-acp mode. */
   repoServicesDocker?: ServiceDockerOps | null;
+  /** Plan 28 C: allowlisted container log reader override (tests). */
+  brokerLogReader?: DockerLogReader | null;
 }
 
 /** Plan 23 C: each app's repo image service, read by its runtime's launcher at spawn time. */
@@ -762,7 +774,8 @@ function createRelayAppWithResolvedRuntime(
     backupPacker: providedBackupPacker,
     agentFilesArchiver: providedAgentFilesArchiver,
     repoImageDocker: providedRepoImageDocker,
-    repoServicesDocker: providedRepoServicesDocker
+    repoServicesDocker: providedRepoServicesDocker,
+    brokerLogReader: providedBrokerLogReader
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -3589,6 +3602,28 @@ function createRelayAppWithResolvedRuntime(
     }
   };
 
+  function awaitApprovalDecision(
+    approval: ApprovalRecord,
+    timeoutMs: number
+  ): Promise<ApprovalDecision | "timeout"> {
+    safeAppendAndPublish(approval.sessionId, "approval_required", { approval });
+    return new Promise((resolve) => {
+      const finish = (decision: ApprovalDecision | "timeout") => {
+        clearTimeout(timer);
+        pendingApprovalWaiters.delete(approval.id);
+        resolve(decision);
+      };
+      // Prompts stay open after the caller stops waiting; a later UI answer still applies.
+      const timer = setTimeout(() => finish("timeout"), timeoutMs);
+      timer.unref?.();
+      pendingApprovalWaiters.set(approval.id, {
+        sessionId: approval.sessionId,
+        resolve: finish,
+        reject: () => finish("timeout")
+      });
+    });
+  }
+
   /**
    * Plan 23 B2: the proxy asks about a host outside its list for this session. Shows a prompt
    * and waits up to HOST_PROMPT_TIMEOUT_MS; autonomy levels never answer it.
@@ -3611,22 +3646,33 @@ function createRelayAppWithResolvedRuntime(
         ...(input.repoName ? { repoGrant: { repoName: input.repoName, host: input.host } } : {})
       }
     });
-    safeAppendAndPublish(input.sessionId, "approval_required", { approval });
-    return new Promise<HostDecision>((resolve) => {
-      const finish = (decision: HostDecision) => {
-        clearTimeout(timer);
-        pendingApprovalWaiters.delete(approval.id);
-        resolve(decision);
-      };
-      // The prompt stays open after the proxy stops waiting; a later answer still applies.
-      const timer = setTimeout(() => finish("timeout"), HOST_PROMPT_TIMEOUT_MS);
-      timer.unref?.();
-      pendingApprovalWaiters.set(approval.id, {
-        sessionId: input.sessionId,
-        resolve: finish,
-        reject: () => finish("timeout")
-      });
+    return awaitApprovalDecision(approval, HOST_PROMPT_TIMEOUT_MS);
+  }
+
+  /**
+   * Plan 28 C: asks the user before granting Tier C relay-wide diagnostics (`admin_read`).
+   * Autonomy levels never answer this prompt.
+   */
+  function promptForBrokerAdmin(input: {
+    sessionId: string;
+    repoName: string | null;
+    reason: string;
+  }): Promise<BrokerPromptDecision> {
+    const approval = db.createApproval({
+      sessionId: input.sessionId,
+      toolName: "relay_broker",
+      tier: 2,
+      title: "Allow relay-wide diagnostics access?",
+      detail: {
+        kind: "relay_broker",
+        scope: "admin_read",
+        reason: input.reason,
+        accessMode: "read",
+        sessionGrant: BROKER_ADMIN_SESSION_GRANT,
+        ...(input.repoName ? { repoGrant: { repoName: input.repoName, scope: "admin_read" } } : {})
+      }
     });
+    return awaitApprovalDecision(approval, BROKER_PROMPT_TIMEOUT_MS);
   }
 
   const egressGate: EgressGate | null = config.egress
@@ -3642,6 +3688,11 @@ function createRelayAppWithResolvedRuntime(
       })
     : null;
 
+  const brokerLogs =
+    providedBrokerLogReader !== undefined
+      ? providedBrokerLogReader
+      : createDockerSocketLogReader(process.env.DOCKER_SOCKET?.trim() || "/var/run/docker.sock");
+
   const relayBroker: RelayBroker | null = config.broker
     ? (() => {
         const vapidPrivate = db.getRelaySetting("vapid_private_key");
@@ -3656,7 +3707,44 @@ function createRelayAppWithResolvedRuntime(
           redactor: createSecretRedactor({
             secretValues: collectSecretValues(process.env, extraSecrets)
           }),
-          adminRepos: new Set(config.broker.adminRepos)
+          adminRepos: new Set(config.broker.adminRepos),
+          promptAdminRead: promptForBrokerAdmin,
+          ...(brokerLogs ? { readLogs: (input) => brokerLogs.readLogs(input) } : {}),
+          getMonitor: async () => ({
+            metrics: await serverMetrics.snapshot(),
+            repoImages: repoImageService?.statuses() ?? [],
+            repoServices: repoServices?.statuses() ?? []
+          }),
+          getBackups: async (limit) => ({
+            status: storageService.status(),
+            jobs: db.storageJobs.recent(limit)
+          }),
+          getProviders: async () => {
+            const providers = await Promise.all(
+              providerRegistry.list().map(async (provider) => {
+                const status = await providerControl
+                  .getStatus(provider.id)
+                  .catch((error: unknown) => ({
+                    error: error instanceof Error ? error.message : String(error)
+                  }));
+                const quota = provider.supportsQuota
+                  ? await providerControl
+                      .getQuota(provider.id, { refresh: false })
+                      .catch((error: unknown) => ({
+                        error: error instanceof Error ? error.message : String(error)
+                      }))
+                  : null;
+                return {
+                  id: provider.id,
+                  displayName: provider.displayName,
+                  isDefault: provider.id === resolveDefaultProviderId(),
+                  status,
+                  quota
+                };
+              })
+            );
+            return { providers };
+          }
         });
       })()
     : null;
@@ -3774,6 +3862,25 @@ function createRelayAppWithResolvedRuntime(
     return removed
       ? c.json({ ok: true }, 200)
       : c.json(errorBody("not_found", "No such host grant"), 404);
+  });
+
+  app.get("/api/broker-grants", (c) => {
+    const payload: ListBrokerGrantsResponse = {
+      grants: db.listBrokerGrants(),
+      envAdminRepos: config.broker?.adminRepos ?? []
+    };
+    return c.json(payload, 200);
+  });
+
+  app.delete("/api/broker-grants/:repoName/:scope", (c) => {
+    const scope = c.req.param("scope");
+    if (scope !== "admin_read") {
+      return c.json(errorBody("bad_request", `Unknown broker scope "${scope}"`), 400);
+    }
+    const removed = db.deleteBrokerGrant(c.req.param("repoName"), scope);
+    return removed
+      ? c.json({ ok: true }, 200)
+      : c.json(errorBody("not_found", "No such broker grant"), 404);
   });
 
   const rejectSessionWaiters = (sessionId: string, error: Error) => {
@@ -4609,6 +4716,8 @@ function createRelayAppWithResolvedRuntime(
         command: sandbox.dockerBin,
         args: [
           "run", "--rm", "--init",
+          "--label", VERIFICATION_CONTAINER_LABEL,
+          "--label", `system-relay.verification-job=${job.id}`,
           "--user", `${sandbox.uid}:${sandbox.gid}`,
           // exec: Docker mounts tmpfs noexec unless told otherwise, and test suites run scripts
           // they write to the temp folder (as in agent sandboxes since plan 23 A).
@@ -5137,7 +5246,7 @@ function createRelayAppWithResolvedRuntime(
         errorBody(
           "bad_request",
           body.decision === "approve_repo"
-            ? "Only host prompts in a repo session can be allowed for the repo"
+            ? "Only host or relay-access prompts in a repo session can be allowed for the repo"
             : "Tier 2 approvals require explicit per-call approval and cannot be approved for the session"
         ),
         400
@@ -5148,6 +5257,9 @@ function createRelayAppWithResolvedRuntime(
     const resolvedDetail = outcome.approval.detail;
     if (resolvedDetail.kind === "network_host" && typeof resolvedDetail.host === "string") {
       egressGate?.record(sessionId, resolvedDetail.host, body.decision);
+    }
+    if (resolvedDetail.kind === "relay_broker" && resolvedDetail.scope === "admin_read") {
+      relayBroker?.recordDecision(sessionId, "admin_read", body.decision);
     }
     if (
       (resolvedDetail.kind === "repo_image" || resolvedDetail.kind === "repo_services") &&

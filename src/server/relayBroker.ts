@@ -2,8 +2,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import type { SessionRecord, VerificationState } from "../shared/chat.js";
+import type { BrokerGrantScope, SessionRecord, VerificationState } from "../shared/chat.js";
 import type { RelayDatabase } from "./db.js";
+import {
+  DEFAULT_LOG_TAIL,
+  DockerLogError,
+  MAX_LOG_TAIL,
+  type DockerLogReadInput,
+  type DockerLogReadResult
+} from "./dockerLogs.js";
 import type { SecretRedactor } from "./redactor.js";
 
 /**
@@ -19,6 +26,14 @@ export const DEFAULT_BROKER_SOCKET = "/run/relay-broker/broker.sock";
 export const DEFAULT_SANDBOX_BROKER_VOLUME = "system-relay-agent-broker";
 export const CONTAINER_BROKER_DIR = "/run/relay-broker";
 export const CONTAINER_BROKER_SOCKET = "/run/relay-broker/broker.sock";
+
+export const BROKER_ADMIN_SCOPE: BrokerGrantScope = "admin_read";
+export const BROKER_ADMIN_SESSION_GRANT = "broker:admin_read";
+export const BROKER_PROMPT_TIMEOUT_MS = 120_000;
+export const BROKER_ONCE_GRANT_MS = 10 * 60_000;
+export const MAX_OPEN_BROKER_PROMPTS = 3;
+
+export type BrokerPromptDecision = "approve" | "approve_session" | "approve_repo" | "deny" | "timeout";
 
 const VERIFICATION_STATES = new Set<VerificationState>([
   "queued",
@@ -95,11 +110,21 @@ export interface RelayBrokerDeps {
   redactor: SecretRedactor;
   adminRepos?: ReadonlySet<string>;
   hasAdminGrant?: (sessionId: string, repoName: string | null) => boolean;
+  promptAdminRead?: (input: {
+    sessionId: string;
+    repoName: string | null;
+    reason: string;
+  }) => Promise<BrokerPromptDecision>;
+  readLogs?: (input: DockerLogReadInput) => Promise<DockerLogReadResult>;
+  getMonitor?: () => Promise<{ metrics: unknown; repoImages: unknown[]; repoServices: unknown[] }>;
+  getBackups?: (limit: number) => Promise<{ status: unknown; jobs: unknown[] }>;
+  getProviders?: () => Promise<{ providers: unknown[] }>;
   now?: () => number;
 }
 
 export interface RelayBroker {
   handle(request: BrokerRequest): Promise<BrokerResponse>;
+  recordDecision(sessionId: string, scope: BrokerGrantScope, decision: BrokerPromptDecision): void;
 }
 
 interface CallerContext {
@@ -149,7 +174,84 @@ function decodeSegment(raw: string): string {
 }
 
 export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
-  function canAccessRepoResource(caller: CallerContext, resourceRepo: string | null, ownerSessionId: string | null): boolean {
+  const now = deps.now ?? Date.now;
+  const onceUntil = new Map<string, number>();
+  const denied = new Set<string>();
+  const inflight = new Map<string, Promise<BrokerPromptDecision>>();
+  const keyOf = (sessionId: string, scope: BrokerGrantScope) => `${sessionId}\n${scope}`;
+
+  function hasStoredAdminRead(sessionId: string, repoName: string | null): boolean {
+    if (repoName !== null && deps.adminRepos?.has(repoName)) {
+      return true;
+    }
+    const until = onceUntil.get(keyOf(sessionId, BROKER_ADMIN_SCOPE));
+    if (until !== undefined && until > now()) {
+      return true;
+    }
+    if (deps.db.isToolApprovedForSession(sessionId, BROKER_ADMIN_SESSION_GRANT)) {
+      return true;
+    }
+    if (repoName !== null && deps.db.hasBrokerGrant(repoName, BROKER_ADMIN_SCOPE)) {
+      return true;
+    }
+    return Boolean(deps.hasAdminGrant?.(sessionId, repoName));
+  }
+
+  function recordDecision(
+    sessionId: string,
+    scope: BrokerGrantScope,
+    decision: BrokerPromptDecision
+  ): void {
+    const key = keyOf(sessionId, scope);
+    if (decision === "approve") {
+      onceUntil.set(key, now() + BROKER_ONCE_GRANT_MS);
+      denied.delete(key);
+    } else if (decision === "deny") {
+      denied.add(key);
+    } else if (decision === "approve_session" || decision === "approve_repo") {
+      denied.delete(key);
+    }
+  }
+
+  async function ensureAdminRead(caller: CallerContext, reason: string): Promise<boolean> {
+    if (hasStoredAdminRead(caller.session.id, caller.repoName)) {
+      caller.adminGranted = true;
+      return true;
+    }
+    const key = keyOf(caller.session.id, BROKER_ADMIN_SCOPE);
+    if (!deps.promptAdminRead || denied.has(key)) {
+      return false;
+    }
+    let pending = inflight.get(key);
+    if (!pending) {
+      const open = [...inflight.keys()].filter((k) => k.startsWith(`${caller.session.id}\n`)).length;
+      if (open >= MAX_OPEN_BROKER_PROMPTS) {
+        return false;
+      }
+      pending = deps
+        .promptAdminRead({ sessionId: caller.session.id, repoName: caller.repoName, reason })
+        .then((decision) => {
+          recordDecision(caller.session.id, BROKER_ADMIN_SCOPE, decision);
+          return decision;
+        });
+      inflight.set(key, pending);
+      void pending.finally(() => inflight.delete(key)).catch(() => {});
+    }
+    try {
+      await pending;
+    } catch {
+      return false;
+    }
+    const allowed = hasStoredAdminRead(caller.session.id, caller.repoName);
+    caller.adminGranted = allowed;
+    return allowed;
+  }
+
+  function canAccessRepoResource(
+    caller: CallerContext,
+    resourceRepo: string | null,
+    ownerSessionId: string | null
+  ): boolean {
     if (caller.adminGranted) {
       return true;
     }
@@ -202,7 +304,11 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
     }
   }
 
-  function routeRequest(caller: CallerContext, method: string, url: URL): BrokerResponse {
+  async function routeRequest(
+    caller: CallerContext,
+    method: string,
+    url: URL
+  ): Promise<BrokerResponse> {
     const pathname = url.pathname;
     const action = `${method} ${pathname}`;
     const segments = pathname.split("/").filter(Boolean);
@@ -219,7 +325,7 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
 
     if (method === "GET" && pathname === "/broker/tasks") {
       const all = isTruthyQuery(url.searchParams.get("all"));
-      if (all && !caller.adminGranted) {
+      if (all && !(await ensureAdminRead(caller, "read cross-repo tasks"))) {
         return respond(caller, action, 403, "admin_read", "denied", {
           error: "forbidden",
           message: "Cross-repo task list requires admin_read permission"
@@ -258,15 +364,19 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
         });
       }
       const runs = deps.db.listTaskRuns(task.id);
-      return respond(caller, action, 200, caller.repoName === task.repo ? "repo_read" : "admin_read", "ok", {
-        task,
-        runs
-      });
+      return respond(
+        caller,
+        action,
+        200,
+        caller.repoName === task.repo ? "repo_read" : "admin_read",
+        "ok",
+        { task, runs }
+      );
     }
 
     if (method === "GET" && pathname === "/broker/verifications") {
       const all = isTruthyQuery(url.searchParams.get("all"));
-      if (all && !caller.adminGranted) {
+      if (all && !(await ensureAdminRead(caller, "read cross-repo verifications"))) {
         return respond(caller, action, 403, "admin_read", "denied", {
           error: "forbidden",
           message: "Cross-repo verifications require admin_read permission"
@@ -352,13 +462,18 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
           message: "Verification job is outside this session's scope"
         });
       }
-      const scope = caller.repoName !== null && job.repoName === caller.repoName ? "repo_read" : caller.adminGranted ? "admin_read" : "repo_read";
+      const scope =
+        caller.repoName !== null && job.repoName === caller.repoName
+          ? "repo_read"
+          : caller.adminGranted
+            ? "admin_read"
+            : "repo_read";
       return respond(caller, action, 200, scope, "ok", { job, media: job.media });
     }
 
     if (method === "GET" && pathname === "/broker/sessions") {
       const all = isTruthyQuery(url.searchParams.get("all"));
-      if (all && !caller.adminGranted) {
+      if (all && !(await ensureAdminRead(caller, "read cross-repo sessions"))) {
         return respond(caller, action, 403, "admin_read", "denied", {
           error: "forbidden",
           message: "Cross-repo session list requires admin_read permission"
@@ -425,23 +540,103 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
       });
     }
 
+    if (method === "GET" && pathname === "/broker/logs") {
+      const target = url.searchParams.get("target")?.trim() || undefined;
+      if (!(await ensureAdminRead(caller, `read container logs (${target ?? "app"})`))) {
+        return respond(caller, action, 403, "admin_read", "denied", {
+          error: "forbidden",
+          message: "Reading relay container logs requires admin_read permission"
+        });
+      }
+      if (!deps.readLogs) {
+        return respond(caller, action, 503, "admin_read", "unavailable", {
+          error: "docker_unavailable",
+          message: "Docker log reader is not available"
+        });
+      }
+      const tail = clampLimit(url.searchParams.get("tail"), DEFAULT_LOG_TAIL, MAX_LOG_TAIL);
+      const since = url.searchParams.get("since")?.trim() || undefined;
+      try {
+        const result = await deps.readLogs({ target, tail, since });
+        return respond(caller, action, 200, "admin_read", "ok", result, {
+          target: target ?? "app",
+          container: result.container
+        });
+      } catch (error) {
+        if (error instanceof DockerLogError) {
+          return respond(caller, action, error.status, "admin_read", error.code, {
+            error: error.code,
+            message: error.message
+          });
+        }
+        const message = error instanceof Error ? error.message : "Failed to read container logs";
+        return respond(caller, action, 503, "admin_read", "docker_unavailable", {
+          error: "docker_unavailable",
+          message
+        });
+      }
+    }
+
+    if (method === "GET" && pathname === "/broker/monitor") {
+      if (!(await ensureAdminRead(caller, "read server monitor metrics"))) {
+        return respond(caller, action, 403, "admin_read", "denied", {
+          error: "forbidden",
+          message: "Reading server monitor metrics requires admin_read permission"
+        });
+      }
+      if (!deps.getMonitor) {
+        return respond(caller, action, 503, "admin_read", "unavailable", {
+          error: "unavailable",
+          message: "Monitor snapshot is unavailable"
+        });
+      }
+      return respond(caller, action, 200, "admin_read", "ok", await deps.getMonitor());
+    }
+
+    if (method === "GET" && pathname === "/broker/backups") {
+      if (!(await ensureAdminRead(caller, "read backup status and storage jobs"))) {
+        return respond(caller, action, 403, "admin_read", "denied", {
+          error: "forbidden",
+          message: "Reading backup status requires admin_read permission"
+        });
+      }
+      if (!deps.getBackups) {
+        return respond(caller, action, 503, "admin_read", "unavailable", {
+          error: "unavailable",
+          message: "Backup status is unavailable"
+        });
+      }
+      const limit = clampLimit(url.searchParams.get("limit"), 20, 100);
+      return respond(caller, action, 200, "admin_read", "ok", await deps.getBackups(limit));
+    }
+
+    if (method === "GET" && pathname === "/broker/providers") {
+      if (!(await ensureAdminRead(caller, "read provider status and quota"))) {
+        return respond(caller, action, 403, "admin_read", "denied", {
+          error: "forbidden",
+          message: "Reading provider status requires admin_read permission"
+        });
+      }
+      if (!deps.getProviders) {
+        return respond(caller, action, 503, "admin_read", "unavailable", {
+          error: "unavailable",
+          message: "Provider diagnostics are unavailable"
+        });
+      }
+      return respond(caller, action, 200, "admin_read", "ok", await deps.getProviders());
+    }
+
     if (
-      (method === "GET" &&
-        (pathname === "/broker/logs" ||
-          pathname === "/broker/monitor" ||
-          pathname === "/broker/backups" ||
-          pathname === "/broker/providers")) ||
-      (method === "POST" &&
-        (pathname === "/broker/verify/run" ||
-          (segments.length === 4 &&
-            segments[0] === "broker" &&
-            segments[1] === "tasks" &&
-            (segments[3] === "run" || segments[3] === "stop"))))
+      method === "POST" &&
+      (pathname === "/broker/verify/run" ||
+        (segments.length === 4 &&
+          segments[0] === "broker" &&
+          segments[1] === "tasks" &&
+          (segments[3] === "run" || segments[3] === "stop")))
     ) {
-      const scope = method === "POST" ? "repo_action" : "admin_read";
-      return respond(caller, action, 501, scope, "not_implemented", {
+      return respond(caller, action, 501, "repo_action", "not_implemented", {
         error: "not_implemented",
-        message: "This broker endpoint is scheduled for Plan 28 PR C/D"
+        message: "This broker action is scheduled for Plan 28 PR D"
       });
     }
 
@@ -452,6 +647,7 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
   }
 
   return {
+    recordDecision,
     async handle(request: BrokerRequest): Promise<BrokerResponse> {
       const parsed = deps.identity.parseBearer(request.authorization);
       if (!parsed || !deps.identity.verify(parsed.sessionId, parsed.token)) {
@@ -468,10 +664,7 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
         };
       }
       const callerRepo = detail.session.repoName;
-      const adminGranted = Boolean(
-        (callerRepo !== null && deps.adminRepos?.has(callerRepo)) ||
-          deps.hasAdminGrant?.(detail.session.id, callerRepo)
-      );
+      const adminGranted = hasStoredAdminRead(detail.session.id, callerRepo);
       let url: URL;
       try {
         url = new URL(request.url, "http://broker.local");
@@ -481,7 +674,7 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
           body: { error: "bad_request", message: "Invalid request URL" }
         };
       }
-      return routeRequest(
+      return await routeRequest(
         { session: detail.session, repoName: callerRepo, adminGranted },
         request.method.toUpperCase(),
         url

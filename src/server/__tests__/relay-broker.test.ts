@@ -2,13 +2,18 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createRelayAppHandle } from "../app.js";
+import type { ServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
+import { DockerLogError } from "../dockerLogs.js";
 import { createSecretRedactor, type SecretRedactor } from "../redactor.js";
 import {
+  BROKER_ADMIN_SESSION_GRANT,
   createBrokerIdentity,
   createRelayBroker,
-  startBrokerSocketServer
+  startBrokerSocketServer,
+  type BrokerPromptDecision
 } from "../relayBroker.js";
 
 const tempDirs: string[] = [];
@@ -465,7 +470,7 @@ describe("relay broker Tier A reads & security boundaries", () => {
       const okBroker = createRelayBroker({ identity, db, redactor: createSecretRedactor() });
       await okBroker.handle({ method: "GET", url: "/broker/health", authorization: auth });
       await okBroker.handle({ method: "GET", url: `/broker/tasks/${betaTask.id}`, authorization: auth });
-      await okBroker.handle({ method: "GET", url: "/broker/logs", authorization: auth });
+      await okBroker.handle({ method: "POST", url: "/broker/verify/run", authorization: auth });
 
       const audit = db.listBrokerAudit({ sessionId: alphaSession.id, limit: 10 });
       expect(audit.map((row) => row.outcome)).toEqual([
@@ -475,6 +480,108 @@ describe("relay broker Tier A reads & security boundaries", () => {
         "redaction_error"
       ]);
       expect(db.pruneBrokerAuditBefore("9999-01-01T00:00:00.000Z")).toBe(4);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("gates Tier C diagnostics with once/session/repo/deny grants and scrubs responses", async () => {
+    const { db, alphaSession, contextSession } = seedFixtureDb();
+    const alphaSecondSession = db.createSession({ repoName: "alpha", title: "Alpha two" });
+    try {
+      let now = 1_000_000;
+      let decision: BrokerPromptDecision = "deny";
+      const promptAdminRead = vi.fn(async (input: { sessionId: string; repoName: string | null }) => {
+        if (decision === "approve_session") {
+          db.approveToolForSession(input.sessionId, BROKER_ADMIN_SESSION_GRANT);
+        } else if (decision === "approve_repo" && input.repoName) {
+          const approval = db.createApproval({
+            sessionId: input.sessionId,
+            toolName: "relay_broker",
+            tier: 2,
+            title: "Allow relay-wide diagnostics access?",
+            detail: {
+              kind: "relay_broker",
+              scope: "admin_read",
+              sessionGrant: BROKER_ADMIN_SESSION_GRANT,
+              repoGrant: { repoName: input.repoName, scope: "admin_read" }
+            }
+          });
+          db.resolveApproval(input.sessionId, approval.id, "approve_repo");
+        }
+        return decision;
+      });
+      const identity = createBrokerIdentity("secret-tier-c");
+      const broker = createRelayBroker({
+        identity,
+        db,
+        redactor: createSecretRedactor(),
+        now: () => now,
+        promptAdminRead,
+        readLogs: async (input) => {
+          if (input.target === "forbidden-box") {
+            throw new DockerLogError(403, "forbidden", "Container not allowlisted");
+          }
+          return {
+            container: "system-relay-app",
+            lines: ["ok line", "Authorization: Bearer super_secret_token_value"],
+            truncated: false
+          };
+        },
+        getMonitor: async () => ({
+          metrics: { sampledAt: "2026-12-02T20:00:00.000Z" },
+          repoImages: [],
+          repoServices: []
+        }),
+        getBackups: async (limit) => ({
+          status: { backend: "off" },
+          jobs: [{ id: "j1", limit }]
+        }),
+        getProviders: async () => ({
+          providers: [{ id: "agy", token: "ghp_abcdefghijklmnopqrstuvwxyz1234" }]
+        })
+      });
+
+      const auth1 = `Bearer ${identity.bearerFor(alphaSession.id)}`;
+      const auth2 = `Bearer ${identity.bearerFor(alphaSecondSession.id)}`;
+      const authCtx = `Bearer ${identity.bearerFor(contextSession.id)}`;
+
+      // Deny is remembered per session without spamming additional prompts.
+      decision = "deny";
+      expect((await broker.handle({ method: "GET", url: "/broker/logs", authorization: authCtx })).status).toBe(403);
+      expect((await broker.handle({ method: "GET", url: "/broker/monitor", authorization: authCtx })).status).toBe(403);
+      expect(promptAdminRead).toHaveBeenCalledTimes(1);
+
+      // Timeout is NOT remembered; subsequent approval succeeds, and concurrent calls deduplicate.
+      decision = "timeout";
+      expect((await broker.handle({ method: "GET", url: "/broker/logs", authorization: auth1 })).status).toBe(403);
+      decision = "approve";
+      const concurrent = await Promise.all([
+        broker.handle({ method: "GET", url: "/broker/logs", authorization: auth1 }),
+        broker.handle({ method: "GET", url: "/broker/monitor", authorization: auth1 })
+      ]);
+      expect(concurrent.map((r) => r.status)).toEqual([200, 200]);
+      expect(promptAdminRead).toHaveBeenCalledTimes(3); // ctx deny (1) + auth1 timeout (2) + auth1 once (3)
+      expect(JSON.stringify(concurrent[0]!.body)).not.toContain("super_secret_token_value");
+      expect(JSON.stringify(concurrent[0]!.body)).toContain("Bearer [REDACTED]");
+
+      // Allow once expires after 10 minutes.
+      now += 11 * 60_000;
+      decision = "approve_session";
+      expect((await broker.handle({ method: "GET", url: "/broker/backups?limit=5", authorization: auth1 })).status).toBe(200);
+      expect((await broker.handle({ method: "GET", url: "/broker/providers", authorization: auth1 })).status).toBe(200);
+      expect(promptAdminRead).toHaveBeenCalledTimes(4);
+      expect(JSON.stringify((await broker.handle({ method: "GET", url: "/broker/providers", authorization: auth1 })).body)).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz");
+
+      // Other session in same repo still prompts until approve_repo; then persists in DB until revoked.
+      decision = "approve_repo";
+      expect((await broker.handle({ method: "GET", url: "/broker/tasks?all=1", authorization: auth2 })).status).toBe(200);
+      expect(db.hasBrokerGrant("alpha", "admin_read")).toBe(true);
+      expect((await broker.handle({ method: "GET", url: "/broker/logs?target=forbidden-box", authorization: auth2 })).status).toBe(403);
+
+      // Revoking removes DB grant; session 3 in same repo would prompt again.
+      expect(db.deleteBrokerGrant("alpha", "admin_read")).toBe(true);
+      expect(db.hasBrokerGrant("alpha", "admin_read")).toBe(false);
     } finally {
       db.close();
     }
@@ -501,6 +608,126 @@ describe("relay broker Tier A reads & security boundaries", () => {
       expect(ok.body.sessionId).toBe(alphaSession.id);
     } finally {
       await server.close();
+      db.close();
+    }
+  });
+
+  it("integrates Tier 2 relay_broker prompts through the HTTP approval & broker-grants endpoints", async () => {
+    const dir = makeTempDir("relay-broker-app-");
+    const reposRoot = path.join(dir, "repos");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    const db = createDatabase(":memory:");
+    const secret = "broker-app-secret-123456";
+    const config: ServerConfig = {
+      host: "127.0.0.1",
+      port: 8787,
+      dbPath: ":memory:",
+      reposRoot,
+      broker: { socketPath: path.join(dir, "broker.sock"), secret, adminRepos: ["trusted-admin"] },
+      auth: {
+        allowedTailscaleUser: "owner@example.com",
+        isProduction: false,
+        devAuthBypass: false,
+        devAuthUser: "dev@local.tailnet"
+      },
+      runtimeMode: "fake-acp"
+    };
+    const handle = createRelayAppHandle({
+      config,
+      db,
+      brokerLogReader: {
+        readLogs: async () => ({
+          container: "system-relay-app",
+          lines: ["app started"],
+          truncated: false
+        })
+      }
+    });
+    const authHeaders = { "Tailscale-User-Login": "owner@example.com" };
+    try {
+      const session = db.createSession({ repoName: "alpha", title: "Logs test" });
+      // Even in Full auto, Tier 2 relay_broker prompts wait for explicit UI confirmation.
+      db.setSessionAutonomy(session.id, "full");
+      const token = createBrokerIdentity(secret).bearerFor(session.id);
+
+      const pendingLogs = handle.relayBroker!.handle({
+        method: "GET",
+        url: "/broker/logs?target=app",
+        authorization: `Bearer ${token}`
+      });
+
+      let approvalId: string | undefined;
+      for (let i = 0; i < 40; i += 1) {
+        const pending = db.listPendingApprovals(session.id);
+        if (pending.length > 0) {
+          approvalId = pending[0]!.id;
+          expect(pending[0]!.tier).toBe(2);
+          expect(pending[0]!.detail.kind).toBe("relay_broker");
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(approvalId).toBeDefined();
+
+      const approveRes = await handle.app.request(
+        `/api/sessions/${session.id}/approvals/${approvalId}`,
+        {
+          method: "POST",
+          headers: { ...authHeaders, "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "approve_repo" })
+        }
+      );
+      expect(approveRes.status).toBe(200);
+
+      const logRes = await pendingLogs;
+      expect(logRes.status).toBe(200);
+      expect(logRes.body).toEqual({
+        container: "system-relay-app",
+        lines: ["app started"],
+        truncated: false
+      });
+
+      const grantsRes = await handle.app.request("/api/broker-grants", { headers: authHeaders });
+      expect(grantsRes.status).toBe(200);
+      const grantsJson = (await grantsRes.json()) as {
+        grants: Array<{ repoName: string; scope: string }>;
+        envAdminRepos: string[];
+      };
+      expect(grantsJson.envAdminRepos).toEqual(["trusted-admin"]);
+      expect(grantsJson.grants).toMatchObject([{ repoName: "alpha", scope: "admin_read" }]);
+
+      const revokeRes = await handle.app.request("/api/broker-grants/alpha/admin_read", {
+        method: "DELETE",
+        headers: authHeaders
+      });
+      expect(revokeRes.status).toBe(200);
+      expect(db.hasBrokerGrant("alpha", "admin_read")).toBe(false);
+
+      const monitorRes = handle.relayBroker!.handle({
+        method: "GET",
+        url: "/broker/monitor",
+        authorization: `Bearer ${createBrokerIdentity(secret).bearerFor(session.id)}`
+      });
+      // Resolve newly opened prompt with deny so waiter cleans up immediately.
+      let monitorApprovalId: string | undefined;
+      for (let i = 0; i < 40; i += 1) {
+        const pending = db.listPendingApprovals(session.id);
+        if (pending.length > 0) {
+          monitorApprovalId = pending[0]!.id;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      if (monitorApprovalId) {
+        await handle.app.request(`/api/sessions/${session.id}/approvals/${monitorApprovalId}`, {
+          method: "POST",
+          headers: { ...authHeaders, "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "deny" })
+        });
+      }
+      expect((await monitorRes).status).toBe(403);
+    } finally {
+      handle.dispose();
       db.close();
     }
   });

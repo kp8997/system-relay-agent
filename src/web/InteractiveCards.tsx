@@ -191,7 +191,7 @@ function readDetailStrings(detail: Record<string, unknown>): {
  * that names a narrow grant (plan 23: new dependencies) grants only that, even at tier 2.
  */
 export function approvalSessionOption(approval: ApprovalRecord): { allowed: boolean; label: string } {
-  if (approval.detail.kind === "network_host") {
+  if (approval.detail.kind === "network_host" || approval.detail.kind === "relay_broker") {
     return { allowed: true, label: "Allow for Session" };
   }
   if (approval.detail.newDependency === true && typeof approval.detail.sessionGrant === "string") {
@@ -229,10 +229,16 @@ export function PermissionCard({
   const { command, targetPaths, noteProposal } = readDetailStrings(approval.detail);
   const isHighRisk = approval.tier >= 2;
   const sessionOption = approvalSessionOption(approval);
-  // Plan 23 B2: a host the proxy asked about; "Always for <repo>" when the session has a repo.
+  // Plan 23 B2 / Plan 28 C: host or relay-broker prompt; "Always for <repo>" when the session has a repo.
   const isHostPrompt = approval.detail.kind === "network_host";
+  const isBrokerPrompt = approval.detail.kind === "relay_broker";
+  const brokerReason =
+    isBrokerPrompt && typeof approval.detail.reason === "string" ? approval.detail.reason : null;
   const repoGrant = approval.detail.repoGrant as { repoName?: unknown } | undefined;
-  const repoGrantName = isHostPrompt && typeof repoGrant?.repoName === "string" ? repoGrant.repoName : null;
+  const repoGrantName =
+    (isHostPrompt || isBrokerPrompt) && typeof repoGrant?.repoName === "string"
+      ? repoGrant.repoName
+      : null;
   const hasBlockingOverlay = useHasBlockingOverlay(100);
   const [instructOpen, setInstructOpen] = useState(false);
   const [instructText, setInstructText] = useState("");
@@ -326,6 +332,10 @@ export function PermissionCard({
       </div>
 
       <p className="text-[13px] font-medium text-zinc-100">{approval.title}</p>
+
+      {brokerReason && (
+        <p className="text-xs text-zinc-400">Requested action: {brokerReason}</p>
+      )}
 
       {command && (
         <pre className="max-h-36 overflow-auto rounded-lg border border-zinc-800/90 bg-[#111113] px-2.5 py-2 font-mono text-xs text-zinc-200">
@@ -460,7 +470,7 @@ export function PermissionCard({
           className="inline-flex min-h-10 cursor-pointer items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
         >
           <KeycapHint label="1 / ↵" />
-          <span>{isHostPrompt ? "Allow once" : "Approve"}</span>
+          <span>{isHostPrompt || isBrokerPrompt ? "Allow once" : "Approve"}</span>
         </button>
       </div>
     </section>

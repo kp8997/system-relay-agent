@@ -46,7 +46,7 @@ afterEach(() => {
   }
 });
 
-function wire(objectStore: ObjectStore | null = null) {
+function wire(objectStore: ObjectStore | null = null, extraConfig: Partial<ServerConfig> = {}) {
   const reposRoot = fs.mkdtempSync(path.join(os.tmpdir(), "relay-monitor-"));
   tempDirs.push(reposRoot);
   fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
@@ -57,7 +57,8 @@ function wire(objectStore: ObjectStore | null = null) {
     dbPath: ":memory:",
     reposRoot,
     auth: { allowedTailscaleUser: "owner@example.com", isProduction: false, devAuthBypass: false, devAuthUser: "dev@local" },
-    runtimeMode: "fake-acp"
+    runtimeMode: "fake-acp",
+    ...extraConfig
   } as ServerConfig;
   const app = createRelayApp({
     config: objectStore ? { ...config, storage: { ...loadStorageConfig({}), backend: "fs" } } : config,
@@ -192,6 +193,43 @@ describe("Allowed hosts card (plan 23 B2)", () => {
       await user.click(within(card).getByRole("button", { name: "Remove docs.example.dev for alpha" }));
       expect(await within(card).findByText(/None yet/)).toBeInTheDocument();
       expect(db.hasEgressHostGrant("alpha", "docs.example.dev")).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("Relay access card (plan 28 C)", () => {
+  it("lists .env admin repos and DB-granted repos and lets the user revoke DB grants", async () => {
+    const { db } = wire(null, {
+      broker: { socketPath: "/tmp/unused-broker.sock", secret: "s", adminRepos: ["system-relay-agent"] }
+    });
+    try {
+      const session = db.createSession({ title: "t", repoName: "alpha", mode: "execute" });
+      const approval = db.createApproval({
+        sessionId: session.id,
+        toolName: "relay_broker",
+        tier: 2,
+        title: "Allow relay-wide diagnostics access?",
+        detail: {
+          kind: "relay_broker",
+          scope: "admin_read",
+          sessionGrant: "broker:admin_read",
+          repoGrant: { repoName: "alpha", scope: "admin_read" }
+        }
+      });
+      db.resolveApproval(session.id, approval.id, "approve_repo");
+
+      const user = userEvent.setup();
+      window.localStorage.setItem("relay.appTab", "monitor");
+      render(<App />);
+      const card = await screen.findByRole("region", { name: "Relay access" });
+      expect(await within(card).findByText("system-relay-agent")).toBeInTheDocument();
+      expect(within(card).getByText("from .env")).toBeInTheDocument();
+      expect(within(card).getByText("alpha")).toBeInTheDocument();
+      await user.click(within(card).getByRole("button", { name: "Remove admin_read for alpha" }));
+      expect(within(card).queryByText("alpha")).toBeNull();
+      expect(db.hasBrokerGrant("alpha", "admin_read")).toBe(false);
     } finally {
       db.close();
     }
