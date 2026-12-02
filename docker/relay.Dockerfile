@@ -32,8 +32,8 @@ COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
 
 RUN groupadd --gid "${AGENT_GID}" relay-agent \
   && useradd --uid "${AGENT_UID}" --gid "${AGENT_GID}" --create-home --home-dir /home/relay-agent --shell /bin/bash relay-agent \
-  && mkdir -p /app /var/lib/system-relay-agent /run/relay-egress \
-  && chown -R "${AGENT_UID}:${AGENT_GID}" /app /var/lib/system-relay-agent /run/relay-egress /home/relay-agent
+  && mkdir -p /app /var/lib/system-relay-agent /run/relay-egress /run/relay-broker \
+  && chown -R "${AGENT_UID}:${AGENT_GID}" /app /var/lib/system-relay-agent /run/relay-egress /run/relay-broker /home/relay-agent
 
 WORKDIR /app
 COPY --from=builder --chown=${AGENT_UID}:${AGENT_GID} /app/package.json ./package.json

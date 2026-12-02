@@ -61,6 +61,13 @@ docker build \
   -t "$SANDBOX_IMAGE" \
   .
 
+echo "==> Ensuring broker socket volume ownership (${SANDBOX_UID}:${SANDBOX_GID})"
+docker volume create system-relay-agent-broker >/dev/null
+docker run --rm --user 0:0 --entrypoint chown \
+  -v system-relay-agent-broker:/run/relay-broker \
+  "$SANDBOX_IMAGE" \
+  -R "${SANDBOX_UID}:${SANDBOX_GID}" /run/relay-broker
+
 echo "==> Building and starting Docker Compose stack"
 docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" up -d --build
 
