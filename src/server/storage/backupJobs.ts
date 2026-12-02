@@ -77,7 +77,37 @@ export function createDatabaseBackupHandler(options: {
 // ---- packing: measure, tar and hash a source ------------------------------------------------
 
 /** What to archive: an agent's Docker volume, or a folder the relay mounts. */
-export type PackSource = { volume: string } | { directory: string };
+/**
+ * Which files of a source to archive (plan 26): `only` these paths, or everything `except` these.
+ * Paths are relative to the source, e.g. `antigravity-cli/log` or `.relay-skills.json`.
+ */
+export interface PackSelection {
+  only?: readonly string[];
+  except?: readonly string[];
+}
+
+export type PackSource = ({ volume: string } | { directory: string }) & PackSelection;
+
+const SAFE_RELATIVE_PATH = /^(?!-)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._][A-Za-z0-9._/-]*$/;
+
+/**
+ * Arguments for `du` and `tar` run inside the source folder: the selected paths, or `.` with
+ * `--exclude` options. Refuses anything that isn't a plain relative path.
+ */
+export function selectionArgs(selection: PackSelection): { mode: "only" | "all"; args: string[] } {
+  const check = (paths: readonly string[]) => {
+    for (const item of paths) {
+      if (!SAFE_RELATIVE_PATH.test(item)) {
+        throw new StoragePermanentError(`Refusing backup path "${item}"`);
+      }
+    }
+    return paths;
+  };
+  if (selection.only) {
+    return { mode: "only", args: check(selection.only).map((item) => `./${item}`) };
+  }
+  return { mode: "all", args: check(selection.except ?? []).map((item) => `--exclude=./${item}`) };
+}
 
 /** Size and checksum of a finished archive, so the upload doesn't read it twice. */
 export interface PackedFile {
@@ -140,12 +170,14 @@ export function createDockerPacker(options: {
       throw new Error(`Archive path ${destination} is outside the data volume ${options.volumeMountPath}`);
     }
     const mount = "volume" in source ? `${requireSafeTarget(source.volume, "volume")}:/src:ro` : `${source.directory}:/src:ro`;
-    // Values go in through the environment, never into the script text.
+    const selection = selectionArgs(source);
+    // Values go in through the environment and arguments, never into the script text.
     const script = [
       "set -eu",
-      'used=$(du -sb /src | cut -f1)',
+      "cd /src",
+      'if [ "$MODE" = only ]; then used=$(du -sbc -- "$@" | tail -n 1 | cut -f1); else used=$(du -sb "$@" . | tail -n 1 | cut -f1); fi',
       `if [ "$used" -gt "$MAX_BYTES" ]; then echo "$used"; exit ${TOO_BIG_EXIT}; fi`,
-      'rc=0; nice -n 10 tar -czf "$OUT" -C /src . || rc=$?',
+      'rc=0; if [ "$MODE" = only ]; then nice -n 10 tar -czf "$OUT" -- "$@" || rc=$?; else nice -n 10 tar -czf "$OUT" "$@" . || rc=$?; fi',
       // GNU tar exits 1 when a file changed while being read: the archive is still usable.
       '[ "$rc" -le 1 ] || exit "$rc"',
       'echo "$(stat -c %s "$OUT") $(sha256sum "$OUT" | cut -d" " -f1)"'
@@ -173,9 +205,13 @@ export function createDockerPacker(options: {
       `OUT=/work/${relative.split(path.sep).join("/")}`,
       "--entrypoint",
       "sh",
+      "-e",
+      `MODE=${selection.mode}`,
       options.image,
       "-c",
-      script
+      script,
+      "pack",
+      ...selection.args
     ]);
     if (code === TOO_BIG_EXIT) {
       throw tooBig(source, Number(stdout.trim()), maxBytes);
@@ -217,11 +253,28 @@ export const localPacker: Packer = async (source, destination, maxBytes) => {
   if (!("directory" in source)) {
     throw new StoragePermanentError("Volumes can only be backed up through Docker");
   }
-  const used = await directorySize(source.directory);
+  const selection = selectionArgs(source);
+  let used = 0;
+  if (selection.mode === "only") {
+    for (const item of source.only ?? []) {
+      const full = path.join(source.directory, item);
+      const stat = await fs.promises.lstat(full).catch(() => null);
+      used += stat?.isDirectory() ? await directorySize(full) : (stat?.size ?? 0);
+    }
+  } else {
+    used = await directorySize(source.directory);
+  }
   if (used > maxBytes) {
     throw tooBig(source, used, maxBytes);
   }
-  await localDirectoryTar(source.directory, destination);
+  await runStreaming({
+    command: "nice",
+    args: [
+      "-n", "10", "tar", "-czf", destination, "-C", source.directory,
+      ...(selection.mode === "only" ? ["--", ...selection.args] : [...selection.args, "."])
+    ],
+    okCodes: [0, 1]
+  });
   return hashFile(destination);
 };
 
@@ -253,12 +306,22 @@ export async function removeStaleWorkDirs(parent: string): Promise<number> {
 
 // ---- backup_volume / backup_workspace -------------------------------------------------------
 
-export function createVolumeBackupHandler(options: { pack: Packer; maxBytes?: number; tempDir?: string }): JobHandler {
+export function createVolumeBackupHandler(options: {
+  pack: Packer;
+  maxBytes?: number;
+  tempDir?: string;
+  /** Plan 26: what to leave out of a volume (its agent's declared `backupExclude`). */
+  selectFor?: (volume: string) => PackSelection;
+}): JobHandler {
   return (job, { upload, now }) =>
     withWorkDir(options.tempDir, async (dir) => {
       const volume = requireSafeTarget(job.target, "volume");
       const archive = path.join(dir, "volume.tar.gz");
-      const packed = await options.pack({ volume }, archive, options.maxBytes ?? DEFAULT_PART_MAX_BYTES);
+      const packed = await options.pack(
+        { volume, ...options.selectFor?.(volume) },
+        archive,
+        options.maxBytes ?? DEFAULT_PART_MAX_BYTES
+      );
       const key = backupKey("volumes", volume, now(), "tar.gz");
       const meta = await upload(key, archive, packed);
       return { key, size: meta.size };
@@ -268,6 +331,8 @@ export function createVolumeBackupHandler(options: { pack: Packer; maxBytes?: nu
 /** `parts` maps a part name (e.g. `skills`) to the folder it lives in. */
 export function createWorkspaceBackupHandler(options: {
   parts: () => Record<string, string>;
+  /** Plan 26: which files of a part to archive (skills: the install list and local skills). */
+  selectFor?: (part: string, folder: string) => PackSelection;
   pack?: Packer;
   maxBytes?: number;
   tempDir?: string;
@@ -284,7 +349,11 @@ export function createWorkspaceBackupHandler(options: {
         return { skipped: "folder does not exist", folder };
       }
       const archive = path.join(dir, "part.tar.gz");
-      const packed = await pack({ directory: folder }, archive, options.maxBytes ?? DEFAULT_PART_MAX_BYTES);
+      const packed = await pack(
+        { directory: folder, ...options.selectFor?.(part, folder) },
+        archive,
+        options.maxBytes ?? DEFAULT_PART_MAX_BYTES
+      );
       const key = backupKey("workspace", part, now(), "tar.gz");
       const meta = await upload(key, archive, packed);
       return { key, size: meta.size };
@@ -432,4 +501,35 @@ export function createRestoreTestHandler(options: { tempDir?: string } = {}): Jo
       }
     });
   };
+}
+
+/** The skills manager's install list, kept in the skills folder. */
+export const SKILLS_MANIFEST = ".relay-skills.json";
+
+/**
+ * Plan 26: skills installed from GitHub are reinstalled from the install list (repo and commit),
+ * so a backup keeps only that list and skills added locally, which exist nowhere else.
+ */
+export function skillsBackupSelection(folder: string): PackSelection {
+  let local: string[] = [];
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(folder, SKILLS_MANIFEST), "utf8")) as {
+      skills?: Array<{ name?: unknown; sourceType?: unknown }> | Record<string, { name?: unknown; sourceType?: unknown }>;
+    };
+    const entries = Array.isArray(manifest.skills) ? manifest.skills : Object.values(manifest.skills ?? {});
+    const known = new Set(entries.map((entry) => String(entry.name)));
+    local = entries
+      .filter((entry) => entry.sourceType !== "github" && typeof entry.name === "string")
+      .map((entry) => entry.name as string);
+    // A folder the list doesn't know about was added by hand: keep it too.
+    for (const name of fs.readdirSync(folder)) {
+      if (!name.startsWith(".") && !known.has(name) && fs.statSync(path.join(folder, name)).isDirectory()) {
+        local.push(name);
+      }
+    }
+  } catch {
+    // No list: nothing tells GitHub skills apart, so keep the whole folder.
+    return {};
+  }
+  return { only: [SKILLS_MANIFEST, ...local.filter((name) => fs.existsSync(path.join(folder, name)))] };
 }

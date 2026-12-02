@@ -626,7 +626,9 @@ export function createAgyProviderAdapter(
         "antigravity-cli/brain/{id}"
       ],
       indexGlob: "antigravity-cli/conversations/*.db",
-      indexSuffix: ".db"
+      indexSuffix: ".db",
+      // Debug logs (11 MB of 60 MB) and scratch files: nothing a restore needs.
+      backupExclude: ["antigravity-cli/log", "tmp"]
     }),
 
     buildLaunchSpec(ctx: ProviderLaunchContext): ProviderLaunchSpec {

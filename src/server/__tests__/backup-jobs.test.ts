@@ -19,6 +19,8 @@ import {
   createWorkspaceBackupHandler,
   localPacker,
   removeStaleWorkDirs,
+  selectionArgs,
+  skillsBackupSelection,
   selectDatesToKeep,
   type Packer
 } from "../storage/backupJobs.js";
@@ -253,7 +255,8 @@ describe("volume and workspace backups", () => {
         "-v system-relay-gemini-oauth:/src:ro",
         "-v system-relay-data:/work",
         "-e MAX_BYTES=1024",
-        "-e OUT=/work/backup-work/relay-backup-abc/volume.tar.gz"
+        "-e OUT=/work/backup-work/relay-backup-abc/volume.tar.gz",
+        "-e MODE=all"
       ])
     );
     await expect(pack({ volume: "v" }, path.join(dir, "elsewhere.tar.gz"), 1024)).rejects.toThrow(/outside the data volume/);
@@ -330,6 +333,90 @@ describe("volume and workspace backups", () => {
     expect(await removeStaleWorkDirs(dir)).toBe(1);
     expect(fs.readdirSync(dir).sort()).toEqual(["keep-me", "relay-backup-jobs-abc123"]);
     expect(await removeStaleWorkDirs(path.join(dir, "missing"))).toBe(0);
+  });
+});
+
+describe("only what matters (plan 26)", () => {
+  it("backs up the skills install list and local skills, not skills reinstallable from GitHub", async () => {
+    const dir = tempDir();
+    const skills = path.join(dir, "skills");
+    for (const name of ["grill-me", "impeccable", "my-own", "hand-made"]) {
+      fs.mkdirSync(path.join(skills, name), { recursive: true });
+      fs.writeFileSync(path.join(skills, name, "SKILL.md"), `# ${name}`);
+    }
+    fs.writeFileSync(
+      path.join(skills, ".relay-skills.json"),
+      JSON.stringify({
+        skills: [
+          { name: "grill-me", sourceType: "github", sourceRepo: "mattpocock/skills" },
+          { name: "impeccable", sourceType: "github", sourceRepo: "pbakaus/impeccable" },
+          { name: "my-own", sourceType: "local" }
+        ]
+      })
+    );
+    expect(skillsBackupSelection(skills)).toEqual({ only: [".relay-skills.json", "my-own", "hand-made"] });
+
+    const archive = path.join(dir, "skills.tar.gz");
+    await localPacker({ directory: skills, ...skillsBackupSelection(skills) }, archive, 1024 ** 3);
+    const listed = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" });
+    expect(listed).toContain(".relay-skills.json");
+    expect(listed).toContain("my-own/SKILL.md");
+    expect(listed).toContain("hand-made/SKILL.md");
+    expect(listed).not.toContain("grill-me");
+    expect(listed).not.toContain("impeccable");
+
+    // Without the list nothing tells GitHub skills apart: keep everything.
+    fs.rmSync(path.join(skills, ".relay-skills.json"));
+    expect(skillsBackupSelection(skills)).toEqual({});
+  });
+
+  it("leaves an agent's declared paths out of its volume backup", async () => {
+    const dir = tempDir();
+    const home = path.join(dir, "agy");
+    fs.mkdirSync(path.join(home, "antigravity-cli", "log"), { recursive: true });
+    fs.mkdirSync(path.join(home, "antigravity-cli", "conversations"), { recursive: true });
+    fs.writeFileSync(path.join(home, "antigravity-cli", "log", "agy.log"), "debug");
+    fs.writeFileSync(path.join(home, "antigravity-cli", "conversations", "c1.db"), "conversation");
+    const archive = path.join(dir, "home.tar.gz");
+    await localPacker({ directory: home, except: ["antigravity-cli/log"] }, archive, 1024 ** 3);
+    const listed = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" });
+    expect(listed).toContain("antigravity-cli/conversations/c1.db");
+    expect(listed).not.toContain("agy.log");
+
+    const pack = vi.fn<Packer>(async (_source, destination) => {
+      fs.writeFileSync(destination, "x");
+      return hashFile(destination);
+    });
+    const db = openDb();
+    const svc = service({
+      store: createFsObjectStore(path.join(dir, "bucket")),
+      db,
+      handlers: {
+        backup_volume: createVolumeBackupHandler({ pack, selectFor: () => ({ except: ["antigravity-cli/log", "tmp"] }) })
+      }
+    });
+    svc.enqueue("backup_volume", { target: "system-relay-gemini-oauth" });
+    await svc.kick();
+    expect(pack).toHaveBeenCalledWith(
+      { volume: "system-relay-gemini-oauth", except: ["antigravity-cli/log", "tmp"] },
+      expect.any(String),
+      1024 ** 3
+    );
+  });
+
+  it("turns selections into du/tar arguments and refuses paths that could escape", () => {
+    expect(selectionArgs({ only: [".relay-skills.json", "my-own"] })).toEqual({
+      mode: "only",
+      args: ["./.relay-skills.json", "./my-own"]
+    });
+    expect(selectionArgs({ except: ["antigravity-cli/log"] })).toEqual({
+      mode: "all",
+      args: ["--exclude=./antigravity-cli/log"]
+    });
+    expect(selectionArgs({})).toEqual({ mode: "all", args: [] });
+    for (const bad of ["../etc", "a/../../b", "-rf", "/abs", "a b", "a;b"]) {
+      expect(() => selectionArgs({ only: [bad] })).toThrow(/Refusing backup path/);
+    }
   });
 });
 

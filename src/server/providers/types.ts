@@ -26,6 +26,8 @@ export interface AgentSessionStorage {
   /** Matches exactly one file per session; the ID is its file name minus `indexSuffix`. */
   indexGlob: string;
   indexSuffix: string;
+  /** Plan 26: paths (relative to the volume) left out of nightly backups, e.g. the agent's logs. */
+  backupExclude?: string[];
 }
 
 export interface ProviderLaunchSpec {

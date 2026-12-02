@@ -131,7 +131,7 @@ Eight job kinds in total. None touch the Autonomous AI Database.
 | --- | --- | --- | --- |
 | 1 | `backup_db` | Nightly 03:00 | SQLite (read), bucket |
 | 2 | `backup_volume`, one per agent volume | Nightly | Volumes (read), bucket |
-| 3 | `backup_workspace`: `uploaded_documents`, `session_attachments`, `skills` (not `context`: plan 26) | Nightly | Workspace (read), bucket |
+| 3 | `backup_workspace`: `uploaded_documents`, `session_attachments`, `skills` (install list + local skills only; not `context`: plan 26) | Nightly | Workspace (read), bucket |
 | 4 | `prune` | Nightly, after backups are verified | Bucket |
 | 5 | `restore_test` | Weekly | Bucket, temp file |
 | 6 | Archive sweep (queues #7) | Nightly, after backups | SQLite |

@@ -128,3 +128,13 @@ counts them.
   The tracker kept the placeholder title and missed the completion (tasks only ended at turn
   settlement). It now remembers command call ids, renames a task when its command line arrives,
   and keeps output seen before the bare completion.
+- **Back up only what matters** (owner's decision, 2026-12-02: storage first).
+  - **Skills:** all 40 installed skills came from GitHub (`mattpocock/skills`, `pbakaus/impeccable`),
+    and the install list (`.relay-skills.json`) records repo and commit for each. The skills part
+    now archives only that list plus local skills (and folders the list doesn't know). Without a
+    list, the whole folder is kept. The restore script prints the repos to reinstall.
+  - **Agent volumes** hold the agents' conversations (agy: `conversations/` 36 MB, `brain/` 13 MB;
+    Claude: `projects/` 14 MB). Adapters may declare `backupExclude`; agy leaves out its debug
+    logs (`antigravity-cli/log`, 11 MB) and `tmp`.
+  - Packers take `only` / `except` paths (`selectionArgs`, plain relative paths only).
+  - Measured on production: skills 0.9 MB → 1 KB, agy 12.7 MB → 11.6 MB compressed.
