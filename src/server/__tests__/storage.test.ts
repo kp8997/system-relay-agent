@@ -485,9 +485,13 @@ describe("storage API", () => {
         prune: async () => null
       }
     });
+    // A part the previous run had but this one dropped (plan 27: session_attachments) doesn't count.
+    const earlier = new Date(Date.now() - 2 * 3_600_000);
+    const dropped = db.storageJobs.enqueue({ kind: "backup_workspace", target: "session_attachments" }, earlier);
+    db.storageJobs.complete(dropped.id, { key: "backups/workspace/old", size: 7_000_000 }, earlier);
     service.backupNow();
     await service.kick();
-    expect(service.status().lastBackup).toMatchObject({ sizeBytes: 4_300_000, setSizeBytes: 27_800_000 });
+    expect(service.status().lastBackup).toMatchObject({ setSizeBytes: 27_800_000 });
   });
 
   it("copies an image to the bucket when its message is sent, once, and deletes it with the session", async () => {

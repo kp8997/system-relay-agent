@@ -428,4 +428,91 @@ describe("live rate limits and estimates", () => {
       db.close();
     }
   });
+
+  // Plan 26 follow-up: the panel kept showing "14% remaining, as of 21 h ago" after a Refresh.
+  describe("a Refresh replaces the old reading", () => {
+    const weekly = (utilization: number) => ({
+      window: "weekly" as const,
+      label: "Weekly · all models",
+      utilization,
+      resetsAt: new Date(Date.now() + 86_400_000).toISOString(),
+      status: "allowed" as const
+    });
+    const baseOptions = (db: ReturnType<typeof createDatabase>) => ({
+      config: { host: "127.0.0.1", port: 1, dbPath: ":memory:", reposRoot: "/tmp", auth: { allowedTailscaleUser: "x", isProduction: false, devAuthBypass: false, devAuthUser: "x" }, runtimeMode: "docker-acp" as const },
+      providerRegistry: createDefaultProviderRegistry(),
+      db
+    });
+    const unsupported = () => ({ status: "unsupported" as const, groups: [], source: "cli_usage" as const, fetchedAt: new Date().toISOString(), summaryNote: CLAUDE_LIMITS_PENDING_NOTE });
+
+    it("stores limits the Refresh turn reported, so the next normal load shows them", async () => {
+      const db = createDatabase(":memory:");
+      try {
+        const control = createProviderControl({
+          ...baseOptions(db),
+          quotaCacheTtlMs: 0,
+          quotaFetcher: async (_adapter, ctx) => {
+            if (ctx.refresh) ctx.onRateLimit?.(weekly(95));
+            return unsupported();
+          }
+        });
+        control.noteRateLimit!("claude", weekly(86)); // an old turn
+        await control.getQuota("claude", { refresh: true });
+        const reopened = await control.getQuota("claude");
+        expect(reopened.groups[0]!.buckets[0]).toMatchObject({ remainingFraction: 0.05 });
+      } finally {
+        db.close();
+      }
+    });
+
+    it("doesn't hand a Refresh the normal load already running", async () => {
+      const db = createDatabase(":memory:");
+      try {
+        let releaseNormal!: () => void;
+        const control = createProviderControl({
+          ...baseOptions(db),
+          quotaFetcher: async (_adapter, ctx) => {
+            if (!ctx.refresh) {
+              await new Promise<void>((resolve) => (releaseNormal = resolve));
+              return unsupported();
+            }
+            ctx.onRateLimit?.(weekly(95));
+            return unsupported();
+          }
+        });
+        control.noteRateLimit!("claude", weekly(86));
+        const normal = control.getQuota("claude");
+        const refreshed = await control.getQuota("claude", { refresh: true });
+        expect(refreshed.groups[0]!.buckets[0]).toMatchObject({ remainingFraction: 0.05 });
+        releaseNormal();
+        await normal;
+        // The slower normal load finished last but doesn't replace the Refresh in the cache.
+        expect((await control.getQuota("claude")).groups[0]!.buckets[0]).toMatchObject({ remainingFraction: 0.05 });
+      } finally {
+        db.close();
+      }
+    });
+
+    it("keeps the last full plan reading across a relay restart", async () => {
+      const db = createDatabase(":memory:");
+      try {
+        const plan = { status: "available" as const, groups: [{ id: "plan", name: "Claude plan", models: [], buckets: [] }], source: "cli_usage" as const, fetchedAt: new Date().toISOString() };
+        const options = {
+          ...baseOptions(db),
+          quotaFetcher: async (_adapter: unknown, ctx: { refresh?: boolean; rememberedPlan?: { get(): unknown; set(v: unknown): void } }) => {
+            if (ctx.refresh) {
+              ctx.rememberedPlan!.set({ snapshot: plan, at: Date.now() });
+              return plan;
+            }
+            return (ctx.rememberedPlan!.get() as { snapshot: typeof plan } | null)?.snapshot ?? unsupported();
+          }
+        };
+        await createProviderControl(options as never).getQuota("claude", { refresh: true });
+        const afterRestart = await createProviderControl(options as never).getQuota("claude");
+        expect(afterRestart.groups[0]!.id).toBe("plan");
+      } finally {
+        db.close();
+      }
+    });
+  });
 });

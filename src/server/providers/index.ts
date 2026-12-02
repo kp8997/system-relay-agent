@@ -38,6 +38,7 @@ export {
   type ProviderLaunchSpec,
   type ProviderQuotaContext,
   type ProviderQuotaSnapshot,
+  type RememberedPlanStore,
   type ProviderSettingsContext,
   type ProviderSettingsErrorCode,
   type ProviderStatusContext,

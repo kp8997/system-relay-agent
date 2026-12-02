@@ -32,6 +32,7 @@ import {
   type AgentProviderAdapter,
   type ProviderQuotaContext,
   type ProviderQuotaSnapshot,
+  type RememberedPlanStore,
   type ProviderRegistry,
   type ProviderStatusSnapshot
 } from "./providers/index.js";
@@ -232,7 +233,37 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
   const quotaCacheTtlMs = options.quotaCacheTtlMs ?? DEFAULT_QUOTA_CACHE_TTL_MS;
   const cache = new Map<string, Omit<ProviderCapabilitiesResponse, "cached">>();
   const quotaCache = new Map<string, { expiresAt: number; response: ProviderQuotaResponse }>();
-  const inFlightQuotaByProvider = new Map<string, Promise<ProviderQuotaResponse>>();
+  /** Refresh never joins a normal load already running: that one can't carry fresh numbers. */
+  const inFlightQuotaByProvider = new Map<string, { promise: Promise<ProviderQuotaResponse>; refresh: boolean; token: object }>();
+  /** Bumped on every Refresh, so a normal load that started earlier doesn't cache over it. */
+  const quotaGeneration = new Map<string, number>();
+  /** Plan 26: the last full plan reading per agent, in relay_settings so deploys don't lose it. */
+  const rememberedPlanFor = (providerId: string): RememberedPlanStore => {
+    const key = `last_plan:${providerId}`;
+    let memory: ReturnType<RememberedPlanStore["get"]> = null;
+    return {
+      get: () => {
+        if (memory) return memory;
+        try {
+          const stored = db?.getRelaySetting(key);
+          const parsed = stored ? (JSON.parse(stored) as ReturnType<RememberedPlanStore["get"]>) : null;
+          memory = parsed && typeof parsed.at === "number" && parsed.snapshot ? parsed : null;
+        } catch {
+          memory = null;
+        }
+        return memory;
+      },
+      set: (value) => {
+        memory = value;
+        try {
+          db?.setRelaySetting(key, JSON.stringify(value));
+        } catch {
+          // Best effort: the in-memory copy still serves this process.
+        }
+      }
+    };
+  };
+  const rememberedPlans = new Map<string, RememberedPlanStore>();
   const liveRateLimits = new Map<string, Map<string, AgentRateLimitInfo & { seenAt: number }>>();
   /** Plan windows reported during turns, kept in relay_settings so a restart doesn't lose them. */
   const liveRateLimitKey = (providerId: string) => `live_rate_limits:${providerId}`;
@@ -805,47 +836,63 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
         quotaCache.delete(adapter.id);
       }
 
+      const refresh = Boolean(quotaOptions.refresh);
       const existingInFlight = inFlightQuotaByProvider.get(adapter.id);
-      if (existingInFlight) {
-        return existingInFlight;
+      if (existingInFlight && (existingInFlight.refresh || !refresh)) {
+        return existingInFlight.promise;
+      }
+      if (refresh) {
+        quotaGeneration.set(adapter.id, (quotaGeneration.get(adapter.id) ?? 0) + 1);
+      }
+      const generation = quotaGeneration.get(adapter.id) ?? 0;
+      const token = {};
+      let rememberedPlan = rememberedPlans.get(adapter.id);
+      if (!rememberedPlan) {
+        rememberedPlan = rememberedPlanFor(adapter.id);
+        rememberedPlans.set(adapter.id, rememberedPlan);
       }
 
       const sandbox = resolveSandbox();
       const cachedCaps = this.getCachedCapabilities(adapter.id);
       const quotaPromise = (async (): Promise<ProviderQuotaResponse> => {
-        try {
-          const snapshot = await fetcher({
-            dockerBin: sandbox.dockerBin,
-            image: sandbox.image,
-            network: sandbox.network,
-            proxyUrl: sandbox.proxyUrl,
-            oauthVolume: sandbox.oauthVolume,
-            configHostDir: sandbox.agyConfigDir,
-            uid: sandbox.uid,
-            gid: sandbox.gid,
-            runtimeMode: config.runtimeMode,
-            cachedTier: cachedCaps?.providerMeta?.tier ?? null,
-            refresh: Boolean(quotaOptions.refresh)
+        const snapshot = await fetcher({
+          dockerBin: sandbox.dockerBin,
+          image: sandbox.image,
+          network: sandbox.network,
+          proxyUrl: sandbox.proxyUrl,
+          oauthVolume: sandbox.oauthVolume,
+          configHostDir: sandbox.agyConfigDir,
+          uid: sandbox.uid,
+          gid: sandbox.gid,
+          runtimeMode: config.runtimeMode,
+          cachedTier: cachedCaps?.providerMeta?.tier ?? null,
+          refresh,
+          rememberedPlan,
+          onRateLimit: (info) => this.noteRateLimit?.(adapter.id, info)
+        });
+        const response: ProviderQuotaResponse = withUsageFallback({
+          ...snapshot,
+          providerId: adapter.id,
+          displayName: adapter.displayName,
+          cached: false
+        });
+        const current = (quotaGeneration.get(adapter.id) ?? 0) === generation;
+        if (current && response.status === "available" && quotaCacheTtlMs > 0) {
+          quotaCache.set(adapter.id, {
+            expiresAt: Date.now() + quotaCacheTtlMs,
+            response
           });
-          const response: ProviderQuotaResponse = withUsageFallback({
-            ...snapshot,
-            providerId: adapter.id,
-            displayName: adapter.displayName,
-            cached: false
-          });
-          if (response.status === "available" && quotaCacheTtlMs > 0) {
-            quotaCache.set(adapter.id, {
-              expiresAt: Date.now() + quotaCacheTtlMs,
-              response
-            });
-          }
-          return response;
-        } finally {
-          inFlightQuotaByProvider.delete(adapter.id);
         }
+        return response;
       })();
 
-      inFlightQuotaByProvider.set(adapter.id, quotaPromise);
+      inFlightQuotaByProvider.set(adapter.id, { promise: quotaPromise, refresh, token });
+      const settle = () => {
+        if (inFlightQuotaByProvider.get(adapter.id)?.token === token) {
+          inFlightQuotaByProvider.delete(adapter.id);
+        }
+      };
+      quotaPromise.then(settle, settle);
       return quotaPromise;
     }
   };

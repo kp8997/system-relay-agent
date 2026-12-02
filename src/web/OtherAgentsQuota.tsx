@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ProviderQuotaResponse, ProviderSummary } from "../shared/chat.js";
 import { fetchProviderQuota } from "./chatClient.js";
 import { ProviderQuotaPanel } from "./ProviderQuotaPanel.js";
@@ -23,19 +23,24 @@ export function OtherAgentsQuota({ providers, excludeProviderId }: OtherAgentsQu
   const others = providers.filter((provider) => provider.id !== excludeProviderId && provider.supportsQuota !== false);
   const [states, setStates] = useState<Record<string, QuotaState>>({});
 
+  // Only each agent's newest request applies: a slow normal load can't overwrite a Refresh.
+  const latestRequest = useRef<Record<string, number>>({});
   const load = useCallback(async (providerId: string, opts: { refresh?: boolean; signal?: AbortSignal } = {}) => {
+    const seq = (latestRequest.current[providerId] ?? 0) + 1;
+    latestRequest.current[providerId] = seq;
+    const superseded = () => opts.signal?.aborted || latestRequest.current[providerId] !== seq;
     setStates((prev) => ({
       ...prev,
       [providerId]: { ...(prev[providerId] ?? EMPTY), loading: !opts.refresh, refreshing: Boolean(opts.refresh), error: null }
     }));
     try {
       const quota = await fetchProviderQuota(providerId, opts);
-      if (opts.signal?.aborted) {
+      if (superseded()) {
         return;
       }
       setStates((prev) => ({ ...prev, [providerId]: { quota, loading: false, refreshing: false, error: null } }));
     } catch (err) {
-      if (opts.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+      if (superseded() || (err instanceof DOMException && err.name === "AbortError")) {
         return;
       }
       const message = err instanceof Error ? err.message : "Failed to load provider quota";
