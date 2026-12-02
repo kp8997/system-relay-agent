@@ -6,6 +6,7 @@ import {
   assertPathWithinScope,
   classifyPermissionRequest,
   mapWorkspacePathToHost,
+  parseMutatingRelayCtlAction,
   PathGuardError,
   resolveDeepestRealPath,
   stripDataHeredocs,
@@ -502,6 +503,17 @@ describe("relay-ctl Path Guard classification (plan 28)", () => {
       expect(res.action, cmd).toBe("prompt");
       expect(res.tier, cmd).toBeGreaterThanOrEqual(1);
     }
+  });
+
+  it("parses clean mutating relay-ctl actions and rejects chained/read commands", () => {
+    expect(parseMutatingRelayCtlAction("relay-ctl verify run")).toBe("verify:run");
+    expect(parseMutatingRelayCtlAction("relay-ctl verify run --video --json")).toBe("verify:run");
+    expect(parseMutatingRelayCtlAction("relay-ctl task run task-123")).toBe("task:run:task-123");
+    expect(parseMutatingRelayCtlAction("relay-ctl task stop task_45 --json")).toBe("task:stop:task_45");
+    expect(parseMutatingRelayCtlAction("relay-ctl status")).toBeNull();
+    expect(parseMutatingRelayCtlAction("relay-ctl verify run && echo ok")).toBeNull();
+    expect(parseMutatingRelayCtlAction("relay-ctl task run $(id)")).toBeNull();
+    expect(parseMutatingRelayCtlAction("relay-ctl task run ../escape")).toBeNull();
   });
 });
 
