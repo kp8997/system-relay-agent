@@ -262,8 +262,12 @@ export function ProviderInspector({
     };
   }, [open, activeSessionId, activeTab, turnUsages.length]);
 
+  // A slow normal load must not overwrite a newer Refresh (or vice versa): only the newest applies.
+  const quotaRequestSeq = useRef(0);
   const loadQuotaData = useCallback(
     async (providerId: string, opts: { refresh?: boolean; signal?: AbortSignal } = {}) => {
+      const seq = ++quotaRequestSeq.current;
+      const superseded = () => opts.signal?.aborted || seq !== quotaRequestSeq.current;
       if (opts.refresh) {
         setQuotaRefreshing(true);
       } else {
@@ -272,7 +276,7 @@ export function ProviderInspector({
       setQuotaError(null);
       try {
         const nextQuota = await fetchProviderQuota(providerId, opts);
-        if (opts.signal?.aborted) {
+        if (superseded()) {
           return;
         }
         if (
@@ -285,7 +289,7 @@ export function ProviderInspector({
         }
         setQuotaData(nextQuota);
       } catch (err) {
-        if (opts.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        if (superseded() || (err instanceof DOMException && err.name === "AbortError")) {
           return;
         }
         const message = err instanceof Error ? err.message : "Failed to load provider quota";
@@ -295,7 +299,7 @@ export function ProviderInspector({
         }
         setQuotaError(message);
       } finally {
-        if (!opts.signal?.aborted) {
+        if (!superseded()) {
           setQuotaLoading(false);
           setQuotaRefreshing(false);
         }

@@ -138,3 +138,27 @@ counts them.
     logs (`antigravity-cli/log`, 11 MB) and `tmp`.
   - Packers take `only` / `except` paths (`selectionArgs`, plain relative paths only).
   - Measured on production: skills 0.9 MB → 1 KB, agy 12.7 MB → 11.6 MB compressed.
+
+## Follow-up: Claude usage stuck on an old reading (2026-12-02)
+
+The Usage tab kept showing "Weekly 14% remaining, as of 21 h ago" (Claude Code said 95% used),
+even after Refresh, and again after closing and reopening the panel. Three causes:
+
+1. Opening the panel starts a normal load (a probe of up to 30 s). A Refresh pressed meanwhile was
+   handed that same in-flight load, which has no fresh numbers. Now a Refresh always runs its own
+   probe, and a normal load that finishes after it doesn't overwrite it in the cache. The web
+   panels also apply only each agent's newest response.
+2. The limits Claude reports during the Refresh turn were shown once but never stored, so the next
+   normal load fell back to the old turn's report. They are now stored like limits from real turns.
+3. The last full plan reading lived in memory and every deploy lost it. It is now kept in
+   `relay_settings` (`last_plan:<agent>`).
+
+## Follow-up: first run of plan 27 (2026-12-02, 03:55Z)
+
+- Conversations: 8 uploaded (9.8 MB), 1 busy (picked up the next night).
+- Images: 38 uploaded; 15 are listed in the database but their files are gone. They were sent
+  before 2026-11-30 10:47 (`ef43dac`), when images still lived inside the container and every
+  deploy deleted them. Nothing to recover; later runs only check the last two days.
+- Volumes: agy 0.4 MB, Claude 7 KB. Prune removed 20 objects (75 MB).
+- The Monitor's set size (12.0 MiB) still counted the old `session_attachments` part from the
+  previous night. It now counts only parts queued in the same run as the database backup.

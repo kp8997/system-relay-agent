@@ -13,6 +13,7 @@ import type {
   ProviderLaunchContext,
   ProviderLaunchSpec,
   ProviderQuotaContext,
+  RememberedPlanStore,
   ProviderQuotaSnapshot,
   ProviderStatusContext,
   ProviderStatusSnapshot
@@ -60,8 +61,16 @@ export function createClaudeProviderAdapter(
 ): AgentProviderAdapter {
   const configVolume = options.configVolume?.trim() || CLAUDE_DEFAULT_CONFIG_VOLUME;
   /** The last real plan reading (from a Refresh), shown on normal loads so they cost nothing. */
-  let lastPlan: { snapshot: ProviderQuotaSnapshot; at: number } | null = null;
-  const lastPlanIfCurrent = (): ProviderQuotaSnapshot | null => {
+  // In memory unless the relay passes a store that survives restarts (ctx.rememberedPlan).
+  let memoryPlan: { snapshot: ProviderQuotaSnapshot; at: number } | null = null;
+  const memoryStore: RememberedPlanStore = {
+    get: () => memoryPlan,
+    set: (value) => {
+      memoryPlan = value;
+    }
+  };
+  const lastPlanIfCurrent = (plans: RememberedPlanStore): ProviderQuotaSnapshot | null => {
+    const lastPlan = plans.get();
     if (!lastPlan || Date.now() - lastPlan.at > LAST_PLAN_MAX_AGE_MS) {
       return null;
     }
@@ -145,6 +154,7 @@ export function createClaudeProviderAdapter(
 
     async getQuotaSnapshot(ctx: ProviderQuotaContext): Promise<ProviderQuotaSnapshot> {
       const fetchedAt = new Date().toISOString();
+      const plans = ctx.rememberedPlan ?? memoryStore;
       if (ctx.runtimeMode !== "docker-acp") {
         return {
           status: "unsupported",
@@ -202,7 +212,7 @@ export function createClaudeProviderAdapter(
               : "Anthropic's usage endpoint failed.";
       }
       if (!ctx.refresh) {
-        const remembered = lastPlanIfCurrent();
+        const remembered = lastPlanIfCurrent(plans);
         if (remembered) {
           return {
             ...remembered,
@@ -241,7 +251,10 @@ export function createClaudeProviderAdapter(
           // Only on Refresh: one short turn first, so Claude Code has plan limits to report.
           warmUp: Boolean(ctx.refresh),
           timeoutMs: ctx.refresh ? 120_000 : 30_000,
-          onRateLimit: (info) => reported.push(info)
+          onRateLimit: (info) => {
+            reported.push(info);
+            ctx.onRateLimit?.(info);
+          }
         });
         const parsed = parseClaudeUsageMarkdown(markdown);
         if (parsed.groups.length === 0 && reported.length > 0) {
@@ -260,7 +273,7 @@ export function createClaudeProviderAdapter(
               .map((bucket) => bucket.label)
               .join(", ")}).`
           };
-          lastPlan = { snapshot, at: Date.now() };
+          plans.set({ snapshot, at: Date.now() });
           return snapshot;
         }
         if (parsed.groups.length === 0) {
@@ -291,7 +304,7 @@ export function createClaudeProviderAdapter(
             ? "From Claude Code's /usage after one short turn on the cheapest model (it counts a little against your limits)."
             : "From Claude Code's /usage (no model tokens used)."
         };
-        lastPlan = { snapshot, at: Date.now() };
+        plans.set({ snapshot, at: Date.now() });
         return snapshot;
       } catch (error) {
         return {

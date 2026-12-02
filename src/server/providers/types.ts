@@ -1,4 +1,5 @@
 import type {
+  AgentRateLimitInfo,
   ProviderMeta,
   ProviderQuotaResponse,
   ProviderSettingFieldSchema,
@@ -95,6 +96,18 @@ export interface ProviderQuotaContext {
   signal?: AbortSignal;
   /** The user pressed Refresh (an adapter may then do costlier work, e.g. Claude's warm-up turn). */
   refresh?: boolean;
+  /**
+   * Limits the agent reported while answering this request (Claude's Refresh turn). The relay
+   * stores them like limits from real turns, so later loads don't fall back to older ones.
+   */
+  onRateLimit?: (info: AgentRateLimitInfo) => void;
+  /** The last full plan reading, kept by the relay across restarts. */
+  rememberedPlan?: RememberedPlanStore;
+}
+
+export interface RememberedPlanStore {
+  get(): { snapshot: ProviderQuotaSnapshot; at: number } | null;
+  set(value: { snapshot: ProviderQuotaSnapshot; at: number }): void;
 }
 
 export type ProviderQuotaSnapshot = Omit<
