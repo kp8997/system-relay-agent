@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AttachedResource, SessionMode } from "../shared/chat.js";
 import { proxyUrlWithIdentity } from "./egressGate.js";
+import { CONTAINER_BROKER_DIR, CONTAINER_BROKER_SOCKET } from "./relayBroker.js";
 import { StdioAcpRuntime, type AgentRuntime, type BuildAcpProcessSpec } from "./acpRuntime.js";
 import {
   createAgyProviderAdapter,
@@ -83,6 +84,10 @@ export interface SandboxConfig {
   extraNetworksFor?: (sessionId: string) => string[];
   /** Plan 23 D: false = ignore repos' `.relay/services.json` (SANDBOX_REPO_SERVICES=off). */
   repoServices?: boolean;
+  /** Plan 28: Docker volume for the relay broker socket mounted read-only; null = disabled. */
+  brokerVolume?: string | null;
+  /** Plan 28: signs each sandbox's broker bearer token (`<sessionId>:<hmac>`). */
+  brokerIdentity?: { bearerFor(sessionId: string): string };
 }
 
 export const CONTAINER_PACKAGE_STORE_DIR = "/pnpm-store";
@@ -482,6 +487,22 @@ export function buildDockerSandboxArgs(
       ]
     : [];
 
+  const brokerVolume = options.brokerVolume
+    ? assertNonFlagOption(options.brokerVolume, "brokerVolume")
+    : null;
+  const brokerArgs =
+    brokerVolume && options.brokerIdentity && sessionId
+      ? [
+          "-v",
+          `${brokerVolume}:${CONTAINER_BROKER_DIR}:ro`,
+          "-e",
+          `RELAY_BROKER_SOCKET=${CONTAINER_BROKER_SOCKET}`,
+          // Token travels via spawn env only, never in docker argv (same pattern as GH_TOKEN).
+          "-e",
+          "RELAY_BROKER_TOKEN"
+        ]
+      : [];
+
   return [
     "run",
     "--rm",
@@ -518,6 +539,7 @@ export function buildDockerSandboxArgs(
     "XDG_STATE_HOME=/tmp/.local/state",
     ...cacheArgs,
     ...packageStoreArgs,
+    ...brokerArgs,
     ...ghEnvArgs,
     ...secretEnvArgs,
     ...adapterEnvArgs,
@@ -592,7 +614,11 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
       },
       target
     );
-    const needsEnv = Boolean(normalizedGhToken) || secretNames.length > 0;
+    const brokerToken =
+      effectiveOptions.brokerVolume && effectiveOptions.brokerIdentity && input.sessionId
+        ? effectiveOptions.brokerIdentity.bearerFor(input.sessionId)
+        : undefined;
+    const needsEnv = Boolean(normalizedGhToken) || Boolean(brokerToken) || secretNames.length > 0;
     return {
       command: dockerBin,
       args,
@@ -601,6 +627,7 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
             env: {
               ...process.env,
               ...(normalizedGhToken ? { GH_TOKEN: normalizedGhToken } : {}),
+              ...(brokerToken ? { RELAY_BROKER_TOKEN: brokerToken } : {}),
               ...providerSecrets
             }
           }

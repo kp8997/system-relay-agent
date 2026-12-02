@@ -44,13 +44,14 @@ RUN npm install -g --no-audit --no-fund "playwright@${PLAYWRIGHT_VERSION}" "@pla
   && rm -rf /var/lib/apt/lists/* \
   && chmod -R a+rX /ms-playwright
 COPY docker/relay-verify.mjs /usr/local/bin/relay-verify
-RUN chmod 0755 /usr/local/bin/relay-verify
+COPY docker/relay-ctl.mjs /usr/local/bin/relay-ctl
+RUN chmod 0755 /usr/local/bin/relay-verify /usr/local/bin/relay-ctl
 # Agent-written specs import @playwright/test from the global install.
 ENV NODE_PATH=/usr/local/lib/node_modules
 
 RUN groupadd --gid "${AGENT_GID}" relay-agent \
   && useradd --uid "${AGENT_UID}" --gid "${AGENT_GID}" --create-home --home-dir /home/relay-agent --shell /bin/bash relay-agent \
-  && mkdir -p /home/relay-agent/.gemini /home/relay-agent/.gemini/config/skills /home/relay-agent/.claude/skills /workspace/repos /workspace/context /workspace/uploaded_documents /pnpm-store /toolbox \
+  && mkdir -p /home/relay-agent/.gemini /home/relay-agent/.gemini/config/skills /home/relay-agent/.claude/skills /workspace/repos /workspace/context /workspace/uploaded_documents /pnpm-store /toolbox /run/relay-broker \
   && touch /pnpm-store/.relay-store /toolbox/.relay-toolbox \
   && chown -R "${AGENT_UID}:${AGENT_GID}" /home/relay-agent /workspace /pnpm-store /toolbox
 

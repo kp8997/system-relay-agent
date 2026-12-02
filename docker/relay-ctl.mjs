@@ -1,0 +1,341 @@
+#!/usr/bin/env node
+/*
+ * relay-ctl: CLI for sandboxed agents to query the relay broker (Plan 28).
+ *
+ * Talks to the relay over RELAY_BROKER_SOCKET (/run/relay-broker/broker.sock)
+ * using RELAY_BROKER_TOKEN (<sessionId>:<hmac>). Zero external dependencies.
+ */
+import http from "node:http";
+
+const DEFAULT_SOCKET = "/run/relay-broker/broker.sock";
+
+const HELP_TEXT = `Usage: relay-ctl <command> [args] [options]
+
+Commands:
+  status                                  Show session scope and broker status
+  tasks [--all] [--state S] [--limit N]   List tasks (default: active repo)
+  task <id>                               Show task details and run history
+  task run <id>                           Trigger a task run (PR D)
+  task stop <id>                          Stop a running task (PR D)
+  verifications [--all] [--session ID] [--task ID] [--state S] [--limit N]
+                                          List verification jobs
+  verification <id>                       Show verification steps, errors, and media
+  verify run [--video]                    Start verification for this session (PR D)
+  sessions [--all] [--limit N]            List sessions
+  session <id> [--limit N]                Show recent messages and approvals
+  logs [target] [--tail N] [--since D]    Tail allowlisted relay container logs (PR C)
+  monitor                                 Show host/container monitor snapshot (PR C)
+  backups [--limit N]                     Show backup status and jobs (PR C)
+  providers                               Show non-secret provider status/quota (PR C)
+
+Options:
+  --json                                  Print raw JSON response
+  -h, --help                              Show this help
+`;
+
+function parseArgs(argv) {
+  const positionals = [];
+  const flags = new Map();
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") {
+      flags.set("help", true);
+    } else if (arg === "--json" || arg === "--all" || arg === "--video") {
+      flags.set(arg.slice(2), true);
+    } else if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      if (eq >= 0) {
+        flags.set(arg.slice(2, eq), arg.slice(eq + 1));
+      } else if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) {
+        flags.set(arg.slice(2), argv[i + 1]);
+        i += 1;
+      } else {
+        throw new Error(`Missing value for ${arg}`);
+      }
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { positionals, flags };
+}
+
+function buildQuery(entries) {
+  const params = new URLSearchParams();
+  for (const [key, value] of entries) {
+    if (value !== undefined && value !== null && value !== "") {
+      params.set(key, String(value));
+    }
+  }
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
+}
+
+function resolveRoute(positionals, flags) {
+  const [cmd, sub, rest] = positionals;
+  const flagStr = (key) => {
+    const val = flags.get(key);
+    return typeof val === "string" ? val : undefined;
+  };
+  const allFlag = flags.get("all") ? "1" : undefined;
+
+  switch (cmd) {
+    case "status":
+      return { method: "GET", path: "/broker/health", view: "status" };
+    case "tasks":
+      return {
+        method: "GET",
+        path: `/broker/tasks${buildQuery([
+          ["all", allFlag],
+          ["state", flagStr("state")],
+          ["limit", flagStr("limit")]
+        ])}`,
+        view: "tasks"
+      };
+    case "task":
+      if (!sub) throw new Error("Usage: relay-ctl task <id> | task run <id> | task stop <id>");
+      if (sub === "run") {
+        if (!rest) throw new Error("Usage: relay-ctl task run <id>");
+        return { method: "POST", path: `/broker/tasks/${encodeURIComponent(rest)}/run`, view: "json" };
+      }
+      if (sub === "stop") {
+        if (!rest) throw new Error("Usage: relay-ctl task stop <id>");
+        return { method: "POST", path: `/broker/tasks/${encodeURIComponent(rest)}/stop`, view: "json" };
+      }
+      return { method: "GET", path: `/broker/tasks/${encodeURIComponent(sub)}`, view: "task" };
+    case "verifications":
+      return {
+        method: "GET",
+        path: `/broker/verifications${buildQuery([
+          ["all", allFlag],
+          ["sessionId", flagStr("session")],
+          ["taskId", flagStr("task")],
+          ["state", flagStr("state")],
+          ["limit", flagStr("limit")]
+        ])}`,
+        view: "verifications"
+      };
+    case "verification":
+      if (!sub) throw new Error("Usage: relay-ctl verification <id>");
+      return { method: "GET", path: `/broker/verifications/${encodeURIComponent(sub)}`, view: "verification" };
+    case "verify":
+      if (sub !== "run") throw new Error("Usage: relay-ctl verify run [--video]");
+      return {
+        method: "POST",
+        path: "/broker/verify/run",
+        body: { kind: flags.get("video") ? "video" : "screenshots" },
+        view: "json"
+      };
+    case "sessions":
+      return {
+        method: "GET",
+        path: `/broker/sessions${buildQuery([
+          ["all", allFlag],
+          ["limit", flagStr("limit")]
+        ])}`,
+        view: "sessions"
+      };
+    case "session":
+      if (!sub) throw new Error("Usage: relay-ctl session <id> [--limit N]");
+      return {
+        method: "GET",
+        path: `/broker/sessions/${encodeURIComponent(sub)}/messages${buildQuery([
+          ["limit", flagStr("limit")]
+        ])}`,
+        view: "session"
+      };
+    case "logs":
+      return {
+        method: "GET",
+        path: `/broker/logs${buildQuery([
+          ["target", sub],
+          ["tail", flagStr("tail")],
+          ["since", flagStr("since")]
+        ])}`,
+        view: "json"
+      };
+    case "monitor":
+      return { method: "GET", path: "/broker/monitor", view: "json" };
+    case "backups":
+      return {
+        method: "GET",
+        path: `/broker/backups${buildQuery([["limit", flagStr("limit")]])}`,
+        view: "json"
+      };
+    case "providers":
+      return { method: "GET", path: "/broker/providers", view: "json" };
+    default:
+      throw new Error(`Unknown command "${cmd ?? ""}". Run "relay-ctl --help" for usage.`);
+  }
+}
+
+function callBroker(socketPath, token, route) {
+  const payload = route.body !== undefined ? JSON.stringify(route.body) : null;
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/json",
+    ...(payload !== null
+      ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) }
+      : {})
+  };
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { socketPath, path: route.path, method: route.method, headers },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let parsed;
+          try {
+            parsed = text ? JSON.parse(text) : {};
+          } catch {
+            parsed = { raw: text };
+          }
+          resolve({ status: res.statusCode ?? 500, body: parsed });
+        });
+      }
+    );
+    req.on("error", reject);
+    if (payload !== null) {
+      req.write(payload);
+    }
+    req.end();
+  });
+}
+
+function formatText(view, data) {
+  switch (view) {
+    case "status":
+      return [
+        `Session: ${data.sessionId}`,
+        `Repo: ${data.repoName ?? "(context-only)"}`,
+        `Autonomy: ${data.autonomy}`,
+        `Admin diagnostics: ${data.adminGranted ? "yes" : "no"}`
+      ].join("\n");
+    case "tasks": {
+      const tasks = data.tasks ?? [];
+      if (tasks.length === 0) return "No tasks found.";
+      return tasks
+        .map(
+          (t) =>
+            `${t.id}  [${t.state}]  ${t.repo ?? "-"}  autonomy=${t.autonomy}  verify=${t.verify}  ${t.title}${t.lastError ? `  err=${t.lastError}` : ""}`
+        )
+        .join("\n");
+    }
+    case "task": {
+      const t = data.task;
+      const runs = data.runs ?? [];
+      const lines = [
+        `Task ${t.id}: ${t.title}`,
+        `State: ${t.state} | Repo: ${t.repo ?? "-"} | Autonomy: ${t.autonomy} | Verify: ${t.verify} | Attempts: ${t.attempts}`
+      ];
+      if (t.lastError) lines.push(`Last error: ${t.lastError}`);
+      lines.push(`Runs (${runs.length}):`);
+      for (const r of runs) {
+        lines.push(
+          `  #${r.attempt} [${r.state}] session=${r.sessionId ?? "-"} started=${r.startedAt}${r.error ? ` error=${r.error}` : ""}${r.summary ? ` summary=${r.summary}` : ""}`
+        );
+      }
+      return lines.join("\n");
+    }
+    case "verifications": {
+      const jobs = data.jobs ?? [];
+      if (jobs.length === 0) return "No verification jobs found.";
+      return jobs
+        .map(
+          (j) =>
+            `${j.id}  [${j.state}]  ${j.repoName}  kind=${j.kind}  session=${j.sessionId}${j.error ? `  err=${j.error}` : ""}`
+        )
+        .join("\n");
+    }
+    case "verification": {
+      const j = data.job;
+      const media = data.media ?? [];
+      const lines = [
+        `Verification ${j.id} [${j.state}] (${j.kind}) repo=${j.repoName} session=${j.sessionId}`
+      ];
+      if (j.commitSha) lines.push(`Commit: ${j.commitSha}`);
+      if (j.error) lines.push(`Error: ${j.error}`);
+      lines.push(`Steps (${(j.steps ?? []).length}):`);
+      for (const s of j.steps ?? []) {
+        lines.push(`  - ${s.name}: ${s.status} (${s.durationMs}ms)${s.detail ? `\n    ${s.detail}` : ""}`);
+      }
+      if (media.length > 0) {
+        lines.push(`Media (${media.length}):`);
+        for (const m of media) {
+          lines.push(`  - ${m.filename} (${m.kind}, ${m.sizeBytes} bytes)`);
+        }
+      }
+      return lines.join("\n");
+    }
+    case "sessions": {
+      const sessions = data.sessions ?? [];
+      if (sessions.length === 0) return "No sessions found.";
+      return sessions
+        .map(
+          (s) =>
+            `${s.id}  ${s.repoName ?? "(context-only)"}  ${s.providerId}  autonomy=${s.autonomy}  updated=${s.updatedAt}  ${s.title}`
+        )
+        .join("\n");
+    }
+    case "session": {
+      const s = data.session;
+      const messages = data.messages ?? [];
+      const approvals = data.approvals ?? [];
+      const lines = [
+        `Session ${s.id}: ${s.title} (${s.repoName ?? "context-only"}, ${s.providerId}, autonomy=${s.autonomy})`,
+        `Messages (${messages.length}):`
+      ];
+      for (const m of messages) {
+        lines.push(`  [${m.role} ${m.createdAt}] ${m.content}`);
+      }
+      if (approvals.length > 0) {
+        lines.push(`Recent approvals (${approvals.length}):`);
+        for (const a of approvals) {
+          lines.push(`  - ${a.toolName} (tier ${a.tier}, ${a.status}): ${a.title}`);
+        }
+      }
+      return lines.join("\n");
+    }
+    default:
+      return JSON.stringify(data, null, 2);
+  }
+}
+
+async function main() {
+  const { positionals, flags } = parseArgs(process.argv.slice(2));
+  if (flags.get("help") || positionals.length === 0) {
+    process.stdout.write(HELP_TEXT);
+    return;
+  }
+
+  const token = process.env.RELAY_BROKER_TOKEN?.trim();
+  if (!token) {
+    process.stderr.write("relay-ctl: RELAY_BROKER_TOKEN is not set (broker disabled for this session)\n");
+    process.exitCode = 1;
+    return;
+  }
+
+  const socketPath = process.env.RELAY_BROKER_SOCKET?.trim() || DEFAULT_SOCKET;
+  const route = resolveRoute(positionals, flags);
+  const { status, body } = await callBroker(socketPath, token, route);
+  const asJson = Boolean(flags.get("json"));
+
+  if (status < 200 || status >= 300) {
+    if (asJson) {
+      process.stderr.write(`${JSON.stringify(body, null, 2)}\n`);
+    } else {
+      const msg = typeof body?.message === "string" ? body.message : JSON.stringify(body);
+      process.stderr.write(`relay-ctl: HTTP ${status} (${body?.error ?? "error"}): ${msg}\n`);
+    }
+    process.exitCode = 1;
+    return;
+  }
+
+  process.stdout.write(`${asJson ? JSON.stringify(body, null, 2) : formatText(route.view, body)}\n`);
+}
+
+main().catch((error) => {
+  process.stderr.write(`relay-ctl: ${error instanceof Error ? error.message : String(error)}\n`);
+  process.exitCode = 1;
+});

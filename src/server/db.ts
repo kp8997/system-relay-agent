@@ -271,6 +271,26 @@ export interface UpsertArtifactInput {
   sourceHash: string;
 }
 
+export interface BrokerAuditRecord {
+  id: string;
+  sessionId: string;
+  repoName: string | null;
+  action: string;
+  scope: string;
+  outcome: string;
+  detail: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface RecordBrokerAuditInput {
+  sessionId: string;
+  repoName: string | null;
+  action: string;
+  scope: string;
+  outcome: string;
+  detail?: Record<string, unknown>;
+}
+
 export interface ListArtifactsOptions {
   sessionId?: string;
   query?: string;
@@ -344,7 +364,13 @@ export interface RelayDatabase {
   createVerificationJob(input: { sessionId: string; taskId: string | null; repoName: string; kind: VerificationKind }): VerificationJobRecord;
   updateVerificationJob(id: string, patch: Partial<Pick<VerificationJobRecord, "state" | "commitSha" | "steps" | "error" | "startedAt" | "endedAt">>): VerificationJobRecord | null;
   getVerificationJob(id: string): VerificationJobRecord | null;
-  listVerificationJobs(filter: { sessionId?: string; taskId?: string; states?: VerificationState[] }): VerificationJobRecord[];
+  listVerificationJobs(filter: {
+    sessionId?: string;
+    taskId?: string;
+    repoName?: string;
+    states?: VerificationState[];
+    limit?: number;
+  }): VerificationJobRecord[];
   addVerificationMedia(input: { jobId: string; sessionId: string; taskId: string | null; commitSha: string | null; kind: "screenshot" | "video"; filename: string; localPath: string; sizeBytes: number }): VerificationMediaRecord;
   getVerificationMedia(id: string): (VerificationMediaRecord & { localPath: string }) | null;
   setVerificationMediaDrive(id: string, driveFileId: string, driveUrl: string): void;
@@ -382,7 +408,11 @@ export interface RelayDatabase {
     decision: ApprovalDecision
   ): ResolveApprovalOutcome;
   listPendingApprovals(sessionId: string): ApprovalRecord[];
+  listSessionApprovals(sessionId: string, limit?: number): ApprovalRecord[];
   expirePendingApprovals(sessionId: string): ApprovalRecord[];
+  recordBrokerAudit(input: RecordBrokerAuditInput): BrokerAuditRecord;
+  listBrokerAudit(options?: { sessionId?: string; limit?: number }): BrokerAuditRecord[];
+  pruneBrokerAuditBefore(isoTimestamp: string): number;
   isToolApprovedForSession(sessionId: string, toolName: string): boolean;
   approveToolForSession(sessionId: string, toolName: string): void;
   hasEgressHostGrant(repoName: string, host: string): boolean;
@@ -878,6 +908,24 @@ const AUXILIARY_TABLES_SQL = `
     message_id TEXT,
     created_at TEXT NOT NULL
   );
+
+  -- Plan 28: broker request audit log (kept bounded via pruneBrokerAuditBefore).
+  CREATE TABLE IF NOT EXISTS broker_audit (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    repo_name TEXT,
+    action TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_broker_audit_created
+    ON broker_audit(created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_broker_audit_session
+    ON broker_audit(session_id, created_at DESC);
 ${STORAGE_JOBS_TABLE_SQL}
 `;
 
@@ -2560,6 +2608,34 @@ export function createDatabase(dbPath: string): RelayDatabase {
     WHERE session_id = ? AND status = 'pending'
     ORDER BY rowid ASC
   `);
+  const listSessionApprovalsStmt = db.prepare(`
+    SELECT id, session_id, tool_name, tier, title, detail_json, status, decision, created_at, resolved_at
+    FROM approvals
+    WHERE session_id = ?
+    ORDER BY created_at DESC, rowid DESC
+    LIMIT ?
+  `);
+  const insertBrokerAuditStmt = db.prepare(`
+    INSERT INTO broker_audit (id, session_id, repo_name, action, scope, outcome, detail_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const listBrokerAuditStmt = db.prepare(`
+    SELECT id, session_id, repo_name, action, scope, outcome, detail_json, created_at
+    FROM broker_audit
+    ORDER BY created_at DESC, rowid DESC
+    LIMIT ?
+  `);
+  const listBrokerAuditBySessionStmt = db.prepare(`
+    SELECT id, session_id, repo_name, action, scope, outcome, detail_json, created_at
+    FROM broker_audit
+    WHERE session_id = ?
+    ORDER BY created_at DESC, rowid DESC
+    LIMIT ?
+  `);
+  const pruneBrokerAuditStmt = db.prepare(`
+    DELETE FROM broker_audit
+    WHERE created_at < ?
+  `);
   const expirePendingApprovalsStmt = db.prepare(`
     UPDATE approvals
     SET status = 'expired', resolved_at = ?
@@ -3725,7 +3801,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     listVerificationJobs(filter) {
       const clauses: string[] = [];
-      const params: string[] = [];
+      const params: Array<string | number> = [];
       if (filter.sessionId) {
         clauses.push("session_id = ?");
         params.push(filter.sessionId);
@@ -3734,13 +3810,24 @@ export function createDatabase(dbPath: string): RelayDatabase {
         clauses.push("task_id = ?");
         params.push(filter.taskId);
       }
+      if (filter.repoName) {
+        clauses.push("repo_name = ?");
+        params.push(filter.repoName);
+      }
       if (filter.states && filter.states.length > 0) {
         clauses.push(`state IN (${filter.states.map(() => "?").join(", ")})`);
         params.push(...filter.states);
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const limitClause =
+        filter.limit !== undefined
+          ? (() => {
+              params.push(Math.min(200, Math.max(1, Math.trunc(filter.limit))));
+              return " LIMIT ?";
+            })()
+          : "";
       const rows = db
-        .prepare(`SELECT id FROM verification_jobs ${where} ORDER BY created_at DESC`)
+        .prepare(`SELECT id FROM verification_jobs ${where} ORDER BY created_at DESC${limitClause}`)
         .all(...params) as Array<{ id: string }>;
       return rows.map((row) => fetchVerificationJob(row.id)!).filter(Boolean);
     },
@@ -4089,8 +4176,67 @@ export function createDatabase(dbPath: string): RelayDatabase {
     listPendingApprovals(sessionId: string): ApprovalRecord[] {
       return (listPendingApprovalsStmt.all(sessionId) as ApprovalRow[]).map(mapApprovalRow);
     },
+    listSessionApprovals(sessionId: string, limit = 20): ApprovalRecord[] {
+      const clamped = Math.min(100, Math.max(1, Math.trunc(limit)));
+      return (listSessionApprovalsStmt.all(sessionId, clamped) as ApprovalRow[]).map(mapApprovalRow);
+    },
     expirePendingApprovals(sessionId: string): ApprovalRecord[] {
       return expirePendingApprovalsTx(sessionId);
+    },
+    recordBrokerAudit(input: RecordBrokerAuditInput): BrokerAuditRecord {
+      const id = randomUUID();
+      const createdAt = new Date().toISOString();
+      const detail = input.detail ?? {};
+      insertBrokerAuditStmt.run(
+        id,
+        input.sessionId,
+        input.repoName,
+        input.action,
+        input.scope,
+        input.outcome,
+        JSON.stringify(detail),
+        createdAt
+      );
+      return {
+        id,
+        sessionId: input.sessionId,
+        repoName: input.repoName,
+        action: input.action,
+        scope: input.scope,
+        outcome: input.outcome,
+        detail,
+        createdAt
+      };
+    },
+    listBrokerAudit(options?: { sessionId?: string; limit?: number }): BrokerAuditRecord[] {
+      const limit = Math.min(500, Math.max(1, Math.trunc(options?.limit ?? 50)));
+      const rows = (
+        options?.sessionId
+          ? listBrokerAuditBySessionStmt.all(options.sessionId, limit)
+          : listBrokerAuditStmt.all(limit)
+      ) as Array<{
+        id: string;
+        session_id: string;
+        repo_name: string | null;
+        action: string;
+        scope: string;
+        outcome: string;
+        detail_json: string;
+        created_at: string;
+      }>;
+      return rows.map((row) => ({
+        id: row.id,
+        sessionId: row.session_id,
+        repoName: row.repo_name,
+        action: row.action,
+        scope: row.scope,
+        outcome: row.outcome,
+        detail: JSON.parse(row.detail_json) as Record<string, unknown>,
+        createdAt: row.created_at
+      }));
+    },
+    pruneBrokerAuditBefore(isoTimestamp: string): number {
+      return pruneBrokerAuditStmt.run(isoTimestamp).changes;
     },
     isToolApprovedForSession(sessionId: string, toolName: string): boolean {
       const row = getApprovedToolStmt.get(sessionId, toolName) as { present: number } | undefined;

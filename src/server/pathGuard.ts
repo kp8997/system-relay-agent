@@ -427,6 +427,28 @@ function isReadOnlyGitCommand(command: string): boolean {
   return true;
 }
 
+/**
+ * Plan 28: single-command read-only `relay-ctl` calls classify as Tier 0 (`read`), while
+ * mutating subcommands (`verify run`, `task run|stop`) and chained shell expressions stay Tier 1+.
+ */
+export function isReadOnlyRelayCtlCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (/[;&|><`$\n\r()]/.test(trimmed) || /\.\.(?:\/|\s|$)/.test(trimmed)) {
+    return false;
+  }
+  if (/^relay-ctl\s+(?:--help|-h)$/.test(trimmed)) {
+    return true;
+  }
+  if (
+    /^relay-ctl\s+(?:status|tasks|verifications|verification|sessions|session|logs|monitor|backups|providers)(?:\s|$)/.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+  return /^relay-ctl\s+task\s+(?!(?:run|stop)(?:\s|$))[A-Za-z0-9._-]+(?:\s+--json)?$/.test(trimmed);
+}
+
 function isMutatingShellCommand(command: string): boolean {
   return /(^|[;&|\s])(touch|mkdir|tee|cp|mv|chmod|chown|truncate|sed\s+-i|perl\s+-i)\s|[>]{1,2}/i.test(
     command
@@ -888,7 +910,7 @@ export function classifyPermissionRequest(
   } else if (explicitReadTool) {
     tier = 0;
     accessMode = "read";
-  } else if (isShellTool && command && isReadOnlyGitCommand(command)) {
+  } else if (isShellTool && command && (isReadOnlyGitCommand(command) || isReadOnlyRelayCtlCommand(command))) {
     tier = 0;
     accessMode = "read";
   } else if (explicitWriteTool) {

@@ -446,3 +446,62 @@ describe("commands with parent paths", () => {
   });
 });
 
+describe("relay-ctl Path Guard classification (plan 28)", () => {
+  const run = (command: string, scope: SessionPathScope) =>
+    classifyPermissionRequest({ toolCall: { toolName: "run_command", kind: "execute", rawInput: { command } } }, scope);
+
+  it("classifies clean read-only relay-ctl commands as Tier 0 allow", () => {
+    const { roots } = createWorkspaceFixtures();
+    const repoScope: SessionPathScope = { roots, repoName: "app-a", attachedResources: [] };
+    const contextScope: SessionPathScope = {
+      roots,
+      repoName: null,
+      attachedResources: [{ zone: "context", path: "team-a/patterns", kind: "directory" }]
+    };
+
+    for (const cmd of [
+      "relay-ctl --help",
+      "relay-ctl status",
+      "relay-ctl status --json",
+      "relay-ctl tasks --state failed --limit 10",
+      "relay-ctl task task-123",
+      "relay-ctl task task_123 --json",
+      "relay-ctl verifications",
+      "relay-ctl verification job-456",
+      "relay-ctl sessions",
+      "relay-ctl session sess-789 --limit 20",
+      "relay-ctl logs app --tail 100",
+      "relay-ctl monitor",
+      "relay-ctl backups",
+      "relay-ctl providers"
+    ]) {
+      const res = run(cmd, repoScope);
+      expect(res.action, cmd).toBe("allow");
+      expect(res.tier, cmd).toBe(0);
+      expect(res.accessMode, cmd).toBe("read");
+      expect(run(cmd, contextScope).action, `${cmd} (context)`).toBe("allow");
+    }
+  });
+
+  it("keeps mutating and chained relay-ctl commands at Tier 1+ prompt", () => {
+    const { roots } = createWorkspaceFixtures();
+    const scope: SessionPathScope = { roots, repoName: "app-a", attachedResources: [] };
+
+    for (const cmd of [
+      "relay-ctl verify run",
+      "relay-ctl verify run --video",
+      "relay-ctl task run task-123",
+      "relay-ctl task stop task-123",
+      "relay-ctl status && echo hi",
+      "relay-ctl status | cat",
+      "relay-ctl status > out.txt",
+      "relay-ctl task $(whoami)",
+      "relay-ctl status; rm -rf tmp"
+    ]) {
+      const res = run(cmd, scope);
+      expect(res.action, cmd).toBe("prompt");
+      expect(res.tier, cmd).toBeGreaterThanOrEqual(1);
+    }
+  });
+});
+
