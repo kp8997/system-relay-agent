@@ -211,7 +211,8 @@ const JOB_LABELS: Record<string, string> = {
   restore_test: "Restore test",
   archive_session: "Archive session",
   restore_session: "Restore session",
-  backup_attachment: "Image backup"
+  backup_attachment: "Image backup",
+  backup_conversations: "Conversation backup"
 };
 
 function formatWhen(iso: string): string {

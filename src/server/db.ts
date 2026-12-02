@@ -70,6 +70,7 @@ import {
 } from "../shared/chat.js";
 import { createStorageJobStore, STORAGE_JOBS_TABLE_SQL, type StorageJobStore } from "./storage/jobStore.js";
 import { createSessionArchiveStore, type SessionArchiveStore } from "./storage/sessionArchiveStore.js";
+import { createConversationBackupStore, type ConversationBackupStore } from "./storage/conversationBackups.js";
 
 /** Plan 23: which `.relay/` sandbox file an approval is for. */
 export type RepoSandboxKind = "image" | "services";
@@ -286,6 +287,8 @@ export interface RelayDatabase {
   storageJobs: StorageJobStore;
   /** Plan 21: archiving sessions' events (and, through the worker, their agent files). */
   sessionArchive: SessionArchiveStore;
+  /** Plan 27: which conversations are in the bucket, and as of what. */
+  conversationBackups: ConversationBackupStore;
   createSession(input: CreateSessionInput): SessionRecord;
   updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null;
   listSessions(options?: ListSessionsOptions): SessionRecord[];
@@ -3249,6 +3252,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     storageJobs: createStorageJobStore(db),
     sessionArchive: createSessionArchiveStore(db),
+    conversationBackups: createConversationBackupStore(db),
     createSession(input: CreateSessionInput): SessionRecord {
       const id = randomUUID();
       const now = new Date().toISOString();
