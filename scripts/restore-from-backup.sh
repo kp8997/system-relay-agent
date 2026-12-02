@@ -145,7 +145,6 @@ target_for_part() {
   case "$1" in
     uploaded_documents) printf '%s' "${WORKSPACE_ROOT}/uploaded_documents" ;;
     session_attachments) printf '%s' "${WORKSPACE_ROOT}/session_attachments" ;;
-    context) printf '%s' "${WORKSPACE_ROOT}/context" ;;
     skills) printf '%s' "$SKILLS_ROOT" ;;
     *) return 1 ;;
   esac
@@ -174,3 +173,15 @@ fi
 
 echo
 echo "Restored ${restored} item(s) from ${DATE}. Next: clone repos into ${WORKSPACE_ROOT}/repos and deploy."
+
+# Plan 26: skills installed from GitHub aren't in the backup, only the install list (and skills
+# added locally). Reinstall them from the app's Skills screen, or with scripts/install-skills.sh.
+MANIFEST="${SKILLS_ROOT}/.relay-skills.json"
+if [[ -r "$MANIFEST" ]]; then
+  repos="$(grep -o '"sourceRepo": *"[^"]*"' "$MANIFEST" | sed 's/.*"\([^"]*\)"$/\1/' | sort -u)"
+  if [[ -n "$repos" ]]; then
+    echo
+    echo "Reinstall skills from GitHub (Skills → Add from GitHub, or scripts/install-skills.sh <repo>):"
+    printf '  %s\n' $repos
+  fi
+fi

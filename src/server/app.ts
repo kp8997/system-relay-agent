@@ -143,6 +143,7 @@ import {
   DEFAULT_PART_MAX_BYTES,
   removeOrphanedHelpers,
   removeStaleWorkDirs,
+  skillsBackupSelection,
   type Packer
 } from "./storage/backupJobs.js";
 import {
@@ -982,6 +983,13 @@ function createRelayAppWithResolvedRuntime(
           })
         : null;
   const partMaxBytes = storageConfig?.partMaxBytes ?? DEFAULT_PART_MAX_BYTES;
+  /** What each agent leaves out of its volume's backup (plan 26), by volume name. */
+  const volumeBackupExcludes = (volume: string): string[] =>
+    providerRegistry
+      .list()
+      .map((summary) => agentStorageFor(summary.id))
+      .filter((storage) => storage?.volume === volume)
+      .flatMap((storage) => storage?.backupExclude ?? []);
   /** Every agent home volume, once each (plan 20's adapter storage convention). */
   const backupVolumes = (): string[] =>
     backupPacker
@@ -1042,11 +1050,17 @@ function createRelayAppWithResolvedRuntime(
       }),
       ...(backupPacker
         ? {
-            backup_volume: createVolumeBackupHandler({ pack: backupPacker, maxBytes: partMaxBytes, tempDir: storageWorkDir })
+            backup_volume: createVolumeBackupHandler({
+              pack: backupPacker,
+              maxBytes: partMaxBytes,
+              tempDir: storageWorkDir,
+              selectFor: (volume) => ({ except: volumeBackupExcludes(volume) })
+            })
           }
         : {}),
       backup_workspace: createWorkspaceBackupHandler({
         parts: workspaceBackupParts,
+        selectFor: (part, folder) => (part === "skills" ? skillsBackupSelection(folder) : {}),
         ...(backupPacker ? { pack: backupPacker } : {}),
         maxBytes: partMaxBytes,
         tempDir: storageWorkDir
