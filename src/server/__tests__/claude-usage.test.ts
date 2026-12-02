@@ -10,7 +10,9 @@ import {
   parseClaudeOAuthUsage,
   parseClaudeResetText,
   parseClaudeUsageMarkdown,
+  otherKnownWindows,
   pickWarmUpModel,
+  rateLimitBuckets,
   runClaudeUsageProbe
 } from "../providers/claudeUsage.js";
 import { CLAUDE_LIMITS_PENDING_NOTE } from "../providers/claudeProvider.js";
@@ -513,6 +515,46 @@ describe("live rate limits and estimates", () => {
       } finally {
         db.close();
       }
+    });
+  });
+
+  // Plan 26 follow-up: after the weekly reset, Refresh showed only "5-Hour Limit: Unknown".
+  describe("windows without a percentage", () => {
+    const now = Date.parse("2026-12-02T15:13:00Z");
+    const fiveHour: AgentRateLimitInfo = { window: "5h", label: "5-hour limit", utilization: null, resetsAt: "2026-12-02T17:30:00Z", status: "allowed" };
+    const oldWeekly = { window: "weekly" as const, label: "Weekly · all models", utilization: 86, resetsAt: "2026-12-02T12:00:00Z", status: "allowed_warning" as const, seenAt: now - 21 * 3_600_000 };
+
+    it("says a window with no percentage is within the limit", () => {
+      expect(rateLimitBuckets([fiveHour])[0]).toMatchObject({
+        statusLabel: "Within the limit",
+        remainingFraction: null,
+        description: "Claude gives a percentage only when a window nears its limit."
+      });
+      expect(rateLimitBuckets([{ ...fiveHour, status: "allowed_warning" }])[0]).toMatchObject({ statusLabel: "Near the limit" });
+      expect(rateLimitBuckets([{ ...fiveHour, utilization: 99, status: "rejected" }])[0]).toMatchObject({ statusLabel: "Limit reached" });
+    });
+
+    it("keeps the weekly window the Refresh turn didn't report, as a new window once it has reset", () => {
+      expect(otherKnownWindows([fiveHour], [oldWeekly], now)).toEqual([
+        expect.objectContaining({
+          label: "Weekly · all models",
+          window: "weekly",
+          remainingFraction: null,
+          resetAt: null,
+          statusLabel: "Within the limit",
+          description: "Reset 3 h ago; Claude reports it again when it nears the limit."
+        })
+      ]);
+    });
+
+    it("shows an earlier report still in its window with its age", () => {
+      const current = { ...oldWeekly, resetsAt: "2026-12-05T12:00:00Z" };
+      expect(otherKnownWindows([fiveHour], [current], now)[0]).toMatchObject({
+        remainingFraction: 0.14,
+        description: "As of 21 h ago"
+      });
+      // A window the turn did report isn't repeated.
+      expect(otherKnownWindows([fiveHour], [{ ...fiveHour, seenAt: now }], now)).toEqual([]);
     });
   });
 });

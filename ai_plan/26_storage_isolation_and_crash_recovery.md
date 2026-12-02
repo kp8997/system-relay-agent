@@ -162,3 +162,10 @@ even after Refresh, and again after closing and reopening the panel. Three cause
 - Volumes: agy 0.4 MB, Claude 7 KB. Prune removed 20 objects (75 MB).
 - The Monitor's set size (12.0 MiB) still counted the old `session_attachments` part from the
   previous night. It now counts only parts queued in the same run as the database backup.
+
+After that fix, Refresh showed only "5-Hour Limit: Unknown" and no weekly window. The weekly
+window had reset at 12:00 UTC, which correctly dropped its old reading. Claude's limit report
+then named only the 5-hour window, without a percentage: Claude gives one only when a window
+nears its limit. A window with no percentage now reads "Within the limit" (or "Near the limit",
+"Limit reached"). A Refresh also keeps the window it didn't report, from earlier reports: shown
+as a new window ("Reset 3 h ago") once its reset has passed, or with the age of the old reading.

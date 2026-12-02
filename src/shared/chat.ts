@@ -1515,6 +1515,8 @@ export interface ProviderQuotaBucket {
   unit?: string | null;
   resetAt?: string | null;
   description?: string;
+  /** Shown instead of a percentage when there is none, e.g. "Within the limit". */
+  statusLabel?: string;
 }
 
 export interface ProviderQuotaGroup {

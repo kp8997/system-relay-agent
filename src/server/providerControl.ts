@@ -36,6 +36,7 @@ import {
   type ProviderRegistry,
   type ProviderStatusSnapshot
 } from "./providers/index.js";
+import { rateLimitStatusLabel } from "./providers/claudeUsage.js";
 import { buildDockerSandboxArgs, type SandboxConfig } from "./sandboxLauncher.js";
 import { listAllSkills, resolveProviderSkillsDir } from "./skillsManager.js";
 
@@ -333,6 +334,7 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
           limitValue: info.utilization === null ? null : 100,
           unit: "%",
           resetAt: info.resetsAt,
+          ...(rateLimitStatusLabel(info) ? { statusLabel: rateLimitStatusLabel(info) } : {}),
           // Turns don't always carry a percentage, but they always carry a status. Plan 26: say
           // how old the report is; usage only grows until the reset, so an old one reads low.
           description: [
@@ -868,6 +870,7 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
           cachedTier: cachedCaps?.providerMeta?.tier ?? null,
           refresh,
           rememberedPlan,
+          knownRateLimits: [...liveRateLimitsFor(adapter.id).values()],
           onRateLimit: (info) => this.noteRateLimit?.(adapter.id, info)
         });
         const response: ProviderQuotaResponse = withUsageFallback({

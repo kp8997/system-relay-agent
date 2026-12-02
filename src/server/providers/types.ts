@@ -101,6 +101,8 @@ export interface ProviderQuotaContext {
    * stores them like limits from real turns, so later loads don't fall back to older ones.
    */
   onRateLimit?: (info: AgentRateLimitInfo) => void;
+  /** Limits reported before this request (by real turns or earlier Refreshes), with when. */
+  knownRateLimits?: ReadonlyArray<AgentRateLimitInfo & { seenAt: number }>;
   /** The last full plan reading, kept by the relay across restarts. */
   rememberedPlan?: RememberedPlanStore;
 }
