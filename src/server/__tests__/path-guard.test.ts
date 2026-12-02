@@ -8,6 +8,7 @@ import {
   mapWorkspacePathToHost,
   PathGuardError,
   resolveDeepestRealPath,
+  stripDataHeredocs,
   type SessionPathScope
 } from "../pathGuard.js";
 import type { WorkspaceRoots } from "../resources.js";
@@ -355,3 +356,93 @@ describe("Layer 2 canonical realpath Path Guard", () => {
     expect(contextMutateCmd.action).toBe("auto_deny");
   });
 });
+
+// Plan 26 follow-up: the guard refused any command containing "../", including a test file's
+// `import("../providers/x.js")` written through a heredoc. It now resolves where paths lead.
+describe("commands with parent paths", () => {
+  const run = (command: string, scope: SessionPathScope) =>
+    classifyPermissionRequest({ toolCall: { toolName: "Bash", kind: "execute", rawInput: { command } } }, scope);
+  const setup = () => {
+    const { roots, outsideDir } = createWorkspaceFixtures();
+    fs.mkdirSync(path.join(roots.reposRoot, "app-a", "src", "server", "__tests__"), { recursive: true });
+    const scope: SessionPathScope = { roots, repoName: "app-a", attachedResources: [] };
+    return { scope, outsideDir };
+  };
+  const agentCommand = [
+    "cd /workspace/repos/app-a; cat >> src/server/__tests__/x.test.ts <<'EOF'",
+    "it('reads', async () => {",
+    '  const { parse } = await import("../providers/claudeUsage.js");',
+    "  expect(parse).toBeDefined();",
+    "});",
+    "EOF"
+  ].join("\n");
+
+  it("lets the agent write a file whose content mentions ../ (the refused command)", () => {
+    const { scope } = setup();
+    expect(run(agentCommand, scope).action).toBe("prompt");
+    expect(run(agentCommand.replace("cat >> src", "tee -a src").replace("cat >>", "tee -a"), scope).action).toBe("prompt");
+    expect(run("cat <<'EOF' > notes.md\nsee ../README\nEOF", scope).action).toBe("prompt");
+  });
+
+  it("checks heredoc bodies that are run, expanded or piped, as before", () => {
+    const { scope } = setup();
+    const body = "\ncat ../../outside_secret/host-secret.txt\nEOF";
+    // Fed to an interpreter: the body is code.
+    expect(run(`python3 - <<'EOF'${body}`, scope).action).toBe("auto_deny");
+    expect(run(`sh <<'EOF'${body}`, scope).action).toBe("auto_deny");
+    // Unquoted delimiter: $(...) in the body runs.
+    expect(run(`cat > x.txt <<EOF\n$(cat ../../outside_secret/host-secret.txt)\nEOF`, scope).action).toBe("auto_deny");
+    // Output piped on.
+    expect(run(`cat <<'EOF' | sh${body}`, scope).action).toBe("auto_deny");
+    expect(run(`tee x.sh <<'EOF' | sh${body}`, scope).action).toBe("auto_deny");
+    // Never closed: everything is checked.
+    expect(run("cat > x.txt <<'EOF'\n../../outside_secret", scope).action).toBe("auto_deny");
+    // The file written is itself a path.
+    expect(run("cat > ../../outside_secret/x.txt <<'EOF'\nhi\nEOF", scope).action).toBe("auto_deny");
+  });
+
+  it("resolves ../ against the folder the command cd-ed to, and refuses escapes", () => {
+    const { scope } = setup();
+    expect(run("cd /workspace/repos/app-a/src; cat ../README.md", scope).action).toBe("prompt");
+    expect(run("cd /workspace/repos/app-a && cat src/../README.md", scope).action).toBe("prompt");
+    expect(run("cat /workspace/repos/app-a/src/../README.md", scope).action).toBe("prompt");
+
+    for (const escape of [
+      "cat ../../outside_secret/host-secret.txt",
+      "cd /workspace/repos/app-a; cat ../app-b/secret.txt",
+      "cd /workspace/repos/app-a; cd ..; ls",
+      "cd /workspace/repos/app-a/src; cd ../..; ls",
+      "cd /workspace/repos/app-a; cat ../../outside_secret/host-secret.txt",
+      "cat /workspace/repos/app-a/../app-b/secret.txt",
+      "cd /workspace/repos/app-a; (cd ..; ls)",
+      "cd /workspace/repos/app-a; ls $(cd ..; pwd)",
+      "cd /workspace/repos/app-a; cd src; cat ../../app-b/secret.txt",
+      "cd /workspace/repos/app-a; cat ~/../etc/passwd",
+      "cd /workspace/repos/app-a; cat $HOME/../x",
+      "cd /workspace/repos/app-a; cat ../*/secret.txt",
+      "cd /workspace/repos/app-a; cp README.md ../app-b/",
+      "src/../README.md",
+      "cd src; cat ../README.md"
+    ]) {
+      expect(run(escape, scope).action, escape).toBe("auto_deny");
+    }
+  });
+
+  it("refuses a ../ symlink route out of the repo", () => {
+    const { scope, outsideDir } = setup();
+    fs.symlinkSync(outsideDir, path.join(scope.roots.reposRoot, "app-a", "src", "link"));
+    expect(run("cd /workspace/repos/app-a/src; cat link/../link/host-secret.txt", scope).action).toBe("auto_deny");
+    // Text says src/outside_secret (inside); the kernel goes link -> outside_secret -> its parent.
+    expect(run("cd /workspace/repos/app-a/src; cat link/../outside_secret/host-secret.txt", scope).action).toBe("auto_deny");
+    expect(run("cat /workspace/repos/app-a/src/link/../outside_secret/host-secret.txt", scope).action).toBe("auto_deny");
+    // A link the same command could create first.
+    expect(run("cd /workspace/repos/app-a; ln -s / l; cat l/../etc/passwd", scope).action).toBe("auto_deny");
+  });
+
+  it("strips only bodies of heredocs written to a file", () => {
+    expect(stripDataHeredocs("cat > a <<'E'\nsecret ../x\nE\nls")).toBe("cat > a <<'E'\nE\nls");
+    expect(stripDataHeredocs("python3 - <<'E'\n../x\nE")).toBe("python3 - <<'E'\n../x\nE");
+    expect(stripDataHeredocs("cat > a <<-'E'\n../x\n\tE")).toBe("cat > a <<-'E'\n\tE");
+  });
+});
+
