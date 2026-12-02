@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { createRelayApp } from "../app.js";
 import type { ServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
-import { createServerMetricsCollector, type DockerGet } from "../serverMetrics.js";
+import { createServerMetricsCollector, readDisks, type DockerGet } from "../serverMetrics.js";
 import type { ServerMetricsResponse } from "../../shared/serverMetrics.js";
 
 function fakeProc(cpuLine: string): string {
@@ -144,3 +144,28 @@ describe("GET /api/server-metrics", () => {
     }
   });
 });
+
+describe("disk list", () => {
+  it("shows one disk once even when its free space changes between the two reads", () => {
+    const real = fs.statfsSync;
+    let calls = 0;
+    // The second read sees 100 fewer free blocks, as when another process writes meanwhile.
+    const spy = (target: fs.PathLike) => {
+      const stats = real(target);
+      calls += 1;
+      return calls === 1 ? stats : { ...stats, bfree: stats.bfree - 100, bavail: stats.bavail - 100 };
+    };
+    (fs as { statfsSync: unknown }).statfsSync = spy;
+    try {
+      expect(
+        readDisks([
+          { label: "Workspace", path: os.tmpdir() },
+          { label: "Same disk", path: os.tmpdir() }
+        ]).map((disk) => disk.label)
+      ).toEqual(["Workspace"]);
+    } finally {
+      (fs as { statfsSync: unknown }).statfsSync = real;
+    }
+  });
+});
+
