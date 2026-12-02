@@ -443,18 +443,197 @@ function isTier2Command(command: string): boolean {
   );
 }
 
+/** `/workspace/...` paths a command names (traversal is checked separately, see below). */
 function extractCommandWorkspacePaths(command: string): string[] {
   const matches: string[] = [];
-  const tokenRegex = /(?:^|[\s"'=])((?:\/workspace\/[^\s"'`;|&<>]+)|(?:\.\.\/[^\s"'`;|&<>]*)|\.\.(?=$|[\s"'`;|&<>]))/g;
+  const tokenRegex = /(?:^|[\s"'=])(\/workspace\/[^\s"'`;|&<>]+)/g;
   let match: RegExpExecArray | null = tokenRegex.exec(command);
   while (match !== null) {
     const token = match[1];
-    if (token) {
+    if (token && !token.split("/").includes("..")) {
       matches.push(token);
     }
     match = tokenRegex.exec(command);
   }
   return matches;
+}
+
+const HEREDOC_PATH_TOKEN = "[^\\s<>&|;'\"`$()]+";
+/** `cat > file <<'EOF'`, `cat >> file <<'EOF'`, `cat <<'EOF' > file` (exactly one target). */
+const CAT_HEREDOC_SINK = new RegExp(
+  `^\\s*cat\\s*(?:>>?\\s*(${HEREDOC_PATH_TOKEN})\\s*)?<<(-?)\\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\\3\\s*(?:>>?\\s*(${HEREDOC_PATH_TOKEN}))?\\s*$`
+);
+/** `tee [-a] file <<'EOF'` (optionally `> /dev/null`). */
+const TEE_HEREDOC_SINK = new RegExp(
+  `^\\s*tee\\s+(?:-a\\s+)?(${HEREDOC_PATH_TOKEN})\\s*<<(-?)\\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\\3\\s*(?:>\\s*\\/dev\\/null)?\\s*$`
+);
+
+/**
+ * A heredoc that only writes its body to a file: the body is file content (data), not paths the
+ * command opens. Only with a quoted delimiter (no `$(...)` expansion inside the body) and with
+ * nothing after it on the line (so its output can't be piped into a shell).
+ */
+function parseDataHeredoc(line: string): { delimiter: string; stripTabs: boolean } | null {
+  if (line.split("<<").length !== 2) {
+    return null;
+  }
+  const segments = line.split(/;|&&|\|\||\|/);
+  const last = segments[segments.length - 1] ?? "";
+  if (!last.includes("<<")) {
+    return null;
+  }
+  const cat = CAT_HEREDOC_SINK.exec(last);
+  if (cat) {
+    const targets = [cat[1], cat[5]].filter(Boolean);
+    return targets.length === 1 ? { delimiter: cat[4]!, stripTabs: cat[2] === "-" } : null;
+  }
+  const tee = TEE_HEREDOC_SINK.exec(last);
+  if (tee && !tee[1]!.startsWith("-")) {
+    return { delimiter: tee[4]!, stripTabs: tee[2] === "-" };
+  }
+  return null;
+}
+
+/**
+ * The command without the bodies of heredocs that are only written to a file. An unterminated
+ * heredoc keeps its body (it is checked like the rest of the command).
+ */
+export function stripDataHeredocs(command: string): string {
+  const lines = command.split("\n");
+  const kept: string[] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    kept.push(line);
+    const heredoc = parseDataHeredoc(line);
+    if (!heredoc) {
+      continue;
+    }
+    let end = -1;
+    for (let next = index + 1; next < lines.length; next += 1) {
+      const candidate = heredoc.stripTabs ? lines[next]!.replace(/^\t+/, "") : lines[next]!;
+      if (candidate === heredoc.delimiter) {
+        end = next;
+        break;
+      }
+    }
+    if (end === -1) {
+      continue;
+    }
+    kept.push(lines[end]!);
+    index = end;
+  }
+  return kept.join("\n");
+}
+
+/**
+ * Where a path with `..` really leads, the way the kernel resolves it: `..` goes to the parent
+ * of the real folder, so after a symlink it leaves the symlink's target, not the folder the link
+ * sits in. To keep the check and the shell in agreement, `..` right after a symlink or a folder
+ * that doesn't exist yet (the same command could create it as a symlink) is refused.
+ */
+function resolveParentPathOnHost(
+  token: string,
+  cwdHost: string | null,
+  refuse: (detail: string) => never,
+  scope: SessionPathScope
+): string {
+  const segments = token.split("/");
+  let current: string;
+  let rest: string[];
+  if (token.startsWith("/")) {
+    const firstParent = segments.indexOf("..");
+    const prefix = segments.slice(0, firstParent).join("/");
+    if (!prefix || prefix === "/") {
+      refuse(`"${token}" leaves the filesystem root`);
+    }
+    current = mapWorkspacePathToHost(prefix, scope);
+    rest = segments.slice(firstParent);
+  } else {
+    current = cwdHost!;
+    rest = segments;
+  }
+  try {
+    current = fs.realpathSync(current);
+  } catch {
+    refuse(`"${token}" starts in a folder that doesn't exist`);
+  }
+  for (const segment of rest) {
+    if (segment === "" || segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      let real: string;
+      try {
+        real = fs.realpathSync(current);
+      } catch {
+        refuse(`"${token}" goes up from a folder that doesn't exist yet`);
+      }
+      if (real! !== current) {
+        refuse(`"${token}" goes up from a symlink`);
+      }
+      current = path.dirname(current);
+      continue;
+    }
+    current = path.join(current, segment);
+  }
+  return current;
+}
+
+/** Path tokens with a `..` segment: `..`, `../x`, `src/../x`, `/workspace/repos/a/../b`. */
+const PARENT_PATH_TOKEN = /(?:^|[\s"'=:(])((?:[^\s"'`;|&<>()=:]*\/)?\.\.(?:\/[^\s"'`;|&<>()]*)?)(?=$|[\s"'`;|&<>)])/g;
+const SIMPLE_CD = /^\s*cd\s+(\/[^\s"'`;|&<>()$~*?]*)\s*$/;
+const ANY_DIRECTORY_CHANGE = /(^|[\s(;{`&|])(cd|pushd|popd)(\s|$|;|\))/;
+
+/**
+ * Plan 26 follow-up: `..` in a command is resolved, not refused outright. A path with `..` must
+ * end up inside the session's scope (same check as any other path). Relative ones are resolved
+ * only against a folder the command itself set with `cd /absolute/path`; with no such `cd`, or
+ * after a directory change the guard can't follow, they are refused as before. Tokens with
+ * shell expansion (`$`, `~`, backticks, globs) are refused.
+ */
+function assertCommandParentPathsWithinScope(
+  command: string,
+  mode: PathAccessMode,
+  scope: SessionPathScope
+): void {
+  const refuse = (detail: string): never => {
+    throw new PathGuardError(`Parent directory traversal is not permitted in command (${detail}): "${command}"`);
+  };
+  /** Host path of the command's working folder, once a `cd /absolute` sets it. */
+  let cwdHost: string | null = null;
+  for (const segment of stripDataHeredocs(command).split(/;|&&|\|\||\||\n/)) {
+    const cd = SIMPLE_CD.exec(segment);
+    if (cd) {
+      const target = cd[1]!;
+      if (target.split("/").includes("..")) {
+        cwdHost = resolveParentPathOnHost(target, null, refuse, scope);
+        assertPathWithinScope(cwdHost, "read", scope);
+        continue;
+      }
+      try {
+        cwdHost = mapWorkspacePathToHost(target, scope);
+      } catch {
+        cwdHost = null;
+      }
+      continue;
+    }
+    if (ANY_DIRECTORY_CHANGE.test(segment)) {
+      cwdHost = null;
+    }
+    PARENT_PATH_TOKEN.lastIndex = 0;
+    let match: RegExpExecArray | null = PARENT_PATH_TOKEN.exec(segment);
+    while (match !== null) {
+      const token = match[1]!;
+      if (/[$~`*?[\]{}\\]/.test(token)) {
+        refuse(`"${token}" depends on shell expansion`);
+      }
+      if (!token.startsWith("/") && !cwdHost) {
+        refuse(`"${token}" is relative to an unknown folder; start the command with cd /workspace/...`);
+      }
+      assertPathWithinScope(resolveParentPathOnHost(token, cwdHost, refuse, scope), mode, scope);
+      match = PARENT_PATH_TOKEN.exec(segment);
+    }
+  }
 }
 
 function normalizeToolName(
@@ -673,7 +852,7 @@ export function classifyPermissionRequest(
   collectInputPaths(params, READ_INPUT_KEYS, isMoveOp ? primaryPaths : readOnlySourcePaths);
 
   if (command) {
-    for (const cmdPath of extractCommandWorkspacePaths(command)) {
+    for (const cmdPath of extractCommandWorkspacePaths(stripDataHeredocs(command))) {
       primaryPaths.add(cmdPath);
     }
   }
@@ -743,8 +922,8 @@ export function classifyPermissionRequest(
     if (accessMode === "write" && scope.repoName === null) {
       throw new PathGuardError("Write operations are not permitted in read-only context sessions");
     }
-    if (command && /\.\.(?:\/|\s|$)/.test(command)) {
-      throw new PathGuardError(`Parent directory traversal is not permitted in command: "${command}"`);
+    if (command) {
+      assertCommandParentPathsWithinScope(command, accessMode, scope);
     }
     for (const rawTarget of primaryPaths) {
       resolvedPaths.push(assertPathWithinScope(rawTarget, accessMode, scope));

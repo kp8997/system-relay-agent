@@ -169,3 +169,19 @@ then named only the 5-hour window, without a percentage: Claude gives one only w
 nears its limit. A window with no percentage now reads "Within the limit" (or "Near the limit",
 "Limit reached"). A Refresh also keeps the window it didn't report, from earlier reports: shown
 as a new window ("Reset 3 h ago") once its reset has passed, or with the age of the old reading.
+
+## Follow-up: Path Guard refused any "../" in a command (2026-12-02)
+
+A Claude agent in "Full auto" couldn't add a test: its command wrote a file through a heredoc,
+and the test's `import("../providers/x.js")` contained `../`. The guard refused every command
+whose text contained `../`, ahead of autonomy. It now checks where paths lead:
+
+- Heredoc bodies only written to a file (`cat > f <<'EOF'`, `cat >> f`, `tee [-a] f`) are file
+  content and aren't scanned. Only with a quoted delimiter (no `$(...)` expansion) and nothing
+  after it on the line (no `| sh`). Bodies fed to an interpreter are still scanned.
+- A path with `..` is resolved the way the kernel does and must stay inside the session's scope.
+  Relative ones only after the command's own `cd /absolute/path`; with no such `cd` or after a
+  directory change the guard can't follow (`cd ..`, `pushd`, subshells), they are refused.
+- `..` right after a symlink, or after a folder that doesn't exist yet, is refused: the kernel
+  would leave the link's target, not the folder the text names. Tokens with `$`, `~`, backticks
+  or globs are refused.
