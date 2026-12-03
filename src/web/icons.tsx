@@ -423,3 +423,11 @@ export function PencilIcon(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function ZapIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M9 1.8 3.6 8.9h4.2L7 14.2l5.4-7.1H8.2L9 1.8Z" />
+    </BaseIcon>
+  );
+}

@@ -96,10 +96,43 @@ describe("SessionListItem", () => {
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
-  it("shows the linked task's state on auto sessions", () => {
+  it("shows the linked task's state and auto badge on auto sessions", () => {
     renderItem({ session: { ...session, origin: "auto", taskId: "t1" }, taskState: "running" });
+    const row = screen.getByTestId("session-row-s1");
+    expect(row.getAttribute("data-session-origin")).toBe("auto");
+    expect(screen.getByLabelText("Auto session")).toBeTruthy();
     expect(screen.getByLabelText("Task Running")).toBeTruthy();
-    expect(screen.getByText(/intro-hub · running/)).toBeTruthy();
+    expect(screen.getByText("intro-hub")).toBeTruthy();
+    expect(screen.getByText("running")).toBeTruthy();
+  });
+
+  it("marks manual sessions distinctly without an auto badge", () => {
+    renderItem({ session: { ...session, origin: "manual" } });
+    const row = screen.getByTestId("session-row-s1");
+    expect(row.getAttribute("data-session-origin")).toBe("manual");
+    expect(screen.queryByLabelText("Auto session")).toBeNull();
+    expect(screen.getByText("intro-hub")).toBeTruthy();
+    expect(screen.getByText("execute")).toBeTruthy();
+  });
+
+  it("renders auto badge with session mode when taskState is null", () => {
+    renderItem({ session: { ...session, origin: "auto", taskId: "t2" }, taskState: null });
+    expect(screen.getByTestId("session-row-s1").getAttribute("data-session-origin")).toBe("auto");
+    expect(screen.getByLabelText("Auto session")).toBeTruthy();
+    expect(screen.getByText("execute")).toBeTruthy();
+  });
+
+  it("shows alert and unread indicators on the leading tile", () => {
+    renderItem({
+      session: { ...session, origin: "auto", taskId: "t1" },
+      taskState: "blocked",
+      hasPendingAlert: true
+    });
+    expect(screen.getByLabelText("Session awaiting approval")).toBeTruthy();
+    cleanup();
+
+    renderItem({ hasUnreadResult: true });
+    expect(screen.getByLabelText("Session has unread result")).toBeTruthy();
   });
 
   it("formats singular counts", () => {
