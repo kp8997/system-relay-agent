@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
-import { render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ChangedFilesSummaryBar } from "../ChangedFilesSummaryBar.js";
 
 describe("ChangedFilesSummaryBar", () => {
+  afterEach(cleanup);
+
   it("lists unstaged and untracked files with +N -M counts, opens diffs, confirms Reject all, and calls Accept all", async () => {
     const user = userEvent.setup();
     const onOpenFileDiff = vi.fn();
@@ -102,5 +104,56 @@ describe("ChangedFilesSummaryBar", () => {
       />
     );
     expect(container.firstChild).toBeNull();
+  });
+
+  const dirtyFile = {
+    path: "src/a.ts",
+    indexStatus: ".",
+    workTreeStatus: "M",
+    kind: "modified" as const,
+    staged: false,
+    unstaged: true,
+    untracked: false
+  };
+
+  it("disables Accept/Reject with a reason while another session holds the repo", () => {
+    render(
+      <ChangedFilesSummaryBar
+        repoName="alpha"
+        files={[dirtyFile]}
+        disabled
+        disabledReason="Another session is running on this repository."
+        onOpenFileDiff={vi.fn()}
+        onAcceptAll={vi.fn().mockResolvedValue(undefined)}
+        onRejectAll={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("Another session is running on this repository.");
+    expect(screen.getByRole("button", { name: "Accept all" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Reject all" })).toBeDisabled();
+  });
+
+  it("clears a stale 'turn is active' error once the repo is free again", async () => {
+    const user = userEvent.setup();
+    const onAcceptAll = vi
+      .fn()
+      .mockRejectedValue(new Error("Cannot stage files while a turn is active on this repository"));
+    const props = {
+      repoName: "alpha",
+      files: [dirtyFile],
+      onOpenFileDiff: vi.fn(),
+      onAcceptAll,
+      onRejectAll: vi.fn().mockResolvedValue(undefined)
+    };
+    const { rerender } = render(<ChangedFilesSummaryBar {...props} />);
+
+    await user.click(screen.getByRole("button", { name: "Accept all" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Cannot stage files while a turn is active");
+
+    rerender(<ChangedFilesSummaryBar {...props} disabled disabledReason="Another session is running." />);
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+
+    rerender(<ChangedFilesSummaryBar {...props} disabled={false} />);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

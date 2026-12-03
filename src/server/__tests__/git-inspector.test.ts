@@ -234,6 +234,7 @@ describe("Host Git Inspector service and API routes", () => {
       const statusBody = (await statusRes.json()) as GitRepoStatusResponse;
       expect(statusBody.branch).toBe("main");
       expect(statusBody.files[0]?.path).toBe("app.ts");
+      expect(statusBody.repoBusy).toBe(false);
 
       const diffRes = await app.request("/api/repos/alpha/git/diff?path=app.ts", {
         headers: AUTH_HEADERS

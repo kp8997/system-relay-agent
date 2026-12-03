@@ -2306,6 +2306,16 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
     });
   }, [activeSessionId, activeRepoName, syncRepository]);
 
+  // While another session holds the repo, poll until it's free so the review bar re-enables itself.
+  const repoBusy = Boolean(repoSyncStatus?.repoBusy) && repoSyncStatus?.repoName === activeRepoName;
+  useEffect(() => {
+    if (!activeRepoName || !repoBusy) {
+      return;
+    }
+    const timer = window.setInterval(() => setGitRefreshToken((prev) => prev + 1), 3000);
+    return () => window.clearInterval(timer);
+  }, [activeRepoName, repoBusy]);
+
   useEffect(() => {
     if (!activeRepoName || gitRefreshToken === 0) {
       return;
@@ -3907,7 +3917,12 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                     <ChangedFilesSummaryBar
                       repoName={activeRepoName}
                       files={repoSyncStatus.files}
-                      disabled={isSending}
+                      disabled={isSending || Boolean(repoSyncStatus.repoBusy)}
+                      disabledReason={
+                        !isSending && repoSyncStatus.repoBusy
+                          ? "Another session is running on this repository. Changes can be accepted once it finishes."
+                          : undefined
+                      }
                       onOpenFileDiff={(filePath) => {
                         setEditorTarget({
                           zone: "repos",

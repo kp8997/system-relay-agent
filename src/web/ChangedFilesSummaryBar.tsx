@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { GitFileEntry } from "../shared/chat.js";
 import { ChevronDownIcon, ChevronUpIcon, FileDiffIcon } from "./icons.js";
 
@@ -6,6 +6,8 @@ export interface ChangedFilesSummaryBarProps {
   repoName: string;
   files: readonly GitFileEntry[];
   disabled?: boolean;
+  /** Shown while disabled, e.g. another session on the repo is mid-turn. */
+  disabledReason?: string;
   onOpenFileDiff: (filePath: string) => void;
   onAcceptAll: () => Promise<void>;
   onRejectAll: () => Promise<void>;
@@ -19,6 +21,7 @@ export function ChangedFilesSummaryBar({
   repoName,
   files,
   disabled = false,
+  disabledReason,
   onOpenFileDiff,
   onAcceptAll,
   onRejectAll
@@ -27,6 +30,13 @@ export function ChangedFilesSummaryBar({
   const [confirmingReject, setConfirmingReject] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<"accept" | "reject" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // A "turn is active" refusal is stale the moment the repo is free again.
+  useEffect(() => {
+    if (!disabled) {
+      setActionError(null);
+    }
+  }, [disabled]);
 
   const reviewFiles = files.filter((file) => file.unstaged || file.untracked);
   if (reviewFiles.length === 0) {
@@ -97,6 +107,12 @@ export function ChangedFilesSummaryBar({
             );
           })}
         </ul>
+      )}
+
+      {disabled && disabledReason && (
+        <div role="status" className="border-b border-amber-500/25 bg-amber-950/20 px-3 py-1.5 text-[11px] text-amber-200">
+          {disabledReason}
+        </div>
       )}
 
       {actionError && (
