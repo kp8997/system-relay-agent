@@ -22,6 +22,9 @@ const VALID_KINDS: ReadonlySet<string> = new Set(BRAIN_NOTE_KINDS);
 
 export function isBrainNotePath(relativePath: string): boolean {
   const normalized = relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!normalized || normalized.includes("\0") || normalized.split("/").includes("..")) {
+    return false;
+  }
   return normalized.startsWith(BRAIN_NOTES_PREFIX) && normalized.toLowerCase().endsWith(".md");
 }
 
@@ -251,7 +254,8 @@ export function extractBrainEdges(
   }
 
   for (const oldId of frontmatter.supersedes) {
-    push(oldId.startsWith("brain:") ? oldId : `brain:${oldId}`, "SUPERSEDES");
+    const resolvedOld = resolveNoteRef ? resolveNoteRef(oldId) : null;
+    push(resolvedOld ?? (oldId.startsWith("brain:") ? oldId : `brain:${oldId}`), "SUPERSEDES");
   }
 
   for (const link of [...frontmatter.links, ...wikilinks]) {

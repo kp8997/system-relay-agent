@@ -539,4 +539,28 @@ describe("storage API", () => {
     expect(deleted.status).toBe(200);
     await vi.waitFor(async () => expect(await store.list(`attachments/${sessionId}/`)).toEqual([]));
   });
+
+  it("keeps status().backend as 'off' while running adb_* jobs when STORAGE_BACKEND=off and adbEnabled=true (Plan 32)", async () => {
+    const db = openDb();
+    let handledHealth = 0;
+    const service = createStorageService({
+      backend: "off",
+      store: null,
+      jobs: db.storageJobs,
+      backupHour: 3,
+      adbEnabled: true,
+      handlers: {
+        adb_health_check: async () => {
+          handledHealth += 1;
+          return { key: "adb:health", size: 0 };
+        }
+      }
+    });
+    expect(service.status().backend).toBe("off");
+
+    service.enqueue("adb_health_check", { target: "health" });
+    await service.kick();
+    expect(handledHealth).toBe(1);
+    expect(service.status().backend).toBe("off");
+  });
 });

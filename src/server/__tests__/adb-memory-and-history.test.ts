@@ -1,0 +1,513 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createRelayAppHandle } from "../app.js";
+import type { AgentRuntime, RunTurnInput } from "../acpRuntime.js";
+import { AdbClient, classifyQuotaStage } from "../adb/client.js";
+import {
+  applyAuthorityAndDiversity,
+  authorityBoostForTier,
+  computeContentSha256,
+  lexicalCosineSimilarity,
+  normalizeForHash
+} from "../adb/dedup.js";
+import { MemoryHistoryStore } from "../adb/historyStore.js";
+import { MemoryMemoryIndex } from "../adb/memoryIndex.js";
+import { loadAdbConfig, type ServerConfig } from "../config.js";
+import { createDatabase, type RelayDatabase } from "../db.js";
+import { parsePrd, serializePrd } from "../prdTasks.js";
+
+const tempDirs: string[] = [];
+const dbs: RelayDatabase[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const db of dbs.splice(0)) db.close();
+  for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+const authHeaders = {
+  "Tailscale-User-Login": "owner@example.com"
+};
+
+function makeConfig(root: string, adbBackend: "off" | "memory" = "memory"): ServerConfig {
+  const reposRoot = path.join(root, "repos");
+  const uploadedDocsRoot = path.join(root, "uploaded_documents");
+  const attachRoot = path.join(root, "attachments");
+  fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+  fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+  fs.mkdirSync(attachRoot, { recursive: true });
+  return {
+    host: "127.0.0.1",
+    port: 8787,
+    dbPath: ":memory:",
+    reposRoot,
+    uploadedDocsRoot,
+    sessionAttachmentsRoot: attachRoot,
+    auth: {
+      allowedTailscaleUser: "owner@example.com",
+      isProduction: false,
+      devAuthBypass: false,
+      devAuthUser: "dev@local"
+    },
+    runtimeMode: "fake-acp",
+    adb: loadAdbConfig({ ADB_BACKEND: adbBackend })
+  } as ServerConfig;
+}
+
+describe("ADB deduplication, authority ranking & diversity (Plan 32)", () => {
+  it("normalizes whitespace consistently and scores tier 3 brain notes above session messages", () => {
+    expect(normalizeForHash("hello \r\n\t world   ")).toBe("hello world");
+    expect(computeContentSha256("a   b\nc")).toBe(computeContentSha256("a b c"));
+    expect(authorityBoostForTier(3)).toBeGreaterThan(authorityBoostForTier(2));
+    expect(authorityBoostForTier(2)).toBeGreaterThan(authorityBoostForTier(1));
+    expect(lexicalCosineSimilarity("oracle vector thin mode", "oracle vector thin mode")).toBeCloseTo(1, 5);
+    expect(lexicalCosineSimilarity("oracle vector", "apples oranges")).toBe(0);
+
+    const ranked = applyAuthorityAndDiversity(
+      [
+        {
+          id: "msg:1",
+          sourceKind: "session_message",
+          authorityTier: 1,
+          status: "active",
+          sourceGroupKey: "session:s1",
+          repoName: "alpha",
+          sessionId: "s1",
+          messageId: "m1",
+          filePath: null,
+          title: "Chat mention",
+          snippet: "Oracle thin mode avoids thick client native libraries",
+          score: 0.9,
+          createdAt: "2026-12-03T00:00:00Z",
+          updatedAt: "2026-12-03T00:00:00Z"
+        },
+        {
+          id: "brain:1",
+          sourceKind: "brain_note",
+          authorityTier: 3,
+          status: "active",
+          sourceGroupKey: "brain:b1",
+          repoName: "alpha",
+          sessionId: null,
+          messageId: null,
+          filePath: "notes/brain/thin-mode.md",
+          title: "Use oracledb thin mode",
+          snippet: "Oracle thin mode avoids thick client native libraries",
+          score: 0.9,
+          brainKind: "decision",
+          createdAt: "2026-12-03T00:00:00Z",
+          updatedAt: "2026-12-03T01:00:00Z"
+        }
+      ],
+      { limit: 10, maxPerSourceGroup: 2, nearDupThreshold: 0.9 }
+    );
+
+    expect(ranked).toHaveLength(1);
+    expect(ranked[0]!.id).toBe("brain:1");
+  });
+
+  it("merges exact duplicate SHA-256 items into also_in and traverses graph edges safely", async () => {
+    const index = new MemoryMemoryIndex();
+    const sharedText = "Always run pnpm typecheck before building Docker images";
+    const sha = computeContentSha256(sharedText);
+    const now = "2026-12-03T05:00:00.000Z";
+
+    const res = await index.upsertItems(
+      [
+        {
+          id: "brain:doc1",
+          sourceKind: "brain_note",
+          authorityTier: 3,
+          status: "active",
+          sourceGroupKey: "brain:doc1",
+          repoName: "alpha",
+          sessionId: null,
+          messageId: null,
+          filePath: "notes/brain/build-rule.md",
+          title: "Build Rule",
+          content: sharedText,
+          contentSha256: sha,
+          metadata: { brainId: "brain_1", kind: "pattern", repos: ["alpha"], tags: ["ci"] },
+          createdAt: now,
+          updatedAt: now
+        },
+        {
+          id: "msg:m1",
+          sourceKind: "session_message",
+          authorityTier: 1,
+          status: "active",
+          sourceGroupKey: "brain:doc1",
+          repoName: "alpha",
+          sessionId: "s1",
+          messageId: "m1",
+          filePath: null,
+          title: "Session Turn",
+          content: sharedText,
+          contentSha256: sha,
+          metadata: {},
+          createdAt: now,
+          updatedAt: now
+        },
+        {
+          id: "brain:doc2",
+          sourceKind: "brain_note",
+          authorityTier: 3,
+          status: "active",
+          sourceGroupKey: "brain:doc2",
+          repoName: "alpha",
+          sessionId: null,
+          messageId: null,
+          filePath: "notes/brain/docker-ci.md",
+          title: "Docker CI Pipeline",
+          content: "Multi-stage build for relay sandbox containers",
+          contentSha256: computeContentSha256("Multi-stage build"),
+          metadata: { brainId: "brain_2", kind: "decision", repos: ["alpha"], tags: ["docker"] },
+          createdAt: now,
+          updatedAt: now
+        }
+      ],
+      [
+        { id: "e1", srcId: "brain:doc2", dstId: "brain:doc1", relType: "DERIVED_FROM", createdAt: now },
+        { id: "e2", srcId: "brain:doc1", dstId: "brain:doc2", relType: "LINKS_TO", createdAt: now }
+      ]
+    );
+
+    expect(res.deduped).toBeGreaterThanOrEqual(1);
+    const searchRes = await index.search({
+      query: "pnpm typecheck docker",
+      scope: "all",
+      repoName: "alpha",
+      limit: 10
+    });
+    expect(searchRes.hits[0]!.id).toBe("brain:doc1");
+    expect(searchRes.hits[0]!.alsoIn?.some((ref) => ref.id === "msg:m1")).toBe(true);
+
+    const related = await index.getRelated("brain:doc2", { includeSuperseded: false, limit: 10 });
+    expect(related.related.some((r) => r.item.id === "brain:doc1" && r.relation === "DERIVED_FROM")).toBe(true);
+  });
+});
+
+describe("AdbClient circuit breaker & quota stages", () => {
+  it("classifies 20 GiB free-tier quota stages accurately and opens circuit breaker on failures", async () => {
+    const cfg = loadAdbConfig({ ADB_BACKEND: "oracle", ADB_USER: "u", ADB_PASSWORD: "p", ADB_CONNECT_STRING: "c" });
+    const GiB = 1024 ** 3;
+    expect(classifyQuotaStage(null, cfg)).toBe("ok");
+    expect(classifyQuotaStage(11 * GiB, cfg)).toBe("ok");
+    expect(classifyQuotaStage(12 * GiB, cfg)).toBe("warn");
+    expect(classifyQuotaStage(16 * GiB, cfg)).toBe("prune");
+    expect(classifyQuotaStage(18 * GiB, cfg)).toBe("pause_index");
+    expect(classifyQuotaStage(19 * GiB, cfg)).toBe("hard_stop");
+
+    let nowMs = 1_000_000;
+    const client = new AdbClient({
+      config: loadAdbConfig({ ADB_BACKEND: "memory" }),
+      failureThreshold: 2,
+      cooldownMs: 30_000,
+      now: () => nowMs
+    });
+    expect(client.state).toBe("ok");
+    client.recordFailure(new Error("ECONNRESET"));
+    expect(client.state).toBe("degraded");
+    client.recordFailure(new Error("ORA-12541: TNS:no listener"));
+    expect(client.state).toBe("stopped");
+
+    // Advance past cooldown & recover
+    nowMs += 31_000;
+    const health = await client.healthCheck();
+    expect(health.state).toBe("ok");
+  });
+});
+
+describe("MemoryHistoryStore daily rollups & audit queries", () => {
+  it("aggregates usage daily by provider/model and filters durable audit history", async () => {
+    const store = new MemoryHistoryStore();
+    await store.exportBatch({
+      turnUsage: [
+        {
+          id: "u1",
+          sessionId: "s1",
+          messageId: "m1",
+          providerId: "claude",
+          modelId: "claude-sonnet-4",
+          inputTokens: 100,
+          cachedReadTokens: 20,
+          cachedWriteTokens: 0,
+          thoughtTokens: 10,
+          outputTokens: 50,
+          totalTokens: 180,
+          durationMs: 1200,
+          stopReason: "end_turn",
+          createdAt: new Date().toISOString()
+        }
+      ],
+      approvals: [
+        {
+          id: "ap1",
+          sessionId: "s1",
+          repoName: "alpha",
+          toolName: "relay_broker",
+          tier: 2,
+          title: "Save Brain note",
+          status: "approved",
+          decision: "approve",
+          detailJson: "{}",
+          createdAt: new Date().toISOString(),
+          resolvedAt: new Date().toISOString()
+        }
+      ],
+      gitActions: [
+        {
+          id: "ga1",
+          repoName: "alpha",
+          branch: "main",
+          sessionId: "s1",
+          action: "commit",
+          outcome: "ok",
+          detailJson: '{"branch":"main"}',
+          url: null,
+          createdAt: new Date().toISOString()
+        }
+      ],
+      brokerAudits: []
+    });
+
+    const usage = await store.getUsageHistory(30);
+    expect(usage.totals.turns).toBe(1);
+    expect(usage.totals.totalTokens).toBe(180);
+    expect(usage.rows[0]!.providerId).toBe("claude");
+
+    const auditAll = await store.getAuditHistory({ source: "all", limit: 20 });
+    expect(auditAll.items).toHaveLength(2);
+    const gitOnly = await store.getAuditHistory({ source: "git_action", repoName: "alpha", limit: 20 });
+    expect(gitOnly.items).toHaveLength(1);
+    expect(gitOnly.items[0]!.action).toBe("git:commit (main)");
+  });
+});
+
+describe("Plan 32 HTTP API, FTS fallback, supersede workflow & autoBrief injection", () => {
+  it("falls back to SQLite FTS5 when ADB_BACKEND=off while managing Git Brain notes cleanly", async () => {
+    const root = makeTempDir("relay-adb-off-");
+    const db = createDatabase(":memory:");
+    dbs.push(db);
+    const handle = createRelayAppHandle({ config: makeConfig(root, "off"), db });
+    try {
+      const statusRes = await handle.app.request("/api/adb/status", { headers: authHeaders });
+      expect(statusRes.status).toBe(200);
+      const statusBody = (await statusRes.json()) as { backend: string; state: string };
+      expect(statusBody).toMatchObject({ backend: "off", state: "off" });
+
+      const createRes = await handle.app.request("/api/memory/brain", {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Fallback Test Pattern",
+          kind: "pattern",
+          repos: ["alpha"],
+          tags: ["fts"],
+          content: "Full text search works locally via SQLite FTS5 even offline."
+        })
+      });
+      expect(createRes.status).toBe(201);
+
+      const searchRes = await handle.app.request("/api/memory/search?q=SQLite+FTS5", {
+        headers: authHeaders
+      });
+      expect(searchRes.status).toBe(200);
+      const searchBody = (await searchRes.json()) as {
+        state: string;
+        fallback?: string;
+        hits: Array<{ title: string }>;
+      };
+      expect(searchBody.state).toBe("off");
+      expect(searchBody.fallback).toBe("sqlite_fts");
+      expect(searchBody.hits.some((h) => h.title.includes("Fallback Test Pattern"))).toBe(true);
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it("creates, detects >=85% duplicates, supersedes, redacts secrets, and injects turn-1 autoBrief", async () => {
+    const prevSecret = process.env.ADB_PASSWORD;
+    process.env.ADB_PASSWORD = "SuperSecretAdbPassword9876";
+    const root = makeTempDir("relay-adb-mem-");
+    const db = createDatabase(":memory:");
+    dbs.push(db);
+
+    const capturedPrompts: string[] = [];
+    const mockRuntime: AgentRuntime = {
+      async runTurn(input: RunTurnInput) {
+        capturedPrompts.push(input.prompt);
+        input.onDelta("Done cleanly.");
+        return {
+          fullText: "Done cleanly.",
+          usage: {
+            inputTokens: 40,
+            outputTokens: 15,
+            totalTokens: 55,
+            cachedReadTokens: 0,
+            cachedWriteTokens: 0,
+            thoughtTokens: 0,
+            contextUsed: null,
+            contextSize: null,
+            durationMs: 25,
+            stopReason: "end_turn"
+          }
+        };
+      }
+    };
+
+    const handle = createRelayAppHandle({
+      config: makeConfig(root, "memory"),
+      db,
+      runtime: mockRuntime
+    });
+    try {
+      // 1. Create a curated Brain note containing a secret env value (must be redacted in index!)
+      const createRes = await handle.app.request("/api/memory/brain", {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Oracle Autonomous AI DB Wallet Setup",
+          kind: "decision",
+          repos: ["alpha"],
+          tags: ["oracle", "wallet"],
+          content: "Use thin mode wallet directory; password=SuperSecretAdbPassword9876 must stay redacted."
+        })
+      });
+      expect(createRes.status).toBe(201);
+      const createdJson = (await createRes.json()) as { note: { id: string; relativePath: string } };
+
+      // 2. Verify GET /api/memory/brain/:id works by frontmatter ID & redacts indexed item content
+      const getNoteRes = await handle.app.request(`/api/memory/brain/${createdJson.note.id}`, {
+        headers: authHeaders
+      });
+      expect(getNoteRes.status).toBe(200);
+      const getNoteJson = (await getNoteRes.json()) as { memoryItemId: string };
+      const itemRes = await handle.app.request(`/api/memory/items/${createdJson.note.id}`, {
+        headers: authHeaders
+      });
+      expect(itemRes.status).toBe(200);
+      const itemJson = (await itemRes.json()) as { item: { id: string; content: string } };
+      expect(itemJson.item.id).toBe(getNoteJson.memoryItemId);
+      expect(itemJson.item.content).not.toContain("SuperSecretAdbPassword9876");
+      expect(itemJson.item.content).toContain("[REDACTED]");
+
+      // 3. Similar endpoint catches >= 85% near-duplicate
+      const simRes = await handle.app.request("/api/memory/similar", {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Oracle Autonomous AI DB Wallet Setup",
+          content: "Use thin mode wallet directory; password must stay redacted cleanly."
+        })
+      });
+      expect(simRes.status).toBe(200);
+      const simJson = (await simRes.json()) as { matches: Array<{ id: string; score: number }> };
+      expect(simJson.matches.length).toBeGreaterThan(0);
+      expect(simJson.matches[0]!.score).toBeGreaterThanOrEqual(0.85);
+
+      // 4. Supersede old note -> old marked superseded, new active, related graph resolves cleanly
+      const supRes = await handle.app.request(
+        `/api/memory/brain/${createdJson.note.id}/supersede`,
+        {
+          method: "POST",
+          headers: { ...authHeaders, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: "Oracle ADB 23ai Thin Mode Setup (Updated)",
+            content: "Prefer one-way TLS when mTLS wallet is omitted; configure ADB_CONNECT_STRING."
+          })
+        }
+      );
+      expect(supRes.status).toBe(201);
+      const supJson = (await supRes.json()) as {
+        note: { id: string; status: string; supersedes: string[] };
+        superseded: { id: string; status: string };
+      };
+      expect(supJson.note.status).toBe("active");
+      expect(supJson.superseded.status).toBe("superseded");
+
+      const relRes = await handle.app.request(
+        `/api/memory/items/${supJson.note.id}/related?includeSuperseded=1`,
+        { headers: authHeaders }
+      );
+      expect(relRes.status).toBe(200);
+      const relJson = (await relRes.json()) as {
+        related: Array<{ relation: string; item: { title: string } }>;
+      };
+      expect(relJson.related.some((r) => r.relation === "SUPERSEDES")).toBe(true);
+
+      // 5. PRD auto_brief round-trips without mutating defaults
+      const prdContent = serializePrd(
+        {
+          title: "Wallet check",
+          agent: "claude",
+          model: null,
+          repo: "alpha",
+          branch: null,
+          context: [],
+          labels: [],
+          verify: "none",
+          autonomy: "ask",
+          autoBrief: true
+        },
+        "Verify Oracle wallet"
+      );
+      expect(prdContent).toContain("auto_brief: true");
+      expect(parsePrd(prdContent).fields.autoBrief).toBe(true);
+
+      // 6. Auto-brief session turn 1 receives [Relevant Second Brain notes] while DB stores clean prompt
+      const sessRes = await handle.app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repoName: "alpha",
+          title: "Oracle ADB wallet check",
+          autoBrief: true
+        })
+      });
+      expect(sessRes.status).toBe(201);
+      const { session } = (await sessRes.json()) as { session: { id: string; autoBrief: boolean } };
+      expect(session.autoBrief).toBe(true);
+
+      const sendRes = await handle.app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Check Oracle ADB wallet setup" })
+      });
+      expect(sendRes.status).toBe(202);
+      await vi.waitFor(() => expect(capturedPrompts.length).toBeGreaterThanOrEqual(1));
+      expect(capturedPrompts[0]).toContain("[Relevant Second Brain notes");
+      expect(capturedPrompts[0]).toContain("Oracle ADB 23ai Thin Mode Setup (Updated)");
+
+      // Turn 2 does NOT repeat turn-1 auto-brief
+      await vi.waitFor(() =>
+        expect(db.listEventsAfter(session.id).some((e) => e.type === "turn_done")).toBe(true)
+      );
+      const send2 = await handle.app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Follow up question" })
+      });
+      expect(send2.status).toBe(202);
+      await vi.waitFor(() => expect(capturedPrompts.length).toBe(2));
+      expect(capturedPrompts[1]).toBe("Follow up question");
+
+      const detail = db.getSession(session.id);
+      expect(detail?.messages[0]!.content).toBe("Check Oracle ADB wallet setup");
+    } finally {
+      handle.dispose();
+      if (prevSecret === undefined) {
+        delete process.env.ADB_PASSWORD;
+      } else {
+        process.env.ADB_PASSWORD = prevSecret;
+      }
+    }
+  });
+});

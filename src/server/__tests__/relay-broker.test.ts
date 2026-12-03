@@ -1010,4 +1010,213 @@ describe("relay broker Tier A reads & security boundaries", () => {
       db.close();
     }
   });
+
+  it("enforces Tier A/C memory scoping and unconditional Tier B approval on /broker/memory/propose (Plan 32 PR E)", async () => {
+    const db = createDatabase(":memory:");
+    try {
+      const alphaFull = db.createSession({ repoName: "alpha", title: "Alpha full auto" });
+      db.setSessionAutonomy(alphaFull.id, "full");
+
+      const promptAdminRead = vi.fn<
+        NonNullable<Parameters<typeof createRelayBroker>[0]["promptAdminRead"]>
+      >(async () => "deny");
+      let proposeDecision: BrokerPromptDecision = "deny";
+      const promptAction = vi.fn<
+        NonNullable<Parameters<typeof createRelayBroker>[0]["promptAction"]>
+      >(async () => proposeDecision);
+
+      const alphaNote = {
+        id: "brain:alpha-doc",
+        sourceKind: "brain_note" as const,
+        authorityTier: 3 as const,
+        status: "active" as const,
+        sourceGroupKey: "brain:alpha-doc",
+        repoName: "alpha",
+        sessionId: null,
+        messageId: null,
+        filePath: "notes/brain/alpha.md",
+        title: "Alpha Decision",
+        content: "Alpha repo only pattern",
+        contentSha256: "sha-alpha",
+        metadata: { repos: ["alpha"] },
+        createdAt: "2026-12-03T00:00:00Z",
+        updatedAt: "2026-12-03T00:00:00Z"
+      };
+      const betaNote = {
+        ...alphaNote,
+        id: "brain:beta-doc",
+        sourceGroupKey: "brain:beta-doc",
+        repoName: "beta",
+        filePath: "notes/brain/beta.md",
+        title: "Beta Secret Decision",
+        metadata: { repos: ["beta"] }
+      };
+
+      const proposeBrainNote = vi.fn(async (input) => ({
+        note: {
+          id: "brain_new",
+          title: input.title,
+          kind: input.kind,
+          status: "active" as const,
+          repos: input.repos.length ? input.repos : ["alpha"],
+          tags: input.tags,
+          derivedFrom: [`session:${input.sessionId}`],
+          supersedes: input.supersedes,
+          links: input.links,
+          createdAt: "2026-12-03T00:00:00Z",
+          updatedAt: "2026-12-03T00:00:00Z",
+          relativePath: "notes/brain/new-decision.md",
+          body: input.content,
+          cleanBody: input.content,
+          wikilinks: []
+        },
+        document: {
+          id: "doc-new",
+          zone: "notes" as const,
+          relativePath: "notes/brain/new-decision.md",
+          title: input.title,
+          filename: "new-decision.md",
+          mimeType: "text/markdown",
+          extension: ".md",
+          sizeBytes: 64,
+          sha256: "sha-new",
+          extractionStatus: "indexed" as const,
+          createdAt: "2026-12-03T00:00:00Z",
+          updatedAt: "2026-12-03T00:00:00Z"
+        },
+        commitHash: "abc123"
+      }));
+
+      const identity = createBrokerIdentity("secret-memory-broker");
+      const broker = createRelayBroker({
+        identity,
+        db,
+        redactor: createSecretRedactor({ secretValues: ["tok-super-secret-xyz"] }),
+        promptAdminRead,
+        promptAction,
+        memory: {
+          enabled: true,
+          search: async ({ allRepos }) => ({
+            state: "ok",
+            hits: [
+              {
+                id: alphaNote.id,
+                sourceKind: "brain_note",
+                authorityTier: 3,
+                status: "active",
+                sourceGroupKey: alphaNote.sourceGroupKey,
+                repoName: "alpha",
+                sessionId: null,
+                messageId: null,
+                filePath: alphaNote.filePath,
+                title: alphaNote.title,
+                snippet: "token leak tok-super-secret-xyz",
+                score: 1,
+                createdAt: alphaNote.createdAt,
+                updatedAt: alphaNote.updatedAt
+              },
+              ...(allRepos
+                ? [
+                    {
+                      id: betaNote.id,
+                      sourceKind: "brain_note" as const,
+                      authorityTier: 3 as const,
+                      status: "active" as const,
+                      sourceGroupKey: betaNote.sourceGroupKey,
+                      repoName: "beta",
+                      sessionId: null,
+                      messageId: null,
+                      filePath: betaNote.filePath,
+                      title: betaNote.title,
+                      snippet: "Beta secret",
+                      score: 0.8,
+                      createdAt: betaNote.createdAt,
+                      updatedAt: betaNote.updatedAt
+                    }
+                  ]
+                : [])
+            ]
+          }),
+          getItem: async (id) => (id === alphaNote.id ? alphaNote : id === betaNote.id ? betaNote : null),
+          getRelated: async (id) => ({
+            state: "ok",
+            item: id === alphaNote.id ? alphaNote : null,
+            related: [{ item: betaNote, relation: "LINKS_TO", direction: "outbound", hops: 1 }]
+          }),
+          findSimilarBrainNotes: async () => ({ state: "ok", matches: [] }),
+          proposeBrainNote
+        }
+      });
+
+      const auth = `Bearer ${identity.bearerFor(alphaFull.id)}`;
+
+      // Tier A search succeeds & scrubs secrets
+      const searchRes = await broker.handle({
+        method: "GET",
+        url: "/broker/memory/search?q=Alpha",
+        authorization: auth
+      });
+      expect(searchRes.status).toBe(200);
+      expect(JSON.stringify(searchRes.body)).not.toContain("tok-super-secret-xyz");
+      expect(JSON.stringify(searchRes.body)).toContain("[REDACTED]");
+
+      // Cross-repo --all requires Tier C admin_read
+      const allDenied = await broker.handle({
+        method: "GET",
+        url: "/broker/memory/search?q=Beta&all=1",
+        authorization: auth
+      });
+      expect(allDenied.status).toBe(403);
+      expect(promptAdminRead).toHaveBeenCalledTimes(1);
+
+      // Cross-repo getItem returns 403 without admin grant; related filters out beta item unless --all granted
+      expect(
+        (await broker.handle({ method: "GET", url: `/broker/memory/items/${betaNote.id}`, authorization: auth }))
+          .status
+      ).toBe(403);
+      const relAlpha = await broker.handle({
+        method: "GET",
+        url: `/broker/memory/items/${alphaNote.id}/related`,
+        authorization: auth
+      });
+      expect(relAlpha.status).toBe(200);
+      expect((relAlpha.body as { related: unknown[] }).related).toHaveLength(0);
+
+      // Even under autonomy="full", /broker/memory/propose ALWAYS requires user prompt approval
+      const proposeDenied = await broker.handle({
+        method: "POST",
+        url: "/broker/memory/propose",
+        authorization: auth,
+        body: JSON.stringify({
+          title: "Agent Insight",
+          kind: "decision",
+          content: "Body with tok-super-secret-xyz"
+        })
+      });
+      expect(proposeDenied.status).toBe(403);
+      expect(promptAction).toHaveBeenCalledWith(
+        expect.objectContaining({ action: "brain_note_propose" })
+      );
+      expect(proposeBrainNote).not.toHaveBeenCalled();
+
+      // Approving commits & returns 201 with redacted content
+      proposeDecision = "approve";
+      const proposeOk = await broker.handle({
+        method: "POST",
+        url: "/broker/memory/propose",
+        authorization: auth,
+        body: JSON.stringify({
+          title: "Agent Insight",
+          kind: "decision",
+          content: "Body with tok-super-secret-xyz"
+        })
+      });
+      expect(proposeOk.status).toBe(201);
+      expect(proposeBrainNote).toHaveBeenCalledWith(
+        expect.objectContaining({ content: "Body with [REDACTED]" })
+      );
+    } finally {
+      db.close();
+    }
+  });
 });
