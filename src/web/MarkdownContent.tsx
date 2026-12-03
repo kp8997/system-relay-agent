@@ -18,6 +18,11 @@ const LazyMathMarkdown = lazy(async () => {
   return { default: mod.MathMarkdown };
 });
 
+const LazyMediaLightbox = lazy(async () => {
+  const mod = await import("./MediaLightbox.js");
+  return { default: mod.MediaLightbox };
+});
+
 const StreamingMarkdownContext = createContext(false);
 
 interface ExplorerLinkContextValue {
@@ -28,6 +33,22 @@ interface ExplorerLinkContextValue {
 const ExplorerLinkContext = createContext<ExplorerLinkContextValue>({
   activeRepoName: null
 });
+
+interface LightboxImageTarget {
+  src: string;
+  alt: string;
+}
+
+const ImageLightboxContext = createContext<((target: LightboxImageTarget) => void) | null>(null);
+
+function downloadImage(src: string, filename: string) {
+  const link = document.createElement("a");
+  link.href = src;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
 
 function extractTextContent(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") {
@@ -101,18 +122,32 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-const markdownComponents: Components = {
-  // Verification reports embed screenshots served by the relay.
-  img: ({ src, alt }) => (
-    <a href={typeof src === "string" ? src : undefined} target="_blank" rel="noreferrer" className="my-2 block w-fit">
+function MarkdownImageRenderer({ src, alt }: { src?: string; alt?: string }) {
+  const onOpenImage = useContext(ImageLightboxContext);
+  if (typeof src !== "string" || !src.trim()) {
+    return null;
+  }
+  const cleanAlt = alt ?? "";
+  return (
+    <button
+      type="button"
+      aria-label={cleanAlt ? `Inspect image ${cleanAlt}` : "Inspect image"}
+      onClick={() => onOpenImage?.({ src, alt: cleanAlt })}
+      className="group my-2 block max-w-full cursor-zoom-in overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 p-0 text-left transition hover:border-sky-400/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+    >
       <img
-        src={typeof src === "string" ? src : undefined}
-        alt={alt ?? ""}
+        src={src}
+        alt={cleanAlt}
         loading="lazy"
-        className="max-h-96 max-w-full cursor-zoom-in rounded-lg border border-zinc-800 bg-zinc-950 object-contain"
+        className="block max-h-96 max-w-full object-contain transition duration-150 group-hover:scale-[1.01]"
       />
-    </a>
-  ),
+    </button>
+  );
+}
+
+const markdownComponents: Components = {
+  // Verification reports embed screenshots served by the relay; open them in-app in MediaLightbox.
+  img: ({ src, alt }) => <MarkdownImageRenderer src={typeof src === "string" ? src : undefined} alt={alt} />,
   h1: ({ children }) => (
     <h2 className="mt-4 mb-2 text-lg font-semibold tracking-tight text-zinc-50 first:mt-0">
       {children}
@@ -446,6 +481,7 @@ export function MarkdownContent({
   activeRepoName = null,
   onOpenExplorerFile
 }: MarkdownContentProps) {
+  const [lightboxImage, setLightboxImage] = useState<LightboxImageTarget | null>(null);
   const prepared = useMemo(() => prepareMathContent(content), [content]);
   const explorerLinkCtx = useMemo(
     () => ({ activeRepoName, onOpenExplorerFile }),
@@ -465,19 +501,36 @@ export function MarkdownContent({
   return (
     <StreamingMarkdownContext.Provider value={isStreaming}>
       <ExplorerLinkContext.Provider value={explorerLinkCtx}>
-        <div className="min-w-0 break-words">
-          {prepared.hasMath ? (
-            <Suspense fallback={plainMarkdown}>
-              <LazyMathMarkdown
-                content={prepared.text}
-                components={markdownComponents}
-                urlTransform={transformMarkdownUrl}
+        <ImageLightboxContext.Provider value={setLightboxImage}>
+          <div className="min-w-0 break-words">
+            {prepared.hasMath ? (
+              <Suspense fallback={plainMarkdown}>
+                <LazyMathMarkdown
+                  content={prepared.text}
+                  components={markdownComponents}
+                  urlTransform={transformMarkdownUrl}
+                />
+              </Suspense>
+            ) : (
+              plainMarkdown
+            )}
+          </div>
+          {lightboxImage && (
+            <Suspense fallback={null}>
+              <LazyMediaLightbox
+                open
+                onClose={() => setLightboxImage(null)}
+                title={lightboxImage.alt || "Image preview"}
+                ariaLabel={
+                  lightboxImage.alt ? `Image preview: ${lightboxImage.alt}` : "Image preview"
+                }
+                media={{ kind: "image", src: lightboxImage.src, alt: lightboxImage.alt }}
+                onDownload={() => downloadImage(lightboxImage.src, lightboxImage.alt || "image.png")}
+                downloadLabel="Download image"
               />
             </Suspense>
-          ) : (
-            plainMarkdown
           )}
-        </div>
+        </ImageLightboxContext.Provider>
       </ExplorerLinkContext.Provider>
     </StreamingMarkdownContext.Provider>
   );

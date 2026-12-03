@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MarkdownContent } from "../MarkdownContent.js";
@@ -75,5 +75,30 @@ describe("MarkdownContent", () => {
 
     expect(screen.queryByRole("link", { name: "Settings" })).not.toBeInTheDocument();
     expect(screen.getByText("Settings")).toBeInTheDocument();
+  });
+
+  it("opens Markdown images in dark MediaLightbox with zoom and close icon instead of a raw link", async () => {
+    const user = userEvent.setup();
+    render(<MarkdownContent content="![1-desktop.png](/api/verification/media/m-1)" />);
+
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    const trigger = screen.getByRole("button", { name: "Inspect image 1-desktop.png" });
+    await user.click(trigger);
+
+    const dialog = await screen.findByRole("dialog", { name: "Image preview: 1-desktop.png" });
+    expect(dialog.className).toContain("bg-zinc-950/85");
+    expect(screen.getByText("1-desktop.png (100%)")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(screen.getByText("1-desktop.png (125%)")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Zoom out" }));
+    expect(screen.getByText("1-desktop.png (100%)")).toBeInTheDocument();
+
+    fireEvent.doubleClick(screen.getByTestId("media-lightbox-stage"));
+    expect(screen.getByText("1-desktop.png (200%)")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });
