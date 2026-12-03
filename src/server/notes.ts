@@ -3,15 +3,17 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import type {
-  DeleteNoteResponse,
-  GitDiffHunk,
-  NoteCommitEntry,
-  NoteDiffResponse,
-  NoteHistoryResponse,
-  NoteRecordResponse,
-  RevertNoteResponse,
-  SaveNoteResponse
+import {
+  MAX_IMAGES_PER_MESSAGE,
+  type DeleteNoteResponse,
+  type GitDiffHunk,
+  type NoteCommitEntry,
+  type NoteDiffResponse,
+  type NoteHistoryResponse,
+  type NoteImageRef,
+  type NoteRecordResponse,
+  type RevertNoteResponse,
+  type SaveNoteResponse
 } from "../shared/chat.js";
 import type { RelayDatabase } from "./db.js";
 import { isBrainNotePath, parseBrainNote } from "./brainNotes.js";
@@ -22,6 +24,121 @@ const execFileAsync = promisify(execFile);
 const NOTES_GIT_TIMEOUT_MS = 15_000;
 const NOTES_GIT_MAX_BUFFER = 4 * 1024 * 1024;
 const COMMIT_HASH_REGEX = /^[0-9a-f]{7,40}$/i;
+
+/** Attached note images live in notes/_images/ under content-hash names; nothing else is accepted. */
+export const NOTE_IMAGE_NAME = /^[a-f0-9]{16}\.(png|jpg|jpeg|webp|gif)$/;
+export const MAX_NOTE_IMAGES = MAX_IMAGES_PER_MESSAGE;
+const NOTE_IMAGES_DIR = "_images";
+
+const NOTE_IMAGES_FRONT_MATTER =
+  /^---\r?\nimages:\s*(?:\[([^\r\n\]]*)\]|((?:\r?\n[ \t]+-[ \t]+[^\r\n]+)+))\r?\n---\r?\n(?:\r?\n)?/;
+
+function normalizeNoteImageName(raw: string): string | null {
+  const unquoted = raw.trim().replace(/^["']|["']$/g, "").trim().replace(/^_images\//, "");
+  return NOTE_IMAGE_NAME.test(unquoted) ? unquoted : null;
+}
+
+/** Host path of an attached note image, or null for an invalid filename. */
+export function resolveNoteImage(uploadedDocsRoot: string, name: string): string | null {
+  if (!NOTE_IMAGE_NAME.test(name)) {
+    return null;
+  }
+  return path.join(path.resolve(uploadedDocsRoot), "notes", NOTE_IMAGES_DIR, name);
+}
+
+export function noteImageExists(uploadedDocsRoot: string, name: string): boolean {
+  const file = resolveNoteImage(uploadedDocsRoot, name);
+  return Boolean(file && fs.existsSync(file));
+}
+
+export function buildNoteImageRef(uploadedDocsRoot: string, name: string): NoteImageRef {
+  const file = resolveNoteImage(uploadedDocsRoot, name);
+  const sizeBytes = file && fs.existsSync(file) ? fs.statSync(file).size : undefined;
+  return {
+    name,
+    url: `/api/documents/notes/images/${name}`,
+    sizeBytes
+  };
+}
+
+/** Store an (already optimized) note image under its content hash; duplicates are stored once. */
+export function saveNoteImage(uploadedDocsRoot: string, buffer: Buffer, extension: string): string {
+  const ext = extension.replace(/^\./, "").toLowerCase();
+  const name = `${createHash("sha256").update(buffer).digest("hex").slice(0, 16)}.${ext}`;
+  const file = resolveNoteImage(uploadedDocsRoot, name);
+  if (!file) {
+    throw new NoteError("bad_request", "Unsupported image type", 400);
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  if (!fs.existsSync(file)) {
+    fs.writeFileSync(file, buffer, { mode: 0o644 });
+  }
+  return name;
+}
+
+function ensureNoteImageAvailable(uploadedDocsRoot: string, name: string): boolean {
+  if (noteImageExists(uploadedDocsRoot, name)) {
+    return true;
+  }
+  const noteDest = resolveNoteImage(uploadedDocsRoot, name);
+  if (!noteDest) {
+    return false;
+  }
+  const taskSrc = path.join(path.resolve(uploadedDocsRoot), "tasks", NOTE_IMAGES_DIR, name);
+  if (!fs.existsSync(taskSrc)) {
+    return false;
+  }
+  fs.mkdirSync(path.dirname(noteDest), { recursive: true });
+  if (!fs.existsSync(noteDest)) {
+    fs.copyFileSync(taskSrc, noteDest);
+    fs.chmodSync(noteDest, 0o644);
+  }
+  return true;
+}
+
+function cleanNoteImageList(uploadedDocsRoot: string, images: readonly string[]): string[] {
+  return Array.from(
+    new Set(images.map((item) => normalizeNoteImageName(item)).filter((name): name is string => name !== null))
+  )
+    .filter((name) => ensureNoteImageAvailable(uploadedDocsRoot, name))
+    .slice(0, MAX_NOTE_IMAGES);
+}
+
+/** Extract `images` front matter created for living notes without altering unrelated Markdown. */
+export function parseNoteFrontMatterImages(rawContent: string): { body: string; images: string[] } {
+  const match = NOTE_IMAGES_FRONT_MATTER.exec(rawContent);
+  if (!match) {
+    return { body: rawContent, images: [] };
+  }
+  const rawItems: string[] = [];
+  if (match[1] !== undefined) {
+    rawItems.push(...match[1].split(","));
+  } else if (match[2] !== undefined) {
+    for (const line of match[2].split(/\r?\n/)) {
+      const item = /^\s+-\s+(.*)$/.exec(line);
+      if (item?.[1]) {
+        rawItems.push(item[1]);
+      }
+    }
+  }
+  const images = Array.from(
+    new Set(rawItems.map((item) => normalizeNoteImageName(item)).filter((name): name is string => name !== null))
+  ).slice(0, MAX_NOTE_IMAGES);
+  return {
+    body: rawContent.slice(match[0].length),
+    images
+  };
+}
+
+/** Write canonical image front matter when a note has images; plain notes stay untouched. */
+export function serializeNoteWithImages(body: string, images: readonly string[] = []): string {
+  const cleanBody = parseNoteFrontMatterImages(body).body;
+  if (images.length === 0) {
+    return cleanBody;
+  }
+  const list = `[${images.map((name) => `${NOTE_IMAGES_DIR}/${name}`).join(", ")}]`;
+  return `---\nimages: ${list}\n---\n\n${cleanBody.replace(/^\n+/, "")}`;
+}
 
 export type NoteErrorCode =
   | "bad_request"
@@ -141,6 +258,16 @@ export async function ensureNotesGitRepo(uploadedDocsRoot: string): Promise<stri
       }
     }
   }
+
+  // Keep binary image blobs out of git status while versioning Markdown notes.
+  const excludePath = path.join(notesReal, ".git", "info", "exclude");
+  if (fs.existsSync(path.dirname(excludePath))) {
+    const existingExclude = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, "utf8") : "";
+    if (!existingExclude.split(/\r?\n/).some((line) => line.trim() === "_images/" || line.trim() === "_images")) {
+      const suffix = existingExclude.length > 0 && !existingExclude.endsWith("\n") ? "\n" : "";
+      fs.appendFileSync(excludePath, `${suffix}_images/\n`, "utf8");
+    }
+  }
   return notesReal;
 }
 
@@ -175,6 +302,13 @@ export function resolveSafeNotePath(notesReal: string, rawNotePath: string): Saf
       throw new NoteError(
         "forbidden_path",
         `Hidden or dotfile paths are forbidden in notes/: "${rawNotePath}"`,
+        403
+      );
+    }
+    if (segment === NOTE_IMAGES_DIR) {
+      throw new NoteError(
+        "forbidden_path",
+        `Reserved image asset directory cannot store notes: "${rawNotePath}"`,
         403
       );
     }
@@ -421,6 +555,7 @@ export interface SaveLivingNoteInput {
   content: string;
   title?: string;
   commitMessage?: string;
+  images?: readonly string[];
 }
 
 export async function saveLivingNote({
@@ -429,7 +564,8 @@ export async function saveLivingNote({
   notePath,
   content,
   title,
-  commitMessage
+  commitMessage,
+  images
 }: SaveLivingNoteInput): Promise<SaveNoteResponse> {
   if (typeof content !== "string" || content.includes("\0")) {
     throw new NoteError("bad_request", "Note content must be valid UTF-8 Markdown text", 400);
@@ -438,8 +574,15 @@ export async function saveLivingNote({
   const notesReal = await ensureNotesGitRepo(uploadedDocsRoot);
   const safe = resolveSafeNotePath(notesReal, notePath);
 
+  const parsed = parseNoteFrontMatterImages(content);
+  const imageNames = cleanNoteImageList(
+    uploadedDocsRoot,
+    images !== undefined ? images : parsed.images
+  );
+  const diskContent = serializeNoteWithImages(parsed.body, imageNames);
+
   fs.mkdirSync(path.dirname(safe.hostPath), { recursive: true });
-  fs.writeFileSync(safe.hostPath, content, { encoding: "utf8", mode: 0o644 });
+  fs.writeFileSync(safe.hostPath, diskContent, { encoding: "utf8", mode: 0o644 });
   fs.chmodSync(safe.hostPath, 0o644);
 
   const addRes = await runNotesGit(notesReal, ["add", "--", safe.noteRelPath]);
@@ -480,17 +623,17 @@ export async function saveLivingNote({
   }
 
   const commitHash = await readNotesHeadHash(notesReal);
-  const buffer = Buffer.from(content, "utf8");
+  const buffer = Buffer.from(diskContent, "utf8");
   const sha256 = createHash("sha256").update(buffer).digest("hex");
   const filename = path.basename(safe.noteRelPath);
   const isBrain = isBrainNotePath(safe.docRelativePath);
   const parsedBrain = isBrain
-    ? parseBrainNote(content, { fallbackTitle: title?.trim() || filename })
+    ? parseBrainNote(parsed.body, { fallbackTitle: title?.trim() || filename })
     : null;
   const effectiveTitle = parsedBrain
     ? title?.trim() || parsedBrain.frontmatter.title || filename
     : title?.trim() || filename;
-  const extractedText = parsedBrain ? parsedBrain.cleanBody : content;
+  const extractedText = parsedBrain ? parsedBrain.cleanBody : parsed.body;
 
   const document = db.upsertDocument({
     zone: "notes",
@@ -511,11 +654,13 @@ export async function saveLivingNote({
       : {})
   });
 
+  const imageRefs = imageNames.map((name) => buildNoteImageRef(uploadedDocsRoot, name));
   return {
     document,
-    content,
+    content: parsed.body,
     commitHash,
-    changed
+    changed,
+    ...(imageRefs.length > 0 ? { images: imageRefs } : {})
   };
 }
 
@@ -535,18 +680,21 @@ export async function getLivingNote(
     throw new NoteError("bad_request", `Note path is not a regular file: "${safe.docRelativePath}"`, 400);
   }
 
-  const content = fs.readFileSync(safe.hostPath, "utf8");
+  const rawContent = fs.readFileSync(safe.hostPath, "utf8");
+  const parsed = parseNoteFrontMatterImages(rawContent);
+  const imageNames = cleanNoteImageList(uploadedDocsRoot, parsed.images);
+  const imageRefs = imageNames.map((name) => buildNoteImageRef(uploadedDocsRoot, name));
   const commits = await readNoteCommits(notesReal, safe.noteRelPath);
   const commitHash = commits[0]?.hash ?? (await readNotesHeadHash(notesReal));
 
   let stored = db.getDocumentByRelativePath(safe.docRelativePath);
   if (!stored) {
-    const buf = Buffer.from(content, "utf8");
+    const buf = Buffer.from(rawContent, "utf8");
     const isBrain = isBrainNotePath(safe.docRelativePath);
     const parsedBrain = isBrain
-      ? parseBrainNote(content, { fallbackTitle: path.basename(safe.noteRelPath) })
+      ? parseBrainNote(parsed.body, { fallbackTitle: path.basename(safe.noteRelPath) })
       : null;
-    const extracted = parsedBrain ? parsedBrain.cleanBody : content;
+    const extracted = parsedBrain ? parsedBrain.cleanBody : parsed.body;
     const doc = db.upsertDocument({
       zone: "notes",
       relativePath: safe.docRelativePath,
@@ -570,9 +718,10 @@ export async function getLivingNote(
 
   return {
     document: stored.document,
-    content,
+    content: parsed.body,
     commitHash,
-    commits
+    commits,
+    ...(imageRefs.length > 0 ? { images: imageRefs } : {})
   };
 }
 
@@ -751,7 +900,8 @@ export async function revertLivingNote({
     document: saved.document,
     content: saved.content,
     commitHash: saved.commitHash,
-    commits
+    commits,
+    ...(saved.images && saved.images.length > 0 ? { images: saved.images } : {})
   };
 }
 

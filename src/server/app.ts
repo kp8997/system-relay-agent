@@ -92,6 +92,8 @@ import type {
   UpdateSkillRequest,
   UpdateSkillResponse,
   UploadSessionAttachmentResponse,
+  NoteImageRef,
+  UploadNoteImageResponse,
   TaskImageRef,
   UploadTaskImageResponse,
   CloneRepoRequest,
@@ -265,14 +267,20 @@ import {
   type GitHubFetchTransport
 } from "./githubBroker.js";
 import {
+  buildNoteImageRef,
   computeProposedNoteDiff,
   deleteLivingNote,
   getLivingNote,
   getNoteDiff,
   getNoteHistory,
+  MAX_NOTE_IMAGES,
+  NOTE_IMAGE_NAME,
   NoteError,
+  parseNoteFrontMatterImages,
+  resolveNoteImage,
   revertLivingNote,
   saveLivingNote,
+  saveNoteImage,
   type ProposedNoteDiffPreview
 } from "./notes.js";
 import {
@@ -2477,6 +2485,53 @@ function createRelayAppWithResolvedRuntime(
     return c.json(payload);
   });
 
+  const taskImageRef = (name: string): TaskImageRef => {
+    const file = resolveTaskImage(workspaceRoots.uploadedDocsRoot, name);
+    let sizeBytes: number | undefined;
+    try {
+      sizeBytes = file ? fs.statSync(file).size : undefined;
+    } catch {
+      sizeBytes = undefined;
+    }
+    return {
+      name,
+      url: `/api/tasks/images/${encodeURIComponent(name)}`,
+      ...(sizeBytes !== undefined ? { sizeBytes } : {})
+    };
+  };
+
+  const parseUploadedImageNames = (rawValues: string[], pattern: RegExp): string[] => {
+    const out: string[] = [];
+    for (const raw of rawValues) {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        continue;
+      }
+      if (trimmed.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) {
+              if (typeof item === "string" && pattern.test(item.trim())) {
+                out.push(item.trim());
+              }
+            }
+            continue;
+          }
+        } catch {
+          // Fall through to comma-separated parsing.
+        }
+      }
+      for (const part of trimmed.split(",")) {
+        const cleaned = part.trim();
+        if (cleaned && pattern.test(cleaned)) {
+          out.push(cleaned);
+        }
+      }
+    }
+    return Array.from(new Set(out)).slice(0, MAX_TASK_IMAGES);
+  };
+
   // Upload a task (PRD, Markdown, into tasks/) or a note (anything, into notes/).
   // `/api/documents/originals` is kept as a legacy alias of `/api/documents/upload`.
   const handleDocumentUpload = async (c: Context) => {
@@ -2490,6 +2545,7 @@ function createRelayAppWithResolvedRuntime(
     let title: string | undefined;
     let caption: string | undefined;
     let kind: "task" | "note" = "note";
+    let rawImages: string[] = [];
 
     try {
       const formData = await c.req.formData();
@@ -2515,6 +2571,7 @@ function createRelayAppWithResolvedRuntime(
       folder = typeof rawFolder === "string" ? rawFolder : undefined;
       title = typeof rawTitle === "string" ? rawTitle : undefined;
       caption = typeof rawCaption === "string" ? rawCaption : undefined;
+      rawImages = formData.getAll("images").filter((item): item is string => typeof item === "string");
       filename = typeof (fileEntry as File).name === "string" ? (fileEntry as File).name : "";
       mimeType = fileEntry.type;
       buffer = Buffer.from(await fileEntry.arrayBuffer());
@@ -2536,6 +2593,7 @@ function createRelayAppWithResolvedRuntime(
         title = parsed.fields.title;
         caption = parsed.fields.caption;
         kind = parsed.fields.kind === "task" ? "task" : "note";
+        rawImages = typeof parsed.fields.images === "string" ? [parsed.fields.images] : [];
       } catch (fallbackError) {
         return respondDocumentError(c, fallbackError);
       }
@@ -2557,17 +2615,32 @@ function createRelayAppWithResolvedRuntime(
         if (buffer.length > maxFileBytes) {
           return c.json(errorBody("payload_too_large", "File too large"), 413);
         }
+        const markdownText = buffer.toString("utf8");
+        const requestedNoteImages = parseUploadedImageNames(rawImages, NOTE_IMAGE_NAME);
+        const mergedNoteImages =
+          requestedNoteImages.length > 0
+            ? Array.from(
+                new Set([...parseNoteFrontMatterImages(markdownText).images, ...requestedNoteImages])
+              ).slice(0, MAX_NOTE_IMAGES)
+            : undefined;
         const saved = await saveLivingNote({
           db,
           uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
           notePath,
-          content: buffer.toString("utf8"),
+          content: markdownText,
           title,
-          commitMessage: `Upload ${notePath}`
+          commitMessage: `Upload ${notePath}`,
+          images: mergedNoteImages
         });
         storageService.enqueue("adb_index_document", { target: saved.document.id });
         return c.json(
-          { document: saved.document, totalBytes: db.getTotalDocumentBytes(), maxFileBytes, maxTotalBytes },
+          {
+            document: saved.document,
+            totalBytes: db.getTotalDocumentBytes(),
+            maxFileBytes,
+            maxTotalBytes,
+            ...(saved.images && saved.images.length > 0 ? { images: saved.images } : {})
+          },
           201
         );
       }
@@ -2584,18 +2657,40 @@ function createRelayAppWithResolvedRuntime(
         maxFileBytes,
         maxTotalBytes
       });
+      let taskImages: TaskImageRef[] = [];
+      let responseDoc = document;
       if (kind === "task") {
         // An uploaded PRD becomes a task (draft until "Run automatically" is ticked).
-        registerTaskFile(db, workspaceRoots.uploadedDocsRoot, document.relativePath);
+        const task = registerTaskFile(db, workspaceRoots.uploadedDocsRoot, document.relativePath);
+        const requestedTaskImages = parseUploadedImageNames(rawImages, TASK_IMAGE_NAME);
+        if (requestedTaskImages.length > 0) {
+          const existing = readTask(workspaceRoots.uploadedDocsRoot, task);
+          const merged = Array.from(new Set([...existing.images, ...requestedTaskImages])).slice(0, MAX_TASK_IMAGES);
+          const taskFields: TaskFields = {
+            title: task.title,
+            agent: task.agent,
+            model: task.model,
+            repo: task.repo,
+            branch: task.branch,
+            context: task.context,
+            labels: task.labels,
+            verify: task.verify,
+            autonomy: task.autonomy
+          };
+          saveTaskFile(db, workspaceRoots.uploadedDocsRoot, task, taskFields, existing.body, merged);
+          responseDoc = db.getDocumentByRelativePath(document.relativePath)?.document ?? document;
+          taskImages = readTask(workspaceRoots.uploadedDocsRoot, task).images.map(taskImageRef);
+        }
       }
       storageService.enqueue("adb_index_document", { target: document.id });
 
       return c.json(
         {
-          document,
-          totalBytes,
+          document: responseDoc,
+          totalBytes: kind === "task" ? db.getTotalDocumentBytes() : totalBytes,
           maxFileBytes,
-          maxTotalBytes
+          maxTotalBytes,
+          ...(taskImages.length > 0 ? { images: taskImages } : {})
         },
         201
       );
@@ -2682,17 +2777,6 @@ function createRelayAppWithResolvedRuntime(
     }
   };
 
-  const taskImageRef = (name: string): TaskImageRef => {
-    const file = resolveTaskImage(workspaceRoots.uploadedDocsRoot, name);
-    let sizeBytes: number | undefined;
-    try {
-      sizeBytes = file ? fs.statSync(file).size : undefined;
-    } catch {
-      sizeBytes = undefined;
-    }
-    return { name, url: `/api/tasks/images/${encodeURIComponent(name)}`, ...(sizeBytes !== undefined ? { sizeBytes } : {}) };
-  };
-
   const taskResponse = (task: TaskRecord): GetTaskResponse => {
     const file = readTask(workspaceRoots.uploadedDocsRoot, task);
     return {
@@ -2707,8 +2791,11 @@ function createRelayAppWithResolvedRuntime(
   const parseTaskImages = (raw: unknown): string[] =>
     Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string" && TASK_IMAGE_NAME.test(item)) : [];
 
-  /** Paste an image into a PRD: optimized like chat images, stored once by content hash. */
-  app.post("/api/tasks/images", async (c) => {
+  const handleLibraryImageUpload = async (
+    c: Context,
+    saveImageFn: (docsRoot: string, buffer: Buffer, extension: string) => string,
+    refFn: (name: string) => TaskImageRef | NoteImageRef
+  ) => {
     const contentType = (c.req.header("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
     if (!contentType.startsWith("image/")) {
       return c.json(errorBody("bad_request", "Expected an image/* body"), 400);
@@ -2720,20 +2807,29 @@ function createRelayAppWithResolvedRuntime(
         filename: c.req.header("x-filename")?.trim() || "pasted-image",
         declaredMime: contentType
       });
-      const name = saveTaskImage(workspaceRoots.uploadedDocsRoot, optimized.buffer, optimized.extension);
-      const payload: UploadTaskImageResponse = { image: taskImageRef(name) };
+      const name = saveImageFn(workspaceRoots.uploadedDocsRoot, optimized.buffer, optimized.extension);
+      const payload: UploadTaskImageResponse | UploadNoteImageResponse = { image: refFn(name) };
       return c.json(payload, 201);
     } catch (error) {
       if (error instanceof DocumentLibraryError) {
         return respondDocumentError(c, error);
       }
+      if (error instanceof NoteError) {
+        return respondNoteError(c, error);
+      }
       return respondAttachmentError(c, error);
     }
-  });
+  };
 
-  app.get("/api/tasks/images/:name", (c) => {
+  const serveHashedLibraryImage = (
+    c: Context,
+    resolveImageFn: (docsRoot: string, name: string) => string | null
+  ) => {
     const name = c.req.param("name");
-    const file = resolveTaskImage(workspaceRoots.uploadedDocsRoot, name);
+    if (!name) {
+      return c.json(errorBody("not_found", "Image not found"), 404);
+    }
+    const file = resolveImageFn(workspaceRoots.uploadedDocsRoot, name);
     if (!file || !fs.existsSync(file)) {
       return c.json(errorBody("not_found", "Image not found"), 404);
     }
@@ -2747,7 +2843,12 @@ function createRelayAppWithResolvedRuntime(
         "X-Content-Type-Options": "nosniff"
       }
     });
-  });
+  };
+
+  /** Paste an image into a PRD: optimized like chat images, stored once by content hash. */
+  app.post("/api/tasks/images", (c) => handleLibraryImageUpload(c, saveTaskImage, taskImageRef));
+
+  app.get("/api/tasks/images/:name", (c) => serveHashedLibraryImage(c, resolveTaskImage));
 
   app.get("/api/tasks", (c) => {
     const payload: ListTasksResponse = { tasks: db.listTasks() };
@@ -3121,6 +3222,13 @@ function createRelayAppWithResolvedRuntime(
     }
   });
 
+  /** Paste/upload an image alongside a living note: optimized and stored by content hash. */
+  app.post("/api/documents/notes/images", (c) =>
+    handleLibraryImageUpload(c, saveNoteImage, (name) => buildNoteImageRef(workspaceRoots.uploadedDocsRoot, name))
+  );
+
+  app.get("/api/documents/notes/images/:name", (c) => serveHashedLibraryImage(c, resolveNoteImage));
+
   app.get("/api/documents/notes/*", async (c) => {
     const notePath = extractNotesRoutePath(c.req.path);
     try {
@@ -3137,6 +3245,9 @@ function createRelayAppWithResolvedRuntime(
     if (!body || typeof body.content !== "string") {
       return c.json(errorBody("bad_request", "Field 'content' must be a string"), 400);
     }
+    const requestedImages = Array.isArray(body.images)
+      ? body.images.filter((item): item is string => typeof item === "string" && NOTE_IMAGE_NAME.test(item))
+      : undefined;
     try {
       const saved = await saveLivingNote({
         db,
@@ -3144,7 +3255,8 @@ function createRelayAppWithResolvedRuntime(
         notePath,
         content: body.content,
         title: typeof body.title === "string" ? body.title : undefined,
-        commitMessage: typeof body.commitMessage === "string" ? body.commitMessage : undefined
+        commitMessage: typeof body.commitMessage === "string" ? body.commitMessage : undefined,
+        images: requestedImages
       });
       storageService.enqueue("adb_index_document", { target: saved.document.id });
       return c.json(saved, 200);

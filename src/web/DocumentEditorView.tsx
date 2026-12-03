@@ -1,12 +1,13 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   isTaskLocked,
-  MAX_IMAGES_PER_MESSAGE as MAX_TASK_IMAGES,
+  MAX_IMAGES_PER_MESSAGE as MAX_LIBRARY_IMAGES,
   type AttachedResource,
   type DocumentSearchItem,
   type GetDocumentContentResponse,
   type NoteCommitEntry,
   type NoteDiffResponse,
+  type NoteImageRef,
   type ProviderSummary,
   type RepoSummary,
   type TaskAutonomy,
@@ -43,6 +44,7 @@ import {
   setDocumentArchived,
   setTaskAutoRun,
   stopTask,
+  uploadNoteImage,
   uploadTaskImage
 } from "./chatClient.js";
 import { IconButton } from "./IconButton.js";
@@ -177,6 +179,22 @@ function downloadMarkdownText(filename: string, text: string) {
   URL.revokeObjectURL(url);
 }
 
+type LibraryImageRef = TaskImageRef | NoteImageRef;
+
+function resolvePreviewMarkdown(
+  markdown: string,
+  attachedImages: readonly LibraryImageRef[],
+  taskMode: boolean
+): string {
+  const byName = new Map(attachedImages.map((img) => [img.name.toLowerCase(), img.url]));
+  const fallbackBase = taskMode ? "/api/tasks/images/" : "/api/documents/notes/images/";
+  return markdown.replace(
+    /(!\[[^\]]*\]\()(?:\.?\/)?_images\/([a-f0-9]{16}\.(?:png|jpg|jpeg|webp|gif))(\))/gi,
+    (_match, open: string, rawName: string, close: string) =>
+      `${open}${byName.get(rawName.toLowerCase()) ?? `${fallbackBase}${rawName}`}${close}`
+  );
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) {
     return `${bytes} B`;
@@ -236,7 +254,8 @@ export function DocumentEditorView({
   const [taskRuns, setTaskRuns] = useState<TaskRunRecord[]>([]);
   const [lastError, setLastError] = useState<string | null>(null);
   const [verifications, setVerifications] = useState<VerificationJobRecord[]>([]);
-  const [images, setImages] = useState<TaskImageRef[]>([]);
+  const [images, setImages] = useState<LibraryImageRef[]>([]);
+  const [savedImageNames, setSavedImageNames] = useState<string[]>([]);
   const [uploadingImages, setUploadingImages] = useState(0);
   const [imageError, setImageError] = useState<string | null>(null);
 
@@ -300,9 +319,13 @@ export function DocumentEditorView({
 
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const isLocked = isEditTask && isTaskLocked(taskState);
   const isExistingNote = isEditNote;
+  const imagesDirty =
+    images.length !== savedImageNames.length ||
+    images.some((img, index) => img.name !== savedImageNames[index]);
   const isDirty =
     !loading &&
     !isPreviewFile &&
@@ -312,6 +335,7 @@ export function DocumentEditorView({
       : body !== savedBody ||
         title !== savedTitle ||
         fieldsDirty ||
+        imagesDirty ||
         (isEditTask && autoRun !== savedAutoRun) ||
         (isEditNote && isTaskMode !== Boolean(target.startAsTask)));
 
@@ -379,6 +403,9 @@ export function DocumentEditorView({
     setConfirmDeleteFile(false);
 
     if (target.kind === "create") {
+      setImages([]);
+      setSavedImageNames([]);
+      setImageError(null);
       setLoading(false);
       return;
     }
@@ -396,10 +423,14 @@ export function DocumentEditorView({
             note.document.title && note.document.title !== note.document.filename
               ? note.document.title
               : target.doc.title;
+          const loadedImages = note.images ?? [];
           setTitle(initialTitle);
           setSavedTitle(initialTitle);
           setBody(note.content);
           setSavedBody(note.content);
+          setImages(loadedImages);
+          setSavedImageNames(loadedImages.map((img) => img.name));
+          setImageError(null);
           setCommitHash(note.commitHash);
           setNoteCommits(note.commits);
           setFieldsDirty(false);
@@ -459,7 +490,10 @@ export function DocumentEditorView({
           setTaskRuns(duplicate ? [] : (loaded.runs ?? []));
           setLastError(duplicate ? null : loaded.task.lastError);
           setVerifications(duplicate ? [] : (loaded.verifications ?? []));
-          setImages(loaded.images ?? []);
+          const loadedImages = loaded.images ?? [];
+          setImages(loadedImages);
+          setSavedImageNames(duplicate ? [] : loadedImages.map((img) => img.name));
+          setImageError(null);
           setFieldsDirty(duplicate);
           setTab(locked ? "rendered" : "write");
         } catch (error) {
@@ -520,24 +554,26 @@ export function DocumentEditorView({
     if (imgs.length === 0 || isLocked) {
       return;
     }
-    const room = MAX_TASK_IMAGES - images.length - uploadingImages;
+    const room = MAX_LIBRARY_IMAGES - images.length - uploadingImages;
     if (room <= 0) {
-      setImageError(`A task can have up to ${MAX_TASK_IMAGES} images.`);
+      setImageError(`Up to ${MAX_LIBRARY_IMAGES} images can be attached.`);
       return;
     }
     setImageError(
       imgs.length > room
-        ? `Only ${room} more image${room === 1 ? "" : "s"} fit (max ${MAX_TASK_IMAGES}).`
+        ? `Only ${room} more image${room === 1 ? "" : "s"} fit (max ${MAX_LIBRARY_IMAGES}).`
         : null
     );
     for (const file of imgs.slice(0, room)) {
       setUploadingImages((count) => count + 1);
       try {
-        const uploaded = await uploadTaskImage(file, file.name || "pasted-image.png");
+        const filename = file.name || "pasted-image.png";
+        const uploaded = isTaskMode
+          ? await uploadTaskImage(file, filename)
+          : await uploadNoteImage(file, filename);
         setImages((prev) =>
           prev.some((item) => item.name === uploaded.name) ? prev : [...prev, uploaded]
         );
-        setFieldsDirty(true);
       } catch (error) {
         setImageError(error instanceof Error ? error.message : "Couldn't upload the image");
       } finally {
@@ -549,7 +585,33 @@ export function DocumentEditorView({
   const removeImage = (name: string) => {
     setImages((prev) => prev.filter((item) => item.name !== name));
     setImageError(null);
-    setFieldsDirty(true);
+  };
+
+  const insertImageIntoBody = (image: LibraryImageRef) => {
+    if (isLocked) {
+      return;
+    }
+    const snippet = `![${image.name}](${image.url})`;
+    const el = textareaRef.current;
+    if (!el || tab !== "write") {
+      setBody((prev) => (prev.trim().length > 0 ? `${prev.replace(/\n*$/, "\n\n")}${snippet}` : snippet));
+      return;
+    }
+    const start = el.selectionStart ?? body.length;
+    const end = el.selectionEnd ?? start;
+    const before = body.slice(0, start);
+    const after = body.slice(end);
+    const prefix = before.length > 0 && !before.endsWith("\n") ? "\n" : "";
+    const suffix = after.length > 0 && !after.startsWith("\n") ? "\n" : "";
+    const inserted = `${prefix}${snippet}${suffix}`;
+    setBody(`${before}${inserted}${after}`);
+    const nextCursor = start + inserted.length;
+    requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.focus();
+        textareaRef.current.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
   };
 
   const handleSubmit = async () => {
@@ -635,7 +697,8 @@ export function DocumentEditorView({
       await saveLivingNote(notePath, {
         content: body,
         title: resolvedTitle,
-        commitMessage: commitMessage.trim() || undefined
+        commitMessage: commitMessage.trim() || undefined,
+        images: images.map((img) => img.name)
       });
       onDirtyChange?.(false);
       onSaved(isEditNote ? `Saved snapshot for "${resolvedTitle}".` : `Created "${resolvedTitle}".`);
@@ -687,11 +750,14 @@ export function DocumentEditorView({
     setErrorMessage(null);
     try {
       const reverted = await revertLivingNote(currentDoc.relativePath, hash);
+      const revertedImages = reverted.images ?? [];
       setNoteCommits(reverted.commits);
       setConfirmRevertCommit(null);
       setSelectedCommitHash(reverted.commitHash);
       setBody(reverted.content);
       setSavedBody(reverted.content);
+      setImages(revertedImages);
+      setSavedImageNames(revertedImages.map((img) => img.name));
       setCommitHash(reverted.commitHash);
       setNoteDiff(await fetchNoteDiff(currentDoc.relativePath, reverted.commitHash));
       setStatusMessage(`Reverted to snapshot ${hash.slice(0, 7)}.`);
@@ -1072,6 +1138,37 @@ export function DocumentEditorView({
           >
             <DownloadIcon />
           </IconButton>
+
+          {!isLocked && (
+            <>
+              <button
+                type="button"
+                onClick={() => imageInputRef.current?.click()}
+                disabled={images.length + uploadingImages >= MAX_LIBRARY_IMAGES}
+                title={
+                  images.length + uploadingImages >= MAX_LIBRARY_IMAGES
+                    ? `Maximum ${MAX_LIBRARY_IMAGES} images reached`
+                    : "Attach image (paste, drop, or pick file)"
+                }
+                className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-[11px] text-zinc-200 transition hover:border-zinc-500 disabled:opacity-50 sm:min-h-7"
+              >
+                <ImageIcon className="h-3.5 w-3.5" />
+                Add image
+              </button>
+              <input
+                ref={imageInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                hidden
+                aria-label={isTaskMode ? "Add images to task" : "Add images to note"}
+                onChange={(e) => {
+                  void addImages(Array.from(e.target.files ?? []));
+                  e.target.value = "";
+                }}
+              />
+            </>
+          )}
 
           {currentDoc && !isDuplicate && (
             <IconButton
@@ -1460,27 +1557,6 @@ export function DocumentEditorView({
                       </span>
                     )}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => imageInputRef.current?.click()}
-                    disabled={images.length + uploadingImages >= MAX_TASK_IMAGES}
-                    className="inline-flex min-h-7 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2 text-[11px] text-zinc-200 hover:border-zinc-500 disabled:opacity-50"
-                  >
-                    <ImageIcon className="h-3.5 w-3.5" />
-                    Add image
-                  </button>
-                  <input
-                    ref={imageInputRef}
-                    type="file"
-                    accept="image/*"
-                    multiple
-                    hidden
-                    aria-label="Add images to task"
-                    onChange={(e) => {
-                      void addImages(Array.from(e.target.files ?? []));
-                      e.target.value = "";
-                    }}
-                  />
                 </div>
 
                 {showMoreOptions && (
@@ -1580,9 +1656,9 @@ export function DocumentEditorView({
               </div>
             ))}
 
-          {/* Pasted / attached task images */}
-          {isTaskMode && (images.length > 0 || uploadingImages > 0) && (
-            <div aria-label="Task images" className="flex flex-wrap gap-2">
+          {/* Pasted / attached images (notes and tasks) */}
+          {(images.length > 0 || uploadingImages > 0) && (
+            <div aria-label={isTaskMode ? "Task images" : "Note images"} className="flex flex-wrap gap-2">
               {images.map((image) => (
                 <div
                   key={image.name}
@@ -1595,20 +1671,32 @@ export function DocumentEditorView({
                       setLightboxImage({
                         src: image.url,
                         title: image.name,
-                        alt: `Task image ${image.name}`
+                        alt: `Attached image ${image.name}`
                       })
                     }
                     className="h-10 w-10 shrink-0 cursor-zoom-in overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 hover:border-sky-400/70"
                   >
-                    <img src={image.url} alt={`Task image ${image.name}`} className="h-full w-full object-cover" />
+                    <img src={image.url} alt={`Attached image ${image.name}`} className="h-full w-full object-cover" />
                   </button>
-                  <div className="flex min-w-0 max-w-32 flex-col">
+                  <div className="flex min-w-0 max-w-36 flex-col gap-0.5">
                     <span className="truncate font-medium text-zinc-200">{image.name}</span>
-                    {image.sizeBytes !== undefined && (
-                      <span className="font-mono text-[10px] text-zinc-400">
-                        {formatBytesCompact(image.sizeBytes)}
-                      </span>
-                    )}
+                    <div className="flex items-center gap-2">
+                      {image.sizeBytes !== undefined && (
+                        <span className="font-mono text-[10px] text-zinc-400">
+                          {formatBytesCompact(image.sizeBytes)}
+                        </span>
+                      )}
+                      {!isLocked && (
+                        <button
+                          type="button"
+                          aria-label={`Insert ${image.name}`}
+                          onClick={() => insertImageIntoBody(image)}
+                          className="text-[10px] font-medium text-sky-400 hover:text-sky-300"
+                        >
+                          Insert
+                        </button>
+                      )}
+                    </div>
                   </div>
                   {!isLocked && (
                     <button
@@ -1671,18 +1759,16 @@ export function DocumentEditorView({
           {/* Markdown Editor or Rendered Preview */}
           {tab === "write" && !isLocked ? (
             <textarea
+              ref={textareaRef}
               aria-label="Markdown editor"
               rows={12}
               value={body}
               placeholder={
                 isTaskMode
                   ? "Describe the goal, requirements, and acceptance criteria in Markdown… (paste or drop images here)"
-                  : "Write Markdown notes, backlog ideas, or specs…"
+                  : "Write Markdown notes, backlog ideas, or specs… (paste or drop images here)"
               }
               onPaste={(e) => {
-                if (!isTaskMode) {
-                  return;
-                }
                 const files = Array.from(e.clipboardData.files).filter((file) =>
                   file.type.startsWith("image/")
                 );
@@ -1693,16 +1779,12 @@ export function DocumentEditorView({
               }}
               onDragOver={(e) => {
                 if (
-                  isTaskMode &&
                   Array.from(e.dataTransfer.items).some((item) => item.type.startsWith("image/"))
                 ) {
                   e.preventDefault();
                 }
               }}
               onDrop={(e) => {
-                if (!isTaskMode) {
-                  return;
-                }
                 const files = Array.from(e.dataTransfer.files).filter((file) =>
                   file.type.startsWith("image/")
                 );
@@ -1724,7 +1806,7 @@ export function DocumentEditorView({
               className="min-h-56 flex-1 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5"
             >
               {body.trim() ? (
-                <MarkdownContent content={body} />
+                <MarkdownContent content={resolvePreviewMarkdown(body, images, isTaskMode)} />
               ) : (
                 <p className="text-xs text-zinc-500">Nothing to preview yet.</p>
               )}

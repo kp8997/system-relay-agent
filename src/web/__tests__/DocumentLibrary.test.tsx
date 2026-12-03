@@ -460,4 +460,197 @@ describe("DocumentLibrary (reworked UI)", () => {
     await waitFor(() => expect(uploadedForms).toHaveLength(1));
     expect(uploadedForms[0]!.get("caption")).toBe("Production VPC peering diagram");
   });
+
+  it("supports attaching, inserting, previewing, and saving images on living notes and promoting them to tasks", async () => {
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    const imgName = "a1b2c3d4e5f60718.png";
+    const imgUrl = `/api/documents/notes/images/${imgName}`;
+    let docs: DocumentSearchItem[] = [];
+    let savedNoteContent = "";
+    let savedNoteImages: Array<{ name: string; url: string; sizeBytes?: number }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      calls.push({ method, url, body });
+
+      if (url === "/api/documents/notes/images" && method === "POST") {
+        return json({ image: { name: imgName, url: imgUrl, sizeBytes: 128 } }, 201);
+      }
+      if (url === "/api/documents/notes/visual-spec.md" && method === "PUT") {
+        const reqBody = body as { content: string; title?: string; images?: string[] };
+        savedNoteContent = reqBody.content;
+        savedNoteImages = (reqBody.images ?? []).map((name) => ({ name, url: `/api/documents/notes/images/${name}`, sizeBytes: 128 }));
+        const savedDoc = makeDoc({
+          id: "doc-visual",
+          relativePath: "notes/visual-spec.md",
+          title: reqBody.title ?? "Visual Spec",
+          filename: "visual-spec.md",
+          snippet: reqBody.content
+        });
+        docs = [savedDoc];
+        return json({
+          document: savedDoc,
+          content: savedNoteContent,
+          commitHash: "11111112222222",
+          changed: true,
+          images: savedNoteImages
+        });
+      }
+      if (url === "/api/documents/notes/visual-spec.md" && method === "GET") {
+        return json({
+          document: docs[0],
+          content: savedNoteContent,
+          commitHash: "11111112222222",
+          commits: [{ hash: "11111112222222", shortHash: "1111111", message: "Save", author: "Relay", date: now }],
+          images: savedNoteImages
+        });
+      }
+      if (url === "/api/tasks" && method === "POST") {
+        const reqBody = body as { fields: { title: string }; body: string; images?: string[] };
+        return json({
+          task: makeTaskRecord({ id: "t-promoted", title: reqBody.fields.title, repo: "intro-hub" }),
+          body: reqBody.body,
+          runs: [],
+          verifications: [],
+          images: (reqBody.images ?? []).map((name) => ({ name, url: `/api/tasks/images/${name}`, sizeBytes: 128 }))
+        }, 201);
+      }
+      if (url === "/api/documents/notes/visual-spec.md" && method === "DELETE") {
+        return json({ deleted: true, relativePath: "notes/visual-spec.md", totalBytes: 0 });
+      }
+      if (url.startsWith("/api/documents")) {
+        return json({ documents: docs, totalBytes: 512, maxFileBytes: 25_000_000, maxTotalBytes: 500_000_000 });
+      }
+      if (url === "/api/settings/agents") {
+        return json({ defaultProviderId: "claude", defaultModels: {} });
+      }
+      if (url.startsWith("/api/providers/")) {
+        return json({ providerId: "claude", availableCommands: [], modes: [], configOptions: [] });
+      }
+      if (url === "/api/skills") {
+        return json({ skills: [], skillsRootConfigured: true });
+      }
+      return json({}, 404);
+    });
+
+    const user = userEvent.setup();
+    render(
+      <DocumentLibrary
+        open
+        hasActiveSession
+        repos={[{ name: "intro-hub" }]}
+        providers={providers}
+        onOpenSession={vi.fn()}
+        onClose={vi.fn()}
+        onAttachToChat={vi.fn()}
+      />
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Document Library" });
+    await user.click(within(dialog).getByRole("button", { name: "New note" }));
+
+    await user.type(within(dialog).getByLabelText("Title"), "Visual Spec");
+    const editor = within(dialog).getByLabelText("Markdown editor");
+    await user.type(editor, "Architecture diagram:");
+
+    const imageInput = within(dialog).getByLabelText("Add images to note") as HTMLInputElement;
+    const pngFile = new File([new Uint8Array([137, 80, 78, 71])], "diagram.png", { type: "image/png" });
+    await user.upload(imageInput, pngFile);
+
+    const strip = await within(dialog).findByLabelText("Note images");
+    expect(within(strip).getByText(imgName)).toBeInTheDocument();
+
+    // Insert Markdown image reference and check Preview rendering
+    await user.click(within(strip).getByRole("button", { name: `Insert ${imgName}` }));
+    expect((editor as HTMLTextAreaElement).value).toContain(`![${imgName}](${imgUrl})`);
+
+    await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+    const preview = await within(dialog).findByLabelText("Markdown preview");
+    const renderedImg = within(preview).getByRole("img");
+    expect(renderedImg).toHaveAttribute("src", imgUrl);
+
+    // Save new note -> PUT includes images array and returns to list
+    await user.click(within(dialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => {
+      const putCall = calls.find((c) => c.method === "PUT" && c.url === "/api/documents/notes/visual-spec.md");
+      expect(putCall?.body).toMatchObject({ images: [imgName] });
+    });
+
+    // Reopen saved note -> thumbnail reloads, then promote to Agent Task carrying image over
+    await user.click(await within(dialog).findByRole("button", { name: "Open Visual Spec" }));
+    expect(await within(dialog).findByLabelText("Note images")).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("checkbox", { name: "Agent task" }));
+    // Uncheck Run automatically to create draft cleanly
+    await user.click(within(dialog).getByRole("checkbox", { name: "Run automatically" }));
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      const taskCreate = calls.find((c) => c.method === "POST" && c.url === "/api/tasks");
+      expect(taskCreate?.body).toMatchObject({ images: [imgName] });
+    });
+  });
+
+  it("bundles .md and image files in the upload form for notes", async () => {
+    const imgName = "f0e1d2c3b4a59687.png";
+    const capturedFormImages: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+
+      if (url === "/api/documents/notes/images" && method === "POST") {
+        return json({ image: { name: imgName, url: `/api/documents/notes/images/${imgName}`, sizeBytes: 64 } }, 201);
+      }
+      if (url === "/api/documents/upload" && method === "POST") {
+        const form = init?.body as FormData;
+        const imagesField = form.get("images");
+        if (typeof imagesField === "string") {
+          capturedFormImages.push(imagesField);
+        }
+        return json(
+          {
+            document: makeDoc({ id: "doc-bundled", title: "Bundled Spec", filename: "bundled.md", relativePath: "notes/bundled.md" }),
+            totalBytes: 256,
+            maxFileBytes: 25_000_000,
+            maxTotalBytes: 500_000_000,
+            images: [{ name: imgName, url: `/api/documents/notes/images/${imgName}`, sizeBytes: 64 }]
+          },
+          201
+        );
+      }
+      if (url.startsWith("/api/documents")) {
+        return json({ documents: [], totalBytes: 0, maxFileBytes: 25_000_000, maxTotalBytes: 500_000_000 });
+      }
+      return json({}, 404);
+    });
+
+    const user = userEvent.setup();
+    render(
+      <DocumentLibrary
+        open
+        hasActiveSession
+        repos={[{ name: "intro-hub" }]}
+        providers={providers}
+        onOpenSession={vi.fn()}
+        onClose={vi.fn()}
+        onAttachToChat={vi.fn()}
+      />
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Document Library" });
+    await user.click(within(dialog).getByRole("button", { name: "Upload file" }));
+
+    const fileInput = within(dialog).getByLabelText("Upload document") as HTMLInputElement;
+    const mdFile = new File(["# Bundled Spec\nHello\n"], "bundled.md", { type: "text/markdown" });
+    const pngFile = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", { type: "image/png" });
+    await user.upload(fileInput, [mdFile, pngFile]);
+
+    expect(within(dialog).getByText(/2 files selected/i)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Upload" }));
+
+    expect(await within(dialog).findByText('Uploaded "Bundled Spec" with 1 image.')).toBeInTheDocument();
+    expect(capturedFormImages).toEqual([JSON.stringify([imgName])]);
+  });
 });

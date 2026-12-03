@@ -1,6 +1,7 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   isTaskLocked,
+  MAX_IMAGES_PER_MESSAGE,
   type AttachedResource,
   type DocumentArchiveFilter,
   type DocumentSearchItem,
@@ -20,7 +21,9 @@ import {
   searchMemory,
   setDocumentArchived,
   stopTask,
-  uploadOriginalDocumentFile
+  uploadNoteImage,
+  uploadOriginalDocumentFile,
+  uploadTaskImage
 } from "./chatClient.js";
 import { DocumentEditorView, type DocumentEditorTarget } from "./DocumentEditorView.js";
 import { DocumentRowMenu } from "./DocumentRowMenu.js";
@@ -70,6 +73,14 @@ function isMarkdownDocument(doc: { extension?: string; relativePath: string }): 
   return (doc.extension ?? "").toLowerCase() === ".md" || doc.relativePath.toLowerCase().endsWith(".md");
 }
 
+function isMarkdownUploadFile(file: File): boolean {
+  return file.name.toLowerCase().endsWith(".md");
+}
+
+function isImageUploadFile(file: File): boolean {
+  return file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|heic|avif)$/i.test(file.name);
+}
+
 function triggerDownload(url: string, filename: string) {
   const link = document.createElement("a");
   link.href = url;
@@ -105,7 +116,7 @@ export function DocumentLibrary({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const [showUploadForm, setShowUploadForm] = useState<boolean>(false);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [uploadTitle, setUploadTitle] = useState<string>("");
   const [uploadCaption, setUploadCaption] = useState<string>("");
   const [uploadFolder, setUploadFolder] = useState<string>("");
@@ -294,21 +305,59 @@ export function DocumentLibrary({
 
   const handleUploadSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!selectedFile || isUploading) {
+    if (selectedFiles.length === 0 || isUploading) {
       return;
     }
     setIsUploading(true);
     setErrorMessage(null);
     setStatusMessage(null);
     try {
-      const res = await uploadOriginalDocumentFile({
-        file: selectedFile,
-        folder: uploadFolder,
-        title: uploadTitle,
-        caption: uploadCaption,
-        kind: uploadAsTask ? "task" : "note"
-      });
-      setSelectedFile(null);
+      const markdownFiles = selectedFiles.filter(isMarkdownUploadFile);
+      const imageFiles = selectedFiles.filter(isImageUploadFile);
+      const otherFiles = selectedFiles.filter(
+        (file) => !isMarkdownUploadFile(file) && !isImageUploadFile(file)
+      );
+
+      let nextStatus: string;
+      if (selectedFiles.length > 1 && markdownFiles.length === 1 && imageFiles.length > 0 && otherFiles.length === 0) {
+        if (imageFiles.length > MAX_IMAGES_PER_MESSAGE) {
+          setErrorMessage(`Up to ${MAX_IMAGES_PER_MESSAGE} images can be attached to one document.`);
+          return;
+        }
+        const imageNames: string[] = [];
+        for (const imageFile of imageFiles) {
+          const uploaded = uploadAsTask
+            ? await uploadTaskImage(imageFile, imageFile.name || "image.png")
+            : await uploadNoteImage(imageFile, imageFile.name || "image.png");
+          imageNames.push(uploaded.name);
+        }
+        const res = await uploadOriginalDocumentFile({
+          file: markdownFiles[0]!,
+          folder: uploadFolder,
+          title: uploadTitle,
+          kind: uploadAsTask ? "task" : "note",
+          images: imageNames
+        });
+        nextStatus = `Uploaded "${res.document.title}" with ${imageNames.length} image${imageNames.length === 1 ? "" : "s"}.`;
+      } else {
+        let lastTitle = "";
+        for (const file of selectedFiles) {
+          const res = await uploadOriginalDocumentFile({
+            file,
+            folder: uploadFolder,
+            title: selectedFiles.length === 1 ? uploadTitle : undefined,
+            caption: selectedFiles.length === 1 ? uploadCaption : undefined,
+            kind: uploadAsTask ? "task" : "note"
+          });
+          lastTitle = res.document.title;
+        }
+        nextStatus =
+          selectedFiles.length === 1
+            ? `Uploaded "${lastTitle}".`
+            : `Uploaded ${selectedFiles.length} files.`;
+      }
+
+      setSelectedFiles([]);
       setUploadTitle("");
       setUploadCaption("");
       setUploadFolder("");
@@ -317,7 +366,7 @@ export function DocumentLibrary({
       if (fileInputRef.current) {
         fileInputRef.current.value = "";
       }
-      setStatusMessage(`Uploaded "${res.document.title}".`);
+      setStatusMessage(nextStatus);
       await loadDocuments();
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Failed to upload document");
@@ -666,9 +715,9 @@ export function DocumentLibrary({
               onDrop={(e) => {
                 e.preventDefault();
                 setDragOverUpload(false);
-                const dropped = e.dataTransfer.files?.[0];
-                if (dropped) {
-                  setSelectedFile(dropped);
+                const dropped = Array.from(e.dataTransfer.files ?? []);
+                if (dropped.length > 0) {
+                  setSelectedFiles(dropped);
                 }
               }}
               className={`flex flex-col gap-2 rounded-xl border p-3 transition animate-[panel-view-in_150ms_cubic-bezier(0.16,1,0.3,1)] ${
@@ -699,8 +748,9 @@ export function DocumentLibrary({
                 <input
                   ref={fileInputRef}
                   type="file"
+                  multiple
                   aria-label="Upload document"
-                  onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
+                  onChange={(e) => setSelectedFiles(Array.from(e.target.files ?? []))}
                   className="min-w-0 flex-1 text-xs text-zinc-300 file:mr-2 file:rounded-lg file:border file:border-zinc-700 file:bg-zinc-800 file:px-2.5 file:py-1.5 file:text-xs file:font-medium file:text-zinc-100"
                 />
                 <input
@@ -721,13 +771,13 @@ export function DocumentLibrary({
                 />
                 <button
                   type="submit"
-                  disabled={!selectedFile || isUploading}
+                  disabled={selectedFiles.length === 0 || isUploading}
                   className="min-h-10 rounded-lg bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-9"
                 >
                   {isUploading ? "Uploading…" : "Upload"}
                 </button>
               </div>
-              {selectedFile && selectedFile.type.startsWith("image/") && (
+              {selectedFiles.length === 1 && selectedFiles[0]!.type.startsWith("image/") && (
                 <input
                   type="text"
                   aria-label="Image caption"
@@ -736,6 +786,16 @@ export function DocumentLibrary({
                   onChange={(e) => setUploadCaption(e.target.value)}
                   className="min-h-10 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none sm:min-h-9 sm:text-xs"
                 />
+              )}
+              {selectedFiles.length > 1 && (
+                <p className="text-[11px] text-zinc-400">
+                  {selectedFiles.length} files selected
+                  {selectedFiles.filter(isMarkdownUploadFile).length === 1 &&
+                  selectedFiles.some(isImageUploadFile) &&
+                  selectedFiles.every((f) => isMarkdownUploadFile(f) || isImageUploadFile(f))
+                    ? ` (${selectedFiles.find(isMarkdownUploadFile)?.name} + ${selectedFiles.filter(isImageUploadFile).length} image${selectedFiles.filter(isImageUploadFile).length === 1 ? "" : "s"})`
+                    : ""}
+                </p>
               )}
             </form>
           )}
