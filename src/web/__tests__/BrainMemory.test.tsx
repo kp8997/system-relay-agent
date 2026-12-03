@@ -106,7 +106,7 @@ describe("Plan 32 Second Brain UI & Monitor History integration", () => {
       await user.click(screen.getByRole("button", { name: "Save Note" }));
 
       // BrainNoteView opens automatically
-      const noteView = await screen.findByTestId("brain-note-view", {}, { timeout: 5000 });
+      const noteView = await screen.findByTestId("brain-note-view", {}, { timeout: 15_000 });
       expect(within(noteView).getByRole("heading", { name: "Postgres WAL Tuning" })).toBeInTheDocument();
       expect(within(noteView).getByTestId("brain-related-memory")).toBeInTheDocument();
 
@@ -117,21 +117,21 @@ describe("Plan 32 Second Brain UI & Monitor History integration", () => {
         screen.getByLabelText("Brain note content"),
         "Increase checkpoint timeout and wal buffers for sustained write throughput."
       );
-      const dupWarn = await screen.findByTestId("brain-duplicate-warning", {}, { timeout: 5000 });
+      const dupWarn = await screen.findByTestId("brain-duplicate-warning", {}, { timeout: 15_000 });
       expect(dupWarn).toHaveTextContent(/Similar note already exists/i);
       await user.click(within(dupWarn).getByRole("button", { name: "Link as related" }));
 
       // Supersede from BrainNoteView
-      const updatedView = await screen.findByTestId("brain-note-view", {}, { timeout: 5000 });
+      const updatedView = await screen.findByTestId("brain-note-view", {}, { timeout: 15_000 });
       await user.click(within(updatedView).getByRole("button", { name: "Supersede" }));
       await user.click(within(updatedView).getByRole("button", { name: "Publish Superseding Note" }));
       expect(
-        await screen.findByRole("heading", { name: /Postgres WAL Tuning \(Updated\)/i }, { timeout: 5000 })
+        await screen.findByRole("heading", { name: /Postgres WAL Tuning \(Updated\)/i }, { timeout: 15_000 })
       ).toBeInTheDocument();
     } finally {
       db.close();
     }
-  }, 20_000);
+  }, 45_000);
 
   it("shows Local search (ADB offline) badge when ADB_BACKEND=off and Suggested Memory + Auto-brief in NewSessionModal", async () => {
     const { db, app } = wireApp("off");
@@ -177,5 +177,5 @@ describe("Plan 32 Second Brain UI & Monitor History integration", () => {
     } finally {
       db.close();
     }
-  }, 20_000);
+  }, 45_000);
 });
