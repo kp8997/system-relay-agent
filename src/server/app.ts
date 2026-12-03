@@ -303,6 +303,14 @@ import {
   pruneVerificationMedia,
   uploadVerificationJobToDrive
 } from "./verification.js";
+import { AdbClient } from "./adb/client.js";
+import {
+  MemoryHistoryStore,
+  NoopHistoryStore,
+  OracleHistoryStore,
+  type HistoryStore
+} from "./adb/historyStore.js";
+import { loadAdbConfig } from "./config.js";
 import {
   createTaskRunner,
   DEFAULT_TASK_MAX_CONCURRENT,
@@ -375,6 +383,9 @@ export interface RelayAppDependencies {
   repoServicesDocker?: ServiceDockerOps | null;
   /** Plan 28 C: allowlisted container log reader override (tests). */
   brokerLogReader?: DockerLogReader | null;
+  /** Plan 32: Oracle ADB client and history store overrides (tests). */
+  adbClient?: AdbClient | null;
+  historyStore?: HistoryStore | null;
 }
 
 /** Plan 23 C: each app's repo image service, read by its runtime's launcher at spawn time. */
@@ -798,7 +809,9 @@ function createRelayAppWithResolvedRuntime(
     agentFilesArchiver: providedAgentFilesArchiver,
     repoImageDocker: providedRepoImageDocker,
     repoServicesDocker: providedRepoServicesDocker,
-    brokerLogReader: providedBrokerLogReader
+    brokerLogReader: providedBrokerLogReader,
+    adbClient: providedAdbClient,
+    historyStore: providedHistoryStore
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -1018,6 +1031,44 @@ function createRelayAppWithResolvedRuntime(
     c.header("Cache-Control", "no-store");
     return c.json(await serverMetrics.snapshot());
   });
+
+  // ---- Plan 32: Oracle Autonomous AI DB client & history store --------------------------
+  const adbConfig = config.adb ?? loadAdbConfig({});
+  const adbClient = providedAdbClient ?? new AdbClient({ config: adbConfig });
+  const historyStore: HistoryStore =
+    providedHistoryStore !== undefined && providedHistoryStore !== null
+      ? providedHistoryStore
+      : adbConfig.backend === "oracle"
+        ? new OracleHistoryStore(adbClient)
+        : adbConfig.backend === "memory"
+          ? new MemoryHistoryStore()
+          : new NoopHistoryStore();
+
+  const flushSessionHistoryBeforeDelete = async (sessionId: string): Promise<void> => {
+    if (!historyStore.enabled) {
+      return;
+    }
+    try {
+      const batch = db.collectUnexportedHistory({ sessionId, limit: 500 });
+      const total =
+        batch.turnUsage.length +
+        batch.approvals.length +
+        batch.gitActions.length +
+        batch.brokerAudits.length;
+      if (total === 0) {
+        return;
+      }
+      await historyStore.exportBatch(batch);
+      db.markHistoryExported({
+        turnUsageIds: batch.turnUsage.map((r) => r.id),
+        approvalIds: batch.approvals.map((r) => r.id),
+        gitActionIds: batch.gitActions.map((r) => r.id),
+        brokerAuditIds: batch.brokerAudits.map((r) => r.id)
+      });
+    } catch (error) {
+      console.warn(`[adb] Pre-delete history export failed for ${sessionId}:`, error);
+    }
+  };
 
   // ---- Plan 21: backups to object storage ------------------------------------------------
   const storageConfig = config.storage;
@@ -1889,6 +1940,13 @@ function createRelayAppWithResolvedRuntime(
         { message: body.message, confirmTier2: Boolean(body.confirmTier2) },
         githubBrokerOptions
       );
+      db.recordGitActionAudit({
+        repoName,
+        action: "commit",
+        branch: res.branch,
+        outcome: "ok",
+        detail: { commitHash: res.commitHash, shortHash: res.shortHash, message: res.message }
+      });
       return c.json(res, 200);
     } catch (error) {
       return respondGitHubBrokerError(c, error);
@@ -1919,6 +1977,13 @@ function createRelayAppWithResolvedRuntime(
         },
         githubBrokerOptions
       );
+      db.recordGitActionAudit({
+        repoName,
+        action: "push",
+        branch: res.branch,
+        outcome: "ok",
+        detail: { remote: res.remote, setUpstream: Boolean(body.setUpstream) }
+      });
       return c.json(res, 200);
     } catch (error) {
       return respondGitHubBrokerError(c, error);
@@ -1951,6 +2016,18 @@ function createRelayAppWithResolvedRuntime(
         },
         githubBrokerOptions
       );
+      db.recordGitActionAudit({
+        repoName,
+        action: "pr",
+        branch: res.pullRequest.head,
+        outcome: res.action,
+        url: res.pullRequest.htmlUrl,
+        detail: {
+          number: res.pullRequest.number,
+          title: res.pullRequest.title,
+          base: res.pullRequest.base
+        }
+      });
       return c.json(res, 200);
     } catch (error) {
       return respondGitHubBrokerError(c, error);
@@ -3346,6 +3423,7 @@ function createRelayAppWithResolvedRuntime(
     }
 
     await activeRuntime?.invalidateSession?.(sessionId);
+    await flushSessionHistoryBeforeDelete(sessionId);
     const agentSessionId = db.getAgentSessionId(sessionId);
     const archiveKey = db.sessionArchive.archiveKey(sessionId);
     const deleted = db.deleteSession(sessionId);
@@ -6072,6 +6150,7 @@ function createRelayAppWithResolvedRuntime(
       taskRunnerRef.current?.dispose();
       unsubscribePush();
       notificationHub.dispose();
+      void adbClient.close();
     }
   };
 }
@@ -6084,12 +6163,14 @@ export async function startRelayServer({
   eventBus,
   githubTransport,
   terminalSpawner,
-  terminalIdleMs
+  terminalIdleMs,
+  adbClient,
+  historyStore
 }: RelayAppDependencies): Promise<RunningRelayServer> {
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
   const activeRuntime = resolveActiveRuntime(config, runtime, providerRegistry);
   const { app, dispose, drain, egressGate, relayBroker } = createRelayAppWithResolvedRuntime(
-    { config, db, runtime: activeRuntime, providerRegistry, eventBus, githubTransport },
+    { config, db, runtime: activeRuntime, providerRegistry, eventBus, githubTransport, adbClient, historyStore },
     activeRuntime
   );
   const verificationMediaRoot = path.join(

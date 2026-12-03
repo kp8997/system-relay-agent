@@ -80,6 +80,9 @@ importers:
       oci-objectstorage:
         specifier: 2.148.0
         version: 2.148.0
+      oracledb:
+        specifier: ^26.1.0
+        version: 26.1.0
       react:
         specifier: ^19.1.0
         version: 19.3.1
@@ -129,6 +132,9 @@ importers:
       '@types/node':
         specifier: ^22.15.17
         version: 22.20.5
+      '@types/oracledb':
+        specifier: ^26.0.1
+        version: 26.0.1
       '@types/react':
         specifier: ^19.1.4
         version: 19.3.0
@@ -1396,6 +1402,9 @@ packages:
 
   '@types/opossum@4.1.1':
     resolution: {integrity: sha512-9TMnd8AWRVtnZMqBbbzceQoJdafErgUViogFaQ3eetsbeLtiFFZ695mepNaLtlfJi4uRP3GmHfe3CJ2DZKaxYA==}
+
+  '@types/oracledb@26.0.1':
+    resolution: {integrity: sha512-+PN2zINSM1vNtRiIz5D2WDboSuMv1YIe66XI3y+X1m4VGz9Ley4yyP65EwnANsBeF1qH/EpKjr5oj6sVIlq8ag==}
 
   '@types/react-dom@19.3.0':
     resolution: {integrity: sha512-ZI7bU42mZXXKHn/qNLEw2IrbiINU7X5+vfgdixBHkCNpYWXjKgfQ/P+uyGb5CjOLB9UcnTeg3rylQtV2hym44Q==}
@@ -2752,6 +2761,10 @@ packages:
   optionator@0.9.4:
     resolution: {integrity: sha512-6IpQ7mKUxRcZNLIObR0hz7lxsapSSIYNZJwXPGeF0mTVqGKFIXj1DQcMoT22S3ROcLyY/rz0PWaWZ9ayWmad9g==}
     engines: {node: '>= 0.8.0'}
+
+  oracledb@26.1.0:
+    resolution: {integrity: sha512-pfxAMA9WrUU/vjTpbWEvB3y/XyKz5dnJRgcGnMDWVJricDqXUt1vjrYmPGiBesQrlOBbJMw+HD29aLdANnzu+Q==}
+    engines: {node: '>=18.12'}
 
   p-limit@3.1.0:
     resolution: {integrity: sha512-TYOanM3wGwNGsZN2cVTYPArw454xnXj5qmWF1bEoAc4+cU/ol7GVh7odevjp1FNHduHc3KZMcFduxU5Xc6uJRQ==}
@@ -4394,6 +4407,10 @@ snapshots:
       undici-types: 6.21.0
 
   '@types/opossum@4.1.1':
+    dependencies:
+      '@types/node': 22.20.5
+
+  '@types/oracledb@26.0.1':
     dependencies:
       '@types/node': 22.20.5
 
@@ -6109,6 +6126,8 @@ snapshots:
       prelude-ls: 1.2.1
       type-check: 0.4.0
       word-wrap: 1.2.5
+
+  oracledb@26.1.0: {}
 
   p-limit@3.1.0:
     dependencies:
