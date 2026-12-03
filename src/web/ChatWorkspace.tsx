@@ -82,11 +82,13 @@ import { IconButton } from "./IconButton.js";
 import {
   BellIcon,
   ImageIcon,
+  MessageSquareIcon,
   PanelLeftIcon,
   PlusIcon,
   RotateCcwIcon,
   Undo2Icon,
-  XIcon
+  XIcon,
+  ZapIcon
 } from "./icons.js";
 import {
   CLIENT_MAX_IMAGES_PER_MESSAGE,
@@ -2985,6 +2987,16 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
       ? repoSyncStatus.files.length
       : 0;
 
+  const visibleOriginSessions = sessions.filter((s) => !blankSessionIds.has(s.id));
+  const manualSessionCount = visibleOriginSessions.filter((s) => s.origin !== "auto").length;
+  const autoSessionCount = visibleOriginSessions.filter((s) => s.origin === "auto").length;
+  const hasBlockedAutoSession = visibleOriginSessions.some(
+    (s) => s.origin === "auto" && s.taskState === "blocked"
+  );
+  const hasRunningAutoSession = visibleOriginSessions.some(
+    (s) => s.origin === "auto" && (s.taskState === "running" || s.taskState === "retrying")
+  );
+
   const listedSessions = sessions.filter(
     (s) =>
       !blankSessionIds.has(s.id) &&
@@ -3060,26 +3072,74 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                   />
                 )}
                 {sessions.some((s) => s.origin === "auto") && (
-                  <div role="group" aria-label="Session type" className="inline-flex w-fit rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+                  <div
+                    role="group"
+                    aria-label="Session type"
+                    className="flex w-full items-center gap-0.5 rounded-xl border border-zinc-800/90 bg-zinc-950/70 p-0.5 text-[11px]"
+                  >
                     {(
                       [
-                        { id: "manual", label: "Manual" },
-                        { id: "auto", label: "Auto" },
-                        { id: "all", label: "All" }
+                        {
+                          id: "manual",
+                          label: "Manual",
+                          count: manualSessionCount,
+                          activeClass: "bg-zinc-800 text-zinc-50 ring-1 ring-inset ring-zinc-700/80"
+                        },
+                        {
+                          id: "auto",
+                          label: "Auto",
+                          count: autoSessionCount,
+                          activeClass:
+                            "bg-violet-500/20 text-violet-100 ring-1 ring-inset ring-violet-400/40"
+                        },
+                        {
+                          id: "all",
+                          label: "All",
+                          count: visibleOriginSessions.length,
+                          activeClass: "bg-zinc-800 text-zinc-50 ring-1 ring-inset ring-zinc-700/80"
+                        }
                       ] as const
-                    ).map((option) => (
-                      <button
-                        key={option.id}
-                        type="button"
-                        aria-pressed={sessionOriginFilter === option.id}
-                        onClick={() => setSessionOriginFilter(option.id)}
-                        className={`min-h-7 rounded-md px-2.5 font-medium transition ${
-                          sessionOriginFilter === option.id ? "bg-zinc-700 text-zinc-50" : "text-zinc-400 hover:text-zinc-200"
-                        }`}
-                      >
-                        {option.label}
-                      </button>
-                    ))}
+                    ).map((option) => {
+                      const active = sessionOriginFilter === option.id;
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setSessionOriginFilter(option.id)}
+                          className={`flex min-h-7 flex-1 items-center justify-center gap-1 rounded-lg px-1.5 font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                            active
+                              ? option.activeClass
+                              : "text-zinc-400 hover:bg-zinc-900/80 hover:text-zinc-200"
+                          }`}
+                        >
+                          {option.id === "manual" && <MessageSquareIcon className="h-3 w-3 shrink-0" />}
+                          {option.id === "auto" && (
+                            <ZapIcon
+                              className={`h-3 w-3 shrink-0 ${
+                                active ? "text-violet-200" : "text-violet-400/85"
+                              }`}
+                            />
+                          )}
+                          <span>{option.label}</span>
+                          {option.id === "auto" && (hasBlockedAutoSession || hasRunningAutoSession) && (
+                            <span
+                              aria-hidden="true"
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full motion-safe:animate-pulse ${
+                                hasBlockedAutoSession ? "bg-amber-400" : "bg-emerald-400"
+                              }`}
+                            />
+                          )}
+                          <span
+                            className={`font-mono text-[10px] tabular-nums ${
+                              option.id === "auto" ? "opacity-75" : "opacity-70"
+                            }`}
+                          >
+                            {option.count}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
 
@@ -3087,7 +3147,9 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                   {filteredSessions.length === 0 ? (
                     <p className="px-1 text-xs text-zinc-400">
                       {listedSessions.length === 0
-                        ? "No sessions yet. Click + to create a session."
+                        ? sessionOriginFilter === "auto"
+                          ? "No auto sessions yet."
+                          : "No sessions yet. Click + to create a session."
                         : "No matching sessions."}
                     </p>
                   ) : (
@@ -3294,6 +3356,15 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                   <h2 className="min-w-0 max-w-[12rem] truncate text-sm font-semibold text-zinc-100 sm:max-w-[18rem]" title={activeSession.title}>
                     {activeSession.title}
                   </h2>
+                  {activeSession.origin === "auto" && (
+                    <span
+                      data-testid="active-session-auto-badge"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-violet-400/35 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-violet-200"
+                    >
+                      <ZapIcon className="h-3 w-3 text-violet-300" />
+                      Auto
+                    </span>
+                  )}
                   {providers.length > 1 && activeAgentBadgeLabel && (
                     <span
                       data-testid="session-agent-badge"
