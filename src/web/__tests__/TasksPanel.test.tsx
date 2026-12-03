@@ -255,4 +255,67 @@ describe("TasksPanel", () => {
     const link = await within(verifSection).findByRole("link", { name: "Google Drive folder" });
     expect(link).toHaveAttribute("href", "https://drive.google.com/drive/folders/folder-ok");
   });
+
+  it("opens PRD and verification screenshot thumbnails in MediaLightbox instead of navigating away", async () => {
+    const t = task({ state: "done", verify: "screenshots" });
+    const verifications: VerificationJobRecord[] = [
+      {
+        id: "job-1",
+        sessionId: "sess-1",
+        taskId: t.id,
+        repoName: "intro-hub",
+        kind: "screenshots",
+        state: "passed",
+        commitSha: "abcdef1234",
+        steps: [{ name: "Playwright", status: "passed", durationMs: 800, detail: "" }],
+        error: null,
+        driveStatus: "uploaded",
+        driveFolderUrl: "https://drive.google.com/drive/folders/folder-ok",
+        driveError: null,
+        createdAt: now,
+        startedAt: now,
+        endedAt: now,
+        media: [
+          {
+            id: "m-1",
+            jobId: "job-1",
+            kind: "screenshot",
+            filename: "home.png",
+            sizeBytes: 1234,
+            url: "/api/verification/media/m-1",
+            driveUrl: "https://drive.google.com/file/d/abc/view",
+            createdAt: now
+          }
+        ]
+      }
+    ];
+    const images = [{ name: "mockup.png", url: "/api/tasks/images/mockup.png", sizeBytes: 512 }];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url === "/api/tasks") return json({ tasks: [t] });
+      if (url === "/api/settings/agents") return json({ defaultProviderId: "claude", defaultModels: {} });
+      if (url.startsWith("/api/providers/")) return json({ providerId: "claude", availableCommands: [], modes: [], configOptions: [] });
+      if (url === "/api/skills") return json({ skills: [], skillsRootConfigured: true });
+      if (url === `/api/tasks/${t.id}`) return json({ task: t, body: "## Goal\nDone\n", runs: [], verifications, images });
+      return json({});
+    });
+
+    render(<TasksPanel repos={[{ name: "intro-hub" }]} providers={[...providers]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Landing page" }));
+
+    const prdTrigger = await screen.findByRole("button", { name: "Inspect PRD image mockup.png" });
+    fireEvent.click(prdTrigger);
+    expect(await screen.findByRole("dialog", { name: "Image preview: mockup.png" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    const verifTrigger = screen.getByRole("button", { name: "Inspect screenshot home.png" });
+    expect(verifTrigger.closest("a")).toBeNull();
+    fireEvent.click(verifTrigger);
+    expect(await screen.findByRole("dialog", { name: "Image preview: home.png" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
 });

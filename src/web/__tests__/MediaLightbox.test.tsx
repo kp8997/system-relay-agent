@@ -104,7 +104,7 @@ describe("MediaLightbox", () => {
     expect(container.querySelector('[role="dialog"]')).toBeNull();
     const dialog = screen.getByRole("dialog", { name: "Mermaid Diagram" });
     expect(dialog.parentElement).toBe(document.body);
-    expect(dialog.className).toContain("bg-black/35");
+    expect(dialog.className).toContain("bg-zinc-950/85");
 
     // SVG container receives explicit fit-to-popup dimensions preserving aspect ratio,
     // and inline width/max-width constraints on the <svg> are stripped.
@@ -127,5 +127,50 @@ describe("MediaLightbox", () => {
     }
     expect(screen.getByText("Mermaid Diagram (800%)")).toBeTruthy();
     expect(zoomInBtn.disabled).toBe(true);
+  });
+
+  it("supports touch double-tap zoom while ignoring drags and trailing synthetic dblclick", () => {
+    render(
+      <MediaLightbox
+        open
+        onClose={vi.fn()}
+        title="touch-preview.png"
+        media={{ kind: "image", src: "blob:touch-preview", alt: "Touch preview" }}
+      />
+    );
+
+    const stage = screen.getByTestId("media-lightbox-stage");
+    expect(screen.getByText("touch-preview.png (100%)")).toBeTruthy();
+
+    // Two quick touch taps at the same spot toggle 100% -> 200%.
+    fireEvent.pointerDown(stage, { pointerId: 10, pointerType: "touch", clientX: 200, clientY: 200 });
+    fireEvent.pointerUp(stage, { pointerId: 10, pointerType: "touch", clientX: 200, clientY: 200 });
+    fireEvent.pointerDown(stage, { pointerId: 11, pointerType: "touch", clientX: 204, clientY: 198 });
+    fireEvent.pointerUp(stage, { pointerId: 11, pointerType: "touch", clientX: 204, clientY: 198 });
+    expect(screen.getByText("touch-preview.png (200%)")).toBeTruthy();
+
+    // Immediate synthetic dblclick after touch double-tap does not double-toggle back to 100%.
+    fireEvent.doubleClick(stage);
+    expect(screen.getByText("touch-preview.png (200%)")).toBeTruthy();
+
+    // A drag (> 10px) followed by a single tap does not trigger double-tap zoom.
+    fireEvent.pointerDown(stage, { pointerId: 12, pointerType: "touch", clientX: 200, clientY: 200 });
+    fireEvent.pointerMove(stage, { pointerId: 12, pointerType: "touch", clientX: 240, clientY: 200 });
+    fireEvent.pointerUp(stage, { pointerId: 12, pointerType: "touch", clientX: 240, clientY: 200 });
+    fireEvent.pointerDown(stage, { pointerId: 13, pointerType: "touch", clientX: 240, clientY: 200 });
+    fireEvent.pointerUp(stage, { pointerId: 13, pointerType: "touch", clientX: 240, clientY: 200 });
+    expect(screen.getByText("touch-preview.png (200%)")).toBeTruthy();
+
+    // Wait >350ms or tap twice again after advancing time? Use fake? Let's test via date mock or two taps after clearing.
+    const spy = vi.spyOn(Date, "now");
+    const base = 1_700_000_000_000;
+    spy.mockReturnValue(base);
+    fireEvent.pointerDown(stage, { pointerId: 14, pointerType: "touch", clientX: 150, clientY: 150 });
+    fireEvent.pointerUp(stage, { pointerId: 14, pointerType: "touch", clientX: 150, clientY: 150 });
+    spy.mockReturnValue(base + 120);
+    fireEvent.pointerDown(stage, { pointerId: 15, pointerType: "touch", clientX: 150, clientY: 150 });
+    fireEvent.pointerUp(stage, { pointerId: 15, pointerType: "touch", clientX: 150, clientY: 150 });
+    expect(screen.getByText("touch-preview.png (100%)")).toBeTruthy();
+    spy.mockRestore();
   });
 });

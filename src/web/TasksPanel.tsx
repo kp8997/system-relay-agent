@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   MAX_IMAGES_PER_MESSAGE as MAX_TASK_IMAGES,
   type ProviderSummary,
@@ -35,6 +35,20 @@ import { modelChoices } from "./AgentDefaultsPanel.js";
 import { ImageIcon, XIcon } from "./icons.js";
 import { formatBytesCompact } from "./imageMeta.js";
 import { defaultChoiceLabel, groupModelChoices, selectValue, withoutAgentDefault } from "./modelLabels.js";
+
+const LazyMediaLightbox = lazy(async () => {
+  const mod = await import("./MediaLightbox.js");
+  return { default: mod.MediaLightbox };
+});
+
+function downloadImage(src: string, filename: string) {
+  const link = document.createElement("a");
+  link.href = src;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
 
 export interface TasksPanelProps {
   repos: readonly RepoSummary[];
@@ -136,6 +150,7 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
   const [uploadingImages, setUploadingImages] = useState(0);
   const [imageError, setImageError] = useState<string | null>(null);
   const [retryingDriveJobId, setRetryingDriveJobId] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; title: string; alt: string } | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const [defaultAgentId, setDefaultAgentId] = useState<string>("");
   const [modelsByAgent, setModelsByAgent] = useState<Record<string, Array<{ value: string; name: string; description?: string }>>>({});
@@ -729,9 +744,20 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                         key={image.name}
                         className="relative flex items-center gap-2 rounded-xl border border-zinc-700/80 bg-zinc-950/90 p-1.5 pr-7 text-[11px]"
                       >
-                        <a href={image.url} target="_blank" rel="noreferrer" className="h-11 w-11 shrink-0 cursor-zoom-in overflow-hidden rounded-lg border border-zinc-800">
+                        <button
+                          type="button"
+                          aria-label={`Inspect PRD image ${image.name}`}
+                          onClick={() =>
+                            setLightboxImage({
+                              src: image.url,
+                              title: image.name,
+                              alt: `PRD image ${image.name}`
+                            })
+                          }
+                          className="h-11 w-11 shrink-0 cursor-zoom-in overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 transition hover:border-sky-400/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                        >
                           <img src={image.url} alt={`PRD image ${image.name}`} className="h-full w-full object-cover" />
-                        </a>
+                        </button>
                         <div className="flex min-w-0 max-w-36 flex-col">
                           <span className="truncate font-medium text-zinc-200">{image.name}</span>
                           {image.sizeBytes !== undefined && (
@@ -855,9 +881,22 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                         <div className="flex flex-wrap gap-1.5">
                           {job.media.map((media) =>
                             media.kind === "screenshot" ? (
-                              <a key={media.id} href={media.driveUrl ?? media.url} target="_blank" rel="noreferrer" title={media.filename}>
-                                <img src={media.url} alt={media.filename} loading="lazy" className="h-16 w-24 cursor-zoom-in rounded border border-zinc-800 object-cover object-top" />
-                              </a>
+                              <button
+                                key={media.id}
+                                type="button"
+                                aria-label={`Inspect screenshot ${media.filename}`}
+                                title={media.filename}
+                                onClick={() =>
+                                  setLightboxImage({
+                                    src: media.url,
+                                    title: media.filename,
+                                    alt: media.filename
+                                  })
+                                }
+                                className="cursor-zoom-in overflow-hidden rounded border border-zinc-800 bg-zinc-950 transition hover:border-sky-400/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                              >
+                                <img src={media.url} alt={media.filename} loading="lazy" className="h-16 w-24 object-cover object-top" />
+                              </button>
                             ) : (
                               <a key={media.id} href={media.driveUrl ?? media.url} target="_blank" rel="noreferrer" className="inline-flex h-16 items-center rounded border border-zinc-800 px-2 text-sky-300 hover:underline">
                                 ▶ Recording
@@ -919,6 +958,19 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
           )}
         </div>
       </div>
+      {lightboxImage && (
+        <Suspense fallback={null}>
+          <LazyMediaLightbox
+            open
+            onClose={() => setLightboxImage(null)}
+            title={lightboxImage.title}
+            ariaLabel={`Image preview: ${lightboxImage.title}`}
+            media={{ kind: "image", src: lightboxImage.src, alt: lightboxImage.alt }}
+            onDownload={() => downloadImage(lightboxImage.src, lightboxImage.title)}
+            downloadLabel="Download image"
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
