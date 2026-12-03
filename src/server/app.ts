@@ -1904,7 +1904,9 @@ function createRelayAppWithResolvedRuntime(
       const lastFetchedAt = getRepoLastFetchedAt(config.reposRoot, repoName);
       return c.json({
         ...status,
-        ...(lastFetchedAt ? { lastFetchedAt } : {})
+        ...(lastFetchedAt ? { lastFetchedAt } : {}),
+        // Any session on this repo mid-turn blocks stage/revert/commit; the UI mirrors that.
+        repoBusy: hasActiveTurnForRepo(repoName)
       });
     } catch (error) {
       return respondGitError(c, error);
@@ -4908,6 +4910,15 @@ function createRelayAppWithResolvedRuntime(
       }
     };
 
+    // Free the session's active-turn slot as soon as the turn's outcome is known, so clients that
+    // react to turn_done/turn_error/turn_cancelled never hit a stale "turn is active" conflict.
+    // Only release our own entry: a follow-up turn may already have registered a new one.
+    const releaseActiveTurn = () => {
+      if (activeTurns.get(sessionId)?.abortController === abortController) {
+        activeTurns.delete(sessionId);
+      }
+    };
+
     const done = (async () => {
       const turnWrittenPaths = new Set<string>();
       // What the agent has written so far, kept as its reply if the turn is cut off.
@@ -4931,6 +4942,7 @@ function createRelayAppWithResolvedRuntime(
         const restart = interruptedForRestart.has(sessionId);
         tracker.onTurnSettled("cancelled");
         const message = savePartialReply(restart ? "restart" : "cancelled");
+        releaseActiveTurn();
         safeAppendAndPublish(sessionId, "turn_cancelled", {
           reason: restart ? RESTART_PAUSE_REASON : "Cancelled by user",
           ...(message ? { message } : {})
@@ -5396,6 +5408,7 @@ function createRelayAppWithResolvedRuntime(
           safeAppendAndPublish(sessionId, "artifact_saved", { artifact });
           storageService.enqueue("adb_index_artifact", { target: artifact.id });
         }
+        releaseActiveTurn();
         safeAppendAndPublish(sessionId, "turn_done", {
           message: assistantMessage,
           ...(recordedUsage ? { usage: recordedUsage } : {})
@@ -5415,13 +5428,14 @@ function createRelayAppWithResolvedRuntime(
         }
         tracker.onTurnSettled("failed");
         const message = savePartialReply("error");
+        releaseActiveTurn();
         safeAppendAndPublish(sessionId, "turn_error", {
           error: explainSignInError(err.message, detail.session.providerId),
           ...(message ? { message } : {})
         });
       } finally {
         tracker.dispose();
-        activeTurns.delete(sessionId);
+        releaseActiveTurn();
         providerControl.invalidateQuota?.(detail.session.providerId);
         if (detail.session.origin !== "auto") {
           const published = publishedJobBySessionTurn.get(sessionId);

@@ -1024,6 +1024,8 @@ export interface GitRepoStatusResponse {
   clean: boolean;
   files: GitFileEntry[];
   lastFetchedAt?: string | null;
+  /** True while any session on this repo has a running turn (stage/revert/commit are refused). */
+  repoBusy?: boolean;
 }
 
 export interface GitFetchRequest {
