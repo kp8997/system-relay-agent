@@ -1,5 +1,6 @@
 import { IconButton } from "./IconButton.js";
 import {
+  BrainIcon,
   FileTextIcon,
   FolderTreeIcon,
   GitBranchIcon,
@@ -10,6 +11,7 @@ import {
 
 export type ActivityRailTab =
   | "sessions"
+  | "brain"
   | "files"
   | "source-control"
   | "skills"
@@ -47,6 +49,16 @@ export function ActivityRail({
         onClick={() => onSelectTab("sessions")}
       >
         <MessageSquareIcon />
+      </IconButton>
+
+      <IconButton
+        label="Brain"
+        tooltip="Second Brain & Memory"
+        active={activeTab === "brain"}
+        aria-pressed={activeTab === "brain"}
+        onClick={() => onSelectTab("brain")}
+      >
+        <BrainIcon />
       </IconButton>
 
       <IconButton

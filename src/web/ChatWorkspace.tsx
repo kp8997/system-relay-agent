@@ -49,6 +49,7 @@ import {
   deleteSession,
   discardSessionIfEmpty,
   extendSessionTurn,
+  fetchBrainNotes,
   startVerification,
   fetchSessionFootprint,
   deleteSessionAttachment,
@@ -77,6 +78,7 @@ import {
   uploadSessionAttachment
 } from "./chatClient.js";
 import { ActivityRail, type ActivityRailTab } from "./ActivityRail.js";
+import type { BrainCaptureDraft } from "./BrainSidebar.js";
 import { getCursorStore } from "./cursorStore.js";
 import { IconButton } from "./IconButton.js";
 import {
@@ -154,6 +156,12 @@ const LazyNotificationCenter = lazy(() =>
 );
 const LazyNotificationToastStack = lazy(() =>
   import("./NotificationToastStack.js").then((mod) => ({ default: mod.NotificationToastStack }))
+);
+const BrainSidebar = lazy(() =>
+  import("./BrainSidebar.js").then((mod) => ({ default: mod.BrainSidebar }))
+);
+const BrainNoteView = lazy(() =>
+  import("./BrainNoteView.js").then((mod) => ({ default: mod.BrainNoteView }))
 );
 
 interface DraftImageUpload {
@@ -454,8 +462,15 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
   const [workspaceScopeOpen, setWorkspaceScopeOpen] = useState<boolean>(false);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState<boolean>(false);
   const [documentLibraryOpen, setDocumentLibraryOpen] = useState<boolean>(false);
+  const [documentLibraryInitialFilter, setDocumentLibraryInitialFilter] = useState<
+    "all" | "notes" | "brain" | "tasks" | "archived" | undefined
+  >(undefined);
   const [artifactsOpen, setArtifactsOpen] = useState<boolean>(false);
-  const [mainView, setMainView] = useState<"chat" | "editor">("chat");
+  const [mainView, setMainView] = useState<"chat" | "editor" | "brain">("chat");
+  const [selectedBrainNoteId, setSelectedBrainNoteId] = useState<string | null>(null);
+  const [brainCaptureDraft, setBrainCaptureDraft] = useState<BrainCaptureDraft | null>(null);
+  const [brainRefreshToken, setBrainRefreshToken] = useState<number>(0);
+  const [draftAutoBrief, setDraftAutoBrief] = useState<boolean>(false);
   const [editorTarget, setEditorTarget] = useState<WorkspaceEditorTarget | null>(null);
   const [terminalOpen, setTerminalOpen] = useState<boolean>(false);
   const [activeEditorFileKey, setActiveEditorFileKey] = useState<string | null>(null);
@@ -537,7 +552,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
   const activeSessionIdRef = useRef<string | null>(null);
   const isSendingRef = useRef<boolean>(false);
   const promptInputRef = useRef<string>(promptInput);
-  const mainViewRef = useRef<"chat" | "editor">(mainView);
+  const mainViewRef = useRef<"chat" | "editor" | "brain">(mainView);
   const browserAlertsEnabledRef = useRef<boolean>(browserAlertsEnabled);
   const notificationsRef = useRef<NotificationRecord[]>(notifications);
   const notificationBellRef = useRef<HTMLButtonElement | null>(null);
@@ -1912,12 +1927,14 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
         model: draftModel || null,
         effort: draftEffort || null,
         attachedResources: draftAttachments,
+        autoBrief: draftAutoBrief,
         title: sessionTitleInput.trim() || undefined
       });
       setSessionTitleInput("");
       setDraftModel("");
       setDraftEffort("");
       setDraftAttachments([]);
+      setDraftAutoBrief(false);
       markSessionBlank(created.id, true);
       setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
       selectSession(created.id);
@@ -2960,6 +2977,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
 
   const handleSelectRailTab = (tab: ActivityRailTab) => {
     if (tab === "documents") {
+      setDocumentLibraryInitialFilter(undefined);
       setDocumentLibraryOpen(true);
       return;
     }
@@ -2974,6 +2992,12 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
       setMainView("chat");
       return;
     }
+    if (tab === "brain") {
+      if (selectedBrainNoteId) {
+        setMainView("brain");
+      }
+      return;
+    }
     if ((tab === "files" || tab === "source-control") && activeSession) {
       setMainView("editor");
       if (tab === "files" && activeSession.repoName) {
@@ -2981,6 +3005,74 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
       }
     }
   };
+
+  const handleOpenBrainNote = useCallback((noteId: string) => {
+    setSelectedBrainNoteId(noteId);
+    setActiveRailTab("brain");
+    setMainView("brain");
+  }, []);
+
+  const handleOpenSessionMessage = useCallback(
+    (sessionId: string, messageId: string | null) => {
+      selectSession(sessionId);
+      setActiveRailTab("sessions");
+      setMainView("chat");
+      if (messageId) {
+        setPendingJumpMessageId(messageId);
+      }
+    },
+    [selectSession]
+  );
+
+  const handleAskBrain = useCallback(async () => {
+    if (isCreatingSession) return;
+    setWorkspaceError(null);
+    setIsCreatingSession(true);
+    try {
+      const existingBrainNotes = await fetchBrainNotes({ status: "all", archived: "all" }).catch(
+        () => []
+      );
+      const created = await createSession({
+        repoName: null,
+        providerId: selectedProviderId,
+        mode: "plan",
+        autoBrief: true,
+        attachedResources:
+          existingBrainNotes.length > 0
+            ? [{ zone: "uploaded_documents", path: "notes/brain", kind: "directory" }]
+            : [{ zone: "uploaded_documents", path: "notes", kind: "directory" }],
+        title: "Ask Brain"
+      });
+      markSessionBlank(created.id, true);
+      setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+      selectSession(created.id);
+      setActiveRailTab("sessions");
+      setMainView("chat");
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : "Failed to start Ask Brain session");
+    } finally {
+      setIsCreatingSession(false);
+    }
+  }, [isCreatingSession, selectedProviderId, markSessionBlank, selectSession]);
+
+  const handleSaveMessageToBrain = useCallback(
+    (message: ChatMessage) => {
+      if (!activeSession) return;
+      const headingMatch = /^\s*#{1,3}\s+(.+)$/m.exec(message.content);
+      const suggestedTitle = headingMatch?.[1]?.trim() || activeSession.title;
+      setBrainCaptureDraft({
+        key: Date.now(),
+        title: suggestedTitle,
+        content: message.content,
+        kind: "decision",
+        repos: activeSession.repoName ? [activeSession.repoName] : [],
+        derivedFrom: [`session:${activeSession.id}#${message.id}`]
+      });
+      setActiveRailTab("brain");
+      setSidebarOpen(true);
+    },
+    [activeSession]
+  );
 
   const dirtyCount =
     activeSession?.repoName && repoSyncStatus?.repoName === activeSession.repoName
@@ -3331,6 +3423,29 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                 />
               </Suspense>
             )}
+
+            {activeRailTab === "brain" && (
+              <Suspense
+                fallback={<p className="p-2 text-xs text-zinc-400">Loading Second Brain…</p>}
+              >
+                <BrainSidebar
+                  repos={repos}
+                  selectedNoteId={selectedBrainNoteId}
+                  refreshToken={brainRefreshToken}
+                  captureDraft={brainCaptureDraft}
+                  onConsumeCaptureDraft={() => setBrainCaptureDraft(null)}
+                  onOpenBrainNote={(id) => handleOpenBrainNote(id)}
+                  onOpenSessionMessage={handleOpenSessionMessage}
+                  onOpenDocumentPath={() => {
+                    setDocumentLibraryInitialFilter(undefined);
+                    setDocumentLibraryOpen(true);
+                  }}
+                  onAskBrain={() => void handleAskBrain()}
+                  onCloseMobile={() => setSidebarOpen(false)}
+                  onNoteMutated={() => setBrainRefreshToken((prev) => prev + 1)}
+                />
+              </Suspense>
+            )}
           </aside>
         )}
       </div>
@@ -3567,6 +3682,44 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
           </div>
         )}
 
+        {mainView === "brain" && selectedBrainNoteId && (
+          <Suspense
+            fallback={
+              <div className="flex flex-1 items-center justify-center p-8 text-xs text-zinc-400">
+                Loading Brain note…
+              </div>
+            }
+          >
+            <BrainNoteView
+              noteId={selectedBrainNoteId}
+              hasActiveSession={Boolean(activeSession)}
+              refreshToken={brainRefreshToken}
+              onBack={() => {
+                setMainView("chat");
+                if (activeSession) {
+                  setActiveRailTab("sessions");
+                }
+              }}
+              onAttachToChat={(resource) => {
+                if (activeSession) {
+                  handleAttachActive(resource);
+                  setMainView("chat");
+                } else {
+                  handleAttachDraft(resource);
+                  setNewSessionOpen(true);
+                }
+              }}
+              onOpenBrainNote={(id) => handleOpenBrainNote(id)}
+              onOpenSessionMessage={handleOpenSessionMessage}
+              onOpenInLibrary={() => {
+                setDocumentLibraryInitialFilter("brain");
+                setDocumentLibraryOpen(true);
+              }}
+              onMutated={() => setBrainRefreshToken((prev) => prev + 1)}
+            />
+          </Suspense>
+        )}
+
         {activeSession ? (
           <>
             {mainView === "editor" && (
@@ -3705,6 +3858,9 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                           }
                           onRevert={(targetUserMessageId) =>
                             void handleRevertMessage(targetUserMessageId)
+                          }
+                          onSaveToBrain={
+                            msg.role === "assistant" ? handleSaveMessageToBrain : undefined
                           }
                         />
                       );
@@ -4400,7 +4556,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
             </div>
             </div>
           </>
-        ) : (
+        ) : mainView !== "brain" ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center text-sm text-zinc-400">
             <p>Select a session from the sidebar or start a new conversation.</p>
             <button
@@ -4411,7 +4567,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
               + New Conversation
             </button>
           </div>
-        )}
+        ) : null}
       </div>
 
       {newSessionOpen && (
@@ -4437,6 +4593,8 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
             draftAttachments={draftAttachments}
             onAttachDraft={handleAttachDraft}
             onRemoveDraft={handleRemoveDraft}
+            draftAutoBrief={draftAutoBrief}
+            onChangeDraftAutoBrief={setDraftAutoBrief}
             canCreateSession={canCreateSession}
             isCreatingSession={isCreatingSession}
             errorMessage={workspaceError}
@@ -4476,6 +4634,23 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
             hasActiveSession={Boolean(activeSession)}
             repos={repos}
             providers={providers}
+            initialFilter={documentLibraryInitialFilter}
+            onDistillToBrain={(doc, content) => {
+              setDocumentLibraryOpen(false);
+              setBrainCaptureDraft({
+                key: Date.now(),
+                title: doc.title,
+                content,
+                kind: "reference",
+                derivedFrom: [`doc:${doc.id}`]
+              });
+              setActiveRailTab("brain");
+              setSidebarOpen(true);
+            }}
+            onOpenBrainNote={(id) => {
+              setDocumentLibraryOpen(false);
+              handleOpenBrainNote(id);
+            }}
             onOpenSession={(sessionId) => {
               setDocumentLibraryOpen(false);
               setSessionOriginFilter("auto");

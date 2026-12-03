@@ -12,9 +12,12 @@ import {
 import {
   deleteLivingNoteByPath,
   deleteOriginalDocumentById,
+  fetchDocumentContent,
   fetchDocuments,
+  fetchLivingNote,
   rawDocumentUrl,
   runTaskAgain,
+  searchMemory,
   setDocumentArchived,
   stopTask,
   uploadOriginalDocumentFile
@@ -24,7 +27,7 @@ import { DocumentRowMenu } from "./DocumentRowMenu.js";
 import { DrawerSheet } from "./DrawerSheet.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
 import { IconButton } from "./IconButton.js";
-import { LockIcon, PlusIcon, SearchIcon, UploadIcon, XIcon, ZapIcon } from "./icons.js";
+import { BrainIcon, LockIcon, PlusIcon, SearchIcon, UploadIcon, XIcon, ZapIcon } from "./icons.js";
 import { formatFullTimestamp, formatRelativeTimeShort } from "./relativeTime.js";
 import { TASK_STATE_LABELS, TaskStateChip } from "./TasksPanel.js";
 
@@ -34,13 +37,16 @@ export interface DocumentLibraryProps {
   /** Repository and agent pickers when authoring/editing agent tasks. */
   repos?: readonly RepoSummary[];
   providers?: readonly ProviderSummary[];
+  initialFilter?: LibraryFilter;
   /** Open a session (e.g. a task's auto session) and close the Library. */
   onOpenSession?: (sessionId: string) => void;
+  onDistillToBrain?: (doc: DocumentSearchItem, content: string) => void;
+  onOpenBrainNote?: (id: string) => void;
   onClose: () => void;
   onAttachToChat: (resource: AttachedResource) => void;
 }
 
-type LibraryFilter = "all" | "notes" | "tasks" | "archived";
+type LibraryFilter = "all" | "notes" | "brain" | "tasks" | "archived";
 
 const ACTIVE_TASK_STATES: readonly TaskState[] = [
   "queued",
@@ -78,17 +84,21 @@ export function DocumentLibrary({
   hasActiveSession,
   repos = [],
   providers = [],
+  initialFilter,
   onOpenSession,
+  onDistillToBrain,
+  onOpenBrainNote,
   onClose,
   onAttachToChat
 }: DocumentLibraryProps) {
   const [documents, setDocuments] = useState<DocumentSearchItem[]>([]);
+  const [semanticRankOrder, setSemanticRankOrder] = useState<Map<string, number>>(() => new Map());
   const [totalBytes, setTotalBytes] = useState<number>(0);
   const [maxFileBytes, setMaxFileBytes] = useState<number>(25 * 1024 * 1024);
   const [maxTotalBytes, setMaxTotalBytes] = useState<number>(500 * 1024 * 1024);
 
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [filter, setFilter] = useState<LibraryFilter>("all");
+  const [filter, setFilter] = useState<LibraryFilter>(initialFilter ?? "all");
   const [taskStateFilter, setTaskStateFilter] = useState<TaskState | "all">("all");
   const [loadingList, setLoadingList] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -97,6 +107,7 @@ export function DocumentLibrary({
   const [showUploadForm, setShowUploadForm] = useState<boolean>(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploadTitle, setUploadTitle] = useState<string>("");
+  const [uploadCaption, setUploadCaption] = useState<string>("");
   const [uploadFolder, setUploadFolder] = useState<string>("");
   const [uploadAsTask, setUploadAsTask] = useState<boolean>(false);
   const [isUploading, setIsUploading] = useState<boolean>(false);
@@ -116,7 +127,7 @@ export function DocumentLibrary({
     if (filter === "archived") {
       return { archived: "archived" };
     }
-    if (filter === "notes") {
+    if (filter === "notes" || filter === "brain") {
       return { zone: "notes", archived: "active" };
     }
     if (filter === "tasks") {
@@ -125,6 +136,12 @@ export function DocumentLibrary({
     return { archived: "active" };
   }, [filter]);
 
+  useEffect(() => {
+    if (open && initialFilter) {
+      setFilter(initialFilter);
+    }
+  }, [open, initialFilter]);
+
   const loadDocuments = useCallback(
     async (signal?: AbortSignal, options: { silent?: boolean } = {}) => {
       if (!options.silent) {
@@ -132,17 +149,35 @@ export function DocumentLibrary({
       }
       setErrorMessage(null);
       try {
-        const res = await fetchDocuments(
-          {
-            query: searchQuery,
-            zone: queryParams.zone,
-            archived: queryParams.archived
-          },
-          signal
-        );
+        const trimmedSearch = searchQuery.trim();
+        const [res, memRes] = await Promise.all([
+          fetchDocuments(
+            {
+              query: searchQuery,
+              zone: queryParams.zone,
+              archived: queryParams.archived
+            },
+            signal
+          ),
+          trimmedSearch.length > 0
+            ? searchMemory(
+                { query: trimmedSearch, scope: filter === "brain" ? "brain" : "docs", limit: 20 },
+                signal
+              ).catch(() => null)
+            : Promise.resolve(null)
+        ]);
         if (signal?.aborted) {
           return;
         }
+        const rankMap = new Map<string, number>();
+        if (memRes && memRes.state === "ok" && !memRes.fallback) {
+          memRes.hits.forEach((hit, idx) => {
+            if (hit.filePath && !rankMap.has(hit.filePath)) {
+              rankMap.set(hit.filePath, idx);
+            }
+          });
+        }
+        setSemanticRankOrder(rankMap);
         setDocuments(res.documents);
         setTotalBytes(res.totalBytes);
         setMaxFileBytes(res.maxFileBytes);
@@ -158,7 +193,7 @@ export function DocumentLibrary({
         }
       }
     },
-    [searchQuery, queryParams]
+    [searchQuery, queryParams, filter]
   );
 
   useEffect(() => {
@@ -198,11 +233,24 @@ export function DocumentLibrary({
   }, [open, view.kind, hasActiveTasks, loadDocuments]);
 
   const visibleDocuments = useMemo(() => {
-    if (filter === "tasks" && taskStateFilter !== "all") {
-      return documents.filter((doc) => doc.task?.state === taskStateFilter);
+    let list = documents;
+    if (filter === "brain") {
+      list = list.filter((doc) => Boolean(doc.isBrainNote || doc.relativePath.startsWith("notes/brain/")));
+    } else if (filter === "tasks" && taskStateFilter !== "all") {
+      list = list.filter((doc) => doc.task?.state === taskStateFilter);
     }
-    return documents;
-  }, [documents, filter, taskStateFilter]);
+    if (semanticRankOrder.size > 0) {
+      return [...list].sort((a, b) => {
+        const rankA = semanticRankOrder.get(a.relativePath);
+        const rankB = semanticRankOrder.get(b.relativePath);
+        if (rankA !== undefined && rankB !== undefined) return rankA - rankB;
+        if (rankA !== undefined) return -1;
+        if (rankB !== undefined) return 1;
+        return 0;
+      });
+    }
+    return list;
+  }, [documents, filter, taskStateFilter, semanticRankOrder]);
 
   const existingPaths = useMemo(
     () => documents.map((doc) => doc.relativePath),
@@ -257,10 +305,12 @@ export function DocumentLibrary({
         file: selectedFile,
         folder: uploadFolder,
         title: uploadTitle,
+        caption: uploadCaption,
         kind: uploadAsTask ? "task" : "note"
       });
       setSelectedFile(null);
       setUploadTitle("");
+      setUploadCaption("");
       setUploadFolder("");
       setUploadAsTask(false);
       setShowUploadForm(false);
@@ -273,6 +323,26 @@ export function DocumentLibrary({
       setErrorMessage(error instanceof Error ? error.message : "Failed to upload document");
     } finally {
       setIsUploading(false);
+    }
+  };
+
+  const handleDistillDoc = async (doc: DocumentSearchItem) => {
+    if (!onDistillToBrain) return;
+    setBusyDocId(doc.id);
+    try {
+      let text = doc.snippet ?? "";
+      if (doc.zone === "notes" && isMarkdownDocument(doc)) {
+        const note = await fetchLivingNote(doc.relativePath);
+        text = note.content;
+      } else {
+        const preview = await fetchDocumentContent(doc.id);
+        text = preview.previewText ?? doc.snippet ?? "";
+      }
+      onDistillToBrain(doc, text);
+    } catch {
+      onDistillToBrain(doc, doc.snippet ?? doc.title);
+    } finally {
+      setBusyDocId(null);
     }
   };
 
@@ -490,6 +560,7 @@ export function DocumentLibrary({
                   [
                     { id: "all", label: "All" },
                     { id: "notes", label: "Notes" },
+                    { id: "brain", label: "Brain" },
                     { id: "tasks", label: "Tasks" },
                     { id: "archived", label: "Archived" }
                   ] as const
@@ -656,6 +727,16 @@ export function DocumentLibrary({
                   {isUploading ? "Uploading…" : "Upload"}
                 </button>
               </div>
+              {selectedFile && selectedFile.type.startsWith("image/") && (
+                <input
+                  type="text"
+                  aria-label="Image caption"
+                  placeholder="Caption / description for search & Brain indexing (optional)"
+                  value={uploadCaption}
+                  onChange={(e) => setUploadCaption(e.target.value)}
+                  className="min-h-10 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none sm:min-h-9 sm:text-xs"
+                />
+              )}
             </form>
           )}
 
@@ -728,6 +809,10 @@ export function DocumentLibrary({
                               <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-violet-500/30 bg-violet-500/15 text-violet-200">
                                 <ZapIcon className="h-3.5 w-3.5" />
                               </span>
+                            ) : doc.isBrainNote || doc.relativePath.startsWith("notes/brain/") ? (
+                              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-sky-500/35 bg-sky-500/15 text-sky-300">
+                                <BrainIcon className="h-3.5 w-3.5" />
+                              </span>
                             ) : (
                               <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900">
                                 <FileTypeIcon filename={doc.filename} />
@@ -752,6 +837,17 @@ export function DocumentLibrary({
                           <div className="flex shrink-0 items-center gap-1">
                             {task ? (
                               <TaskStateChip state={task.state} />
+                            ) : doc.isBrainNote || doc.relativePath.startsWith("notes/brain/") ? (
+                              <>
+                                <span className="inline-flex shrink-0 items-center rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-200">
+                                  Brain{doc.brainKind ? ` · ${doc.brainKind}` : ""}
+                                </span>
+                                {doc.brainStatus === "superseded" && (
+                                  <span className="inline-flex shrink-0 items-center rounded-full border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-200">
+                                    Superseded
+                                  </span>
+                                )}
+                              </>
                             ) : doc.zone === "notes" && isMd ? (
                               <span className="inline-flex shrink-0 items-center rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-200">
                                 Note
@@ -805,6 +901,12 @@ export function DocumentLibrary({
                                 path: doc.relativePath,
                                 kind: "file"
                               })
+                            }
+                            onDistillToBrain={
+                              onDistillToBrain ? () => void handleDistillDoc(doc) : undefined
+                            }
+                            onSupersedeBrainNote={
+                              onOpenBrainNote ? () => onOpenBrainNote(doc.id) : undefined
                             }
                             onDownload={() => triggerDownload(rawDocumentUrl(doc.id), doc.filename)}
                             onToggleArchive={() => void handleToggleArchive(doc)}

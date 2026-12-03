@@ -1,7 +1,6 @@
 # 25 — Autonomous DB: cross-session search and long-term history
 
-Status: proposed (2026-12-01). Builds on plan 21 (`storage_jobs` outbox, nightly scheduler, Oracle
-setup). Replaces the "Possible later plan: search across sessions" note at the end of plan 21.
+Status: superseded (2026-12-03) by [32_autonomous_db_second_brain_and_rag_spec.md](./32_autonomous_db_second_brain_and_rag_spec.md). Originally proposed (2026-12-01), building on plan 21 (`storage_jobs` outbox, nightly scheduler, Oracle setup) and replacing the "Possible later plan: search across sessions" note at the end of plan 21.
 
 ## Why
 

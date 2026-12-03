@@ -2,6 +2,19 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import type { ServerMetricsResponse } from "../shared/serverMetrics.js";
 import type { StorageStatusResponse } from "../shared/storage.js";
 import type { BrokerGrant, EgressHostGrant, GoogleDriveHealthStatus, ListBrokerGrantsResponse } from "../shared/chat.js";
+import type {
+  AdbStatusResponse,
+  AuditHistoryItem,
+  AuditHistorySource,
+  UsageHistoryResponse
+} from "../shared/memory.js";
+import {
+  fetchAdbStatus,
+  fetchAuditHistory,
+  fetchUsageHistory,
+  testAdbConnection,
+  triggerMemoryReindex
+} from "./chatClient.js";
 
 /**
  * Monitor tab: the host's CPU, memory, disks and per-container usage, like a glance at htop.
@@ -622,7 +635,311 @@ function GoogleDriveCard() {
   );
 }
 
+const QUOTA_STAGE_LABEL: Record<AdbStatusResponse["quotaStage"], string> = {
+  ok: "Healthy (<12 GiB warn)",
+  warn: "Warning (>=12 GiB)",
+  prune: "Auto-prune active (>=16 GiB)",
+  pause_index: "Indexing paused (>=18 GiB)",
+  hard_stop: "Hard stop (>=19 GiB)"
+};
+
+function AdbStatusCard() {
+  const [status, setStatus] = useState<AdbStatusResponse | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [reindexing, setReindexing] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchAdbStatus(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) setStatus(res);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
+
+  const handleTest = async () => {
+    setTesting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const next = await testAdbConnection();
+      setStatus(next);
+      setNotice(`ADB connection check: ${next.state}${next.latencyMs !== null ? ` (${next.latencyMs}ms)` : ""}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Connection test failed");
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleReindex = async () => {
+    setReindexing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await triggerMemoryReindex();
+      setNotice(
+        res.queued
+          ? "Queued full Second Brain reindex job."
+          : res.counts
+            ? `Reindexed ${res.counts.sessions} sessions, ${res.counts.docs} docs, ${res.counts.artifacts} artifacts, ${res.counts.verifications} verifications.`
+            : "Reindex complete."
+      );
+      const refreshed = await fetchAdbStatus().catch(() => null);
+      if (refreshed) setStatus(refreshed);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Reindex failed");
+    } finally {
+      setReindexing(false);
+    }
+  };
+
+  if (!status) {
+    return null;
+  }
+
+  const usedBytes = status.usedBytes ?? 0;
+  const capBytes = status.capBytes || 20 * 1024 * 1024 * 1024;
+  const percent = percentOf(usedBytes, capBytes);
+  const healthBadgeClass =
+    status.state === "ok"
+      ? "text-emerald-300"
+      : status.state === "degraded"
+        ? "text-amber-300"
+        : status.state === "stopped"
+          ? "text-rose-300"
+          : "text-zinc-400";
+
+  return (
+    <Card title="Oracle Autonomous AI DB & Second Brain">
+      <div className="flex flex-col gap-3 text-xs">
+        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">
+          <dt className="text-zinc-500">Backend</dt>
+          <dd className="font-mono text-zinc-200">{status.backend}</dd>
+          <dt className="text-zinc-500">Status</dt>
+          <dd className={`font-medium ${healthBadgeClass}`}>
+            {status.state}
+            {status.latencyMs !== null ? ` · ${status.latencyMs} ms` : ""}
+            {status.degradedReason ? ` (${status.degradedReason})` : ""}
+          </dd>
+          <dt className="text-zinc-500">Embed model</dt>
+          <dd className="font-mono text-zinc-300">{status.embedModel ?? "Lexical / NONE"}</dd>
+          <dt className="text-zinc-500">Quota stage</dt>
+          <dd className="text-zinc-200">{QUOTA_STAGE_LABEL[status.quotaStage]}</dd>
+          <dt className="text-zinc-500">Indexed items</dt>
+          <dd className="font-mono tabular-nums text-zinc-200">
+            {status.counts.items} items ({status.counts.brainNotes} Brain notes, {status.counts.edges} edges,{" "}
+            {status.counts.historyRows} history rows)
+          </dd>
+        </dl>
+
+        {status.backend !== "off" && (
+          <Meter
+            label="ADB 20 GiB free-tier budget"
+            percent={status.usedBytes !== null ? percent : null}
+            detail={
+              status.usedBytes !== null
+                ? `${formatBytes(usedBytes)} / ${formatBytes(capBytes)}`
+                : "Usage unknown"
+            }
+          />
+        )}
+
+        {notice && <p role="status" className="text-emerald-300">{notice}</p>}
+        {error && <p role="alert" className="text-rose-300">{error}</p>}
+
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={testing}
+            onClick={() => void handleTest()}
+            className="min-h-9 rounded-lg border border-zinc-700 px-3 py-1.5 font-medium text-zinc-100 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {testing ? "Testing…" : "Test connection"}
+          </button>
+          <button
+            type="button"
+            disabled={reindexing || status.backend === "off"}
+            onClick={() => void handleReindex()}
+            className="min-h-9 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 font-medium text-sky-200 hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {reindexing ? "Reindexing…" : "Reindex all"}
+          </button>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function UsageHistoryTab() {
+  const [days, setDays] = useState<7 | 30 | 90 | 365>(30);
+  const [usage, setUsage] = useState<UsageHistoryResponse | null>(null);
+  const [auditItems, setAuditItems] = useState<AuditHistoryItem[]>([]);
+  const [auditSource, setAuditSource] = useState<"all" | AuditHistorySource>("all");
+  const [auditRepo, setAuditRepo] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+    void Promise.all([
+      fetchUsageHistory(days, controller.signal),
+      fetchAuditHistory(
+        {
+          source: auditSource,
+          repo: auditRepo.trim() || undefined,
+          limit: 100
+        },
+        controller.signal
+      )
+    ])
+      .then(([u, a]) => {
+        if (controller.signal.aborted) return;
+        setUsage(u);
+        setAuditItems(a.items);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : "Failed to load usage history");
+        setLoading(false);
+      });
+    return () => controller.abort();
+  }, [days, auditSource, auditRepo]);
+
+  return (
+    <div className="flex flex-col gap-3">
+      <Card title="Usage History">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap gap-1" role="group" aria-label="Usage window">
+            {([7, 30, 90, 365] as const).map((windowDays) => (
+              <button
+                key={windowDays}
+                type="button"
+                aria-pressed={days === windowDays}
+                onClick={() => setDays(windowDays)}
+                className={`min-h-8 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                  days === windowDays
+                    ? "bg-sky-500/20 text-sky-200 border border-sky-500/40"
+                    : "border border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {windowDays}d
+              </button>
+            ))}
+          </div>
+          {usage && (
+            <div className="font-mono text-xs text-zinc-300 tabular-nums">
+              {usage.totals.turns} turns · {usage.totals.totalTokens.toLocaleString()} tokens
+            </div>
+          )}
+        </div>
+
+        {error && <p role="alert" className="mb-2 text-xs text-rose-300">{error}</p>}
+        {loading && !usage ? (
+          <p className="text-xs text-zinc-500">Loading usage history…</p>
+        ) : usage && usage.rows.length > 0 ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-zinc-800 text-[11px] text-zinc-500">
+                  <th className="py-1.5 pr-3">Day (UTC)</th>
+                  <th className="py-1.5 pr-3">Provider</th>
+                  <th className="py-1.5 pr-3">Model</th>
+                  <th className="py-1.5 pr-3 text-right">Turns</th>
+                  <th className="py-1.5 pr-3 text-right">In</th>
+                  <th className="py-1.5 pr-3 text-right">Out</th>
+                  <th className="py-1.5 text-right">Total</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-800/60 font-mono tabular-nums">
+                {usage.rows.map((row) => (
+                  <tr key={`${row.dayUtc}:${row.providerId}:${row.modelId ?? ""}`}>
+                    <td className="py-1.5 pr-3 text-zinc-300">{row.dayUtc}</td>
+                    <td className="py-1.5 pr-3 text-zinc-200">{row.providerId}</td>
+                    <td className="py-1.5 pr-3 text-zinc-400">{row.modelId ?? "default"}</td>
+                    <td className="py-1.5 pr-3 text-right text-zinc-300">{row.turns}</td>
+                    <td className="py-1.5 pr-3 text-right text-zinc-400">
+                      {row.inputTokens.toLocaleString()}
+                    </td>
+                    <td className="py-1.5 pr-3 text-right text-zinc-400">
+                      {row.outputTokens.toLocaleString()}
+                    </td>
+                    <td className="py-1.5 text-right text-zinc-100">
+                      {row.totalTokens.toLocaleString()}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="text-xs text-zinc-500">No usage records for this window.</p>
+        )}
+      </Card>
+
+      <Card title="Audit History">
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Filter audit source"
+            value={auditSource}
+            onChange={(e) => setAuditSource(e.target.value as "all" | AuditHistorySource)}
+            className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 text-base text-zinc-200 sm:min-h-8 sm:text-xs"
+          >
+            <option value="all">All sources</option>
+            <option value="approval">Approvals</option>
+            <option value="git_action">Git actions</option>
+            <option value="broker">Broker actions</option>
+          </select>
+          <input
+            type="text"
+            aria-label="Filter audit by repo"
+            placeholder="Filter by repo…"
+            value={auditRepo}
+            onChange={(e) => setAuditRepo(e.target.value)}
+            className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 text-base text-zinc-200 placeholder:text-zinc-500 sm:min-h-8 sm:text-xs"
+          />
+        </div>
+        {auditItems.length === 0 ? (
+          <p className="text-xs text-zinc-500">No durable audit events recorded yet.</p>
+        ) : (
+          <ul className="divide-y divide-zinc-800/60 text-xs">
+            {auditItems.map((item) => (
+              <li key={`${item.source}:${item.id}`} className="flex flex-wrap items-baseline justify-between gap-2 py-2">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                      {item.source}
+                    </span>
+                    <span className="font-medium text-zinc-100">{item.action}</span>
+                    <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-200">
+                      {item.decisionOrOutcome}
+                    </span>
+                    {item.repoName && (
+                      <span className="font-mono text-[10px] text-zinc-400">{item.repoName}</span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 truncate text-[11px] text-zinc-400">{item.detailSummary}</p>
+                </div>
+                <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
+                  {formatWhen(item.createdAt)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+    </div>
+  );
+}
+
 export function MonitorView() {
+  const [monitorTab, setMonitorTab] = useState<"system" | "history">("system");
   const [state, setState] = useState<MetricsState>({ kind: "loading" });
   const controllerRef = useRef<AbortController | null>(null);
 
@@ -669,46 +986,85 @@ export function MonitorView() {
 
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-col gap-3 py-1">
-      <div className="flex flex-wrap items-baseline justify-between gap-2 px-1">
-        <h2 className="text-sm font-semibold text-zinc-100">Server monitor</h2>
-        <p className="text-[11px] text-zinc-500" aria-live="polite">
-          {state.kind === "ready"
-            ? state.error
-              ? `Stale · ${state.error}`
-              : `Updated ${new Date(state.data.sampledAt).toLocaleTimeString()} · every ${MONITOR_POLL_MS / 1000}s`
-            : state.kind === "loading"
-              ? "Loading…"
-              : ""}
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+        <div className="flex flex-wrap items-center gap-3">
+          <h2 className="text-sm font-semibold text-zinc-100">Server monitor</h2>
+          <div role="tablist" aria-label="Monitor sections" className="inline-flex rounded-xl border border-zinc-800 bg-zinc-950 p-0.5">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={monitorTab === "system"}
+              onClick={() => setMonitorTab("system")}
+              className={`min-h-8 rounded-lg px-2.5 text-xs font-medium transition ${
+                monitorTab === "system"
+                  ? "bg-zinc-800 text-zinc-100"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              System
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={monitorTab === "history"}
+              onClick={() => setMonitorTab("history")}
+              className={`min-h-8 rounded-lg px-2.5 text-xs font-medium transition ${
+                monitorTab === "history"
+                  ? "bg-zinc-800 text-zinc-100"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              Usage History
+            </button>
+          </div>
+        </div>
+        {monitorTab === "system" && (
+          <p className="text-[11px] text-zinc-500" aria-live="polite">
+            {state.kind === "ready"
+              ? state.error
+                ? `Stale · ${state.error}`
+                : `Updated ${new Date(state.data.sampledAt).toLocaleTimeString()} · every ${MONITOR_POLL_MS / 1000}s`
+              : state.kind === "loading"
+                ? "Loading…"
+                : ""}
+          </p>
+        )}
       </div>
 
-      {state.kind === "error" && (
-        <section role="alert" className="rounded-2xl border border-rose-500/40 bg-rose-950/30 p-4 text-sm text-rose-100">
-          {state.message}
-          <button
-            type="button"
-            onClick={() => void load()}
-            className="ml-3 rounded-lg bg-rose-500 px-3 py-1 text-xs font-medium text-zinc-950 hover:bg-rose-400"
-          >
-            Retry
-          </button>
-        </section>
-      )}
-
-      {state.kind === "ready" && (
+      {monitorTab === "history" ? (
+        <UsageHistoryTab />
+      ) : (
         <>
-          <div className="grid gap-3 md:grid-cols-2">
-            <HostCard data={state.data} />
-            <DisksCard data={state.data} />
-          </div>
-          <ContainersCard data={state.data} />
+          {state.kind === "error" && (
+            <section role="alert" className="rounded-2xl border border-rose-500/40 bg-rose-950/30 p-4 text-sm text-rose-100">
+              {state.message}
+              <button
+                type="button"
+                onClick={() => void load()}
+                className="ml-3 rounded-lg bg-rose-500 px-3 py-1 text-xs font-medium text-zinc-950 hover:bg-rose-400"
+              >
+                Retry
+              </button>
+            </section>
+          )}
+
+          {state.kind === "ready" && (
+            <>
+              <div className="grid gap-3 md:grid-cols-2">
+                <HostCard data={state.data} />
+                <DisksCard data={state.data} />
+              </div>
+              <ContainersCard data={state.data} />
+            </>
+          )}
+          <AdbStatusCard />
+          <BackupsCard />
+          <GoogleDriveCard />
+          <AllowedHostsCard />
+          <RelayAccessCard />
+          <RepoImagesCard />
         </>
       )}
-      <BackupsCard />
-      <GoogleDriveCard />
-      <AllowedHostsCard />
-      <RelayAccessCard />
-      <RepoImagesCard />
     </div>
   );
 }

@@ -18,6 +18,7 @@ import {
   type VerificationJobRecord
 } from "../shared/chat.js";
 import { parseLeadingSlashCommand, setLeadingSlashCommand } from "../shared/slashCommand.js";
+import type { BrainNoteRecord, MemoryRelatedItem } from "../shared/memory.js";
 import { suggestTaskAutonomy } from "../shared/taskAutonomy.js";
 import { modelChoices } from "./AgentDefaultsPanel.js";
 import {
@@ -25,11 +26,13 @@ import {
   deleteLivingNoteByPath,
   deleteOriginalDocumentById,
   fetchAgentSettings,
+  fetchBrainNote,
   fetchDocumentContent,
   fetchLivingNote,
   fetchNoteDiff,
   fetchNoteHistory,
   fetchProviderCapabilities,
+  fetchRelatedMemory,
   fetchSkills,
   fetchTask,
   rawDocumentUrl,
@@ -254,6 +257,32 @@ export function DocumentEditorView({
   const [revertingNote, setRevertingNote] = useState(false);
 
   const [filePreview, setFilePreview] = useState<GetDocumentContentResponse | null>(null);
+  const [brainMeta, setBrainMeta] = useState<BrainNoteRecord | null>(null);
+  const [brainRelated, setBrainRelated] = useState<MemoryRelatedItem[]>([]);
+
+  useEffect(() => {
+    const isBrainDoc =
+      isEditNote &&
+      Boolean(currentDoc && (currentDoc.isBrainNote || currentDoc.relativePath.startsWith("notes/brain/")));
+    if (!isBrainDoc || !currentDoc) {
+      setBrainMeta(null);
+      setBrainRelated([]);
+      return;
+    }
+    const controller = new AbortController();
+    void fetchBrainNote(currentDoc.id, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setBrainMeta(res.note);
+        return fetchRelatedMemory(res.memoryItemId, { includeSuperseded: true, limit: 8 }, controller.signal);
+      })
+      .then((rel) => {
+        if (controller.signal.aborted || !rel) return;
+        setBrainRelated(rel.related ?? []);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [isEditNote, currentDoc]);
 
   const [defaultAgentId, setDefaultAgentId] = useState("");
   const [modelsByAgent, setModelsByAgent] = useState<
@@ -1606,6 +1635,39 @@ export function DocumentEditorView({
             </p>
           )}
 
+          {!isTaskMode && brainMeta && (
+            <details className="rounded-xl border border-sky-500/30 bg-sky-950/20 px-3 py-2 text-xs text-zinc-200">
+              <summary className="cursor-pointer select-none font-medium text-sky-200">
+                Brain metadata ({brainMeta.kind} · {brainMeta.status})
+              </summary>
+              <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
+                <span className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 font-mono">
+                  id:{brainMeta.id}
+                </span>
+                {brainMeta.repos.map((r) => (
+                  <span key={r} className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 font-mono">
+                    repo:{r}
+                  </span>
+                ))}
+                {brainMeta.tags.map((t) => (
+                  <span key={t} className="rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-zinc-400">
+                    #{t}
+                  </span>
+                ))}
+                {brainMeta.derivedFrom.map((ref) => (
+                  <span key={ref} className="rounded border border-sky-500/30 bg-sky-950/30 px-2 py-0.5 font-mono text-sky-200">
+                    from:{ref}
+                  </span>
+                ))}
+                {brainMeta.supersedes.map((oldId) => (
+                  <span key={oldId} className="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-0.5 font-mono text-amber-200">
+                    supersedes:{oldId}
+                  </span>
+                ))}
+              </div>
+            </details>
+          )}
+
           {/* Markdown Editor or Rendered Preview */}
           {tab === "write" && !isLocked ? (
             <textarea
@@ -1679,6 +1741,28 @@ export function DocumentEditorView({
               onChange={(e) => setCommitMessage(e.target.value)}
               className="min-h-9 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none sm:text-xs"
             />
+          )}
+
+          {!isTaskMode && brainMeta && brainRelated.length > 0 && (
+            <section
+              aria-label="Related Memory"
+              className="flex flex-col gap-1.5 border-t border-zinc-800 pt-2.5 text-xs"
+            >
+              <h4 className="text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+                Related Memory ({brainRelated.length})
+              </h4>
+              <ul className="flex flex-wrap gap-1.5">
+                {brainRelated.map((entry) => (
+                  <li
+                    key={`${entry.relation}:${entry.item.id}`}
+                    className="rounded-lg border border-zinc-800 bg-zinc-900/70 px-2 py-1 text-[11px] text-zinc-300"
+                  >
+                    <span className="font-medium text-zinc-100">{entry.item.title}</span>{" "}
+                    <span className="font-mono text-[10px] text-sky-300">({entry.relation})</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
           )}
 
           {/* Verification jobs (when editing/viewing a task with verification runs) */}

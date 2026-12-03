@@ -474,7 +474,10 @@ describe("relay-ctl Path Guard classification (plan 28)", () => {
       "relay-ctl logs app --tail 100",
       "relay-ctl monitor",
       "relay-ctl backups",
-      "relay-ctl providers"
+      "relay-ctl providers",
+      "relay-ctl memory search oracle wallet",
+      "relay-ctl memory get brain:doc-1 --json",
+      "relay-ctl memory related brain:doc-1 --limit 5"
     ]) {
       const res = run(cmd, repoScope);
       expect(res.action, cmd).toBe("allow");
@@ -493,6 +496,8 @@ describe("relay-ctl Path Guard classification (plan 28)", () => {
       "relay-ctl verify run --video",
       "relay-ctl task run task-123",
       "relay-ctl task stop task-123",
+      "relay-ctl memory propose --title \"Decision\" --kind decision --body \"Text\"",
+      "relay-ctl memory search foo && echo hi",
       "relay-ctl status && echo hi",
       "relay-ctl status | cat",
       "relay-ctl status > out.txt",
@@ -511,6 +516,7 @@ describe("relay-ctl Path Guard classification (plan 28)", () => {
     expect(parseMutatingRelayCtlAction("relay-ctl task run task-123")).toBe("task:run:task-123");
     expect(parseMutatingRelayCtlAction("relay-ctl task stop task_45 --json")).toBe("task:stop:task_45");
     expect(parseMutatingRelayCtlAction("relay-ctl status")).toBeNull();
+    expect(parseMutatingRelayCtlAction("relay-ctl memory propose --title x --body y")).toBeNull();
     expect(parseMutatingRelayCtlAction("relay-ctl verify run && echo ok")).toBeNull();
     expect(parseMutatingRelayCtlAction("relay-ctl task run $(id)")).toBeNull();
     expect(parseMutatingRelayCtlAction("relay-ctl task run ../escape")).toBeNull();

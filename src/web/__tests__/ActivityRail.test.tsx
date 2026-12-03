@@ -21,6 +21,7 @@ describe("ActivityRail (#47)", () => {
     );
 
     const sessionsBtn = screen.getByRole("button", { name: "Sessions" });
+    const brainBtn = screen.getByRole("button", { name: "Brain" });
     const filesBtn = screen.getByRole("button", { name: "Files" }) as HTMLButtonElement;
     const scBtn = screen.getByRole("button", { name: "Source Control" }) as HTMLButtonElement;
     const skillsBtn = screen.getByRole("button", { name: "Skills" });
@@ -30,6 +31,9 @@ describe("ActivityRail (#47)", () => {
     expect(sessionsBtn.getAttribute("aria-pressed")).toBe("true");
     expect(filesBtn.disabled).toBe(true);
     expect(scBtn.disabled).toBe(true);
+
+    fireEvent.click(brainBtn);
+    expect(onSelectTab).toHaveBeenCalledWith("brain");
 
     fireEvent.click(skillsBtn);
     expect(onSelectTab).toHaveBeenCalledWith("skills");

@@ -5,6 +5,7 @@
  * Talks to the relay over RELAY_BROKER_SOCKET (/run/relay-broker/broker.sock)
  * using RELAY_BROKER_TOKEN (<sessionId>:<hmac>). Zero external dependencies.
  */
+import fs from "node:fs";
 import http from "node:http";
 
 const DEFAULT_SOCKET = "/run/relay-broker/broker.sock";
@@ -24,6 +25,12 @@ Commands:
   verify run [--video]                    Alias for verify publish
   sessions [--all] [--limit N]            List sessions
   session <id> [--limit N]                Show recent messages and approvals
+  memory search <query> [--scope S] [--all] [--include-superseded] [--limit N]
+                                          Search Second Brain, sessions, docs, artifacts
+  memory get <id> [--all]                 Fetch full memory item by ID
+  memory related <id> [--all] [--limit N] Fetch graph edges & semantic neighbors
+  memory propose --title T [--kind K] [--body M | --body-file P] [--repos R] [--tags T] [--supersedes ID]
+                                          Propose a new Brain note (requires user approval)
   logs [target] [--tail N] [--since D]    Tail allowlisted relay container logs (PR C)
   monitor                                 Show host/container monitor snapshot (PR C)
   backups [--limit N]                     Show backup status and jobs (PR C)
@@ -41,7 +48,7 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") {
       flags.set("help", true);
-    } else if (arg === "--json" || arg === "--all" || arg === "--video") {
+    } else if (arg === "--json" || arg === "--all" || arg === "--video" || arg === "--include-superseded") {
       flags.set(arg.slice(2), true);
     } else if (arg.startsWith("--")) {
       const eq = arg.indexOf("=");
@@ -174,6 +181,71 @@ function resolveRoute(positionals, flags) {
       };
     case "providers":
       return { method: "GET", path: "/broker/providers", view: "providers" };
+    case "memory": {
+      const splitComma = (raw) =>
+        typeof raw === "string"
+          ? raw
+              .split(",")
+              .map((v) => v.trim())
+              .filter(Boolean)
+          : [];
+      if (sub === "search") {
+        const query = positionals.slice(2).join(" ").trim();
+        if (!query) throw new Error("Usage: relay-ctl memory search <query>");
+        return {
+          method: "GET",
+          path: `/broker/memory/search${buildQuery([
+            ["q", query],
+            ["scope", flagStr("scope")],
+            ["all", allFlag],
+            ["includeSuperseded", flags.get("include-superseded") ? "1" : undefined],
+            ["limit", flagStr("limit")]
+          ])}`,
+          view: "memory_search"
+        };
+      }
+      if (sub === "get") {
+        if (!rest) throw new Error("Usage: relay-ctl memory get <id>");
+        return {
+          method: "GET",
+          path: `/broker/memory/items/${encodeURIComponent(rest)}${buildQuery([["all", allFlag]])}`,
+          view: "memory_get"
+        };
+      }
+      if (sub === "related") {
+        if (!rest) throw new Error("Usage: relay-ctl memory related <id>");
+        return {
+          method: "GET",
+          path: `/broker/memory/items/${encodeURIComponent(rest)}/related${buildQuery([
+            ["all", allFlag],
+            ["limit", flagStr("limit")]
+          ])}`,
+          view: "memory_related"
+        };
+      }
+      if (sub === "propose") {
+        const title = flagStr("title");
+        if (!title) throw new Error("Usage: relay-ctl memory propose --title <title> [--body <text> | --body-file <path>]");
+        const bodyFile = flagStr("body-file");
+        const content = bodyFile ? fs.readFileSync(bodyFile, "utf8") : (flagStr("body") ?? "");
+        return {
+          method: "POST",
+          path: "/broker/memory/propose",
+          body: {
+            title,
+            content,
+            kind: flagStr("kind") ?? "til",
+            repos: splitComma(flagStr("repos")),
+            tags: splitComma(flagStr("tags")),
+            supersedes: splitComma(flagStr("supersedes")),
+            derivedFrom: splitComma(flagStr("derived-from")),
+            links: splitComma(flagStr("links"))
+          },
+          view: "memory_propose"
+        };
+      }
+      throw new Error("Usage: relay-ctl memory <search|get|related|propose> ...");
+    }
     default:
       throw new Error(`Unknown command "${cmd ?? ""}". Run "relay-ctl --help" for usage.`);
   }
@@ -388,6 +460,45 @@ function formatText(view, data) {
     case "task_stop": {
       const t = data.task ?? {};
       return `Stopped task ${t.id} [${t.state}]: ${t.title}`;
+    }
+    case "memory_search": {
+      const hits = data.hits ?? [];
+      if (hits.length === 0) return "No matching memory items.";
+      const header = data.fallback ? `[local fallback: ${data.fallback}]` : `[state: ${data.state}]`;
+      return [
+        header,
+        ...hits.map(
+          (h) =>
+            `${h.id}  [${h.sourceKind}${h.brainKind ? `/${h.brainKind}` : ""}${h.status !== "active" ? `/${h.status}` : ""}]  ${h.title}${h.snippet ? `\n    ${h.snippet}` : ""}`
+        )
+      ].join("\n");
+    }
+    case "memory_get": {
+      const item = data.item;
+      if (!item) return "Memory item not found.";
+      return [
+        `${item.id}  [${item.sourceKind}/${item.status}]  ${item.title}`,
+        item.filePath ? `Path: ${item.filePath}` : null,
+        item.repoName ? `Repo: ${item.repoName}` : null,
+        "",
+        item.content ?? ""
+      ]
+        .filter((line) => line !== null)
+        .join("\n");
+    }
+    case "memory_related": {
+      const related = data.related ?? [];
+      if (related.length === 0) return "No related memory items.";
+      return related
+        .map(
+          (r) =>
+            `${r.item.id}  [${r.relation} ${r.direction} ${r.hops}h]  ${r.item.title}`
+        )
+        .join("\n");
+    }
+    case "memory_propose": {
+      const n = data.note ?? {};
+      return `Proposed and saved Brain note ${n.id ?? ""}: ${n.title ?? ""} (${n.relativePath ?? ""})`;
     }
     default:
       return JSON.stringify(data, null, 2);

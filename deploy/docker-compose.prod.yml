@@ -196,12 +196,26 @@ services:
       GITHUB_API_BASE_URL: ${GITHUB_API_BASE_URL:-https://api.github.com}
       GIT_AUTHOR_NAME: ${GIT_AUTHOR_NAME:-System Relay Agent}
       GIT_AUTHOR_EMAIL: ${GIT_AUTHOR_EMAIL:-relay@local}
+      # Plan 32: Oracle Autonomous AI DB (relay container only; never forwarded to sandboxes or proxy).
+      ADB_BACKEND: ${ADB_BACKEND:-off}
+      ADB_USER: ${ADB_USER:-}
+      ADB_PASSWORD: ${ADB_PASSWORD:-}
+      ADB_CONNECT_STRING: ${ADB_CONNECT_STRING:-systemagent_low}
+      ADB_WALLET_DIR: ${ADB_WALLET_DIR:-/run/adb-wallet}
+      ADB_WALLET_PASSWORD: ${ADB_WALLET_PASSWORD:-}
+      ADB_HISTORY_USER: ${ADB_HISTORY_USER:-}
+      ADB_HISTORY_PASSWORD: ${ADB_HISTORY_PASSWORD:-}
+      ADB_EMBED_MODEL: ${ADB_EMBED_MODEL:-RELAY_EMBED_MODEL}
+      ADB_EMBED_MODEL_URI: ${ADB_EMBED_MODEL_URI:-}
+      ADB_EMBED_PREFIX_MODE: ${ADB_EMBED_PREFIX_MODE:-e5}
     volumes:
       - relay_data:/var/lib/system-relay-agent
       - ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}:${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}:rw
       - gemini_oauth:/var/lib/system-relay-agent/providers/agy:rw
       - egress_control:/run/relay-egress:rw
       - agent_broker:/run/relay-broker:rw
+      # Plan 32: uncomment after extracting the ADB instance wallet to ~/adb-wallet/wallet (700/600).
+      # - ${ADB_WALLET_HOST_DIR:-/home/ubuntu/adb-wallet/wallet}:/run/adb-wallet:ro
       # Optional: bind-mount host SSH-installed skill directories read-only and list them in EXTRA_SKILLS_DIRS:
       # - /home/ubuntu/.agents/skills:/srv/host-skills/agents:ro
       - /var/run/docker.sock:/var/run/docker.sock

@@ -1,3 +1,5 @@
+import type { BrainNoteKind, BrainNoteStatus } from "./memory.js";
+
 export type ResourceZone = "repos" | "context" | "uploaded_documents";
 
 export interface AttachedResource {
@@ -307,6 +309,8 @@ export interface SessionRecord {
   taskState?: TaskState | null;
   /** Plan 22: what runs without asking in this chat session (task sessions use the task's). */
   autonomy?: SessionAutonomy;
+  /** Plan 32: opt-in turn-1 Second Brain memory briefing. */
+  autoBrief?: boolean;
 }
 
 /** What deleting a session frees: shown in the delete confirmation. */
@@ -582,6 +586,8 @@ export interface TaskFields {
   labels: string[];
   verify: TaskVerify;
   autonomy: TaskAutonomy;
+  /** Plan 32: opt-in turn-1 Second Brain memory briefing for automated task runs. */
+  autoBrief?: boolean;
 }
 
 export interface TaskRecord extends TaskFields {
@@ -828,6 +834,7 @@ export interface CreateSessionRequest {
   model?: string | null;
   effort?: ReasoningEffort | null;
   title?: string;
+  autoBrief?: boolean;
 }
 
 export interface CreateSessionResponse {
@@ -847,6 +854,7 @@ export interface UpdateSessionRequest {
   acpConfig?: Record<string, string>;
   /** Plan 22: what runs without asking. Not activity: doesn't move the session up the list. */
   autonomy?: SessionAutonomy;
+  autoBrief?: boolean;
 }
 
 export interface UpdateSessionResponse {
@@ -1142,6 +1150,9 @@ export interface DocumentSearchItem extends DocumentRecord {
   snippet: string | null;
   rank: number | null;
   task?: DocumentTaskSummary | null;
+  isBrainNote?: boolean;
+  brainKind?: BrainNoteKind;
+  brainStatus?: BrainNoteStatus;
 }
 
 export interface ArchiveDocumentRequest {

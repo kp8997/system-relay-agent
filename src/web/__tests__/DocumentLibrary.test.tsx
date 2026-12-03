@@ -387,4 +387,77 @@ describe("DocumentLibrary (reworked UI)", () => {
       ).toBe(true);
     });
   });
+
+  it("supports Brain filter, Distill to Brain menu item, and Image caption upload", async () => {
+    const uploadedForms: FormData[] = [];
+    const regularNote = makeDoc({ id: "doc-reg", relativePath: "notes/reg.md", title: "Regular Note" });
+    const brainNote = makeDoc({
+      id: "doc-brain",
+      relativePath: "notes/brain/oracle.md",
+      title: "Oracle Architecture",
+      isBrainNote: true,
+      brainKind: "decision",
+      brainStatus: "active"
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("/api/documents/upload") && init?.method === "POST") {
+        uploadedForms.push(init.body as FormData);
+        return json({ document: makeDoc({ id: "doc-img", relativePath: "notes/mock.png", title: "Mockup" }) }, 201);
+      }
+      if (url.startsWith("/api/documents/notes/reg.md")) {
+        return json({ document: regularNote, content: "Regular body text", history: [] });
+      }
+      if (url.startsWith("/api/documents")) {
+        return json({
+          documents: [regularNote, brainNote],
+          totalBytes: 1024,
+          maxFileBytes: 25 * 1024 * 1024,
+          maxTotalBytes: 500 * 1024 * 1024
+        });
+      }
+      return json({}, 404);
+    });
+
+    const onDistill = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <DocumentLibrary
+        open
+        hasActiveSession={false}
+        repos={[{ name: "alpha" }]}
+        providers={providers}
+        onDistillToBrain={onDistill}
+        onOpenSession={vi.fn()}
+        onClose={vi.fn()}
+        onAttachToChat={vi.fn()}
+      />
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Document Library" });
+    await user.click(within(dialog).getByRole("button", { name: "Brain" }));
+    expect(within(dialog).getByText("Oracle Architecture")).toBeInTheDocument();
+    expect(within(dialog).getByText("Brain · decision")).toBeInTheDocument();
+    expect(within(dialog).queryByText("Regular Note")).not.toBeInTheDocument();
+
+    // Switch back to All and click Distill to Brain on Regular Note
+    await user.click(within(dialog).getByRole("button", { name: "All" }));
+    await user.click(await within(dialog).findByRole("button", { name: "Actions for Regular Note" }));
+    const regMenu = await screen.findByRole("menu", { name: "Actions for Regular Note" });
+    await user.click(within(regMenu).getByRole("menuitem", { name: "Distill to Brain" }));
+    await waitFor(() => expect(onDistill).toHaveBeenCalledWith(regularNote, "Regular body text"));
+
+    // Upload image shows caption field and posts caption in FormData
+    await user.click(within(dialog).getByRole("button", { name: "Upload file" }));
+    const fileInput = within(dialog).getByLabelText("Upload document") as HTMLInputElement;
+    const imgFile = new File([new Uint8Array([1, 2, 3])], "arch-diagram.png", { type: "image/png" });
+    await user.upload(fileInput, imgFile);
+    const captionInput = await within(dialog).findByLabelText("Image caption");
+    await user.type(captionInput, "Production VPC peering diagram");
+    await user.click(within(dialog).getByRole("button", { name: "Upload" }));
+
+    await waitFor(() => expect(uploadedForms).toHaveLength(1));
+    expect(uploadedForms[0]!.get("caption")).toBe("Production VPC peering diagram");
+  });
 });

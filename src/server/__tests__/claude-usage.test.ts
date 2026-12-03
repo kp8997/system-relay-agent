@@ -245,20 +245,26 @@ describe("Claude /usage probe", () => {
   });
 
   it("warms up only on Refresh, and shows the last reading on normal loads", async () => {
-    const probe = vi.fn<(options: { warmUp?: boolean }) => Promise<string>>(async () => USAGE_MARKDOWN);
-    await withOAuthToken(async () => {
-      const adapter = createClaudeProviderAdapter({ usageProbe: probe, usageApi: refusedApi });
-      const refreshed = await adapter.getQuotaSnapshot!({ runtimeMode: "docker-acp", refresh: true });
-      expect(refreshed).toMatchObject({ status: "available", source: "cli_usage" });
-      expect(refreshed.groups[0]!.buckets.map((b) => b.window)).toEqual(["5h", "weekly"]);
-      expect(probe.mock.calls[0]![0].warmUp).toBe(true);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    try {
+      const probe = vi.fn<(options: { warmUp?: boolean }) => Promise<string>>(async () => USAGE_MARKDOWN);
+      await withOAuthToken(async () => {
+        const adapter = createClaudeProviderAdapter({ usageProbe: probe, usageApi: refusedApi });
+        const refreshed = await adapter.getQuotaSnapshot!({ runtimeMode: "docker-acp", refresh: true });
+        expect(refreshed).toMatchObject({ status: "available", source: "cli_usage" });
+        expect(refreshed.groups[0]!.buckets.map((b) => b.window)).toEqual(["5h", "weekly"]);
+        expect(probe.mock.calls[0]![0].warmUp).toBe(true);
 
-      // Opening the panel later costs nothing: no new probe, the last reading is shown.
-      const later = await adapter.getQuotaSnapshot!({ runtimeMode: "docker-acp" });
-      expect(probe).toHaveBeenCalledTimes(1);
-      expect(later.groups).toEqual(refreshed.groups);
-      expect(later.summaryNote).toMatch(/From your last Refresh/);
-    });
+        // Opening the panel later costs nothing: no new probe, the last reading is shown.
+        const later = await adapter.getQuotaSnapshot!({ runtimeMode: "docker-acp" });
+        expect(probe).toHaveBeenCalledTimes(1);
+        expect(later.groups).toEqual(refreshed.groups);
+        expect(later.summaryNote).toMatch(/From your last Refresh/);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("never warms up on a normal load", async () => {

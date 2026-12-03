@@ -7,7 +7,7 @@ import type {
   TurnUsageRecord
 } from "../shared/chat.js";
 import { IconButton } from "./IconButton.js";
-import { RotateCcwIcon, Undo2Icon } from "./icons.js";
+import { BrainIcon, RotateCcwIcon, Undo2Icon } from "./icons.js";
 import { ThoughtBlock } from "./InteractiveCards.js";
 import { MarkdownContent } from "./MarkdownContent.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
@@ -71,6 +71,7 @@ export interface MessageTurnItemProps {
   pairedUserMessageId?: string | null;
   onRetry?: (userMessageId: string) => void;
   onRevert?: (userMessageId: string) => void;
+  onSaveToBrain?: (message: ChatMessage) => void;
 }
 
 /**
@@ -96,7 +97,8 @@ export const MessageTurnItem = memo(function MessageTurnItem({
   isReverting = false,
   pairedUserMessageId = null,
   onRetry,
-  onRevert
+  onRevert,
+  onSaveToBrain
 }: MessageTurnItemProps) {
   const [lightboxAttachment, setLightboxAttachment] = useState<MessageAttachmentRecord | null>(
     null
@@ -308,6 +310,17 @@ export const MessageTurnItem = memo(function MessageTurnItem({
           >
             {copied ? "Copied" : "Copy"}
           </button>
+          {onSaveToBrain && message.content.trim().length > 0 && (
+            <button
+              type="button"
+              onClick={() => onSaveToBrain(message)}
+              aria-label="Save response to Brain"
+              className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-zinc-400 transition hover:bg-zinc-800 hover:text-sky-200 focus-visible:ring-2 focus-visible:ring-sky-400"
+            >
+              <BrainIcon className="h-3 w-3" />
+              <span>Save to Brain</span>
+            </button>
+          )}
           {isLatestAssistantTurn &&
             !isSending &&
             pairedUserMessageId &&

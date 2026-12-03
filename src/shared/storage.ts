@@ -10,7 +10,17 @@ export const STORAGE_JOB_KINDS = [
   "restore_session",
   "backup_attachment",
   "backup_conversations",
-  "backup_attachments"
+  "backup_attachments",
+  "adb_index_session",
+  "adb_unindex_session",
+  "adb_index_document",
+  "adb_unindex_document",
+  "adb_index_artifact",
+  "adb_index_verification",
+  "adb_reindex_all",
+  "adb_export_history",
+  "adb_rollup_usage",
+  "adb_health_check"
 ] as const;
 export type StorageJobKind = (typeof STORAGE_JOB_KINDS)[number];
 

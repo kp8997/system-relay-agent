@@ -123,9 +123,43 @@ relay-ctl providers              # non-secret provider status and cached quota
 - \`logs\`, \`monitor\`, \`backups\`, \`providers\`, and \`--all\` require \`RELAY_BROKER_ADMIN_REPOS\` or a one-time UI approval.
 `;
 
+const RELAY_MEMORY_SKILL_VERSION = 1;
+export const RELAY_MEMORY_SKILL = `---
+name: relay-memory
+description: Search Second Brain notes, prior sessions, docs, artifacts, and verifications via relay-ctl memory, and propose curated durable notes (always user-approved) when an important pattern, bugfix, or decision emerges.
+${MARKER}
+relay-version: ${RELAY_MEMORY_SKILL_VERSION}
+---
+
+# Relay Second Brain & Memory (\`relay-ctl memory\`)
+
+Use this skill when prior decisions, debugging lessons, conventions, or cross-session context could help — or when you finish work containing reusable architectural insight.
+
+## 1. Retrieve prior context (read-only)
+
+1. Search curated Brain notes + sessions + docs + verifications:
+   - \`relay-ctl memory search "<keywords or question>"\`
+   - Filter scope: \`--scope brain\` (highest authority), \`--scope sessions\`, \`--scope docs\`, or \`--scope all\`.
+   - Include historical superseded notes only if needed: \`--include-superseded\`.
+   - Cross-repository search requires \`--all\` (broker admin approval).
+2. Read a full note or item before acting on it:
+   - \`relay-ctl memory get <item-id>\`
+3. Inspect graph edges & semantic neighbors (derived_from, supersedes, wikilinks):
+   - \`relay-ctl memory related <item-id>\`
+
+## 2. Propose curated knowledge (always requires user approval)
+
+Only propose a note when it adds durable value (decisions, root causes, conventions, runbooks) — never dump raw logs or secrets.
+
+- \`relay-ctl memory propose --title "<Short title>" --kind <decision|pattern|postmortem|til|reference> --body "<Curated Markdown>" [--tags tag1,tag2] [--supersedes <old-id>]\`
+- You can pass \`--body-file /path/to/draft.md\` instead of inline \`--body\`.
+- The relay redacts secrets fail-closed, checks for similar existing notes (>= 85%), and always prompts the user before writing \`notes/brain/*.md\`.
+`;
+
 const BUILTIN_SKILLS: ReadonlyArray<{ name: string; version: number; content: string }> = [
   { name: "verify-feature", version: VERIFY_FEATURE_SKILL_VERSION, content: VERIFY_FEATURE_SKILL },
-  { name: "relay-diagnostics", version: RELAY_DIAGNOSTICS_SKILL_VERSION, content: RELAY_DIAGNOSTICS_SKILL }
+  { name: "relay-diagnostics", version: RELAY_DIAGNOSTICS_SKILL_VERSION, content: RELAY_DIAGNOSTICS_SKILL },
+  { name: "relay-memory", version: RELAY_MEMORY_SKILL_VERSION, content: RELAY_MEMORY_SKILL }
 ];
 
 /** Install or update relay-managed skills; returns the names written. */

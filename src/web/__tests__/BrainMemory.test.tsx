@@ -1,0 +1,181 @@
+// @vitest-environment jsdom
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { cleanup, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createRelayApp } from "../../server/app.js";
+import { loadAdbConfig, type ServerConfig } from "../../server/config.js";
+import { createDatabase } from "../../server/db.js";
+import type { ServerMetricsResponse } from "../../shared/serverMetrics.js";
+import { App } from "../App.js";
+
+const metricsStub: ServerMetricsResponse = {
+  sampledAt: "2026-12-03T06:00:00.000Z",
+  host: {
+    uptimeSeconds: 3600,
+    cpuCount: 4,
+    cpuPercent: 20,
+    loadAverage: [0.2, 0.2, 0.2],
+    memory: { totalBytes: 8e9, availableBytes: 5e9, usedBytes: 3e9 },
+    swap: { totalBytes: 0, usedBytes: 0 }
+  },
+  disks: [],
+  containers: { available: true, items: [] }
+};
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  window.localStorage.clear();
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function wireApp(adbBackend: "off" | "memory") {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-brain-ui-"));
+  tempDirs.push(root);
+  const reposRoot = path.join(root, "repos");
+  const uploadedDocsRoot = path.join(root, "uploaded_documents");
+  const attachRoot = path.join(root, "attachments");
+  fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+  fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+  fs.mkdirSync(attachRoot, { recursive: true });
+
+  const db = createDatabase(":memory:");
+  const app = createRelayApp({
+    config: {
+      host: "127.0.0.1",
+      port: 8787,
+      dbPath: ":memory:",
+      reposRoot,
+      uploadedDocsRoot,
+      sessionAttachmentsRoot: attachRoot,
+      auth: {
+        allowedTailscaleUser: "owner@example.com",
+        isProduction: false,
+        devAuthBypass: false,
+        devAuthUser: "dev@local"
+      },
+      runtimeMode: "fake-acp",
+      adb: loadAdbConfig({ ADB_BACKEND: adbBackend })
+    } as ServerConfig,
+    db,
+    serverMetrics: { snapshot: async () => metricsStub }
+  });
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = new Headers(init?.headers);
+    headers.set("Tailscale-User-Login", "owner@example.com");
+    return app.request(url, {
+      method: init?.method ?? "GET",
+      headers,
+      body: init?.body,
+      signal: init?.signal
+    });
+  });
+
+  return { db, app };
+}
+
+describe("Plan 32 Second Brain UI & Monitor History integration", () => {
+  it("opens Brain tab, creates a Brain note, catches >=85% duplicate in Quick Capture, and supersedes in BrainNoteView", async () => {
+    const { db } = wireApp("memory");
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      const rail = await screen.findByRole("navigation", { name: "Activity rail" });
+      await user.click(within(rail).getByRole("button", { name: "Brain" }));
+
+      expect(await screen.findByRole("heading", { name: "Brain" })).toBeInTheDocument();
+
+      // Create first Brain note via Quick Capture
+      await user.click(screen.getByRole("button", { name: "Note" }));
+      await user.type(screen.getByLabelText("Brain note title"), "Postgres WAL Tuning");
+      await user.type(
+        screen.getByLabelText("Brain note content"),
+        "Increase checkpoint timeout and wal buffers for sustained write throughput."
+      );
+      await user.click(screen.getByRole("button", { name: "Save Note" }));
+
+      // BrainNoteView opens automatically
+      const noteView = await screen.findByTestId("brain-note-view");
+      expect(within(noteView).getByRole("heading", { name: "Postgres WAL Tuning" })).toBeInTheDocument();
+      expect(within(noteView).getByTestId("brain-related-memory")).toBeInTheDocument();
+
+      // Open Quick Capture again with near-identical content -> duplicate warning triggers
+      await user.click(screen.getByRole("button", { name: "Note" }));
+      await user.type(screen.getByLabelText("Brain note title"), "Postgres WAL Tuning");
+      await user.type(
+        screen.getByLabelText("Brain note content"),
+        "Increase checkpoint timeout and wal buffers for sustained write throughput."
+      );
+      const dupWarn = await screen.findByTestId("brain-duplicate-warning");
+      expect(dupWarn).toHaveTextContent(/Similar note already exists/i);
+      await user.click(within(dupWarn).getByRole("button", { name: "Link as related" }));
+
+      // Supersede from BrainNoteView
+      const updatedView = await screen.findByTestId("brain-note-view");
+      await user.click(within(updatedView).getByRole("button", { name: "Supersede" }));
+      await user.click(within(updatedView).getByRole("button", { name: "Publish Superseding Note" }));
+      expect(
+        await screen.findByRole("heading", { name: /Postgres WAL Tuning \(Updated\)/i })
+      ).toBeInTheDocument();
+    } finally {
+      db.close();
+    }
+  }, 20_000);
+
+  it("shows Local search (ADB offline) badge when ADB_BACKEND=off and Suggested Memory + Auto-brief in NewSessionModal", async () => {
+    const { db, app } = wireApp("off");
+    try {
+      await app.request("/api/memory/brain", {
+        method: "POST",
+        headers: {
+          "Tailscale-User-Login": "owner@example.com",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          title: "Circuit Breaker Strategy",
+          kind: "pattern",
+          content: "Trip circuit breaker after three consecutive database timeouts."
+        })
+      });
+
+      const user = userEvent.setup();
+      render(<App />);
+
+      const rail = await screen.findByRole("navigation", { name: "Activity rail" });
+      await user.click(within(rail).getByRole("button", { name: "Brain" }));
+
+      expect(await screen.findByTestId("brain-local-fallback-badge")).toHaveTextContent(
+        "Local search (ADB offline)"
+      );
+      await user.type(screen.getByLabelText("Search Brain and memory"), "circuit breaker");
+      expect(await screen.findByText("Circuit Breaker Strategy")).toBeInTheDocument();
+
+      // New Conversation modal Suggested Memory + Auto-brief opt-in
+      await user.click(screen.getByRole("button", { name: "New conversation" }));
+      const modal = await screen.findByRole("dialog", { name: "New conversation" });
+      await user.type(within(modal).getByLabelText("Session Title"), "circuit breaker");
+      const chips = await within(modal).findByTestId("suggested-memory-chips");
+      await user.click(within(chips).getByRole("button", { name: /Circuit Breaker Strategy/i }));
+      await user.click(within(modal).getByLabelText("Auto-brief from Brain"));
+      await user.click(within(modal).getByRole("button", { name: "New Session" }));
+
+      await vi.waitFor(() => {
+        const list = db.listSessions();
+        expect(list.some((s) => s.autoBrief === true)).toBe(true);
+      });
+    } finally {
+      db.close();
+    }
+  }, 20_000);
+});

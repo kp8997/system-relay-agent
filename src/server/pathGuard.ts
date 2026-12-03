@@ -446,6 +446,9 @@ export function isReadOnlyRelayCtlCommand(command: string): boolean {
   ) {
     return true;
   }
+  if (/^relay-ctl\s+memory\s+(?:search|get|related)(?:\s|$)/.test(trimmed)) {
+    return true;
+  }
   return /^relay-ctl\s+task\s+(?!(?:run|stop)(?:\s|$))[A-Za-z0-9._-]+(?:\s+--json)?$/.test(trimmed);
 }
 

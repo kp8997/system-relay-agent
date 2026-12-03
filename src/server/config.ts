@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import type { RuntimeMode } from "../shared/health.js";
+import type { AdbBackend } from "../shared/memory.js";
 import type { StorageBackend } from "../shared/storage.js";
 import { DEFAULT_STORAGE_MAX_BYTES } from "./storage/storageService.js";
 import { DEFAULT_SANDBOX_BROKER_VOLUME } from "./relayBroker.js";
@@ -94,6 +95,72 @@ export const DEFAULT_STORAGE_DB_BACKUP_HOURS = 0;
 export const DEFAULT_STORAGE_PART_MAX_BYTES = 1024 ** 3;
 export const DEFAULT_OCI_BUCKET = "relay-backups";
 
+export const DEFAULT_ADB_POOL_MAX = 3;
+export const DEFAULT_ADB_CALL_TIMEOUT_MS = 15_000;
+export const DEFAULT_ADB_EMBED_MODEL = "RELAY_EMBED_MODEL";
+export const DEFAULT_ADB_CAP_BYTES = 20 * 1024 ** 3;
+export const DEFAULT_ADB_WARN_BYTES = 12 * 1024 ** 3;
+export const DEFAULT_ADB_PRUNE_BYTES = 16 * 1024 ** 3;
+export const DEFAULT_ADB_PAUSE_INDEX_BYTES = 18 * 1024 ** 3;
+export const DEFAULT_ADB_HARD_STOP_BYTES = 19 * 1024 ** 3;
+
+export interface AdbConfig {
+  backend: AdbBackend;
+  user: string | null;
+  password: string | null;
+  connectString: string | null;
+  walletDir: string | null;
+  walletPassword: string | null;
+  historyUser: string | null;
+  historyPassword: string | null;
+  poolMax: number;
+  callTimeoutMs: number;
+  embedModel: string;
+  embedModelUri: string | null;
+  embedPrefixMode: "e5" | "none";
+  capBytes: number;
+  warnBytes: number;
+  pruneBytes: number;
+  pauseIndexBytes: number;
+  hardStopBytes: number;
+}
+
+export function loadAdbConfig(env: NodeJS.ProcessEnv): AdbConfig {
+  const rawBackend = env.ADB_BACKEND?.trim().toLowerCase() || "off";
+  if (rawBackend !== "off" && rawBackend !== "oracle" && rawBackend !== "memory") {
+    throw new Error(`Invalid ADB_BACKEND value: "${env.ADB_BACKEND}" (use off, oracle or memory)`);
+  }
+  const rawPrefix = env.ADB_EMBED_PREFIX_MODE?.trim().toLowerCase() || "e5";
+  if (rawPrefix !== "e5" && rawPrefix !== "none") {
+    throw new Error(`Invalid ADB_EMBED_PREFIX_MODE value: "${env.ADB_EMBED_PREFIX_MODE}" (use e5 or none)`);
+  }
+  const poolMax = parsePositiveIntEnv(env.ADB_POOL_MAX, DEFAULT_ADB_POOL_MAX, "ADB_POOL_MAX");
+  return {
+    backend: rawBackend,
+    user: env.ADB_USER?.trim() || null,
+    password: env.ADB_PASSWORD?.trim() || null,
+    connectString: env.ADB_CONNECT_STRING?.trim() || null,
+    walletDir: env.ADB_WALLET_DIR?.trim() || null,
+    walletPassword: env.ADB_WALLET_PASSWORD?.trim() || null,
+    historyUser: env.ADB_HISTORY_USER?.trim() || null,
+    historyPassword: env.ADB_HISTORY_PASSWORD?.trim() || null,
+    poolMax: Math.min(poolMax, 5),
+    callTimeoutMs: parsePositiveIntEnv(
+      env.ADB_CALL_TIMEOUT_MS,
+      DEFAULT_ADB_CALL_TIMEOUT_MS,
+      "ADB_CALL_TIMEOUT_MS"
+    ),
+    embedModel: env.ADB_EMBED_MODEL?.trim() || DEFAULT_ADB_EMBED_MODEL,
+    embedModelUri: env.ADB_EMBED_MODEL_URI?.trim() || null,
+    embedPrefixMode: rawPrefix,
+    capBytes: DEFAULT_ADB_CAP_BYTES,
+    warnBytes: DEFAULT_ADB_WARN_BYTES,
+    pruneBytes: DEFAULT_ADB_PRUNE_BYTES,
+    pauseIndexBytes: DEFAULT_ADB_PAUSE_INDEX_BYTES,
+    hardStopBytes: DEFAULT_ADB_HARD_STOP_BYTES
+  };
+}
+
 /** "15GB", "500MB", "1.5G", or plain bytes. Units are binary (1 GB = 1024³ bytes). */
 export function parseByteSize(raw: string, name: string): number {
   const match = /^(\d+(?:\.\d+)?)\s*(B|K|KB|KIB|M|MB|MIB|G|GB|GIB|T|TB|TIB)?$/i.exec(raw.trim());
@@ -175,6 +242,8 @@ export interface ServerConfig {
   agentStorage?: AgentStorageConfig;
   /** Plan 21: backups and archives. Absent = off. */
   storage?: StorageConfig;
+  /** Plan 32: Oracle Autonomous AI DB secondary store. Absent = off. */
+  adb?: AdbConfig;
   /**
    * Plan 23 B2: host prompts. The relay listens on `socketPath` for the proxy's questions and
    * signs each sandbox's proxy identity with `secret` (random per start). Absent = off.
@@ -409,6 +478,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): LoadedSe
       sweep: parseSweepMode(env.AGENT_SESSION_SWEEP)
     },
     storage: loadStorageConfig(env),
+    adb: loadAdbConfig(env),
     ...(env.RELAY_EGRESS_SOCKET?.trim()
       ? { egress: { socketPath: env.RELAY_EGRESS_SOCKET.trim(), secret: randomBytes(32).toString("hex") } }
       : {}),

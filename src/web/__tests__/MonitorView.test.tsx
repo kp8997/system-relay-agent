@@ -6,7 +6,7 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRelayApp, type RelayAppDependencies } from "../../server/app.js";
-import { loadStorageConfig, type ServerConfig } from "../../server/config.js";
+import { loadAdbConfig, loadStorageConfig, type ServerConfig } from "../../server/config.js";
 import { createFsObjectStore, type ObjectStore } from "../../server/storage/objectStore.js";
 import { createDatabase } from "../../server/db.js";
 import type { ServerMetricsResponse } from "../../shared/serverMetrics.js";
@@ -286,6 +286,32 @@ describe("Google Drive card (plan 29)", () => {
     } finally {
       process.env = prevEnv;
       db2.close();
+    }
+  });
+});
+
+describe("ADB status card and Usage/Audit History tabs (Plan 32)", () => {
+  it("renders Oracle Autonomous AI DB card and switches to Usage History tab", async () => {
+    const { db } = wire(null, {
+      adb: loadAdbConfig({ ADB_BACKEND: "memory" })
+    });
+    try {
+      const user = userEvent.setup();
+      window.localStorage.setItem("relay.appTab", "monitor");
+      render(<App />);
+
+      const adbCard = await screen.findByRole("region", { name: "Oracle Autonomous AI DB & Second Brain" });
+      expect(await within(adbCard).findByText("RELAY_EMBED_MODEL")).toBeInTheDocument();
+      expect(within(adbCard).getByRole("meter", { name: "ADB 20 GiB free-tier budget" })).toBeInTheDocument();
+
+      await user.click(within(adbCard).getByRole("button", { name: "Test connection" }));
+      expect(await within(adbCard).findByText(/ADB connection check: ok/i)).toBeInTheDocument();
+
+      await user.click(screen.getByRole("tab", { name: "Usage History" }));
+      expect(await screen.findByRole("region", { name: "Usage History" })).toBeInTheDocument();
+      expect(screen.getByRole("region", { name: "Audit History" })).toBeInTheDocument();
+    } finally {
+      db.close();
     }
   });
 });

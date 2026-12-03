@@ -8,6 +8,7 @@ import { createRelayApp } from "../app.js";
 import {
   installBuiltinSkills,
   RELAY_DIAGNOSTICS_SKILL,
+  RELAY_MEMORY_SKILL,
   VERIFY_FEATURE_SKILL
 } from "../builtinSkills.js";
 import type { ServerConfig } from "../config.js";
@@ -298,11 +299,13 @@ describe("Sandbox #1 verification collector", () => {
   it("installs relay-managed skills without overwriting user edits", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-skills-"));
     tempDirs.push(root);
-    expect(installBuiltinSkills(root)).toEqual(["verify-feature", "relay-diagnostics"]);
+    expect(installBuiltinSkills(root)).toEqual(["verify-feature", "relay-diagnostics", "relay-memory"]);
     const verifyFile = path.join(root, "verify-feature", "SKILL.md");
     const diagFile = path.join(root, "relay-diagnostics", "SKILL.md");
+    const memFile = path.join(root, "relay-memory", "SKILL.md");
     expect(fs.readFileSync(verifyFile, "utf8")).toBe(VERIFY_FEATURE_SKILL);
     expect(fs.readFileSync(diagFile, "utf8")).toBe(RELAY_DIAGNOSTICS_SKILL);
+    expect(fs.readFileSync(memFile, "utf8")).toBe(RELAY_MEMORY_SKILL);
     expect(installBuiltinSkills(root)).toEqual([]);
     fs.writeFileSync(verifyFile, "---\nname: verify-feature\n---\nMy own version\n");
     fs.writeFileSync(diagFile, "---\nname: relay-diagnostics\n---\nCustom diagnostics\n");

@@ -107,6 +107,19 @@ import type {
   UpsertPullRequestRequest,
   UpsertPullRequestResponse
 } from "../shared/chat.js";
+import type {
+  AdbStatusResponse,
+  AuditHistoryResponse,
+  AuditHistorySource,
+  BrainNoteKind,
+  BrainNoteRecord,
+  MemoryItemRecord,
+  MemoryRelatedResponse,
+  MemorySearchResponse,
+  MemorySearchScope,
+  MemorySimilarResponse,
+  UsageHistoryResponse
+} from "../shared/memory.js";
 
 async function readErrorMessage(response: Response, fallback: string): Promise<string> {
   const body = (await response.json().catch(() => null)) as Partial<ChatApiErrorResponse> | null;
@@ -618,6 +631,7 @@ export async function uploadOriginalDocumentFile(input: {
   file: File;
   folder?: string;
   title?: string;
+  caption?: string;
   /** "task": a PRD for an agent (tasks/); "note" (default): notes/. */
   kind?: "task" | "note";
 }): Promise<UploadDocumentResponse> {
@@ -629,6 +643,9 @@ export async function uploadOriginalDocumentFile(input: {
   }
   if (input.title?.trim()) {
     form.set("title", input.title.trim());
+  }
+  if (input.caption?.trim()) {
+    form.set("caption", input.caption.trim());
   }
 
   const response = await fetch("/api/documents/upload", {
@@ -1387,5 +1404,243 @@ export async function saveRepoFile(
       body: JSON.stringify(payload)
     },
     "Failed to save repository file"
+  );
+}
+
+// ---- Plan 32: Oracle Autonomous AI DB Second Brain, Hybrid Search & History ----------------
+
+export async function fetchAdbStatus(signal?: AbortSignal): Promise<AdbStatusResponse> {
+  return requestJson<AdbStatusResponse>(
+    "/api/adb/status",
+    { signal },
+    "Failed to load ADB status"
+  );
+}
+
+export async function testAdbConnection(): Promise<AdbStatusResponse> {
+  return requestJson<AdbStatusResponse>(
+    "/api/adb/test",
+    { method: "POST" },
+    "Failed to test ADB connection"
+  );
+}
+
+export async function searchMemory(
+  params: {
+    query: string;
+    scope?: MemorySearchScope;
+    repo?: string | null;
+    kind?: string | null;
+    includeSuperseded?: boolean;
+    includeArchived?: boolean;
+    limit?: number;
+  },
+  signal?: AbortSignal
+): Promise<MemorySearchResponse> {
+  const qs = new URLSearchParams();
+  qs.set("q", params.query);
+  if (params.scope && params.scope !== "all") {
+    qs.set("scope", params.scope);
+  }
+  if (params.repo) {
+    qs.set("repo", params.repo);
+  }
+  if (params.kind) {
+    qs.set("kind", params.kind);
+  }
+  if (params.includeSuperseded) {
+    qs.set("includeSuperseded", "1");
+  }
+  if (params.includeArchived) {
+    qs.set("includeArchived", "1");
+  }
+  if (params.limit !== undefined) {
+    qs.set("limit", String(params.limit));
+  }
+  return requestJson<MemorySearchResponse>(
+    `/api/memory/search?${qs.toString()}`,
+    { signal },
+    "Failed to search memory"
+  );
+}
+
+export async function fetchMemoryItem(
+  id: string,
+  signal?: AbortSignal
+): Promise<{ state: string; item: MemoryItemRecord }> {
+  return requestJson<{ state: string; item: MemoryItemRecord }>(
+    `/api/memory/items/${encodeURIComponent(id)}`,
+    { signal },
+    "Failed to load memory item"
+  );
+}
+
+export async function fetchRelatedMemory(
+  id: string,
+  params: { includeSuperseded?: boolean; limit?: number } = {},
+  signal?: AbortSignal
+): Promise<MemoryRelatedResponse> {
+  const qs = new URLSearchParams();
+  if (params.includeSuperseded) {
+    qs.set("includeSuperseded", "1");
+  }
+  if (params.limit !== undefined) {
+    qs.set("limit", String(params.limit));
+  }
+  const suffix = qs.toString();
+  return requestJson<MemoryRelatedResponse>(
+    `/api/memory/items/${encodeURIComponent(id)}/related${suffix ? `?${suffix}` : ""}`,
+    { signal },
+    "Failed to load related memory"
+  );
+}
+
+export async function checkSimilarMemory(
+  input: { title: string; content: string; excludeId?: string },
+  signal?: AbortSignal
+): Promise<MemorySimilarResponse> {
+  return requestJson<MemorySimilarResponse>(
+    "/api/memory/similar",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+      signal
+    },
+    "Failed to check similar brain notes"
+  );
+}
+
+export async function fetchBrainNotes(
+  params: {
+    kind?: BrainNoteKind;
+    repo?: string;
+    status?: string;
+    archived?: "active" | "archived" | "all";
+  } = {},
+  signal?: AbortSignal
+): Promise<BrainNoteRecord[]> {
+  const qs = new URLSearchParams();
+  if (params.kind) qs.set("kind", params.kind);
+  if (params.repo) qs.set("repo", params.repo);
+  if (params.status) qs.set("status", params.status);
+  if (params.archived && params.archived !== "active") qs.set("archived", params.archived);
+  const suffix = qs.toString();
+  const data = await requestJson<{ notes: BrainNoteRecord[] }>(
+    `/api/memory/brain${suffix ? `?${suffix}` : ""}`,
+    { signal },
+    "Failed to load brain notes"
+  );
+  return data.notes;
+}
+
+export async function fetchBrainNote(
+  id: string,
+  signal?: AbortSignal
+): Promise<{ note: BrainNoteRecord; docId: string; memoryItemId: string }> {
+  return requestJson<{ note: BrainNoteRecord; docId: string; memoryItemId: string }>(
+    `/api/memory/brain/${encodeURIComponent(id)}`,
+    { signal },
+    "Failed to load brain note"
+  );
+}
+
+export async function createBrainNote(input: {
+  title: string;
+  content: string;
+  kind?: BrainNoteKind;
+  repos?: string[];
+  tags?: string[];
+  derivedFrom?: string[];
+  supersedes?: string[];
+  links?: string[];
+}): Promise<{ note: BrainNoteRecord; document: DocumentRecord; commitHash: string }> {
+  return requestJson<{ note: BrainNoteRecord; document: DocumentRecord; commitHash: string }>(
+    "/api/memory/brain",
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to create brain note"
+  );
+}
+
+export async function updateBrainNote(
+  id: string,
+  input: {
+    title?: string;
+    content?: string;
+    kind?: BrainNoteKind;
+    status?: "active" | "superseded";
+    repos?: string[];
+    tags?: string[];
+    derivedFrom?: string[];
+    supersedes?: string[];
+    links?: string[];
+  }
+): Promise<{ note: BrainNoteRecord; document: DocumentRecord; commitHash: string }> {
+  return requestJson<{ note: BrainNoteRecord; document: DocumentRecord; commitHash: string }>(
+    `/api/memory/brain/${encodeURIComponent(id)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify(input)
+    },
+    "Failed to update brain note"
+  );
+}
+
+export async function supersedeBrainNote(
+  id: string,
+  input: {
+    title?: string;
+    content?: string;
+    kind?: BrainNoteKind;
+    repos?: string[];
+    tags?: string[];
+  }
+): Promise<{ note: BrainNoteRecord; superseded: BrainNoteRecord; document: DocumentRecord }> {
+  return requestJson<{ note: BrainNoteRecord; superseded: BrainNoteRecord; document: DocumentRecord }>(
+    `/api/memory/brain/${encodeURIComponent(id)}/supersede`,
+    {
+      method: "POST",
+      body: JSON.stringify(input)
+    },
+    "Failed to supersede brain note"
+  );
+}
+
+export async function triggerMemoryReindex(): Promise<{
+  queued: boolean;
+  counts?: { sessions: number; docs: number; artifacts: number; verifications: number };
+}> {
+  return requestJson<{
+    queued: boolean;
+    counts?: { sessions: number; docs: number; artifacts: number; verifications: number };
+  }>("/api/memory/reindex", { method: "POST" }, "Failed to trigger memory reindex");
+}
+
+export async function fetchUsageHistory(
+  days: 7 | 30 | 90 | 365 = 30,
+  signal?: AbortSignal
+): Promise<UsageHistoryResponse> {
+  return requestJson<UsageHistoryResponse>(
+    `/api/history/usage?days=${days}`,
+    { signal },
+    "Failed to load usage history"
+  );
+}
+
+export async function fetchAuditHistory(
+  params: { repo?: string; source?: "all" | AuditHistorySource; limit?: number } = {},
+  signal?: AbortSignal
+): Promise<AuditHistoryResponse> {
+  const qs = new URLSearchParams();
+  if (params.repo) qs.set("repo", params.repo);
+  if (params.source && params.source !== "all") qs.set("source", params.source);
+  if (params.limit !== undefined) qs.set("limit", String(params.limit));
+  const suffix = qs.toString();
+  return requestJson<AuditHistoryResponse>(
+    `/api/history/audit${suffix ? `?${suffix}` : ""}`,
+    { signal },
+    "Failed to load audit history"
   );
 }

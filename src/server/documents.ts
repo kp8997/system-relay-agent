@@ -757,6 +757,7 @@ export interface UploadOriginalDocumentInput {
   mimeType?: string | null;
   folder?: string | null;
   title?: string | null;
+  caption?: string | null;
   buffer: Buffer;
   maxFileBytes?: number;
   maxTotalBytes?: number;
@@ -775,6 +776,7 @@ export function uploadOriginalDocument({
   mimeType,
   folder,
   title,
+  caption,
   buffer,
   maxFileBytes = DEFAULT_DOC_MAX_FILE_BYTES,
   maxTotalBytes = DEFAULT_DOC_MAX_TOTAL_BYTES
@@ -815,7 +817,16 @@ export function uploadOriginalDocument({
     );
   }
 
-  const { extractedText, extractionStatus } = extractDocumentText(buffer, typeSpec.extension);
+  const extracted = extractDocumentText(buffer, typeSpec.extension);
+  const cleanCaption = caption?.trim() ?? "";
+  const extractedText =
+    typeSpec.kind === "image" && cleanCaption.length > 0
+      ? cleanCaption
+      : extracted.extractedText;
+  const extractionStatus =
+    typeSpec.kind === "image" && cleanCaption.length > 0
+      ? "indexed"
+      : extracted.extractionStatus;
   const sha256 = createHash("sha256").update(buffer).digest("hex");
   const cleanTitle = title?.trim() || safeTarget.filename;
 

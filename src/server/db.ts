@@ -73,9 +73,21 @@ import {
   type BrokerGrant,
   type BrokerGrantScope
 } from "../shared/chat.js";
+import type {
+  BrainNoteKind,
+  BrainNoteStatus
+} from "../shared/memory.js";
+import { isBrainNotePath } from "./brainNotes.js";
 import { createStorageJobStore, STORAGE_JOBS_TABLE_SQL, type StorageJobStore } from "./storage/jobStore.js";
 import { createSessionArchiveStore, type SessionArchiveStore } from "./storage/sessionArchiveStore.js";
 import { createConversationBackupStore, type ConversationBackupStore } from "./storage/conversationBackups.js";
+import type {
+  ApprovalExportRow,
+  BrokerAuditExportRow,
+  GitActionExportRow,
+  HistoryExportBatch,
+  TurnUsageExportRow
+} from "./adb/historyStore.js";
 
 /** Plan 23: which `.relay/` sandbox file an approval is for. */
 export type RepoSandboxKind = "image" | "services";
@@ -92,6 +104,7 @@ export interface CreateSessionInput {
   /** "auto": created by the task runner for a PRD task. */
   origin?: "manual" | "auto";
   taskId?: string | null;
+  autoBrief?: boolean;
 }
 
 export interface UpsertPushSubscriptionInput {
@@ -130,6 +143,7 @@ export interface UpdateSessionInput {
   effort?: ReasoningEffort | null;
   acpConfig?: Record<string, string>;
   title?: string;
+  autoBrief?: boolean;
 }
 
 export interface RecordTurnUsageInput extends TurnUsageSummary {
@@ -250,6 +264,8 @@ export interface UpsertDocumentInput {
   sha256: string;
   extractedText: string;
   extractionStatus: DocumentExtractionStatus;
+  brainKind?: BrainNoteKind | null;
+  brainStatus?: BrainNoteStatus | null;
 }
 
 export interface StoredDocumentWithText {
@@ -293,6 +309,16 @@ export interface RecordBrokerAuditInput {
   action: string;
   scope: string;
   outcome: string;
+  detail?: Record<string, unknown>;
+}
+
+export interface RecordGitActionAuditInput {
+  sessionId?: string | null;
+  repoName: string;
+  action: "commit" | "push" | "pr";
+  branch?: string | null;
+  outcome: string;
+  url?: string | null;
   detail?: Record<string, unknown>;
 }
 
@@ -428,6 +454,18 @@ export interface RelayDatabase {
   recordBrokerAudit(input: RecordBrokerAuditInput): BrokerAuditRecord;
   listBrokerAudit(options?: { sessionId?: string; limit?: number }): BrokerAuditRecord[];
   pruneBrokerAuditBefore(isoTimestamp: string): number;
+  recordGitActionAudit(input: RecordGitActionAuditInput): GitActionExportRow;
+  collectUnexportedHistory(options?: { sessionId?: string; limit?: number }): HistoryExportBatch;
+  markHistoryExported(
+    ids: {
+      turnUsageIds?: readonly string[];
+      approvalIds?: readonly string[];
+      gitActionIds?: readonly string[];
+      brokerAuditIds?: readonly string[];
+    },
+    exportedAt?: string
+  ): void;
+  countUnexportedHistory(): number;
   isToolApprovedForSession(sessionId: string, toolName: string): boolean;
   approveToolForSession(sessionId: string, toolName: string): void;
   hasEgressHostGrant(repoName: string, host: string): boolean;
@@ -484,6 +522,7 @@ interface SessionRow {
   origin?: string | null;
   task_id?: string | null;
   autonomy?: string | null;
+  auto_brief?: number | null;
 }
 
 interface TurnUsageRow {
@@ -572,6 +611,8 @@ interface DocumentRow {
   sha256: string;
   extracted_text: string;
   extraction_status: DocumentExtractionStatus;
+  brain_kind?: BrainNoteKind | null;
+  brain_status?: BrainNoteStatus | null;
   archived_at: string | null;
   created_at: string;
   updated_at: string;
@@ -617,7 +658,9 @@ const SESSIONS_TABLE_SQL = `
   archived_at TEXT,
   archive_key TEXT,
   -- Plan 22: ask | auto | full
-  autonomy TEXT NOT NULL DEFAULT 'ask'
+  autonomy TEXT NOT NULL DEFAULT 'ask',
+  -- Plan 32: opt-in turn-1 Second Brain memory index briefing
+  auto_brief INTEGER NOT NULL DEFAULT 0
 `;
 
 const EVENTS_TABLE_SQL = `
@@ -972,6 +1015,22 @@ const AUXILIARY_TABLES_SQL = `
 
   CREATE INDEX IF NOT EXISTS idx_broker_audit_session
     ON broker_audit(session_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS git_action_audit (
+    id TEXT PRIMARY KEY,
+    session_id TEXT,
+    repo_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    branch TEXT,
+    outcome TEXT NOT NULL,
+    url TEXT,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    exported_at TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_git_action_audit_created
+    ON git_action_audit(created_at DESC);
 ${STORAGE_JOBS_TABLE_SQL}
 `;
 
@@ -1057,6 +1116,7 @@ interface TaskRow {
   verify: string;
   autonomy: string;
   auto_run: number;
+  auto_brief?: number | null;
   state: string;
   attempts: number;
   next_attempt_at: string | null;
@@ -1088,6 +1148,7 @@ function mapTaskRow(row: TaskRow): TaskRecord {
     labels: parseStringArray(row.labels_json),
     verify: (row.verify === "screenshots" || row.verify === "video" ? row.verify : "none") as TaskVerify,
     autonomy: (row.autonomy === "auto_edits" || row.autonomy === "full" ? row.autonomy : "ask") as TaskAutonomy,
+    autoBrief: row.auto_brief === 1,
     autoRun: row.auto_run === 1,
     state: (TASK_STATES as readonly string[]).includes(row.state) ? (row.state as TaskState) : "draft",
     attempts: row.attempts,
@@ -1180,7 +1241,8 @@ function mapSessionRow(row: SessionRow): SessionRecord {
     pinnedAt: row.pinned_at ?? null,
     origin: row.origin === "auto" ? "auto" : "manual",
     taskId: row.task_id ?? null,
-    autonomy: row.autonomy === "auto" || row.autonomy === "full" ? row.autonomy : "ask"
+    autonomy: row.autonomy === "auto" || row.autonomy === "full" ? row.autonomy : "ask",
+    autoBrief: row.auto_brief === 1
   };
 }
 
@@ -2096,6 +2158,26 @@ function ensureVerificationJobColumns(db: Database.Database): void {
   upgrade();
 }
 
+function ensurePlan32Columns(db: Database.Database): void {
+  const upgrade = db.transaction(() => {
+    const addIfMissing = (table: string, col: string, ddlType: string) => {
+      const cols = getColumnNames(db, table);
+      if (cols.size > 0 && !cols.has(col)) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddlType};`);
+      }
+    };
+    addIfMissing("sessions", "auto_brief", "INTEGER NOT NULL DEFAULT 0");
+    addIfMissing("tasks", "auto_brief", "INTEGER NOT NULL DEFAULT 0");
+    addIfMissing("turn_usage", "exported_at", "TEXT");
+    addIfMissing("approvals", "exported_at", "TEXT");
+    addIfMissing("broker_audit", "exported_at", "TEXT");
+    addIfMissing("git_action_audit", "exported_at", "TEXT");
+    addIfMissing("documents", "brain_kind", "TEXT");
+    addIfMissing("documents", "brain_status", "TEXT");
+  });
+  upgrade();
+}
+
 function initializeOrMigrateSchema(db: Database.Database): void {
   const hasSessions = tableExists(db, "sessions");
   const version = getSchemaVersion(db);
@@ -2112,6 +2194,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
       INSERT INTO schema_meta (key, value) VALUES ('schema_version', '${CURRENT_SCHEMA_VERSION}')
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
+    ensurePlan32Columns(db);
     db.pragma("foreign_keys = ON");
     return;
   }
@@ -2144,6 +2227,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     ensureDocumentArchiveColumns(db);
     ensureSessionV11Columns(db);
     ensureVerificationJobColumns(db);
+    ensurePlan32Columns(db);
     db.pragma("foreign_keys = ON");
     return;
   }
@@ -2210,6 +2294,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     ensureDocumentsTasksZone(db);
     ensureDocumentArchiveColumns(db);
     ensureVerificationJobColumns(db);
+    ensurePlan32Columns(db);
 
     const turnUsageColumns = getColumnNames(db, "turn_usage");
     if (!turnUsageColumns.has("message_id")) {
@@ -2245,26 +2330,26 @@ export function createDatabase(dbPath: string): RelayDatabase {
   const insertSessionStmt = db.prepare(`
     INSERT INTO sessions (
       id, repo_name, attached_resources_json, provider_id, acp_config_json,
-      mode, model, effort, title, created_at, updated_at, origin, task_id, activity_seq
+      mode, model, effort, title, created_at, updated_at, origin, task_id, auto_brief, activity_seq
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1)
   `);
   const listSessionsStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy, auto_brief
     FROM sessions
     ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC, activity_seq DESC
   `);
   const listNonEmptySessionsStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy, auto_brief
     FROM sessions s
     WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)
     ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC, activity_seq DESC
   `);
   const getSessionStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy, auto_brief
     FROM sessions
     WHERE id = ?
   `);
@@ -2424,6 +2509,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
         model = ?,
         effort = ?,
         title = ?,
+        auto_brief = ?,
         updated_at = ?,
         activity_seq = COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1
     WHERE id = ?
@@ -2822,22 +2908,22 @@ export function createDatabase(dbPath: string): RelayDatabase {
 
   const getDocumentByIdStmt = db.prepare(`
     SELECT id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
-           extracted_text, extraction_status, archived_at, created_at, updated_at
+           extracted_text, extraction_status, brain_kind, brain_status, archived_at, created_at, updated_at
     FROM documents
     WHERE id = ?
   `);
   const getDocumentByPathStmt = db.prepare(`
     SELECT id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
-           extracted_text, extraction_status, archived_at, created_at, updated_at
+           extracted_text, extraction_status, brain_kind, brain_status, archived_at, created_at, updated_at
     FROM documents
     WHERE relative_path = ?
   `);
   const insertDocumentStmt = db.prepare(`
     INSERT INTO documents (
       id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
-      extracted_text, extraction_status, created_at, updated_at
+      extracted_text, extraction_status, brain_kind, brain_status, created_at, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(relative_path) DO UPDATE SET
       zone = excluded.zone,
       title = excluded.title,
@@ -2848,6 +2934,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
       sha256 = excluded.sha256,
       extracted_text = excluded.extracted_text,
       extraction_status = excluded.extraction_status,
+      brain_kind = excluded.brain_kind,
+      brain_status = excluded.brain_status,
       updated_at = excluded.updated_at
   `);
   const deleteDocumentFtsStmt = db.prepare(`
@@ -2862,7 +2950,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
   `);
   const DOCUMENT_WITH_TASK_SELECT = `
     d.id, d.zone, d.relative_path, d.title, d.filename, d.mime_type, d.extension, d.size_bytes,
-    d.sha256, d.extracted_text, d.extraction_status, d.archived_at, d.created_at, d.updated_at,
+    d.sha256, d.extracted_text, d.extraction_status, d.brain_kind, d.brain_status, d.archived_at, d.created_at, d.updated_at,
     t.id AS task_id, t.state AS task_state, t.auto_run AS task_auto_run, t.repo AS task_repo,
     t.agent AS task_agent, t.model AS task_model, t.labels_json AS task_labels_json,
     t.attempts AS task_attempts, t.last_error AS task_last_error,
@@ -2990,6 +3078,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
       input.sha256,
       input.extractedText,
       input.extractionStatus,
+      input.brainKind ?? null,
+      input.brainStatus ?? null,
       createdAt,
       now
     );
@@ -3075,6 +3165,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
       const nextEffort = input.effort !== undefined ? input.effort : existing.effort ?? null;
       const trimmedTitle = input.title?.trim();
       const nextTitle = trimmedTitle && trimmedTitle.length > 0 ? trimmedTitle : existing.title;
+      const nextAutoBrief =
+        input.autoBrief !== undefined ? (input.autoBrief ? 1 : 0) : (existing.auto_brief ?? 0);
       const now = new Date().toISOString();
       updateSessionStmt.run(
         nextRepoName,
@@ -3084,6 +3176,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
         nextModel,
         nextEffort,
         nextTitle,
+        nextAutoBrief,
         now,
         sessionId
       );
@@ -3480,6 +3573,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
           ? trimmedTitle
           : deriveDefaultSessionTitle(repoName, attachedResources);
 
+      const autoBrief = Boolean(input.autoBrief);
       insertSessionStmt.run(
         id,
         repoName,
@@ -3493,7 +3587,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
         now,
         now,
         input.origin === "auto" ? "auto" : "manual",
-        input.taskId ?? null
+        input.taskId ?? null,
+        autoBrief ? 1 : 0
       );
 
       return {
@@ -3511,7 +3606,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
         pinnedAt: null,
         origin: input.origin === "auto" ? "auto" : "manual",
         taskId: input.taskId ?? null,
-        autonomy: "ask"
+        autonomy: "ask",
+        autoBrief
       };
     },
     updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null {
@@ -3786,12 +3882,12 @@ export function createDatabase(dbPath: string): RelayDatabase {
     upsertTaskFromFile(taskPath: string, fields: TaskFields): TaskRecord {
       const now = new Date().toISOString();
       db.prepare(`
-        INSERT INTO tasks (id, path, title, agent, model, repo, branch, context_json, labels_json, verify, autonomy, created_at, updated_at)
-        VALUES (@id, @path, @title, @agent, @model, @repo, @branch, @context, @labels, @verify, @autonomy, @now, @now)
+        INSERT INTO tasks (id, path, title, agent, model, repo, branch, context_json, labels_json, verify, autonomy, auto_brief, created_at, updated_at)
+        VALUES (@id, @path, @title, @agent, @model, @repo, @branch, @context, @labels, @verify, @autonomy, @autoBrief, @now, @now)
         ON CONFLICT(path) DO UPDATE SET
           title = excluded.title, agent = excluded.agent, model = excluded.model, repo = excluded.repo,
           branch = excluded.branch, context_json = excluded.context_json, labels_json = excluded.labels_json,
-          verify = excluded.verify, autonomy = excluded.autonomy, updated_at = excluded.updated_at
+          verify = excluded.verify, autonomy = excluded.autonomy, auto_brief = excluded.auto_brief, updated_at = excluded.updated_at
       `).run({
         id: randomUUID(),
         path: taskPath,
@@ -3804,6 +3900,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
         labels: JSON.stringify(fields.labels),
         verify: fields.verify,
         autonomy: fields.autonomy,
+        autoBrief: fields.autoBrief ? 1 : 0,
         now
       });
       return mapTaskRow(db.prepare("SELECT * FROM tasks WHERE path = ?").get(taskPath) as TaskRow);
@@ -4541,7 +4638,14 @@ export function createDatabase(dbPath: string): RelayDatabase {
         ...mapDocumentRow(row),
         snippet: buildDocumentSnippet(row.extracted_text),
         rank: null,
-        task: mapDocumentTaskSummary(row)
+        task: mapDocumentTaskSummary(row),
+        ...(isBrainNotePath(row.relative_path)
+          ? {
+              isBrainNote: true,
+              brainKind: row.brain_kind ?? "til",
+              brainStatus: row.brain_status ?? "active"
+            }
+          : {})
       }));
     },
     searchDocuments(
@@ -4583,7 +4687,14 @@ export function createDatabase(dbPath: string): RelayDatabase {
         ...mapDocumentRow(row),
         snippet: row.snippet ?? null,
         rank: row.rank ?? null,
-        task: mapDocumentTaskSummary(row)
+        task: mapDocumentTaskSummary(row),
+        ...(isBrainNotePath(row.relative_path)
+          ? {
+              isBrainNote: true,
+              brainKind: row.brain_kind ?? "til",
+              brainStatus: row.brain_status ?? "active"
+            }
+          : {})
       }));
     },
     setDocumentArchived(id: string, archived: boolean): DocumentRecord | null {
@@ -4737,6 +4848,259 @@ export function createDatabase(dbPath: string): RelayDatabase {
     countSessionArtifacts(sessionId: string): number {
       const row = countSessionArtifactsStmt.get(sessionId) as { count: number } | undefined;
       return row?.count ?? 0;
+    },
+    recordGitActionAudit(input: RecordGitActionAuditInput): GitActionExportRow {
+      const id = randomUUID();
+      const createdAt = new Date().toISOString();
+      const detailJson = JSON.stringify(input.detail ?? {});
+      db.prepare(`
+        INSERT INTO git_action_audit (id, session_id, repo_name, action, branch, outcome, url, detail_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        input.sessionId ?? null,
+        input.repoName,
+        input.action,
+        input.branch ?? null,
+        input.outcome,
+        input.url ?? null,
+        detailJson,
+        createdAt
+      );
+      return {
+        id,
+        sessionId: input.sessionId ?? null,
+        repoName: input.repoName,
+        action: input.action,
+        branch: input.branch ?? null,
+        outcome: input.outcome,
+        url: input.url ?? null,
+        detailJson,
+        createdAt
+      };
+    },
+    collectUnexportedHistory(options?: { sessionId?: string; limit?: number }): HistoryExportBatch {
+      const limit = Math.min(500, Math.max(1, Math.trunc(options?.limit ?? 200)));
+      const sid = options?.sessionId ?? null;
+      const turnRows = (
+        sid
+          ? db
+              .prepare(
+                `SELECT id, session_id, message_id, provider_id, model_id,
+                        input_tokens, output_tokens, cached_read_tokens, cached_write_tokens,
+                        thought_tokens, total_tokens, stop_reason, duration_ms, created_at
+                 FROM turn_usage
+                 WHERE exported_at IS NULL AND session_id = ?
+                 ORDER BY created_at ASC LIMIT ?`
+              )
+              .all(sid, limit)
+          : db
+              .prepare(
+                `SELECT id, session_id, message_id, provider_id, model_id,
+                        input_tokens, output_tokens, cached_read_tokens, cached_write_tokens,
+                        thought_tokens, total_tokens, stop_reason, duration_ms, created_at
+                 FROM turn_usage
+                 WHERE exported_at IS NULL
+                 ORDER BY created_at ASC LIMIT ?`
+              )
+              .all(limit)
+      ) as Array<{
+        id: string;
+        session_id: string;
+        message_id: string | null;
+        provider_id: string;
+        model_id: string | null;
+        input_tokens: number;
+        output_tokens: number;
+        cached_read_tokens: number;
+        cached_write_tokens: number;
+        thought_tokens: number;
+        total_tokens: number;
+        stop_reason: string | null;
+        duration_ms: number;
+        created_at: string;
+      }>;
+      const approvalRows = (
+        sid
+          ? db
+              .prepare(
+                `SELECT a.id, a.session_id, s.repo_name, a.tool_name, a.tier, a.title,
+                        a.status, a.decision, a.detail_json, a.created_at, a.resolved_at
+                 FROM approvals a
+                 LEFT JOIN sessions s ON s.id = a.session_id
+                 WHERE a.exported_at IS NULL AND a.session_id = ?
+                 ORDER BY a.created_at ASC LIMIT ?`
+              )
+              .all(sid, limit)
+          : db
+              .prepare(
+                `SELECT a.id, a.session_id, s.repo_name, a.tool_name, a.tier, a.title,
+                        a.status, a.decision, a.detail_json, a.created_at, a.resolved_at
+                 FROM approvals a
+                 LEFT JOIN sessions s ON s.id = a.session_id
+                 WHERE a.exported_at IS NULL
+                 ORDER BY a.created_at ASC LIMIT ?`
+              )
+              .all(limit)
+      ) as Array<{
+        id: string;
+        session_id: string;
+        repo_name: string | null;
+        tool_name: string;
+        tier: number;
+        title: string;
+        status: string;
+        decision: string | null;
+        detail_json: string;
+        created_at: string;
+        resolved_at: string | null;
+      }>;
+      const gitRows = (
+        sid
+          ? db
+              .prepare(
+                `SELECT id, session_id, repo_name, action, branch, outcome, url, detail_json, created_at
+                 FROM git_action_audit
+                 WHERE exported_at IS NULL AND session_id = ?
+                 ORDER BY created_at ASC LIMIT ?`
+              )
+              .all(sid, limit)
+          : db
+              .prepare(
+                `SELECT id, session_id, repo_name, action, branch, outcome, url, detail_json, created_at
+                 FROM git_action_audit
+                 WHERE exported_at IS NULL
+                 ORDER BY created_at ASC LIMIT ?`
+              )
+              .all(limit)
+      ) as Array<{
+        id: string;
+        session_id: string | null;
+        repo_name: string;
+        action: string;
+        branch: string | null;
+        outcome: string;
+        url: string | null;
+        detail_json: string;
+        created_at: string;
+      }>;
+      const brokerRows = (
+        sid
+          ? db
+              .prepare(
+                `SELECT id, session_id, repo_name, action, scope, outcome, detail_json, created_at
+                 FROM broker_audit
+                 WHERE exported_at IS NULL AND session_id = ?
+                 ORDER BY created_at ASC LIMIT ?`
+              )
+              .all(sid, limit)
+          : db
+              .prepare(
+                `SELECT id, session_id, repo_name, action, scope, outcome, detail_json, created_at
+                 FROM broker_audit
+                 WHERE exported_at IS NULL
+                 ORDER BY created_at ASC LIMIT ?`
+              )
+              .all(limit)
+      ) as Array<{
+        id: string;
+        session_id: string;
+        repo_name: string | null;
+        action: string;
+        scope: string;
+        outcome: string;
+        detail_json: string;
+        created_at: string;
+      }>;
+      return {
+        turnUsage: turnRows.map(
+          (r): TurnUsageExportRow => ({
+            id: r.id,
+            sessionId: r.session_id,
+            messageId: r.message_id,
+            providerId: r.provider_id || DEFAULT_PROVIDER_ID,
+            modelId: r.model_id,
+            inputTokens: r.input_tokens,
+            outputTokens: r.output_tokens,
+            cachedReadTokens: r.cached_read_tokens,
+            cachedWriteTokens: r.cached_write_tokens,
+            thoughtTokens: r.thought_tokens,
+            totalTokens: r.total_tokens,
+            stopReason: r.stop_reason,
+            durationMs: r.duration_ms,
+            createdAt: r.created_at
+          })
+        ),
+        approvals: approvalRows.map(
+          (r): ApprovalExportRow => ({
+            id: r.id,
+            sessionId: r.session_id,
+            repoName: r.repo_name,
+            toolName: r.tool_name,
+            tier: r.tier,
+            title: r.title,
+            status: r.status,
+            decision: r.decision,
+            detailJson: r.detail_json,
+            createdAt: r.created_at,
+            resolvedAt: r.resolved_at
+          })
+        ),
+        gitActions: gitRows.map(
+          (r): GitActionExportRow => ({
+            id: r.id,
+            sessionId: r.session_id,
+            repoName: r.repo_name,
+            action: r.action,
+            branch: r.branch,
+            outcome: r.outcome,
+            url: r.url,
+            detailJson: r.detail_json,
+            createdAt: r.created_at
+          })
+        ),
+        brokerAudits: brokerRows.map(
+          (r): BrokerAuditExportRow => ({
+            id: r.id,
+            sessionId: r.session_id,
+            repoName: r.repo_name,
+            action: r.action,
+            scope: r.scope,
+            outcome: r.outcome,
+            detailJson: r.detail_json,
+            createdAt: r.created_at
+          })
+        )
+      };
+    },
+    markHistoryExported(ids, exportedAt = new Date().toISOString()): void {
+      const mark = (table: string, rowIds: readonly string[] | undefined) => {
+        if (!rowIds || rowIds.length === 0) return;
+        const placeholders = rowIds.map(() => "?").join(", ");
+        db.prepare(`UPDATE ${table} SET exported_at = ? WHERE id IN (${placeholders})`).run(
+          exportedAt,
+          ...rowIds
+        );
+      };
+      const tx = db.transaction(() => {
+        mark("turn_usage", ids.turnUsageIds);
+        mark("approvals", ids.approvalIds);
+        mark("git_action_audit", ids.gitActionIds);
+        mark("broker_audit", ids.brokerAuditIds);
+      });
+      tx();
+    },
+    countUnexportedHistory(): number {
+      const row = db
+        .prepare(
+          `SELECT
+             (SELECT COUNT(*) FROM turn_usage WHERE exported_at IS NULL)
+           + (SELECT COUNT(*) FROM approvals WHERE exported_at IS NULL)
+           + (SELECT COUNT(*) FROM git_action_audit WHERE exported_at IS NULL)
+           + (SELECT COUNT(*) FROM broker_audit WHERE exported_at IS NULL) AS total`
+        )
+        .get() as { total: number } | undefined;
+      return row?.total ?? 0;
     }
   };
 }

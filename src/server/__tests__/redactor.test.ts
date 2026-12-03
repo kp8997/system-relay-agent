@@ -113,4 +113,21 @@ describe("secret redactor", () => {
     });
     expect(input.nested[0]!.error).toContain("my-host-pat-value");
   });
+
+  it("includes ADB_PASSWORD, ADB_WALLET_PASSWORD, and ADB_HISTORY_PASSWORD in default secret redaction", () => {
+    const redactor = createSecretRedactor({
+      env: {
+        ADB_PASSWORD: "oracle-main-secret-pass",
+        ADB_WALLET_PASSWORD: "oracle-wallet-secret-pass",
+        ADB_HISTORY_PASSWORD: "oracle-history-secret-pass"
+      }
+    });
+    const out = redactor.redactText(
+      "conn main=oracle-main-secret-pass wallet=oracle-wallet-secret-pass hist=oracle-history-secret-pass"
+    );
+    expect(out).not.toContain("oracle-main-secret-pass");
+    expect(out).not.toContain("oracle-wallet-secret-pass");
+    expect(out).not.toContain("oracle-history-secret-pass");
+    expect(out).toBe("conn main=[REDACTED] wallet=[REDACTED] hist=[REDACTED]");
+  });
 });
