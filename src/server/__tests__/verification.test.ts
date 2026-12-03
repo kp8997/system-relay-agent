@@ -18,6 +18,7 @@ import {
   collectVerificationOutput,
   formatVerificationMessage,
   hasVerificationOutput,
+  pruneVerificationMedia,
   VERIFY_OUTPUT_REL
 } from "../verification.js";
 
@@ -624,6 +625,179 @@ describe("task verification end to end", () => {
       expect(detail.verifications[0]!.driveError).toContain("invalid_grant");
       expect(detail.verifications[0]!.media[0]!.kind).toBe("screenshot");
       expect(detail.runs[0]!.summary).toContain("verified");
+    } finally {
+      process.env = previous;
+      db.close();
+    }
+  });
+});
+
+describe("verification media pruning & Drive streaming (Plan 30)", () => {
+  it("prunes Drive-backed local files after 1 day while keeping local-only files for 14 days", () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "relay-prune-"));
+    tempDirs.push(base);
+    const db = createDatabase(path.join(base, "relay.db"));
+    const mediaRoot = path.join(base, "verification_media");
+    try {
+      const session = db.createSession({ repoName: "intro-hub", title: "Prune test" });
+      const jobDrive = db.createVerificationJob({ sessionId: session.id, taskId: null, repoName: "intro-hub", kind: "video" });
+      const jobLocal = db.createVerificationJob({ sessionId: session.id, taskId: null, repoName: "intro-hub", kind: "screenshots" });
+
+      const driveFile = path.join(mediaRoot, jobDrive.id, "walkthrough.webm");
+      const localFile = path.join(mediaRoot, jobLocal.id, "shot.png");
+      fs.mkdirSync(path.dirname(driveFile), { recursive: true });
+      fs.mkdirSync(path.dirname(localFile), { recursive: true });
+      fs.writeFileSync(driveFile, Buffer.from("webm-bytes"));
+      fs.writeFileSync(localFile, PNG);
+
+      const mDrive = db.addVerificationMedia({
+        jobId: jobDrive.id,
+        sessionId: session.id,
+        taskId: null,
+        commitSha: "abc1234",
+        kind: "video",
+        filename: "walkthrough.webm",
+        localPath: driveFile,
+        sizeBytes: 10
+      });
+      db.setVerificationMediaDrive(mDrive.id, "drive-id-1", "https://drive.google.com/file/d/drive-id-1/view");
+
+      const mLocal = db.addVerificationMedia({
+        jobId: jobLocal.id,
+        sessionId: session.id,
+        taskId: null,
+        commitSha: "abc1234",
+        kind: "screenshot",
+        filename: "shot.png",
+        localPath: localFile,
+        sizeBytes: PNG.length
+      });
+
+      const orphanDir = path.join(mediaRoot, "orphan-old");
+      fs.mkdirSync(orphanDir, { recursive: true });
+      const sixteenDaysAgo = new Date(Date.now() - 16 * 86_400_000);
+      fs.utimesSync(orphanDir, sixteenDaysAgo, sixteenDaysAgo);
+
+      // 25 hours later: Drive-backed file is deleted locally (and its empty dir removed),
+      // while local-only file stays and orphan > 14d is swept.
+      const res1 = pruneVerificationMedia(db, mediaRoot, {
+        driveRetentionDays: 1,
+        localRetentionDays: 14,
+        nowMs: Date.now() + 25 * 3600_000
+      });
+      expect(res1.deletedFiles).toBe(1);
+      expect(fs.existsSync(driveFile)).toBe(false);
+      expect(fs.existsSync(path.dirname(driveFile))).toBe(false);
+      expect(fs.existsSync(localFile)).toBe(true);
+      expect(fs.existsSync(orphanDir)).toBe(false);
+
+      // SQLite row for Drive-backed media is preserved so Drive streaming still works.
+      expect(db.getVerificationMedia(mDrive.id)).toMatchObject({
+        id: mDrive.id,
+        driveFileId: "drive-id-1",
+        driveUrl: "https://drive.google.com/file/d/drive-id-1/view"
+      });
+
+      // 15 days later: local-only file is also pruned.
+      const res2 = pruneVerificationMedia(db, mediaRoot, {
+        driveRetentionDays: 1,
+        localRetentionDays: 14,
+        nowMs: Date.now() + 15 * 86_400_000
+      });
+      expect(res2.deletedFiles).toBe(1);
+      expect(fs.existsSync(localFile)).toBe(false);
+      expect(db.getVerificationMedia(mLocal.id)).not.toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("streams Range requests locally and falls back to Google Drive when local file is pruned", async () => {
+    const previous = { ...process.env };
+    process.env.GOOGLE_DRIVE_CLIENT_ID = "cid";
+    process.env.GOOGLE_DRIVE_CLIENT_SECRET = "secret";
+    process.env.GOOGLE_DRIVE_REFRESH_TOKEN = "1//refresh";
+
+    const driveRequests: Array<{ url: string; range: string | null; auth: string | null }> = [];
+    let tokenCalls = 0;
+    let force401Once = true;
+    const drivePayload = Buffer.from("0123456789abcdef");
+
+    const driveFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      if (url === "https://oauth2.googleapis.com/token") {
+        tokenCalls += 1;
+        return new Response(JSON.stringify({ access_token: `tok-${tokenCalls}`, expires_in: 3600 }), { status: 200 });
+      }
+      if (url.includes("/files/drive-vid-1?alt=media")) {
+        driveRequests.push({ url, range: headers.get("range"), auth: headers.get("authorization") });
+        if (force401Once) {
+          force401Once = false;
+          return new Response("unauthorized", { status: 401 });
+        }
+        return new Response(drivePayload.subarray(0, 8), {
+          status: 206,
+          headers: {
+            "Content-Type": "video/webm",
+            "Content-Length": "8",
+            "Content-Range": "bytes 0-7/16",
+            "Accept-Ranges": "bytes"
+          }
+        });
+      }
+      if (url.includes("/files/drive-gone?alt=media")) {
+        return new Response("not found", { status: 404 });
+      }
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+
+    const { app, db, base } = setupApp({ driveFetch });
+    const mediaRoot = path.join(base, "verification_media");
+    try {
+      const session = db.createSession({ repoName: "intro-hub", title: "Stream test" });
+      const job = db.createVerificationJob({ sessionId: session.id, taskId: null, repoName: "intro-hub", kind: "video" });
+      const localPath = path.join(mediaRoot, job.id, "clip.webm");
+      fs.mkdirSync(path.dirname(localPath), { recursive: true });
+      fs.writeFileSync(localPath, drivePayload);
+
+      const media = db.addVerificationMedia({
+        jobId: job.id,
+        sessionId: session.id,
+        taskId: null,
+        commitSha: "abc1234",
+        kind: "video",
+        filename: "clip.webm",
+        localPath,
+        sizeBytes: drivePayload.length
+      });
+      db.setVerificationMediaDrive(media.id, "drive-vid-1", "https://drive.google.com/file/d/drive-vid-1/view");
+
+      // 1. Local Range request serves 206 Partial Content from disk.
+      const localRangeRes = await app.request(media.url, {
+        headers: { ...AUTH, Range: "bytes=0-3" }
+      });
+      expect(localRangeRes.status).toBe(206);
+      expect(localRangeRes.headers.get("content-range")).toBe("bytes 0-3/16");
+      expect(Buffer.from(await localRangeRes.arrayBuffer()).toString()).toBe("0123");
+
+      // 2. Delete local copy (simulating 1-day prune) -> streams from Drive with Range + 401 refresh.
+      fs.unlinkSync(localPath);
+      const driveRangeRes = await app.request(media.url, {
+        headers: { ...AUTH, Range: "bytes=0-7" }
+      });
+      expect(driveRangeRes.status).toBe(206);
+      expect(driveRangeRes.headers.get("content-type")).toBe("video/webm");
+      expect(driveRangeRes.headers.get("content-range")).toBe("bytes 0-7/16");
+      expect(Buffer.from(await driveRangeRes.arrayBuffer()).toString()).toBe("01234567");
+      expect(driveRequests).toHaveLength(2);
+      expect(driveRequests[1]!.range).toBe("bytes=0-7");
+      expect(driveRequests[1]!.auth).toBe("Bearer tok-2");
+
+      // 3. Drive returns 404 -> relay returns 410 Gone.
+      db.setVerificationMediaDrive(media.id, "drive-gone", "https://drive.google.com/file/d/drive-gone/view");
+      const goneRes = await app.request(media.url, { headers: AUTH });
+      expect(goneRes.status).toBe(410);
     } finally {
       process.env = previous;
       db.close();

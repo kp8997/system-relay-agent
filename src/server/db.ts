@@ -383,7 +383,8 @@ export interface RelayDatabase {
     limit?: number;
   }): VerificationJobRecord[];
   addVerificationMedia(input: { jobId: string; sessionId: string; taskId: string | null; commitSha: string | null; kind: "screenshot" | "video"; filename: string; localPath: string; sizeBytes: number }): VerificationMediaRecord;
-  getVerificationMedia(id: string): (VerificationMediaRecord & { localPath: string }) | null;
+  getVerificationMedia(id: string): (VerificationMediaRecord & { localPath: string; driveFileId: string | null }) | null;
+  listVerificationMediaForPrune(driveCutoffIso: string, localOnlyCutoffIso: string): Array<{ id: string; localPath: string }>;
   setVerificationMediaDrive(id: string, driveFileId: string, driveUrl: string): void;
   startTaskRun(input: { taskId: string; sessionId: string | null; attempt: number }): TaskRunRecord;
   finishTaskRun(id: string, patch: { state: TaskState; error?: string | null; summary?: string | null; sessionId?: string | null }): void;
@@ -1083,6 +1084,7 @@ interface VerificationMediaRow {
   filename: string;
   local_path: string;
   size_bytes: number;
+  drive_file_id: string | null;
   drive_url: string | null;
   created_at: string;
 }
@@ -3934,7 +3936,17 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     getVerificationMedia(id) {
       const row = db.prepare("SELECT * FROM verification_media WHERE id = ?").get(id) as VerificationMediaRow | undefined;
-      return row ? { ...mapVerificationMediaRow(row), localPath: row.local_path } : null;
+      return row ? { ...mapVerificationMediaRow(row), localPath: row.local_path, driveFileId: row.drive_file_id } : null;
+    },
+    listVerificationMediaForPrune(driveCutoffIso, localOnlyCutoffIso) {
+      return db
+        .prepare(
+          `SELECT id, local_path AS localPath
+           FROM verification_media
+           WHERE (drive_file_id IS NOT NULL AND created_at < ?)
+              OR (drive_file_id IS NULL AND created_at < ?)`
+        )
+        .all(driveCutoffIso, localOnlyCutoffIso) as Array<{ id: string; localPath: string }>;
     },
     setVerificationMediaDrive(id, driveFileId, driveUrl) {
       db.prepare("UPDATE verification_media SET drive_file_id = ?, drive_url = ? WHERE id = ?").run(driveFileId, driveUrl, id);

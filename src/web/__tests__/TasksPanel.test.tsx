@@ -285,6 +285,16 @@ describe("TasksPanel", () => {
             url: "/api/verification/media/m-1",
             driveUrl: "https://drive.google.com/file/d/abc/view",
             createdAt: now
+          },
+          {
+            id: "m-2",
+            jobId: "job-1",
+            kind: "video",
+            filename: "walkthrough.webm",
+            sizeBytes: 5678,
+            url: "/api/verification/media/m-2",
+            driveUrl: "https://drive.google.com/file/d/vid/view",
+            createdAt: now
           }
         ]
       }
@@ -315,6 +325,21 @@ describe("TasksPanel", () => {
     expect(verifTrigger.closest("a")).toBeNull();
     fireEvent.click(verifTrigger);
     expect(await screen.findByRole("dialog", { name: "Image preview: home.png" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open in Drive" })).toHaveAttribute(
+      "href",
+      "https://drive.google.com/file/d/abc/view"
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    const videoTrigger = screen.getByRole("button", { name: "Play recording walkthrough.webm" });
+    fireEvent.click(videoTrigger);
+    const videoDialog = await screen.findByRole("dialog", { name: "Video preview: walkthrough.webm" });
+    expect(videoDialog.querySelector("video")).toHaveAttribute("src", "/api/verification/media/m-2");
+    expect(screen.getByRole("link", { name: "Open in Drive" })).toHaveAttribute(
+      "href",
+      "https://drive.google.com/file/d/vid/view"
+    );
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });

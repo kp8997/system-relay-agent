@@ -59,7 +59,7 @@ describe("MarkdownContent", () => {
     expect(container.querySelector("script")).toBeNull();
   });
 
-  it("allows relative /api/verification/media/<id> recording links while neutralizing other relative routes", () => {
+  it("renders relative /api/verification/media/<id> recording triggers in-app while neutralizing other relative routes", () => {
     const sample = [
       "▶ [Screen recording: walkthrough.webm](/api/verification/media/media-123_abc)",
       "",
@@ -68,11 +68,7 @@ describe("MarkdownContent", () => {
 
     render(<MarkdownContent content={sample} />);
 
-    const videoLink = screen.getByRole("link", { name: "Screen recording: walkthrough.webm" });
-    expect(videoLink).toHaveAttribute("href", "/api/verification/media/media-123_abc");
-    expect(videoLink).toHaveAttribute("target", "_blank");
-    expect(videoLink).toHaveAttribute("rel", "noopener noreferrer");
-
+    expect(screen.getByRole("button", { name: "Screen recording: walkthrough.webm" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Settings" })).not.toBeInTheDocument();
     expect(screen.getByText("Settings")).toBeInTheDocument();
   });
@@ -97,6 +93,25 @@ describe("MarkdownContent", () => {
 
     fireEvent.doubleClick(screen.getByTestId("media-lightbox-stage"));
     expect(screen.getByText("1-desktop.png (200%)")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("opens verification video links in VerificationMediaLightbox instead of navigating away", async () => {
+    const user = userEvent.setup();
+    render(
+      <MarkdownContent content="▶ [Screen recording: walkthrough.webm](/api/verification/media/m-vid)" />
+    );
+
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    const trigger = screen.getByRole("button", { name: /Screen recording: walkthrough\.webm/i });
+    await user.click(trigger);
+
+    const dialog = await screen.findByRole("dialog", { name: "Video preview: walkthrough.webm" });
+    expect(dialog).toHaveAttribute("data-testid", "verification-media-lightbox");
+    const video = dialog.querySelector("video");
+    expect(video).toHaveAttribute("src", "/api/verification/media/m-vid");
 
     await user.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
