@@ -165,6 +165,7 @@ export function parsePrd(
   const list = (key: string) => (listItems[key]?.length ? listItems[key]!.filter(Boolean) : parseList(raw[key] ?? ""));
   const verify = (raw.verify ?? "").toLowerCase() as TaskVerify;
   const autonomy = (raw.autonomy ?? "").toLowerCase().replace("-", "_") as TaskAutonomy;
+  const autoBrief = ["true", "1", "yes"].includes((raw.auto_brief ?? "").trim().toLowerCase());
   const body = match ? content.slice(match[0].length).replace(/^\r?\n/, "") : content;
   const headingTitle = /^#\s+(.+)$/m.exec(body)?.[1]?.trim();
   return {
@@ -177,7 +178,8 @@ export function parsePrd(
       context: list("context"),
       labels: list("labels"),
       verify: VERIFY_VALUES.includes(verify) ? verify : "none",
-      autonomy: AUTONOMY_VALUES.includes(autonomy) ? autonomy : "ask"
+      autonomy: AUTONOMY_VALUES.includes(autonomy) ? autonomy : "ask",
+      ...(autoBrief ? { autoBrief: true } : {})
     },
     body,
     images: list("images")
@@ -206,6 +208,7 @@ export function serializePrd(fields: TaskFields, body: string, images: readonly 
     `labels: ${list(fields.labels)}`,
     `verify: ${fields.verify}`,
     `autonomy: ${fields.autonomy}`,
+    ...(fields.autoBrief ? ["auto_brief: true"] : []),
     ...(images.length > 0 ? [`images: ${list(images.map((name) => `_images/${name}`))}`] : []),
     "---",
     ""

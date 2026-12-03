@@ -108,6 +108,12 @@ import {
   type TurnInterruption
 } from "../shared/chat.js";
 import type { HealthResponse } from "../shared/health.js";
+import type { BrainNoteStatus, MemoryItemStatus } from "../shared/memory.js";
+import {
+  generateBrainNoteId,
+  serializeBrainNote,
+  slugifyBrainTitle
+} from "./brainNotes.js";
 import {
   AcpConfigError,
   createFakeAcpRuntime,
@@ -304,6 +310,7 @@ import {
   uploadVerificationJobToDrive
 } from "./verification.js";
 import { AdbClient } from "./adb/client.js";
+import { lexicalCosineSimilarity } from "./adb/dedup.js";
 import {
   MemoryHistoryStore,
   NoopHistoryStore,
@@ -316,6 +323,7 @@ import {
   indexSessionIntoMemory,
   indexVerificationIntoMemory,
   reindexAllIntoMemory,
+  searchLocalFallback,
   type IndexerContext
 } from "./adb/indexer.js";
 import {
@@ -324,7 +332,11 @@ import {
   OracleMemoryIndex,
   type MemoryIndex
 } from "./adb/memoryIndex.js";
-import { registerAdbRoutes } from "./adb/routes.js";
+import {
+  listBrainNotesFromDisk,
+  loadBrainNoteRecord,
+  registerAdbRoutes
+} from "./adb/routes.js";
 import { loadAdbConfig } from "./config.js";
 import {
   createTaskRunner,
@@ -4073,17 +4085,18 @@ function createRelayAppWithResolvedRuntime(
     action: string;
     summary: string;
   }): Promise<BrokerPromptDecision> {
+    const isBrainPropose = input.action === "brain_note_propose";
     const approval = db.createApproval({
       sessionId: input.sessionId,
       toolName: "relay_broker",
-      tier: 1,
+      tier: isBrainPropose ? 2 : 1,
       title: `${input.summary}?`,
       detail: {
         kind: "relay_broker_action",
         action: input.action,
         reason: input.summary,
         accessMode: "write",
-        sessionGrant: BROKER_ACTIONS_SESSION_GRANT
+        ...(isBrainPropose ? {} : { sessionGrant: BROKER_ACTIONS_SESSION_GRANT })
       }
     });
     return awaitApprovalDecision(approval, BROKER_PROMPT_TIMEOUT_MS);
@@ -4323,6 +4336,179 @@ function createRelayAppWithResolvedRuntime(
               })
             );
             return { providers };
+          },
+          memory: {
+            enabled: memoryIndex.enabled,
+            async search(params) {
+              if (!memoryIndex.enabled) {
+                const local = searchLocalFallback(db, {
+                  query: params.query,
+                  scope: params.scope,
+                  repoName: params.allRepos ? null : params.repoName,
+                  limit: params.limit,
+                  state: adbClient.state === "ok" ? "off" : adbClient.state
+                });
+                if (!params.allRepos && params.repoName === null) {
+                  local.hits = local.hits.filter(
+                    (h) => h.sessionId === params.sessionId || (h.sourceKind === "brain_note" && !h.repoName)
+                  );
+                }
+                return local;
+              }
+              const res = await memoryIndex.search({
+                query: params.query,
+                scope: params.scope,
+                repoName: params.allRepos ? null : params.repoName,
+                includeGlobalBrain: true,
+                includeSuperseded: params.includeSuperseded,
+                includeArchived: false,
+                limit: params.limit
+              });
+              if (!params.allRepos && params.repoName === null && res.state === "ok") {
+                const filtered = [];
+                for (const hit of res.hits) {
+                  if (hit.sessionId === params.sessionId) {
+                    filtered.push(hit);
+                    continue;
+                  }
+                  const item = await memoryIndex.getItem(hit.id);
+                  if (!item) continue;
+                  const metaRepos = Array.isArray(item.metadata?.repos)
+                    ? (item.metadata.repos as unknown[]).filter((v): v is string => typeof v === "string")
+                    : [];
+                  if (item.sourceKind === "brain_note" && !item.repoName && metaRepos.length === 0) {
+                    filtered.push(hit);
+                  }
+                }
+                res.hits = filtered;
+              }
+              return res;
+            },
+            async getItem(rawId) {
+              const found = loadBrainNoteRecord(db, workspaceRoots.uploadedDocsRoot, rawId);
+              const resolvedId = found ? `brain:${found.docId}` : rawId;
+              if (memoryIndex.enabled) {
+                const item = await memoryIndex.getItem(resolvedId);
+                if (item) return item;
+              }
+              if (found) {
+                return {
+                  id: `brain:${found.docId}`,
+                  sourceKind: "brain_note" as const,
+                  authorityTier: 3 as const,
+                  status: (found.note.archivedAt ? "archived" : found.note.status) as MemoryItemStatus,
+                  sourceGroupKey: `brain:${found.docId}`,
+                  repoName: found.note.repos.length === 1 ? found.note.repos[0]! : null,
+                  sessionId: null,
+                  messageId: null,
+                  filePath: found.note.relativePath,
+                  title: found.note.title,
+                  content: found.note.cleanBody,
+                  contentSha256: "",
+                  metadata: {
+                    brainId: found.note.id,
+                    kind: found.note.kind,
+                    repos: found.note.repos,
+                    tags: found.note.tags
+                  },
+                  createdAt: found.note.createdAt,
+                  updatedAt: found.note.updatedAt
+                };
+              }
+              return null;
+            },
+            async getRelated(rawId, options) {
+              const found = loadBrainNoteRecord(db, workspaceRoots.uploadedDocsRoot, rawId);
+              const resolvedId = found ? `brain:${found.docId}` : rawId;
+              if (!memoryIndex.enabled) {
+                return { state: "off" as const, item: null, related: [] };
+              }
+              return memoryIndex.getRelated(resolvedId, options);
+            },
+            async findSimilarBrainNotes(input) {
+              if (memoryIndex.enabled) {
+                const res = await memoryIndex.findSimilarBrainNotes({
+                  title: input.title,
+                  content: input.content,
+                  minScore: 0.85,
+                  limit: input.limit ?? 3
+                });
+                if (res.state === "ok") return res;
+              }
+              const notes = listBrainNotesFromDisk(db, workspaceRoots.uploadedDocsRoot, {
+                status: "active",
+                archived: "active"
+              });
+              const probe = `${input.title}\n${input.content}`;
+              return {
+                state: adbClient.state,
+                matches: notes
+                  .map((n) => ({
+                    id: n.id,
+                    title: n.title,
+                    relativePath: n.relativePath,
+                    kind: n.kind,
+                    score: Number(lexicalCosineSimilarity(probe, `${n.title}\n${n.cleanBody}`).toFixed(4)),
+                    snippet: n.cleanBody.slice(0, 180)
+                  }))
+                  .filter((m) => m.score >= 0.85)
+                  .sort((a, b) => b.score - a.score)
+                  .slice(0, input.limit ?? 3)
+              };
+            },
+            async proposeBrainNote(input) {
+              const nowIso = new Date().toISOString();
+              const id = generateBrainNoteId();
+              const baseSlug = slugifyBrainTitle(input.title);
+              let noteRelPath = `brain/${baseSlug}.md`;
+              let suffix = 2;
+              while (db.getDocumentByRelativePath(`notes/${noteRelPath}`)) {
+                noteRelPath = `brain/${baseSlug}-${suffix}.md`;
+                suffix += 1;
+              }
+              const safeRepos =
+                input.repos.length > 0
+                  ? input.repos
+                  : input.repoName
+                    ? [input.repoName]
+                    : [];
+              const safeDerived = Array.from(
+                new Set([`session:${input.sessionId}`, ...input.derivedFrom])
+              );
+              const fm = {
+                id,
+                title: adbRedactor.redactValue(input.title),
+                kind: input.kind,
+                status: "active" as BrainNoteStatus,
+                repos: safeRepos,
+                tags: adbRedactor.redactValue(input.tags),
+                derivedFrom: safeDerived,
+                supersedes: input.supersedes,
+                links: input.links,
+                createdAt: nowIso,
+                updatedAt: nowIso
+              };
+              const safeBody = adbRedactor.redactValue(input.content);
+              const saved = await saveLivingNote({
+                db,
+                uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+                notePath: noteRelPath,
+                content: serializeBrainNote(fm, safeBody),
+                title: fm.title,
+                commitMessage: `Brain (agent-proposed): ${fm.title}`
+              });
+              if (memoryIndex.enabled) {
+                await indexDocumentIntoMemory(indexerCtx, saved.document.id).catch(() => {
+                  storageService.enqueue("adb_index_document", { target: saved.document.id });
+                });
+              }
+              const created = loadBrainNoteRecord(db, workspaceRoots.uploadedDocsRoot, saved.document.id);
+              return {
+                note: created!.note,
+                document: saved.document,
+                commitHash: saved.commitHash
+              };
+            }
           }
         });
       })()
@@ -4670,6 +4856,30 @@ function createRelayAppWithResolvedRuntime(
         if (resolvedRepoPath) {
           excludeVerifyOutput(resolvedRepoPath);
         }
+        let effectivePromptText = runtimePromptText;
+        if (priorMessages.length === 0 && detail.session.autoBrief && memoryIndex.enabled) {
+          const brief = await Promise.race([
+            memoryIndex
+              .search({
+                query: runtimePromptText.slice(0, 600),
+                scope: "brain",
+                repoName: detail.session.repoName,
+                includeGlobalBrain: true,
+                includeSuperseded: false,
+                includeArchived: false,
+                limit: 3
+              })
+              .catch(() => null),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500))
+          ]);
+          if (brief && brief.state === "ok" && brief.hits.length > 0) {
+            const lines = brief.hits.slice(0, 3).map((hit) => {
+              const summary = hit.snippet.replace(/\s+/g, " ").slice(0, 140);
+              return `- [${hit.id}] ${hit.title}: ${summary}`;
+            });
+            effectivePromptText = `[Relevant Second Brain notes — inspect any full note with \`relay-ctl memory get <id>\`]\n${lines.join("\n")}\n\n${runtimePromptText}`;
+          }
+        }
         const { fullText, usage } = await activeRuntime.runTurn({
           sessionId,
           providerId: detail.session.providerId,
@@ -4681,7 +4891,7 @@ function createRelayAppWithResolvedRuntime(
           model: detail.session.model,
           effort: detail.session.effort,
           acpConfig: detail.session.acpConfig,
-          prompt: runtimePromptText,
+          prompt: effectivePromptText,
           ...(turnImages.length > 0 ? { images: turnImages } : {}),
           priorMessages,
           signal: abortController.signal,
@@ -5182,7 +5392,8 @@ function createRelayAppWithResolvedRuntime(
       model: task.model ?? (db.getRelaySetting(defaultModelSetting(providerId)) || null),
       title: task.title,
       origin: "auto",
-      taskId: task.id
+      taskId: task.id,
+      autoBrief: Boolean(task.autoBrief)
     });
     let images: string[] = [];
     try {

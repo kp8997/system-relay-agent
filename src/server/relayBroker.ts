@@ -4,6 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import type {
   BrokerGrantScope,
+  DocumentRecord,
   SessionAutonomy,
   SessionRecord,
   TaskAutonomy,
@@ -12,6 +13,16 @@ import type {
   VerificationKind,
   VerificationState
 } from "../shared/chat.js";
+import {
+  BRAIN_NOTE_KINDS,
+  type BrainNoteKind,
+  type BrainNoteRecord,
+  type MemoryItemRecord,
+  type MemoryRelatedResponse,
+  type MemorySearchResponse,
+  type MemorySearchScope,
+  type MemorySimilarResponse
+} from "../shared/memory.js";
 import type { RelayDatabase } from "./db.js";
 import {
   DEFAULT_LOG_TAIL,
@@ -175,6 +186,40 @@ export interface RelayBrokerDeps {
     taskAutonomy: TaskAutonomy;
     sessionAutonomy: SessionAutonomy | TaskAutonomy;
   }) => Promise<"approve" | "deny" | "timeout">;
+  memory?: {
+    enabled: boolean;
+    search(params: {
+      sessionId: string;
+      query: string;
+      scope: MemorySearchScope;
+      repoName: string | null;
+      allRepos: boolean;
+      includeSuperseded: boolean;
+      limit: number;
+    }): Promise<MemorySearchResponse>;
+    getItem(id: string): Promise<MemoryItemRecord | null>;
+    getRelated(
+      id: string,
+      options: { includeSuperseded: boolean; limit: number }
+    ): Promise<MemoryRelatedResponse>;
+    findSimilarBrainNotes(input: {
+      title: string;
+      content: string;
+      limit?: number;
+    }): Promise<MemorySimilarResponse>;
+    proposeBrainNote(input: {
+      sessionId: string;
+      repoName: string | null;
+      title: string;
+      content: string;
+      kind: BrainNoteKind;
+      repos: string[];
+      tags: string[];
+      derivedFrom: string[];
+      supersedes: string[];
+      links: string[];
+    }): Promise<{ note: BrainNoteRecord; document: DocumentRecord; commitHash: string }>;
+  };
   now?: () => number;
 }
 
@@ -348,6 +393,55 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Plan 32 PR E: proposing a curated Second Brain note is always Tier B — it must never be
+   * silently auto-approved by autonomy settings, session grants, or pending command grants.
+   */
+  async function ensureBrainNoteProposalApproved(
+    caller: CallerContext,
+    summary: string
+  ): Promise<boolean> {
+    if (!deps.promptAction) {
+      return false;
+    }
+    try {
+      const decision = await deps.promptAction({
+        sessionId: caller.session.id,
+        repoName: caller.repoName,
+        action: "brain_note_propose",
+        summary
+      });
+      return decision === "approve" || decision === "approve_session";
+    } catch {
+      return false;
+    }
+  }
+
+  function canAccessMemoryItem(
+    caller: CallerContext,
+    item: MemoryItemRecord,
+    allowAll: boolean
+  ): boolean {
+    if (allowAll && caller.adminGranted) {
+      return true;
+    }
+    if (item.sessionId !== null && item.sessionId === caller.session.id) {
+      return true;
+    }
+    const metaRepos = Array.isArray(item.metadata?.repos)
+      ? (item.metadata.repos as unknown[]).filter((v): v is string => typeof v === "string")
+      : [];
+    const isGlobalBrain =
+      item.sourceKind === "brain_note" && item.repoName === null && metaRepos.length === 0;
+    if (isGlobalBrain) {
+      return true;
+    }
+    if (caller.repoName !== null) {
+      return item.repoName === caller.repoName || metaRepos.includes(caller.repoName);
+    }
+    return false;
   }
 
   function hasStoredAdminRead(sessionId: string, repoName: string | null): boolean {
@@ -1053,6 +1147,268 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
         });
       }
       return respond(caller, action, 200, "repo_action", "ok", { task: updated }, { taskId: task.id });
+    }
+
+    // ---- Plan 32 PR E: Agentic Second Brain & Memory broker routes ----------------------
+
+    if (method === "GET" && pathname === "/broker/memory/search") {
+      if (!deps.memory) {
+        return respond(caller, action, 503, "repo_read", "unavailable", {
+          error: "unavailable",
+          message: "Memory search service is unavailable"
+        });
+      }
+      const all = url.searchParams.get("all") === "1";
+      if (all) {
+        const granted = await ensureAdminRead(
+          caller,
+          "Search Second Brain and memory across all repositories"
+        );
+        if (!granted) {
+          return respond(caller, action, 403, BROKER_ADMIN_SCOPE, "denied", {
+            error: "forbidden",
+            message: "Cross-repository memory search requires admin_read approval"
+          });
+        }
+      }
+      const rawScope = url.searchParams.get("scope")?.trim() || "all";
+      const validScopes = new Set<string>(["all", "brain", "sessions", "docs", "history"]);
+      const scope: MemorySearchScope = validScopes.has(rawScope)
+        ? (rawScope as MemorySearchScope)
+        : "all";
+      const q = url.searchParams.get("q") ?? "";
+      const includeSuperseded = url.searchParams.get("includeSuperseded") === "1";
+      const limit = clampLimit(url.searchParams.get("limit"), 15, 50);
+
+      const res = await deps.memory.search({
+        sessionId: caller.session.id,
+        query: q,
+        scope,
+        repoName: caller.repoName,
+        allRepos: all && caller.adminGranted,
+        includeSuperseded,
+        limit
+      });
+      return respond(
+        caller,
+        action,
+        200,
+        all ? BROKER_ADMIN_SCOPE : "repo_read",
+        "ok",
+        res,
+        { scope, all, hits: res.hits.length }
+      );
+    }
+
+    if (
+      method === "GET" &&
+      segments.length === 4 &&
+      segments[0] === "broker" &&
+      segments[1] === "memory" &&
+      segments[2] === "items"
+    ) {
+      if (!deps.memory) {
+        return respond(caller, action, 503, "repo_read", "unavailable", {
+          error: "unavailable",
+          message: "Memory service is unavailable"
+        });
+      }
+      const id = decodeSegment(segments[3]!);
+      const item = await deps.memory.getItem(id);
+      if (!item) {
+        return respond(caller, action, 404, "repo_read", "not_found", {
+          error: "not_found",
+          message: "Memory item not found"
+        });
+      }
+      const all = url.searchParams.get("all") === "1";
+      if (!canAccessMemoryItem(caller, item, all)) {
+        if (all) {
+          const granted = await ensureAdminRead(
+            caller,
+            `Read memory item ${item.id} belonging to another repository`
+          );
+          if (!granted || !canAccessMemoryItem(caller, item, true)) {
+            return respond(caller, action, 403, BROKER_ADMIN_SCOPE, "denied", {
+              error: "forbidden",
+              message: "Memory item belongs to another repository"
+            });
+          }
+        } else {
+          return respond(caller, action, 403, "repo_read", "denied", {
+            error: "forbidden",
+            message: "Memory item belongs to another repository (pass --all for admin access)"
+          });
+        }
+      }
+      return respond(
+        caller,
+        action,
+        200,
+        all ? BROKER_ADMIN_SCOPE : "repo_read",
+        "ok",
+        { item },
+        { itemId: item.id }
+      );
+    }
+
+    if (
+      method === "GET" &&
+      segments.length === 5 &&
+      segments[0] === "broker" &&
+      segments[1] === "memory" &&
+      segments[2] === "items" &&
+      segments[4] === "related"
+    ) {
+      if (!deps.memory) {
+        return respond(caller, action, 503, "repo_read", "unavailable", {
+          error: "unavailable",
+          message: "Memory service is unavailable"
+        });
+      }
+      const id = decodeSegment(segments[3]!);
+      const all = url.searchParams.get("all") === "1";
+      const limit = clampLimit(url.searchParams.get("limit"), 12, 30);
+      const res = await deps.memory.getRelated(id, { includeSuperseded: false, limit });
+      if (!res.item) {
+        return respond(caller, action, 404, "repo_read", "not_found", {
+          error: "not_found",
+          message: "Memory item not found"
+        });
+      }
+      if (!canAccessMemoryItem(caller, res.item, all)) {
+        if (all) {
+          const granted = await ensureAdminRead(
+            caller,
+            `Inspect related memory for ${res.item.id} across repositories`
+          );
+          if (!granted) {
+            return respond(caller, action, 403, BROKER_ADMIN_SCOPE, "denied", {
+              error: "forbidden",
+              message: "Cross-repository related memory requires admin_read approval"
+            });
+          }
+        } else {
+          return respond(caller, action, 403, "repo_read", "denied", {
+            error: "forbidden",
+            message: "Memory item belongs to another repository"
+          });
+        }
+      } else if (all && !caller.adminGranted) {
+        const granted = await ensureAdminRead(caller, "Include cross-repo related memory");
+        if (!granted) {
+          return respond(caller, action, 403, BROKER_ADMIN_SCOPE, "denied", {
+            error: "forbidden",
+            message: "Cross-repository related memory requires admin_read approval"
+          });
+        }
+      }
+      const allowCrossRepo = all && caller.adminGranted;
+      const filteredRelated = res.related.filter((rel) =>
+        canAccessMemoryItem(caller, rel.item, allowCrossRepo)
+      );
+      return respond(
+        caller,
+        action,
+        200,
+        allowCrossRepo ? BROKER_ADMIN_SCOPE : "repo_read",
+        "ok",
+        { ...res, related: filteredRelated },
+        { itemId: res.item.id, count: filteredRelated.length }
+      );
+    }
+
+    if (method === "POST" && pathname === "/broker/memory/propose") {
+      if (!deps.memory) {
+        return respond(caller, action, 503, "repo_action", "unavailable", {
+          error: "unavailable",
+          message: "Brain proposal service is unavailable"
+        });
+      }
+      let body: Record<string, unknown> | null = null;
+      try {
+        body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : null;
+      } catch {
+        return respond(caller, action, 400, "repo_action", "bad_request", {
+          error: "bad_request",
+          message: "Invalid JSON body"
+        });
+      }
+      const rawTitle = typeof body?.title === "string" ? body.title.trim() : "";
+      if (!rawTitle) {
+        return respond(caller, action, 400, "repo_action", "bad_request", {
+          error: "bad_request",
+          message: "Field 'title' is required"
+        });
+      }
+      const rawContent = typeof body?.content === "string" ? body.content : "";
+      const rawKind = typeof body?.kind === "string" ? body.kind.trim() : "til";
+      if (!BRAIN_NOTE_KINDS.includes(rawKind as BrainNoteKind)) {
+        return respond(caller, action, 400, "repo_action", "bad_request", {
+          error: "bad_request",
+          message: `Field 'kind' must be one of: ${BRAIN_NOTE_KINDS.join(", ")}`
+        });
+      }
+      const strList = (val: unknown): string[] =>
+        Array.isArray(val)
+          ? Array.from(
+              new Set(val.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean))
+            )
+          : [];
+
+      let redacted: { title: string; content: string; tags: string[] };
+      try {
+        redacted = deps.redactor.redactValue({
+          title: rawTitle,
+          content: rawContent,
+          tags: strList(body?.tags)
+        });
+      } catch {
+        return respond(caller, action, 422, "repo_action", "redaction_error", {
+          error: "redaction_failed",
+          message: "Proposed Brain note failed secret redaction"
+        });
+      }
+
+      const similar = await deps.memory
+        .findSimilarBrainNotes({ title: redacted.title, content: redacted.content, limit: 3 })
+        .catch(() => ({ state: "off" as const, matches: [] }));
+      const dupMatches = similar.matches.filter((m) => m.score >= 0.85);
+      const dupSuffix =
+        dupMatches.length > 0
+          ? ` (Warning: similar note exists: "${dupMatches[0]!.title}" ${Math.round(dupMatches[0]!.score * 100)}%)`
+          : "";
+      const approvalSummary = `Save agent-proposed Brain note [${rawKind}]: "${redacted.title}"${dupSuffix}`;
+
+      const approved = await ensureBrainNoteProposalApproved(caller, approvalSummary);
+      if (!approved) {
+        return respond(caller, action, 403, "repo_action", "denied", {
+          error: "forbidden",
+          message: "Brain note proposal was not approved by the user"
+        });
+      }
+
+      const saved = await deps.memory.proposeBrainNote({
+        sessionId: caller.session.id,
+        repoName: caller.repoName,
+        title: redacted.title,
+        content: redacted.content,
+        kind: rawKind as BrainNoteKind,
+        repos: strList(body?.repos),
+        tags: redacted.tags,
+        derivedFrom: strList(body?.derivedFrom),
+        supersedes: strList(body?.supersedes),
+        links: strList(body?.links)
+      });
+      return respond(
+        caller,
+        action,
+        201,
+        "repo_action",
+        "ok",
+        saved,
+        { noteId: saved.note.id, kind: rawKind }
+      );
     }
 
     return respond(caller, action, 404, "repo_read", "not_found", {
