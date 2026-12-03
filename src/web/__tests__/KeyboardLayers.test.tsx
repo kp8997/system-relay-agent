@@ -197,4 +197,25 @@ describe("keyboardLayers & WAC hotkeys", () => {
     fireEvent.keyDown(window, { key: "Enter" });
     expect(onSubmit).toHaveBeenCalledWith("q-1", { selectedOptionIds: ["opt-b"] });
   });
+
+  it("collapses QuestionCard, suppresses shortcuts while collapsed, and preserves selections on expand", () => {
+    const onSubmit = vi.fn();
+    render(<QuestionCard question={SAMPLE_QUESTION} onSubmit={onSubmit} />);
+
+    fireEvent.keyDown(window, { key: "2" });
+    expect(screen.getByRole("button", { name: /Server API/ }).getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(screen.getByRole("button", { name: /Collapse/i }));
+    expect(screen.queryByRole("button", { name: /Server API/ })).toBeNull();
+    expect(screen.getByText("1 selected")).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /Expand/i }));
+    expect(screen.getByRole("button", { name: /Server API/ }).getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledWith("q-1", { selectedOptionIds: ["opt-b"] });
+  });
 });

@@ -83,4 +83,59 @@ describe("QuestionDock", () => {
     fireEvent.click(screen.getByRole("option", { name: /noreply/ }));
     expect(onSubmit).not.toHaveBeenCalled();
   });
+
+  it("collapses to a compact bar, suppresses 1-9 hotkeys while collapsed, and expands again", () => {
+    const onSubmit = vi.fn();
+    render(<QuestionDock question={singleQuestion} onSubmit={onSubmit} onDismiss={vi.fn()} />);
+
+    const collapseBtn = screen.getByRole("button", { name: /Collapse/i });
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(collapseBtn);
+
+    expect(screen.queryByRole("listbox")).toBeNull();
+    const expandBtn = screen.getByRole("button", { name: /Expand/i });
+    expect(expandBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText("3 options")).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "1" });
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    fireEvent.click(expandBtn);
+    expect(screen.getByRole("listbox")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "1" });
+    expect(onSubmit).toHaveBeenCalledWith("Option 1: Khang Phan + noreply");
+  });
+
+  it("preserves multi-select and Other… draft across collapse/expand and resets for a new question", () => {
+    const onSubmit = vi.fn();
+    const multiQuestion: DetectedQuestion = {
+      ...singleQuestion,
+      source: "block",
+      multiSelect: true
+    };
+    const { rerender } = render(
+      <QuestionDock question={multiQuestion} onSubmit={onSubmit} onDismiss={vi.fn()} />
+    );
+
+    fireEvent.click(screen.getByRole("checkbox", { name: /noreply/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Other…/ }));
+    fireEvent.change(screen.getByLabelText("Your answer"), { target: { value: "Custom note" } });
+
+    fireEvent.click(screen.getByRole("button", { name: /Collapse/i }));
+    expect(screen.getByText("1 selected")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Expand/i }));
+    expect(screen.getByRole("checkbox", { name: /noreply/ }).getAttribute("aria-checked")).toBe("true");
+    expect((screen.getByLabelText("Your answer") as HTMLTextAreaElement).value).toBe("Custom note");
+
+    rerender(
+      <QuestionDock
+        question={{ ...multiQuestion, question: "Next question?" }}
+        onSubmit={onSubmit}
+        onDismiss={vi.fn()}
+      />
+    );
+    expect(screen.getByText("Next question?")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Collapse/i })).toBeTruthy();
+  });
 });

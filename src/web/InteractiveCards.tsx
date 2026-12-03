@@ -5,6 +5,7 @@ import type {
   ApprovalRecord,
   QuestionRecord
 } from "../shared/chat.js";
+import { ChevronDownIcon, ChevronUpIcon } from "./icons.js";
 import { isEditableTarget, useEscapeLayer, useHasBlockingOverlay } from "./keyboardLayers.js";
 import {
   revealSectionHeader,
@@ -496,8 +497,13 @@ export function QuestionCard({
 }: QuestionCardProps) {
   const inputId = useId();
   const hasBlockingOverlay = useHasBlockingOverlay(100);
+  const [collapsed, setCollapsed] = useState(false);
   const [selectedOptionIds, setSelectedOptionIds] = useState<string[]>([]);
   const [freeText, setFreeText] = useState<string>("");
+
+  useEffect(() => {
+    setCollapsed(false);
+  }, [question.id]);
 
   const toggleOption = useCallback((optionId: string) => {
     setSelectedOptionIds((prev) =>
@@ -522,7 +528,7 @@ export function QuestionCard({
   }, [canSubmit, onSubmit, question.allowFreeText, question.id, selectedOptionIds, trimmedText]);
 
   useEffect(() => {
-    if (!shortcutsEnabled || busy || hasBlockingOverlay) {
+    if (!shortcutsEnabled || busy || hasBlockingOverlay || collapsed) {
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -547,81 +553,132 @@ export function QuestionCard({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [busy, canSubmit, handleSubmit, hasBlockingOverlay, question.options, shortcutsEnabled, toggleOption]);
+  }, [busy, canSubmit, collapsed, handleSubmit, hasBlockingOverlay, question.options, shortcutsEnabled, toggleOption]);
+
+  const optionCountLabel =
+    selectedOptionIds.length > 0
+      ? `${selectedOptionIds.length} selected`
+      : question.options.length > 0
+        ? `${question.options.length} ${question.options.length === 1 ? "option" : "options"}`
+        : "Reply needed";
+
+  if (collapsed) {
+    return (
+      <section
+        aria-label={`Agent question: ${question.prompt}`}
+        className="rounded-xl border border-zinc-800 bg-[#1a1a1f] px-3 py-2 text-sm text-zinc-100 shadow-lg"
+      >
+        <button
+          type="button"
+          aria-expanded={false}
+          aria-controls={`${inputId}-body`}
+          onClick={() => setCollapsed(false)}
+          className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-lg text-left transition hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-8"
+        >
+          <ChevronUpIcon className="h-4 w-4 shrink-0 text-sky-400" />
+          <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-300" />
+          <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-zinc-100">
+            {question.prompt}
+          </span>
+          <span className="shrink-0 rounded-full border border-zinc-700/80 bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-300">
+            {optionCountLabel}
+          </span>
+          <span className="shrink-0 rounded-lg border border-zinc-700/80 bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-sky-300">
+            Expand
+          </span>
+        </button>
+      </section>
+    );
+  }
 
   return (
     <section
       aria-label={`Agent question: ${question.prompt}`}
       className="flex flex-col gap-2.5 rounded-xl border border-zinc-800 bg-[#1a1a1f] p-3.5 text-sm text-zinc-100 shadow-lg"
     >
-      <div className="inline-flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-zinc-400">
-        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-zinc-300" />
-        Clarification Needed
-      </div>
-      <p className="text-[13px] font-medium text-zinc-100">{question.prompt}</p>
-
-      {question.options.length > 0 && (
-        <div className="flex flex-wrap gap-2">
-          {question.options.map((option, idx) => {
-            const selected = selectedOptionIds.includes(option.id);
-            return (
-              <button
-                key={option.id}
-                type="button"
-                disabled={busy}
-                aria-pressed={selected}
-                onClick={() => toggleOption(option.id)}
-                className={`min-h-11 rounded-lg border px-3 py-2 text-left text-xs transition focus-visible:ring-2 focus-visible:ring-zinc-400 ${
-                  selected
-                    ? "border-zinc-400 bg-zinc-800 text-zinc-100"
-                    : "border-zinc-800 bg-[#111113] text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
-                }`}
-              >
-                <div className="flex items-center gap-1.5 font-medium">
-                  {idx < 9 && <KeycapHint label={String(idx + 1)} />}
-                  <span>{option.label}</span>
-                </div>
-                {option.description && (
-                  <div className="mt-0.5 text-[11px] text-zinc-400">{option.description}</div>
-                )}
-              </button>
-            );
-          })}
+      <div className="flex items-center justify-between gap-2">
+        <div className="inline-flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+          <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-zinc-300" />
+          Clarification Needed
         </div>
-      )}
-
-      {question.allowFreeText && (
-        <div className="flex flex-col gap-1">
-          <label htmlFor={inputId} className="text-xs text-zinc-300">
-            Custom answer
-          </label>
-          <input
-            id={inputId}
-            type="text"
-            value={freeText}
-            disabled={busy}
-            onChange={(e) => setFreeText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && canSubmit) {
-                e.preventDefault();
-                handleSubmit();
-              }
-            }}
-            placeholder="Optional custom answer…"
-            className="min-h-11 rounded-lg border border-zinc-800 bg-[#111113] px-3 py-2 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:text-sm"
-          />
-        </div>
-      )}
-
-      <div className="flex justify-end">
         <button
           type="button"
-          disabled={!canSubmit}
-          onClick={handleSubmit}
-          className="min-h-11 rounded-lg bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50"
+          aria-expanded={true}
+          aria-controls={`${inputId}-body`}
+          onClick={() => setCollapsed(true)}
+          className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900/80 px-2 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-600 hover:bg-zinc-800 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-7"
         >
-          Submit Answer
+          <ChevronDownIcon className="h-3.5 w-3.5" />
+          <span>Collapse</span>
         </button>
+      </div>
+
+      <div id={`${inputId}-body`} className="flex flex-col gap-2.5">
+        <p className="text-[13px] font-medium text-zinc-100">{question.prompt}</p>
+
+        {question.options.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {question.options.map((option, idx) => {
+              const selected = selectedOptionIds.includes(option.id);
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  disabled={busy}
+                  aria-pressed={selected}
+                  onClick={() => toggleOption(option.id)}
+                  className={`min-h-11 rounded-lg border px-3 py-2 text-left text-xs transition focus-visible:ring-2 focus-visible:ring-zinc-400 ${
+                    selected
+                      ? "border-zinc-400 bg-zinc-800 text-zinc-100"
+                      : "border-zinc-800 bg-[#111113] text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 font-medium">
+                    {idx < 9 && <KeycapHint label={String(idx + 1)} />}
+                    <span>{option.label}</span>
+                  </div>
+                  {option.description && (
+                    <div className="mt-0.5 text-[11px] text-zinc-400">{option.description}</div>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {question.allowFreeText && (
+          <div className="flex flex-col gap-1">
+            <label htmlFor={inputId} className="text-xs text-zinc-300">
+              Custom answer
+            </label>
+            <input
+              id={inputId}
+              type="text"
+              value={freeText}
+              disabled={busy}
+              onChange={(e) => setFreeText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && canSubmit) {
+                  e.preventDefault();
+                  handleSubmit();
+                }
+              }}
+              placeholder="Optional custom answer…"
+              className="min-h-11 rounded-lg border border-zinc-800 bg-[#111113] px-3 py-2 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-500 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:text-sm"
+            />
+          </div>
+        )}
+
+        <div className="flex justify-end">
+          <button
+            type="button"
+            disabled={!canSubmit}
+            onClick={handleSubmit}
+            className="min-h-11 rounded-lg bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Submit Answer
+          </button>
+        </div>
       </div>
     </section>
   );
