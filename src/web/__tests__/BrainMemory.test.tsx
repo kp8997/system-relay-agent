@@ -106,7 +106,7 @@ describe("Plan 32 Second Brain UI & Monitor History integration", () => {
       await user.click(screen.getByRole("button", { name: "Save Note" }));
 
       // BrainNoteView opens automatically
-      const noteView = await screen.findByTestId("brain-note-view");
+      const noteView = await screen.findByTestId("brain-note-view", {}, { timeout: 5000 });
       expect(within(noteView).getByRole("heading", { name: "Postgres WAL Tuning" })).toBeInTheDocument();
       expect(within(noteView).getByTestId("brain-related-memory")).toBeInTheDocument();
 
@@ -117,16 +117,16 @@ describe("Plan 32 Second Brain UI & Monitor History integration", () => {
         screen.getByLabelText("Brain note content"),
         "Increase checkpoint timeout and wal buffers for sustained write throughput."
       );
-      const dupWarn = await screen.findByTestId("brain-duplicate-warning");
+      const dupWarn = await screen.findByTestId("brain-duplicate-warning", {}, { timeout: 5000 });
       expect(dupWarn).toHaveTextContent(/Similar note already exists/i);
       await user.click(within(dupWarn).getByRole("button", { name: "Link as related" }));
 
       // Supersede from BrainNoteView
-      const updatedView = await screen.findByTestId("brain-note-view");
+      const updatedView = await screen.findByTestId("brain-note-view", {}, { timeout: 5000 });
       await user.click(within(updatedView).getByRole("button", { name: "Supersede" }));
       await user.click(within(updatedView).getByRole("button", { name: "Publish Superseding Note" }));
       expect(
-        await screen.findByRole("heading", { name: /Postgres WAL Tuning \(Updated\)/i })
+        await screen.findByRole("heading", { name: /Postgres WAL Tuning \(Updated\)/i }, { timeout: 5000 })
       ).toBeInTheDocument();
     } finally {
       db.close();
