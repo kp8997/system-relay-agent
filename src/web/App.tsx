@@ -161,10 +161,10 @@ export function App() {
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-[#141416] text-zinc-100">
-      <header className="sticky top-0 z-20 shrink-0 border-b border-zinc-800/80 bg-[#141416]/95 px-3 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 backdrop-blur-md sm:px-5">
-        <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="text-sm font-semibold tracking-tight text-zinc-100">
+      <header className="sticky top-0 z-20 shrink-0 border-b border-zinc-800/80 bg-[#141416]/95 px-2.5 pt-[max(0.375rem,env(safe-area-inset-top))] pb-1.5 backdrop-blur-md sm:px-5 sm:pt-[max(0.625rem,env(safe-area-inset-top))] sm:pb-2.5">
+        <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-1.5 sm:gap-2">
+          <div className="flex min-w-0 items-center gap-1.5 sm:gap-2.5">
+            <h1 className="truncate text-xs font-semibold tracking-tight text-zinc-100 sm:text-sm">
               System Relay Agent
             </h1>
             {state.kind === "connected" && streamIndicator.status === "reconnecting" ? (
@@ -196,19 +196,19 @@ export function App() {
           {state.kind === "connected" && <AppTabs value={tab} onChange={selectTab} />}
 
           {state.kind === "connected" && (
-            <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+            <div className="flex shrink-0 items-center gap-2 text-xs text-zinc-400">
               {/* The "Connected" badge already implies database === "connected"; no second label. */}
               <span className="hidden rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-300 sm:inline">
                 {state.data.runtimeMode}
               </span>
-              <span className="max-w-36 truncate font-mono text-[11px] text-zinc-400 sm:max-w-44">
+              <span className="hidden max-w-36 truncate font-mono text-[11px] text-zinc-400 sm:inline sm:max-w-44">
                 {state.data.user}
               </span>
               <IconButton
                 label="Refresh"
                 tooltip="Refresh relay health"
                 onClick={() => void loadHealth()}
-                className="min-h-10 min-w-10 sm:min-h-8 sm:min-w-8"
+                className="min-h-8 min-w-8"
               >
                 <RefreshCwIcon />
               </IconButton>

@@ -361,4 +361,29 @@ describe("Host Git Inspector service and API routes", () => {
       db.close();
     }
   });
+
+  it("skips untracked embedded git directories during stageGitFiles and revertAllGitFiles", async () => {
+    const reposRoot = makeTempDir("relay-git-embedded-");
+    const repoDir = path.join(reposRoot, "alpha");
+    initGitRepo(repoDir, { "README.md": "# Alpha\n" });
+
+    // Create a nested git repo (reported by git status with a trailing slash)
+    const nestedDir = path.join(repoDir, "workspace", "notes");
+    fs.mkdirSync(nestedDir, { recursive: true });
+    runGitSync(nestedDir, ["init", "-q"]);
+    fs.writeFileSync(path.join(nestedDir, "note.md"), "# Keep me\n", "utf8");
+
+    // Also create a normal untracked file
+    fs.writeFileSync(path.join(repoDir, "normal.txt"), "hello\n", "utf8");
+
+    const staged = await stageGitFiles(reposRoot, "alpha");
+    expect(staged.stagedPaths).toEqual(["normal.txt"]);
+
+    // Unstage and test revertAllGitFiles leaves nested repo intact while reverting normal file
+    runGitSync(repoDir, ["reset", "-q", "HEAD", "--", "normal.txt"]);
+    const reverted = await revertAllGitFiles(reposRoot, "alpha");
+    expect(reverted.revertedCount).toBe(1);
+    expect(fs.existsSync(path.join(repoDir, "normal.txt"))).toBe(false);
+    expect(fs.existsSync(path.join(nestedDir, "note.md"))).toBe(true);
+  });
 });
