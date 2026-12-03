@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type {
+  DeleteNoteResponse,
   GitDiffHunk,
   NoteCommitEntry,
   NoteDiffResponse,
@@ -725,5 +726,71 @@ export async function revertLivingNote({
     content: saved.content,
     commitHash: saved.commitHash,
     commits
+  };
+}
+
+export async function deleteLivingNote({
+  db,
+  uploadedDocsRoot,
+  notePath
+}: {
+  db: RelayDatabase;
+  uploadedDocsRoot: string;
+  notePath: string;
+}): Promise<DeleteNoteResponse> {
+  const notesReal = await ensureNotesGitRepo(uploadedDocsRoot);
+  const safe = resolveSafeNotePath(notesReal, notePath);
+  const existingDoc = db.getDocumentByRelativePath(safe.docRelativePath);
+  const existsOnDisk = fs.existsSync(safe.hostPath);
+
+  if (!existingDoc && !existsOnDisk) {
+    throw new NoteError("not_found", `Note not found: "${safe.docRelativePath}"`, 404);
+  }
+
+  if (existsOnDisk) {
+    const lstat = fs.lstatSync(safe.hostPath);
+    if (!lstat.isFile()) {
+      throw new NoteError("bad_request", `Note path is not a regular file: "${safe.docRelativePath}"`, 400);
+    }
+
+    const headExists = await hasNotesHead(notesReal);
+    await runNotesGit(notesReal, ["rm", "-f", "--", safe.noteRelPath]);
+    if (fs.existsSync(safe.hostPath)) {
+      fs.unlinkSync(safe.hostPath);
+    }
+
+    if (headExists) {
+      const diffCheck = await runNotesGit(notesReal, ["diff", "--cached", "--quiet", "--", safe.noteRelPath]);
+      if (diffCheck.exitCode === 1) {
+        const commitRes = await runNotesGit(notesReal, [
+          "-c",
+          "user.name=System Relay Agent",
+          "-c",
+          "user.email=relay@local",
+          "commit",
+          "-m",
+          `Delete ${safe.noteRelPath}`,
+          "--",
+          safe.noteRelPath
+        ]);
+        if (commitRes.exitCode !== 0 && !commitRes.stdout.includes("nothing to commit")) {
+          throw new NoteError(
+            "git_error",
+            commitRes.stderr.trim() || "git commit failed while deleting note",
+            500
+          );
+        }
+      }
+    }
+  }
+
+  if (existingDoc) {
+    db.deleteDocument(existingDoc.document.id);
+  }
+
+  return {
+    deleted: true,
+    relativePath: safe.docRelativePath,
+    totalBytes: db.getTotalDocumentBytes()
   };
 }

@@ -14,6 +14,8 @@ import type {
   AnswerQuestionResponse,
   ApprovalDecision,
   ApprovalRecord,
+  ArchiveDocumentRequest,
+  ArchiveDocumentResponse,
   ArtifactKind,
   AttachedResource,
   CancelTurnResponse,
@@ -26,6 +28,7 @@ import type {
   DeleteSessionAttachmentResponse,
   DeleteSessionResponse,
   DeleteSkillResponse,
+  DocumentArchiveFilter,
   DocumentZone,
   GetDocumentContentResponse,
   GitCommitRequest,
@@ -96,6 +99,7 @@ import type {
   UpsertPullRequestRequest
 } from "../shared/chat.js";
 import {
+  isTaskLocked,
   PUSH_NOTIFICATION_KINDS,
   RESTART_PAUSE_REASON_PREFIX,
   RELAY_CRASH_REASON,
@@ -256,6 +260,7 @@ import {
 } from "./githubBroker.js";
 import {
   computeProposedNoteDiff,
+  deleteLivingNote,
   getLivingNote,
   getNoteDiff,
   getNoteHistory,
@@ -2192,6 +2197,7 @@ function createRelayAppWithResolvedRuntime(
   app.get("/api/documents", (c) => {
     const rawQuery = c.req.query("q")?.trim() ?? "";
     const rawZone = c.req.query("zone")?.trim();
+    const rawArchived = c.req.query("archived")?.trim();
     let zone: DocumentZone | undefined;
     if (rawZone) {
       if (rawZone !== "originals" && rawZone !== "notes" && rawZone !== "tasks") {
@@ -2201,9 +2207,17 @@ function createRelayAppWithResolvedRuntime(
       zone = rawZone === "originals" ? "tasks" : rawZone;
     }
 
+    let archived: DocumentArchiveFilter = "active";
+    if (rawArchived) {
+      if (rawArchived !== "active" && rawArchived !== "archived" && rawArchived !== "all") {
+        return c.json(errorBody("bad_request", `Invalid archived filter "${rawArchived}"`), 400);
+      }
+      archived = rawArchived;
+    }
+
     const documents = rawQuery
-      ? db.searchDocuments(rawQuery, { zone })
-      : db.listDocuments({ zone });
+      ? db.searchDocuments(rawQuery, { zone, archived })
+      : db.listDocuments({ zone, archived });
 
     const payload: ListDocumentsResponse = {
       documents,
@@ -2522,6 +2536,13 @@ function createRelayAppWithResolvedRuntime(
     if (!task) {
       return c.json(errorBody("not_found", "Task not found"), 404);
     }
+    if (isTaskLocked(task.state)) {
+      const message =
+        task.state === "done"
+          ? "Completed tasks are read-only. Duplicate this task to make changes."
+          : "Stop this task before editing it.";
+      return c.json(errorBody("conflict", message), 409);
+    }
     const body = await c.req.json<Partial<SaveTaskRequest>>().catch(() => null);
     const parsed = parseTaskFields(body?.fields);
     if (!parsed.ok || typeof body?.body !== "string") {
@@ -2545,15 +2566,27 @@ function createRelayAppWithResolvedRuntime(
 
   app.patch("/api/tasks/:id", async (c) => {
     const body = await c.req.json<Partial<UpdateTaskRequest>>().catch(() => null);
-    if (!body || typeof body.autoRun !== "boolean") {
-      return c.json(errorBody("bad_request", "autoRun must be true or false"), 400);
+    if (!body || (typeof body.autoRun !== "boolean" && typeof body.archived !== "boolean")) {
+      return c.json(errorBody("bad_request", "autoRun or archived must be true or false"), 400);
     }
-    const updated = db.setTaskAutoRun(c.req.param("id"), body.autoRun);
-    if (!updated) {
+    const existing = db.getTask(c.req.param("id"));
+    if (!existing) {
       return c.json(errorBody("not_found", "Task not found"), 404);
     }
-    taskRunnerProxy.handleTaskChanged(updated);
-    return c.json({ task: db.getTask(updated.id) ?? updated });
+    if (body.archived === true && (existing.state === "running" || existing.state === "blocked")) {
+      return c.json(errorBody("conflict", "Stop the task before archiving it"), 409);
+    }
+    let updated: TaskRecord | null = existing;
+    if (typeof body.autoRun === "boolean") {
+      updated = db.setTaskAutoRun(existing.id, body.autoRun);
+      if (updated) {
+        taskRunnerProxy.handleTaskChanged(updated);
+      }
+    }
+    if (typeof body.archived === "boolean") {
+      updated = db.setTaskArchived(existing.id, body.archived);
+    }
+    return c.json({ task: db.getTask(existing.id) ?? updated });
   });
 
   app.post("/api/tasks/:id/stop", async (c) => {
@@ -2623,8 +2656,85 @@ function createRelayAppWithResolvedRuntime(
     return c.json(payload);
   });
 
+  const respondNoteError = (c: Context, error: unknown) => {
+    if (error instanceof NoteError) {
+      return c.json(errorBody(error.code, error.message), error.status);
+    }
+    const message = error instanceof Error ? error.message : "Living note operation failed";
+    return c.json(errorBody("bad_request", message), 400);
+  };
+
+  const extractNotesRoutePath = (requestPath: string): string => {
+    const prefix = "/api/documents/notes/";
+    if (!requestPath.startsWith(prefix)) {
+      return "";
+    }
+    return decodeURIComponent(requestPath.slice(prefix.length));
+  };
+
+  app.delete("/api/documents/notes/*", async (c) => {
+    const notePath = extractNotesRoutePath(c.req.path);
+    try {
+      const result = await deleteLivingNote({
+        db,
+        uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+        notePath
+      });
+      return c.json(result, 200);
+    } catch (error) {
+      return respondNoteError(c, error);
+    }
+  });
+
+  app.patch("/api/documents/:id", async (c) => {
+    const id = c.req.param("id");
+    const body = await c.req.json<Partial<ArchiveDocumentRequest>>().catch(() => null);
+    if (!body || typeof body.archived !== "boolean") {
+      return c.json(errorBody("bad_request", "Field 'archived' must be true or false"), 400);
+    }
+    const existing = db.getDocumentById(id);
+    if (!existing) {
+      return c.json(errorBody("not_found", "Document not found"), 404);
+    }
+    if (body.archived) {
+      const linkedTask = db.getTaskByPath(existing.document.relativePath);
+      if (linkedTask && (linkedTask.state === "running" || linkedTask.state === "blocked")) {
+        return c.json(errorBody("conflict", "Stop the running task before archiving it"), 409);
+      }
+    }
+    const document = db.setDocumentArchived(id, body.archived);
+    if (!document) {
+      return c.json(errorBody("not_found", "Document not found"), 404);
+    }
+    const payload: ArchiveDocumentResponse = { document };
+    return c.json(payload, 200);
+  });
+
   app.delete("/api/documents/:id", (c) => {
     const id = c.req.param("id");
+    const existing = db.getDocumentById(id);
+    if (!existing) {
+      return c.json(errorBody("not_found", "Document not found"), 404);
+    }
+    if (existing.document.zone === "tasks") {
+      const linkedTask = db.getTaskByPath(existing.document.relativePath);
+      if (linkedTask) {
+        if (linkedTask.state === "running" || linkedTask.state === "blocked") {
+          return c.json(errorBody("conflict", "Stop the task before deleting it"), 409);
+        }
+        try {
+          deleteTaskFile(db, workspaceRoots.uploadedDocsRoot, linkedTask);
+          const payload: DeleteDocumentResponse = {
+            deleted: true,
+            id,
+            totalBytes: db.getTotalDocumentBytes()
+          };
+          return c.json(payload, 200);
+        } catch (error) {
+          return respondDocumentError(c, error);
+        }
+      }
+    }
     try {
       const result = deleteOriginalDocument(db, workspaceRoots.uploadedDocsRoot, id);
       const payload: DeleteDocumentResponse = {
@@ -2681,14 +2791,6 @@ function createRelayAppWithResolvedRuntime(
     return c.json(payload, 200);
   });
 
-  const respondNoteError = (c: Context, error: unknown) => {
-    if (error instanceof NoteError) {
-      return c.json(errorBody(error.code, error.message), error.status);
-    }
-    const message = error instanceof Error ? error.message : "Living note operation failed";
-    return c.json(errorBody("bad_request", message), 400);
-  };
-
   app.get("/api/documents/notes-history", async (c) => {
     const notePath = c.req.query("path");
     if (!notePath || notePath.trim().length === 0) {
@@ -2737,14 +2839,6 @@ function createRelayAppWithResolvedRuntime(
       return respondNoteError(c, error);
     }
   });
-
-  const extractNotesRoutePath = (requestPath: string): string => {
-    const prefix = "/api/documents/notes/";
-    if (!requestPath.startsWith(prefix)) {
-      return "";
-    }
-    return decodeURIComponent(requestPath.slice(prefix.length));
-  };
 
   app.get("/api/documents/notes/*", async (c) => {
     const notePath = extractNotesRoutePath(c.req.path);

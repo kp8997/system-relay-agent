@@ -4,7 +4,7 @@ import path from "node:path";
 import type { TaskFields, TaskRecord } from "../shared/chat.js";
 import type { RelayDatabase } from "./db.js";
 import { DocumentLibraryError } from "./documents.js";
-import { MAX_TASK_IMAGES, parsePrd, serializePrd, slugifyTaskTitle, TASK_IMAGE_NAME } from "./prdTasks.js";
+import { MAX_TASK_IMAGES, parsePrd, serializePrd, slugifyTaskTitle, stripHtmlComments, TASK_IMAGE_NAME } from "./prdTasks.js";
 
 /**
  * PRD task files in uploaded_documents/tasks/. Each file has a task row (state, auto-run) and a
@@ -33,8 +33,9 @@ function resolveTaskFile(uploadedDocsRoot: string, taskPath: string): string {
   return target;
 }
 
-function indexTaskDocument(db: RelayDatabase, taskPath: string, title: string, content: string): void {
+function indexTaskDocument(db: RelayDatabase, taskPath: string, title: string, content: string, body: string): void {
   const buffer = Buffer.from(content, "utf8");
+  const cleanBody = stripHtmlComments(body).trim();
   db.upsertDocument({
     zone: "tasks",
     relativePath: taskPath,
@@ -44,8 +45,8 @@ function indexTaskDocument(db: RelayDatabase, taskPath: string, title: string, c
     extension: ".md",
     sizeBytes: buffer.length,
     sha256: createHash("sha256").update(buffer).digest("hex"),
-    extractedText: content,
-    extractionStatus: content.trim() ? "indexed" : "empty"
+    extractedText: cleanBody,
+    extractionStatus: cleanBody ? "indexed" : "empty"
   });
 }
 
@@ -110,7 +111,7 @@ export function createTaskFile(
   const taskPath = `${TASKS_DIR}/${name}`;
   const content = serializePrd(fields, body, cleanImageList(uploadedDocsRoot, images));
   fs.writeFileSync(path.join(root, name), content, { flag: "wx", mode: 0o644 });
-  indexTaskDocument(db, taskPath, fields.title, content);
+  indexTaskDocument(db, taskPath, fields.title, content, body);
   return db.upsertTaskFromFile(taskPath, fields);
 }
 
@@ -124,7 +125,7 @@ export function saveTaskFile(
 ): TaskRecord {
   const content = serializePrd(fields, body, cleanImageList(uploadedDocsRoot, images));
   fs.writeFileSync(resolveTaskFile(uploadedDocsRoot, task.path), content, { mode: 0o644 });
-  indexTaskDocument(db, task.path, fields.title, content);
+  indexTaskDocument(db, task.path, fields.title, content, body);
   return db.upsertTaskFromFile(task.path, fields);
 }
 
@@ -143,8 +144,8 @@ export function deleteTaskFile(db: RelayDatabase, uploadedDocsRoot: string, task
 /** Create or refresh the task row for a file already in tasks/ (uploads, migration, edits on disk). */
 export function registerTaskFile(db: RelayDatabase, uploadedDocsRoot: string, taskPath: string): TaskRecord {
   const content = fs.readFileSync(resolveTaskFile(uploadedDocsRoot, taskPath), "utf8");
-  const { fields } = parsePrd(content, path.basename(taskPath, ".md"));
-  indexTaskDocument(db, taskPath, fields.title, content);
+  const { fields, body } = parsePrd(content, path.basename(taskPath, ".md"));
+  indexTaskDocument(db, taskPath, fields.title, content, body);
   return db.upsertTaskFromFile(taskPath, fields);
 }
 

@@ -277,22 +277,6 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
         .catch(() => loadDraft({ id: null, fields: { ...EMPTY_FIELDS }, body: "## Goal\n\n", autoRun: false, state: "draft", runs: [], lastError: null, verifications: [], images: [] }));
     });
 
-  const downloadTemplate = async () => {
-    try {
-      const blob = new Blob([await fetchTaskTemplate()], { type: "text/markdown" });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = "prd-template.md";
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
-    } catch (error) {
-      setMessage({ tone: "error", text: error instanceof Error ? error.message : "Couldn't download the template" });
-    }
-  };
-
   const updateField = <K extends keyof TaskFields>(key: K, value: TaskFields[K]) => {
     setDraft((prev) => (prev ? { ...prev, fields: { ...prev.fields, [key]: value } } : prev));
     setDirty(true);
@@ -482,13 +466,6 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
           className="min-h-9 rounded-lg border border-sky-500 bg-sky-500 px-3 text-xs font-semibold text-zinc-950 transition hover:border-sky-400 hover:bg-sky-400"
         >
           + New task
-        </button>
-        <button
-          type="button"
-          onClick={() => void downloadTemplate()}
-          className="min-h-9 rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-xs text-zinc-200 hover:border-zinc-500"
-        >
-          Download template
         </button>
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
           <select aria-label="Filter by state" value={stateFilter} onChange={(e) => setStateFilter(e.target.value as TaskState | "all")} className={selectClass}>

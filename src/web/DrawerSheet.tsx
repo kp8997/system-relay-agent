@@ -98,7 +98,7 @@ export function DrawerSheet({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/35 lg:items-stretch lg:justify-end"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 backdrop-blur-[1px] animate-[drawer-backdrop-in_180ms_ease-out] lg:items-stretch lg:justify-end"
       onClick={(event) => {
         if (event.target === event.currentTarget) {
           onClose();
@@ -111,7 +111,7 @@ export function DrawerSheet({
         aria-modal="true"
         aria-label={ariaLabel}
         tabIndex={-1}
-        className={`flex h-[90dvh] w-full flex-col gap-3 overflow-hidden rounded-t-2xl border border-zinc-800 bg-[#18181b] p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] text-zinc-100 shadow-2xl outline-none lg:h-full lg:rounded-l-2xl lg:rounded-tr-none lg:p-5 ${maxWidthClass ?? "lg:max-w-3xl"}`}
+        className={`flex h-[90dvh] w-full flex-col gap-3 overflow-hidden rounded-t-2xl border border-zinc-800 bg-[#18181b] p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] text-zinc-100 shadow-[-16px_0_40px_-12px_rgba(0,0,0,0.65)] outline-none animate-[drawer-slide-up_220ms_cubic-bezier(0.16,1,0.3,1)] lg:h-full lg:rounded-l-2xl lg:rounded-tr-none lg:p-5 lg:animate-[drawer-slide-right_220ms_cubic-bezier(0.16,1,0.3,1)] ${maxWidthClass ?? "lg:max-w-3xl"}`}
       >
         {children}
       </section>

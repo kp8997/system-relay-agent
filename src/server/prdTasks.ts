@@ -11,20 +11,80 @@ import {
  */
 
 export const PRD_TEMPLATE_BODY = `## Goal
-<!-- One or two sentences: what should exist when this is done? -->
 
 ## Context
-<!-- Links, files and decisions the agent must know. -->
 
 ## Requirements
-- [ ] <!-- concrete, checkable items -->
+- [ ]
 
 ## Acceptance criteria
-- <!-- how we know it's done -->
+-
 
 ## Out of scope
-- <!-- what the agent must not touch -->
+-
 `;
+
+/**
+ * Strip `<!-- ... -->` HTML comments outside fenced code blocks (` ``` ` / `~~~`) so template
+ * instructions or editor notes never pollute agent prompts or FTS snippets.
+ */
+export function stripHtmlComments(markdown: string): string {
+  const normalized = markdown.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  const chunks: Array<{ fenced: boolean; lines: string[] }> = [];
+  let current: { fenced: boolean; lines: string[] } = { fenced: false, lines: [] };
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    if (!fenceChar) {
+      const open = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
+      if (open) {
+        const marker = open[1]!;
+        const ch = marker[0] as "`" | "~";
+        const rest = line.slice(open[0].length);
+        // Backtick fences cannot contain backticks in the info string (CommonMark).
+        if (ch === "~" || !rest.includes("`")) {
+          if (current.lines.length > 0) {
+            chunks.push(current);
+          }
+          fenceChar = ch;
+          fenceLen = marker.length;
+          current = { fenced: true, lines: [line] };
+          continue;
+        }
+      }
+      current.lines.push(line);
+    } else {
+      current.lines.push(line);
+      const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+      if (closeRe.test(line)) {
+        chunks.push(current);
+        current = { fenced: false, lines: [] };
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+  }
+  if (current.lines.length > 0) {
+    chunks.push(current);
+  }
+
+  return chunks
+    .map((chunk) => {
+      if (chunk.fenced) {
+        return chunk.lines.join("\n");
+      }
+      return chunk.lines
+        .join("\n")
+        .replace(/^[ \t]*<!--[\s\S]*?-->[ \t]*(?:\n|$)/gm, "")
+        .replace(/<!--[\s\S]*?-->/g, "")
+        .replace(/\n{3,}/g, "\n\n");
+    })
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
 
 export const DEFAULT_TASK_FIELDS: TaskFields = {
   title: "",
@@ -138,15 +198,15 @@ export function serializePrd(fields: TaskFields, body: string, images: readonly 
   const lines = [
     "---",
     `title: ${scalar(fields.title)}`,
-    `agent: ${scalar(fields.agent)}            # claude | agy`,
-    `model: ${scalar(fields.model)}            # optional`,
-    `repo: ${scalar(fields.repo)}             # target repository (writable)`,
-    `branch: ${scalar(fields.branch)}           # optional; default task/<slug>`,
-    `context: ${list(fields.context)}          # optional read-only resources`,
+    `agent: ${scalar(fields.agent)}`,
+    `model: ${scalar(fields.model)}`,
+    `repo: ${scalar(fields.repo)}`,
+    `branch: ${scalar(fields.branch)}`,
+    `context: ${list(fields.context)}`,
     `labels: ${list(fields.labels)}`,
-    `verify: ${fields.verify}           # none | screenshots | video`,
-    `autonomy: ${fields.autonomy}          # ask | auto_edits | full`,
-    ...(images.length > 0 ? [`images: ${list(images.map((name) => `_images/${name}`))}   # pasted in the editor`] : []),
+    `verify: ${fields.verify}`,
+    `autonomy: ${fields.autonomy}`,
+    ...(images.length > 0 ? [`images: ${list(images.map((name) => `_images/${name}`))}`] : []),
     "---",
     ""
   ];

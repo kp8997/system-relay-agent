@@ -1,36 +1,37 @@
-import { type FormEvent, useCallback, useEffect, useState } from "react";
-import type {
-  AttachedResource,
-  DocumentRecord,
-  DocumentSearchItem,
-  DocumentZone,
-  GetDocumentContentResponse,
-  NoteCommitEntry,
-  NoteDiffResponse,
-  ProviderSummary,
-  RepoSummary
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  isTaskLocked,
+  type AttachedResource,
+  type DocumentArchiveFilter,
+  type DocumentSearchItem,
+  type DocumentZone,
+  type ProviderSummary,
+  type RepoSummary,
+  type TaskState
 } from "../shared/chat.js";
 import {
+  deleteLivingNoteByPath,
   deleteOriginalDocumentById,
-  fetchDocumentContent,
   fetchDocuments,
-  fetchLivingNote,
-  fetchNoteDiff,
-  fetchNoteHistory,
-  revertLivingNote,
-  saveLivingNote,
+  rawDocumentUrl,
+  runTaskAgain,
+  setDocumentArchived,
+  stopTask,
   uploadOriginalDocumentFile
 } from "./chatClient.js";
+import { DocumentEditorView, type DocumentEditorTarget } from "./DocumentEditorView.js";
+import { DocumentRowMenu } from "./DocumentRowMenu.js";
 import { DrawerSheet } from "./DrawerSheet.js";
+import { FileTypeIcon } from "./FileTypeIcon.js";
 import { IconButton } from "./IconButton.js";
-import { XIcon } from "./icons.js";
-import { MarkdownContent } from "./MarkdownContent.js";
-import { TasksPanel } from "./TasksPanel.js";
+import { LockIcon, PlusIcon, SearchIcon, UploadIcon, XIcon, ZapIcon } from "./icons.js";
+import { formatFullTimestamp, formatRelativeTimeShort } from "./relativeTime.js";
+import { TASK_STATE_LABELS, TaskStateChip } from "./TasksPanel.js";
 
 export interface DocumentLibraryProps {
   open: boolean;
   hasActiveSession: boolean;
-  /** For the Tasks view (repository and agent pickers). */
+  /** Repository and agent pickers when authoring/editing agent tasks. */
   repos?: readonly RepoSummary[];
   providers?: readonly ProviderSummary[];
   /** Open a session (e.g. a task's auto session) and close the Library. */
@@ -39,7 +40,15 @@ export interface DocumentLibraryProps {
   onAttachToChat: (resource: AttachedResource) => void;
 }
 
-type RightPaneMode = "preview" | "editor" | "history";
+type LibraryFilter = "all" | "notes" | "tasks" | "archived";
+
+const ACTIVE_TASK_STATES: readonly TaskState[] = [
+  "queued",
+  "running",
+  "blocked",
+  "retrying",
+  "waiting_quota"
+];
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) {
@@ -51,9 +60,17 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/** Markdown notes are versioned and edited in place; other note files are plain uploads. */
 function isMarkdownDocument(doc: { extension?: string; relativePath: string }): boolean {
   return (doc.extension ?? "").toLowerCase() === ".md" || doc.relativePath.toLowerCase().endsWith(".md");
+}
+
+function triggerDownload(url: string, filename: string) {
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
 }
 
 export function DocumentLibrary({
@@ -71,68 +88,55 @@ export function DocumentLibrary({
   const [maxTotalBytes, setMaxTotalBytes] = useState<number>(500 * 1024 * 1024);
 
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [zoneFilter, setZoneFilter] = useState<DocumentZone | "all">("all");
+  const [filter, setFilter] = useState<LibraryFilter>("all");
+  const [taskStateFilter, setTaskStateFilter] = useState<TaskState | "all">("all");
   const [loadingList, setLoadingList] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-  const [showUploadForm, setShowUploadForm] = useState<boolean>(() =>
-    typeof window === "undefined" ? true : window.innerWidth >= 1024
-  );
+  const [showUploadForm, setShowUploadForm] = useState<boolean>(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploadTitle, setUploadTitle] = useState<string>("");
   const [uploadFolder, setUploadFolder] = useState<string>("");
   const [uploadAsTask, setUploadAsTask] = useState<boolean>(false);
   const [isUploading, setIsUploading] = useState<boolean>(false);
+  const [dragOverUpload, setDragOverUpload] = useState<boolean>(false);
 
-  const [rightPaneMode, setRightPaneMode] = useState<RightPaneMode>("preview");
-  const [selectedPreview, setSelectedPreview] = useState<GetDocumentContentResponse | null>(null);
-  const [loadingPreviewId, setLoadingPreviewId] = useState<string | null>(null);
+  const [view, setView] = useState<{ kind: "list" } | { kind: "editor"; target: DocumentEditorTarget }>({
+    kind: "list"
+  });
+  const [editorDirty, setEditorDirty] = useState<boolean>(false);
+  const [confirmCloseWithUnsaved, setConfirmCloseWithUnsaved] = useState<boolean>(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [busyDocId, setBusyDocId] = useState<string | null>(null);
 
-  // Living Markdown Note editor & history state
-  const [showNewNoteForm, setShowNewNoteForm] = useState<boolean>(false);
-  const [newNoteName, setNewNoteName] = useState<string>("");
-  const [editingNotePath, setEditingNotePath] = useState<string | null>(null);
-  const [noteContent, setNoteContent] = useState<string>("");
-  const [savedNoteContent, setSavedNoteContent] = useState<string>("");
-  const [noteCommitMessage, setNoteCommitMessage] = useState<string>("");
-  const [noteCommitHash, setNoteCommitHash] = useState<string>("");
-  const [notePreviewTab, setNotePreviewTab] = useState<"write" | "rendered">("write");
-  const [savingNote, setSavingNote] = useState<boolean>(false);
-  const [pendingSwitchAction, setPendingSwitchAction] = useState<(() => void) | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [historyNotePath, setHistoryNotePath] = useState<string | null>(null);
-  const [noteCommits, setNoteCommits] = useState<NoteCommitEntry[]>([]);
-  const [selectedCommitHash, setSelectedCommitHash] = useState<string | null>(null);
-  const [noteDiff, setNoteDiff] = useState<NoteDiffResponse | null>(null);
-  const [confirmRevertCommit, setConfirmRevertCommit] = useState<string | null>(null);
-  const [revertingNote, setRevertingNote] = useState<boolean>(false);
-
-  const hasUnsavedNoteChanges =
-    rightPaneMode === "editor" &&
-    editingNotePath !== null &&
-    !savingNote &&
-    noteContent !== savedNoteContent;
-
-  const runWithUnsavedGuard = (action: () => void) => {
-    if (hasUnsavedNoteChanges) {
-      setPendingSwitchAction(() => action);
-      return;
+  const queryParams = useMemo<{ zone?: DocumentZone; archived: DocumentArchiveFilter }>(() => {
+    if (filter === "archived") {
+      return { archived: "archived" };
     }
-    setPendingSwitchAction(null);
-    action();
-  };
+    if (filter === "notes") {
+      return { zone: "notes", archived: "active" };
+    }
+    if (filter === "tasks") {
+      return { zone: "tasks", archived: "active" };
+    }
+    return { archived: "active" };
+  }, [filter]);
 
   const loadDocuments = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoadingList(true);
+    async (signal?: AbortSignal, options: { silent?: boolean } = {}) => {
+      if (!options.silent) {
+        setLoadingList(true);
+      }
       setErrorMessage(null);
       try {
         const res = await fetchDocuments(
           {
             query: searchQuery,
-            zone: zoneFilter === "all" ? undefined : zoneFilter
+            zone: queryParams.zone,
+            archived: queryParams.archived
           },
           signal
         );
@@ -149,12 +153,12 @@ export function DocumentLibrary({
         }
         setErrorMessage(error instanceof Error ? error.message : "Failed to load documents");
       } finally {
-        if (!signal?.aborted) {
+        if (!signal?.aborted && !options.silent) {
           setLoadingList(false);
         }
       }
     },
-    [searchQuery, zoneFilter]
+    [searchQuery, queryParams]
   );
 
   useEffect(() => {
@@ -168,6 +172,78 @@ export function DocumentLibrary({
     };
   }, [open, loadDocuments]);
 
+  // Reset transient close confirmation when drawer closes or editor clears.
+  useEffect(() => {
+    if (!open) {
+      setConfirmCloseWithUnsaved(false);
+    }
+  }, [open]);
+
+  const hasActiveTasks = useMemo(
+    () =>
+      documents.some(
+        (doc) => doc.task && ACTIVE_TASK_STATES.includes(doc.task.state)
+      ),
+    [documents]
+  );
+
+  useEffect(() => {
+    if (!open || view.kind !== "list" || !hasActiveTasks) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void loadDocuments(undefined, { silent: true });
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [open, view.kind, hasActiveTasks, loadDocuments]);
+
+  const visibleDocuments = useMemo(() => {
+    if (filter === "tasks" && taskStateFilter !== "all") {
+      return documents.filter((doc) => doc.task?.state === taskStateFilter);
+    }
+    return documents;
+  }, [documents, filter, taskStateFilter]);
+
+  const existingPaths = useMemo(
+    () => documents.map((doc) => doc.relativePath),
+    [documents]
+  );
+
+  const requestCloseDrawer = () => {
+    if (view.kind === "editor" && editorDirty) {
+      setConfirmCloseWithUnsaved(true);
+      return;
+    }
+    setConfirmCloseWithUnsaved(false);
+    onClose();
+  };
+
+  const openEditorForDoc = (doc: DocumentSearchItem, options?: { startAsTask?: boolean; initialTab?: "write" | "rendered" | "history" }) => {
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setConfirmDeleteId(null);
+    if (doc.task) {
+      setView({
+        kind: "editor",
+        target: { kind: "edit-task", doc, taskId: doc.task.id }
+      });
+      return;
+    }
+    if (doc.zone === "notes" && isMarkdownDocument(doc)) {
+      setView({
+        kind: "editor",
+        target: {
+          kind: "edit-note",
+          doc,
+          initialTab: options?.initialTab,
+          startAsTask: options?.startAsTask
+        }
+      });
+      return;
+    }
+    setView({ kind: "editor", target: { kind: "preview-file", doc } });
+  };
+
   const handleUploadSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (!selectedFile || isUploading) {
@@ -175,8 +251,9 @@ export function DocumentLibrary({
     }
     setIsUploading(true);
     setErrorMessage(null);
+    setStatusMessage(null);
     try {
-      await uploadOriginalDocumentFile({
+      const res = await uploadOriginalDocumentFile({
         file: selectedFile,
         folder: uploadFolder,
         title: uploadTitle,
@@ -186,6 +263,11 @@ export function DocumentLibrary({
       setUploadTitle("");
       setUploadFolder("");
       setUploadAsTask(false);
+      setShowUploadForm(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+      setStatusMessage(`Uploaded "${res.document.title}".`);
       await loadDocuments();
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Failed to upload document");
@@ -194,232 +276,150 @@ export function DocumentLibrary({
     }
   };
 
-  const openPreview = async (doc: DocumentRecord) => {
-    setLoadingPreviewId(doc.id);
-    setErrorMessage(null);
-    setRightPaneMode("preview");
-    try {
-      const content = await fetchDocumentContent(doc.id);
-      setSelectedPreview(content);
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "Failed to load preview");
-    } finally {
-      setLoadingPreviewId(null);
-    }
-  };
-
-  const openNoteEditor = async (relativePath: string) => {
-    setErrorMessage(null);
-    setRightPaneMode("editor");
-    setNotePreviewTab("write");
-    setEditingNotePath(relativePath);
-    setNoteCommitMessage("");
-    try {
-      const note = await fetchLivingNote(relativePath);
-      setEditingNotePath(note.document.relativePath);
-      setNoteContent(note.content);
-      setSavedNoteContent(note.content);
-      setNoteCommitHash(note.commitHash);
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "Failed to load note");
-    }
-  };
-
-  const handleStartNewNote = (event: FormEvent) => {
-    event.preventDefault();
-    const trimmed = newNoteName.trim();
-    if (!trimmed) {
+  const handleExecuteTask = async (doc: DocumentSearchItem) => {
+    if (!doc.task) {
       return;
     }
-    const withExt = trimmed.toLowerCase().endsWith(".md") ? trimmed : `${trimmed}.md`;
-    const normalizedPath = withExt.startsWith("notes/") ? withExt : `notes/${withExt}`;
-    const initialContent = `# ${trimmed.replace(/\.md$/i, "")}\n\n`;
-    runWithUnsavedGuard(() => {
-      setEditingNotePath(normalizedPath);
-      setNoteContent(initialContent);
-      setSavedNoteContent(initialContent);
-      setNoteCommitMessage("");
-      setNoteCommitHash("");
-      setNotePreviewTab("write");
-      setRightPaneMode("editor");
-      setShowNewNoteForm(false);
-      setNewNoteName("");
-    });
-  };
-
-  const handleSaveNoteSnapshot = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!editingNotePath || savingNote) {
+    if (!doc.task.repo) {
+      openEditorForDoc(doc);
+      setStatusMessage("Choose a repository before running this task.");
       return;
     }
-    setSavingNote(true);
+    setBusyDocId(doc.id);
     setErrorMessage(null);
+    setStatusMessage(null);
     try {
-      const res = await saveLivingNote(editingNotePath, {
-        content: noteContent,
-        commitMessage: noteCommitMessage.trim() || undefined
-      });
-      setSavedNoteContent(noteContent);
-      setNoteCommitHash(res.commitHash);
-      setNoteCommitMessage("");
+      await runTaskAgain(doc.task.id);
+      setStatusMessage(`Queued "${doc.title}" to run.`);
       await loadDocuments();
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "Failed to save note snapshot");
+      setErrorMessage(error instanceof Error ? error.message : "Failed to execute task");
     } finally {
-      setSavingNote(false);
+      setBusyDocId(null);
     }
   };
 
-  const openNoteHistory = async (relativePath: string) => {
-    setErrorMessage(null);
-    setRightPaneMode("history");
-    setHistoryNotePath(relativePath);
-    setConfirmRevertCommit(null);
-    setNoteDiff(null);
-    try {
-      const history = await fetchNoteHistory(relativePath);
-      setNoteCommits(history.commits);
-      const firstCommit = history.commits[0]?.hash ?? null;
-      setSelectedCommitHash(firstCommit);
-      if (firstCommit) {
-        const diff = await fetchNoteDiff(relativePath, firstCommit);
-        setNoteDiff(diff);
-      }
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "Failed to load note history");
-    }
-  };
-
-  const handleSelectCommitForDiff = async (commitHash: string) => {
-    if (!historyNotePath) {
+  const handleStopTask = async (doc: DocumentSearchItem) => {
+    if (!doc.task) {
       return;
     }
-    setSelectedCommitHash(commitHash);
-    setConfirmRevertCommit(null);
+    setBusyDocId(doc.id);
     setErrorMessage(null);
+    setStatusMessage(null);
     try {
-      const diff = await fetchNoteDiff(historyNotePath, commitHash);
-      setNoteDiff(diff);
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "Failed to load note diff");
-    }
-  };
-
-  const handleConfirmRevertNote = async (commitHash: string) => {
-    if (!historyNotePath || revertingNote) {
-      return;
-    }
-    setRevertingNote(true);
-    setErrorMessage(null);
-    try {
-      const reverted = await revertLivingNote(historyNotePath, commitHash);
-      setNoteCommits(reverted.commits);
-      setConfirmRevertCommit(null);
-      setSelectedCommitHash(reverted.commitHash);
-      const diff = await fetchNoteDiff(historyNotePath, reverted.commitHash);
-      setNoteDiff(diff);
-      if (editingNotePath === historyNotePath) {
-        setNoteContent(reverted.content);
-        setSavedNoteContent(reverted.content);
-        setNoteCommitHash(reverted.commitHash);
-      }
+      await stopTask(doc.task.id);
+      setStatusMessage(`Stopped "${doc.title}".`);
       await loadDocuments();
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "Failed to revert note snapshot");
+      setErrorMessage(error instanceof Error ? error.message : "Failed to stop task");
     } finally {
-      setRevertingNote(false);
+      setBusyDocId(null);
     }
   };
 
-  const handleConfirmDelete = async (docId: string) => {
-    setDeletingId(docId);
+  const handleToggleArchive = async (doc: DocumentSearchItem) => {
+    setBusyDocId(doc.id);
     setErrorMessage(null);
+    setStatusMessage(null);
     try {
-      await deleteOriginalDocumentById(docId);
+      const nextArchived = !doc.archivedAt;
+      await setDocumentArchived(doc.id, nextArchived);
+      setStatusMessage(nextArchived ? `Archived "${doc.title}".` : `Restored "${doc.title}".`);
+      await loadDocuments();
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Failed to update archive status");
+    } finally {
+      setBusyDocId(null);
+    }
+  };
+
+  const handleConfirmDelete = async (doc: DocumentSearchItem) => {
+    setBusyDocId(doc.id);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      if (doc.zone === "notes" && isMarkdownDocument(doc)) {
+        await deleteLivingNoteByPath(doc.relativePath);
+      } else {
+        await deleteOriginalDocumentById(doc.id);
+      }
       setConfirmDeleteId(null);
-      if (selectedPreview?.document.id === docId) {
-        setSelectedPreview(null);
-      }
+      setStatusMessage(`Deleted "${doc.title}".`);
       await loadDocuments();
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "Failed to delete document");
+      setErrorMessage(error instanceof Error ? error.message : "Failed to delete item");
     } finally {
-      setDeletingId(null);
+      setBusyDocId(null);
     }
+  };
+
+  const renderSubtitle = (doc: DocumentSearchItem): string => {
+    if (doc.task) {
+      const agentLabel = doc.task.agent
+        ? (providers.find((p) => p.id === doc.task!.agent)?.displayName ?? doc.task.agent).replace(
+            /\s*\(.*\)$/,
+            ""
+          )
+        : "Default agent";
+      const meta = [
+        doc.task.repo ?? "no repo",
+        agentLabel,
+        ...doc.task.labels.slice(0, 2)
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return doc.snippet ? `${meta} — ${doc.snippet}` : meta;
+    }
+    return doc.snippet || doc.relativePath;
   };
 
   return (
     <DrawerSheet
       open={open}
-      onClose={() => runWithUnsavedGuard(onClose)}
+      onClose={requestCloseDrawer}
       ariaLabel="Document Library"
       maxWidthClass="lg:max-w-4xl"
     >
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+      {/* Drawer Header */}
+      <header className="flex items-center justify-between gap-2 border-b border-zinc-800 pb-3">
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-sm font-semibold text-zinc-100">Document Library</h2>
-          <span className="rounded-full border border-zinc-700 bg-zinc-950 px-2.5 py-0.5 font-mono text-[11px] text-zinc-300 tabular-nums">
-            {formatBytes(totalBytes)} / {formatBytes(maxTotalBytes)} (max {formatBytes(maxFileBytes)}/file)
+          <span className="rounded-full border border-zinc-800 bg-zinc-950 px-2.5 py-0.5 font-mono text-[11px] text-zinc-400 tabular-nums">
+            {formatBytes(totalBytes)} / {formatBytes(maxTotalBytes)}
           </span>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            aria-expanded={showUploadForm}
-            onClick={() => setShowUploadForm((prev) => !prev)}
-            className="min-h-11 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9"
-          >
-            {showUploadForm ? "Hide Upload" : "+ Upload"}
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowNewNoteForm((prev) => !prev)}
-            className="min-h-11 rounded-xl border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9"
-          >
-            + New Note
-          </button>
-          <IconButton
-            label="Close"
-            tooltip="Close Document Library"
-            onClick={() => runWithUnsavedGuard(onClose)}
-          >
-            <XIcon />
-          </IconButton>
-        </div>
+        <IconButton
+          label="Close"
+          tooltip="Close Document Library"
+          onClick={requestCloseDrawer}
+        >
+          <XIcon />
+        </IconButton>
       </header>
 
-      {errorMessage && (
-        <div
-          role="alert"
-          className="rounded-xl border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200"
-        >
-          {errorMessage}
-        </div>
-      )}
-
-      {pendingSwitchAction && (
+      {confirmCloseWithUnsaved && (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200"
         >
-          <span>You have unsaved changes in {editingNotePath}. Discard them?</span>
+          <span>You have unsaved edits. Discard them and close Document Library?</span>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => {
-                const action = pendingSwitchAction;
-                setPendingSwitchAction(null);
-                setNoteContent(savedNoteContent);
-                action();
+                setConfirmCloseWithUnsaved(false);
+                setEditorDirty(false);
+                setView({ kind: "list" });
+                onClose();
               }}
-              className="min-h-9 rounded-lg bg-amber-500 px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
+              className="min-h-8 rounded-lg bg-amber-500 px-3 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
             >
-              Discard Edits
+              Discard & Close
             </button>
             <button
               type="button"
-              onClick={() => setPendingSwitchAction(null)}
-              className="min-h-9 rounded-lg border border-zinc-700 px-2.5 py-1 text-xs text-zinc-200 hover:border-zinc-500"
+              onClick={() => setConfirmCloseWithUnsaved(false)}
+              className="min-h-8 rounded-lg border border-zinc-700 px-2.5 text-xs text-zinc-200 hover:border-zinc-500"
             >
               Keep Editing
             </button>
@@ -427,431 +427,426 @@ export function DocumentLibrary({
         </div>
       )}
 
-      {showNewNoteForm && (
-        <form
-          onSubmit={handleStartNewNote}
-          className="flex flex-wrap items-center gap-2 rounded-xl border border-sky-500/30 bg-sky-950/20 p-3 text-xs"
-        >
-          <input
-            type="text"
-            aria-label="New note filename"
-            placeholder="e.g. career-log.md"
-            value={newNoteName}
-            onChange={(e) => setNewNoteName(e.target.value)}
-            className="min-h-11 min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-base text-zinc-100 placeholder:text-zinc-400 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
-          />
-          <button
-            type="submit"
-            disabled={!newNoteName.trim()}
-            className="min-h-11 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-sky-400 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-40 sm:min-h-9"
-          >
-            Create Note
-          </button>
-        </form>
-      )}
-
-      {showUploadForm && (
-        <form
-          onSubmit={(e) => void handleUploadSubmit(e)}
-          className="flex flex-col gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs font-medium text-zinc-300">
-              Upload to{" "}
-              <span className="font-mono">{uploadAsTask ? "tasks/" : "notes/"}</span>
-            </div>
-            <label className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 text-xs text-zinc-200">
-              <input
-                type="checkbox"
-                checked={uploadAsTask}
-                onChange={(e) => setUploadAsTask(e.target.checked)}
-                className="h-4 w-4 accent-sky-400"
-              />
-              This is a task for an agent
-            </label>
-          </div>
-          {uploadAsTask && (
-            <p className="text-[11px] text-zinc-400">
-              Tasks are Markdown PRDs. Agents can read them but never edit them.
-            </p>
-          )}
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="file"
-              aria-label="Upload document"
-              onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
-              className="min-w-0 flex-1 text-xs text-zinc-300 file:mr-2 file:rounded-lg file:border file:border-zinc-700 file:bg-zinc-800 file:px-2.5 file:py-1.5 file:text-xs file:font-medium file:text-zinc-100"
-            />
-            <input
-              type="text"
-              aria-label="Document title"
-              placeholder="Optional title"
-              value={uploadTitle}
-              onChange={(e) => setUploadTitle(e.target.value)}
-              className="min-h-11 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-base text-zinc-100 placeholder:text-zinc-400 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:w-36 sm:text-xs"
-            />
-            <input
-              type="text"
-              aria-label="Target subfolder"
-              placeholder="Subfolder (optional)"
-              value={uploadFolder}
-              onChange={(e) => setUploadFolder(e.target.value)}
-              className="min-h-11 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-base text-zinc-100 placeholder:text-zinc-400 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:w-36 sm:text-xs"
-            />
-            <button
-              type="submit"
-              disabled={!selectedFile || isUploading}
-              className="min-h-11 rounded-lg bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-9"
-            >
-              {isUploading ? "Uploading…" : "Upload"}
-            </button>
-          </div>
-        </form>
-      )}
-
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          type="search"
-          aria-label="Search documents"
-          placeholder="Search documents and notes…"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          className="min-h-11 min-w-0 flex-1 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-base text-zinc-100 placeholder:text-zinc-400 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-10 sm:text-xs"
+      {view.kind === "editor" ? (
+        <DocumentEditorView
+          target={view.target}
+          existingPaths={existingPaths}
+          repos={repos}
+          providers={providers}
+          hasActiveSession={hasActiveSession}
+          onBack={() => {
+            setConfirmCloseWithUnsaved(false);
+            setView({ kind: "list" });
+          }}
+          onSaved={(msg) => {
+            setConfirmCloseWithUnsaved(false);
+            setStatusMessage(msg);
+            setView({ kind: "list" });
+            void loadDocuments();
+          }}
+          onOpenSession={onOpenSession}
+          onAttachToChat={onAttachToChat}
+          onDuplicateTask={(doc, taskId) => {
+            setView({
+              kind: "editor",
+              target: { kind: "duplicate-task", doc, taskId }
+            });
+          }}
+          onDirtyChange={setEditorDirty}
         />
-        <div
-          className="inline-flex rounded-xl border border-zinc-700 bg-zinc-950 p-0.5"
-          role="group"
-          aria-label="Document zone filter"
-        >
-          {(["all", "tasks", "notes"] as const).map((zoneOption) => (
-            <button
-              key={zoneOption}
-              type="button"
-              aria-pressed={zoneFilter === zoneOption}
-              onClick={() => setZoneFilter(zoneOption)}
-              className={`min-h-10 rounded-lg px-2.5 py-1 text-xs font-medium capitalize transition focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8 ${
-                zoneFilter === zoneOption
-                  ? "bg-zinc-800 text-zinc-100"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              {zoneOption}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {zoneFilter === "tasks" ? (
-        <TasksPanel repos={repos} providers={providers} onOpenSession={onOpenSession} />
       ) : (
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-2">
-        <div className="flex min-h-0 flex-col gap-2 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950/60 p-2">
-          {loadingList && documents.length === 0 ? (
-            <p className="px-2 py-4 text-xs text-zinc-400">Loading documents…</p>
-          ) : documents.length === 0 ? (
-            <p className="px-2 py-4 text-xs text-zinc-400">No documents match this filter.</p>
-          ) : (
-            documents.map((doc) => (
-              <article
-                key={doc.id}
-                className="flex flex-col gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 p-2.5 text-xs"
+        <div className="flex min-h-0 flex-1 flex-col gap-2.5">
+          {/* Top Control Bar */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="order-1 relative min-w-0 flex-1 sm:w-52 sm:flex-none">
+              <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+              <input
+                type="search"
+                aria-label="Search documents"
+                placeholder="Search…"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="min-h-10 w-full rounded-xl border border-zinc-700 bg-zinc-950 py-1 pr-7 pl-8 text-base text-zinc-100 placeholder:text-zinc-400 focus:border-sky-500 focus:outline-none sm:min-h-9 sm:text-xs"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label="Clear search"
+                  onClick={() => setSearchQuery("")}
+                  className="absolute top-1/2 right-1.5 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                >
+                  <XIcon className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+
+            <div className="order-3 flex w-full flex-wrap items-center gap-2 sm:order-2 sm:w-auto">
+              <div
+                className="inline-flex rounded-xl border border-zinc-700 bg-zinc-950 p-0.5"
+                role="group"
+                aria-label="Document filter"
               >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="truncate font-medium text-zinc-100">{doc.title}</div>
-                    <div className="truncate font-mono text-[11px] text-zinc-400 tabular-nums">
-                      {doc.relativePath} · {formatBytes(doc.sizeBytes)}
-                    </div>
-                  </div>
-                  <span
-                    className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] uppercase ${
-                      doc.zone === "tasks" || doc.zone === "originals"
-                        ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
-                        : "border-sky-500/40 bg-sky-500/15 text-sky-200"
+                {(
+                  [
+                    { id: "all", label: "All" },
+                    { id: "notes", label: "Notes" },
+                    { id: "tasks", label: "Tasks" },
+                    { id: "archived", label: "Archived" }
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-pressed={filter === item.id}
+                    onClick={() => {
+                      setFilter(item.id);
+                      if (item.id !== "tasks") {
+                        setTaskStateFilter("all");
+                      }
+                    }}
+                    className={`min-h-8 rounded-lg px-2.5 text-xs font-medium transition focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-7 ${
+                      filter === item.id
+                        ? "bg-zinc-800 text-zinc-100"
+                        : "text-zinc-400 hover:text-zinc-200"
                     }`}
                   >
-                    {doc.zone}
-                  </span>
-                </div>
-
-                {doc.snippet && (
-                  <p className="line-clamp-2 text-[11px] text-zinc-300">{doc.snippet}</p>
-                )}
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={loadingPreviewId === doc.id}
-                    onClick={() => runWithUnsavedGuard(() => void openPreview(doc))}
-                    className="min-h-10 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px] text-zinc-200 hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-50 sm:min-h-8"
-                  >
-                    {loadingPreviewId === doc.id ? "Loading…" : "Preview"}
+                    {item.label}
                   </button>
-                  {doc.zone === "notes" && isMarkdownDocument(doc) && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => runWithUnsavedGuard(() => void openNoteEditor(doc.relativePath))}
-                        className="min-h-10 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] text-sky-200 hover:bg-sky-500/25 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => runWithUnsavedGuard(() => void openNoteHistory(doc.relativePath))}
-                        className="min-h-10 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px] text-zinc-200 hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
-                      >
-                        History
-                      </button>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onAttachToChat({
-                        zone: "uploaded_documents",
-                        path: doc.relativePath,
-                        kind: "file"
-                      })
-                    }
-                    className="min-h-10 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
-                  >
-                    {hasActiveSession ? "Attach to Chat" : "Attach to Draft"}
-                  </button>
-                  {(doc.zone === "tasks" ||
-                    doc.zone === "originals" ||
-                    (doc.zone === "notes" && !isMarkdownDocument(doc))) &&
-                    (confirmDeleteId === doc.id ? (
-                      <>
-                        <button
-                          type="button"
-                          disabled={deletingId === doc.id}
-                          onClick={() => void handleConfirmDelete(doc.id)}
-                          className="min-h-10 rounded-lg bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-rose-400 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
-                        >
-                          {deletingId === doc.id ? "Deleting…" : "Confirm Delete"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="min-h-10 rounded-lg border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
-                        >
-                          Cancel
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(doc.id)}
-                        className="min-h-10 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-8"
-                      >
-                        Delete
-                      </button>
-                    ))}
-                </div>
-              </article>
-            ))
-          )}
-        </div>
-
-        <div className="flex min-h-0 flex-col gap-2 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950 p-3 text-xs">
-          {rightPaneMode === "editor" && editingNotePath ? (
-            <form
-              onSubmit={(e) => void handleSaveNoteSnapshot(e)}
-              className="flex min-h-0 flex-1 flex-col gap-2.5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <div>
-                    <div className="font-mono text-xs font-medium text-sky-200">
-                      {editingNotePath}
-                    </div>
-                    {noteCommitHash && (
-                      <div className="font-mono text-[11px] text-zinc-400">
-                        HEAD: {noteCommitHash.slice(0, 7)}
-                      </div>
-                    )}
-                  </div>
-                  {hasUnsavedNoteChanges && (
-                    <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
-                      Unsaved changes
-                    </span>
-                  )}
-                </div>
-                <div className="inline-flex rounded-lg border border-zinc-700 bg-zinc-900 p-0.5">
-                  <button
-                    type="button"
-                    aria-pressed={notePreviewTab === "write"}
-                    onClick={() => setNotePreviewTab("write")}
-                    className={`min-h-9 rounded px-2.5 py-1 text-[11px] focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-7 ${
-                      notePreviewTab === "write" ? "bg-zinc-800 text-zinc-100" : "text-zinc-400"
-                    }`}
-                  >
-                    Edit Markdown
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={notePreviewTab === "rendered"}
-                    onClick={() => setNotePreviewTab("rendered")}
-                    className={`min-h-9 rounded px-2.5 py-1 text-[11px] focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-7 ${
-                      notePreviewTab === "rendered" ? "bg-zinc-800 text-zinc-100" : "text-zinc-400"
-                    }`}
-                  >
-                    Rendered Preview
-                  </button>
-                </div>
+                ))}
               </div>
 
-              {notePreviewTab === "write" ? (
-                <textarea
-                  aria-label="Note markdown editor"
-                  rows={10}
-                  value={noteContent}
-                  onChange={(e) => setNoteContent(e.target.value)}
-                  className="min-h-40 flex-1 rounded-lg border border-zinc-700 bg-zinc-900 p-2.5 font-mono text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:text-xs"
-                />
-              ) : (
-                <div
-                  aria-label="Markdown note preview"
-                  className="min-h-40 flex-1 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-900/70 p-3"
+              {filter === "tasks" && (
+                <select
+                  aria-label="Filter by task status"
+                  value={taskStateFilter}
+                  onChange={(e) => setTaskStateFilter(e.target.value as TaskState | "all")}
+                  className="min-h-9 rounded-xl border border-zinc-700 bg-zinc-950 px-2.5 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none sm:min-h-9"
                 >
-                  <MarkdownContent content={noteContent} />
-                </div>
+                  <option value="all">All statuses</option>
+                  {(Object.keys(TASK_STATE_LABELS) as TaskState[]).map((state) => (
+                    <option key={state} value={state}>
+                      {TASK_STATE_LABELS[state]}
+                    </option>
+                  ))}
+                </select>
               )}
+            </div>
 
+            <div className="order-2 ml-auto flex shrink-0 items-center gap-1.5 sm:order-3">
+              <IconButton
+                label="New note"
+                tooltip="New note or task"
+                tone="accent"
+                onClick={() => {
+                  setErrorMessage(null);
+                  setStatusMessage(null);
+                  setView({ kind: "editor", target: { kind: "create" } });
+                }}
+              >
+                <PlusIcon />
+              </IconButton>
+              <IconButton
+                label="Upload file"
+                tooltip={showUploadForm ? "Hide upload" : "Upload file"}
+                active={showUploadForm}
+                aria-expanded={showUploadForm}
+                onClick={() => setShowUploadForm((prev) => !prev)}
+              >
+                <UploadIcon />
+              </IconButton>
+            </div>
+          </div>
+
+          {errorMessage && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200"
+            >
+              {errorMessage}
+            </div>
+          )}
+
+          {statusMessage && (
+            <div
+              role="status"
+              className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-950/35 px-3 py-1.5 text-xs text-emerald-200"
+            >
+              <span>{statusMessage}</span>
+              <button
+                type="button"
+                aria-label="Dismiss status"
+                onClick={() => setStatusMessage(null)}
+                className="text-emerald-300/70 hover:text-emerald-100"
+              >
+                <XIcon className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Collapsible Upload Strip */}
+          {showUploadForm && (
+            <form
+              onSubmit={(e) => void handleUploadSubmit(e)}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOverUpload(true);
+              }}
+              onDragLeave={() => setDragOverUpload(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOverUpload(false);
+                const dropped = e.dataTransfer.files?.[0];
+                if (dropped) {
+                  setSelectedFile(dropped);
+                }
+              }}
+              className={`flex flex-col gap-2 rounded-xl border p-3 transition animate-[panel-view-in_150ms_cubic-bezier(0.16,1,0.3,1)] ${
+                dragOverUpload
+                  ? "border-sky-400 bg-sky-950/25"
+                  : "border-zinc-800 bg-zinc-950/80"
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-zinc-300">
+                  Upload to{" "}
+                  <span className="font-mono text-zinc-100">
+                    {uploadAsTask ? "tasks/" : "notes/"}
+                  </span>{" "}
+                  <span className="text-zinc-500">(max {formatBytes(maxFileBytes)}/file)</span>
+                </div>
+                <label className="inline-flex min-h-8 cursor-pointer items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 text-xs text-zinc-200">
+                  <input
+                    type="checkbox"
+                    checked={uploadAsTask}
+                    onChange={(e) => setUploadAsTask(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-sky-400"
+                  />
+                  This is a task for an agent
+                </label>
+              </div>
               <div className="flex flex-wrap items-center gap-2">
                 <input
+                  ref={fileInputRef}
+                  type="file"
+                  aria-label="Upload document"
+                  onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
+                  className="min-w-0 flex-1 text-xs text-zinc-300 file:mr-2 file:rounded-lg file:border file:border-zinc-700 file:bg-zinc-800 file:px-2.5 file:py-1.5 file:text-xs file:font-medium file:text-zinc-100"
+                />
+                <input
                   type="text"
-                  aria-label="Snapshot commit message"
-                  placeholder="Commit snapshot message (optional)"
-                  value={noteCommitMessage}
-                  onChange={(e) => setNoteCommitMessage(e.target.value)}
-                  className="min-h-11 min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-base text-zinc-100 placeholder:text-zinc-400 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
+                  aria-label="Document title"
+                  placeholder="Optional title"
+                  value={uploadTitle}
+                  onChange={(e) => setUploadTitle(e.target.value)}
+                  className="min-h-10 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none sm:min-h-9 sm:w-36 sm:text-xs"
+                />
+                <input
+                  type="text"
+                  aria-label="Target subfolder"
+                  placeholder="Subfolder (optional)"
+                  value={uploadFolder}
+                  onChange={(e) => setUploadFolder(e.target.value)}
+                  className="min-h-10 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none sm:min-h-9 sm:w-36 sm:text-xs"
                 />
                 <button
                   type="submit"
-                  disabled={savingNote}
-                  className="min-h-11 rounded-lg bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-sky-400 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-40 sm:min-h-9"
+                  disabled={!selectedFile || isUploading}
+                  className="min-h-10 rounded-lg bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-9"
                 >
-                  {savingNote ? "Saving…" : "Save Snapshot"}
+                  {isUploading ? "Uploading…" : "Upload"}
                 </button>
               </div>
             </form>
-          ) : rightPaneMode === "history" && historyNotePath ? (
-            <div className="flex min-h-0 flex-1 flex-col gap-2.5">
-              <div className="border-b border-zinc-800 pb-2">
-                <div className="font-mono text-xs font-medium text-sky-200">
-                  Snapshot History · {historyNotePath}
-                </div>
-              </div>
+          )}
 
-              <div className="flex max-h-36 flex-col gap-1 overflow-y-auto">
-                {noteCommits.length === 0 ? (
-                  <p className="text-zinc-400">No Git snapshots recorded yet.</p>
-                ) : (
-                  noteCommits.map((commit) => {
-                    const active = commit.hash === selectedCommitHash;
-                    return (
-                      <div
-                        key={commit.hash}
-                        className={`flex items-center justify-between gap-2 rounded-lg border px-2 py-1.5 ${
-                          active
-                            ? "border-sky-500/50 bg-sky-500/15 text-sky-100"
-                            : "border-zinc-800 bg-zinc-900/60 text-zinc-300"
-                        }`}
-                      >
+          {/* Full-Panel Table / Row List */}
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-zinc-800/90 bg-zinc-950/60">
+            <div
+              aria-hidden="true"
+              className="hidden border-b border-zinc-800/80 bg-zinc-900/60 px-3 py-1.5 text-[11px] font-medium uppercase tracking-wider text-zinc-500 sm:grid sm:grid-cols-[minmax(0,1fr)_8.5rem_4rem_4.5rem_2.25rem] sm:items-center sm:gap-2"
+            >
+              <span>Item</span>
+              <span>Status</span>
+              <span className="text-right">Updated</span>
+              <span className="text-right">Size</span>
+              <span />
+            </div>
+
+            <div
+              role="list"
+              aria-label="Documents and tasks"
+              className="min-h-0 flex-1 divide-y divide-zinc-800/60 overflow-y-auto"
+            >
+              {loadingList && visibleDocuments.length === 0 ? (
+                <div className="flex flex-col gap-2 p-3" aria-label="Loading documents">
+                  {[0, 1, 2].map((idx) => (
+                    <div
+                      key={idx}
+                      className="h-12 rounded-lg bg-zinc-900/70 motion-safe:animate-pulse"
+                    />
+                  ))}
+                </div>
+              ) : visibleDocuments.length === 0 ? (
+                <div className="flex h-full flex-col items-center justify-center gap-2.5 px-4 py-12 text-center">
+                  <p className="text-xs text-zinc-400">
+                    {searchQuery || taskStateFilter !== "all"
+                      ? "No items match this search or filter."
+                      : filter === "archived"
+                        ? "No archived notes or tasks."
+                        : "Your backlog is empty. Add a note or task to get started."}
+                  </p>
+                  {!searchQuery && filter !== "archived" && (
+                    <button
+                      type="button"
+                      onClick={() => setView({ kind: "editor", target: { kind: "create" } })}
+                      className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+                    >
+                      <PlusIcon className="h-3.5 w-3.5" />
+                      Add first note
+                    </button>
+                  )}
+                </div>
+              ) : (
+                visibleDocuments.map((doc) => {
+                  const task = doc.task ?? null;
+                  const locked = task ? isTaskLocked(task.state) : false;
+                  const isBusy = busyDocId === doc.id;
+                  const isMd = isMarkdownDocument(doc);
+                  const subtitle = renderSubtitle(doc);
+
+                  return (
+                    <div key={doc.id} role="listitem" className="group flex flex-col">
+                      <div className="flex items-center gap-2 px-3 py-2.5 transition hover:bg-zinc-900/75 sm:grid sm:grid-cols-[minmax(0,1fr)_8.5rem_4rem_4.5rem_2.25rem]">
                         <button
                           type="button"
-                          onClick={() => void handleSelectCommitForDiff(commit.hash)}
-                          className="min-h-8 min-w-0 flex-1 text-left focus-visible:ring-2 focus-visible:ring-sky-400"
+                          aria-label={`Open ${doc.title}`}
+                          onClick={() => openEditorForDoc(doc)}
+                          className="flex min-w-0 flex-1 items-center gap-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:col-span-4 sm:grid sm:grid-cols-[minmax(0,1fr)_8.5rem_4rem_4.5rem] sm:items-center sm:gap-2"
                         >
-                          <span className="font-mono text-[11px] text-sky-300">
-                            {commit.shortHash}
-                          </span>{" "}
-                          <span className="truncate">{commit.message}</span>
+                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                            {task ? (
+                              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-violet-500/30 bg-violet-500/15 text-violet-200">
+                                <ZapIcon className="h-3.5 w-3.5" />
+                              </span>
+                            ) : (
+                              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900">
+                                <FileTypeIcon filename={doc.filename} />
+                              </span>
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate text-xs font-medium text-zinc-100 group-hover:text-white">
+                                  {doc.title}
+                                </span>
+                                {locked && (
+                                  <LockIcon
+                                    aria-label="Read-only"
+                                    className="h-3 w-3 shrink-0 text-zinc-400"
+                                  />
+                                )}
+                              </div>
+                              <p className="truncate text-[11px] text-zinc-400">{subtitle}</p>
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1">
+                            {task ? (
+                              <TaskStateChip state={task.state} />
+                            ) : doc.zone === "notes" && isMd ? (
+                              <span className="inline-flex shrink-0 items-center rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-200">
+                                Note
+                              </span>
+                            ) : (
+                              <span className="inline-flex shrink-0 items-center rounded-full border border-zinc-700 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] uppercase text-zinc-300">
+                                {doc.extension.replace(/^\./, "") || "File"}
+                              </span>
+                            )}
+                            {doc.archivedAt && (
+                              <span className="hidden shrink-0 items-center rounded-full border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-400 sm:inline-flex">
+                                Archived
+                              </span>
+                            )}
+                          </div>
+
+                          <span
+                            title={formatFullTimestamp(doc.updatedAt)}
+                            className="hidden text-right font-mono text-[11px] text-zinc-400 tabular-nums sm:block"
+                          >
+                            {formatRelativeTimeShort(doc.updatedAt)}
+                          </span>
+
+                          <span className="hidden text-right font-mono text-[11px] text-zinc-500 tabular-nums sm:block">
+                            {formatBytes(doc.sizeBytes)}
+                          </span>
                         </button>
-                        {confirmRevertCommit === commit.hash ? (
-                          <div className="flex items-center gap-1">
+
+                        <div className="flex shrink-0 items-center justify-end">
+                          <DocumentRowMenu
+                            doc={doc}
+                            hasActiveSession={hasActiveSession}
+                            busy={isBusy}
+                            onExecuteTask={() => void handleExecuteTask(doc)}
+                            onStopTask={() => void handleStopTask(doc)}
+                            onOpenSession={onOpenSession}
+                            onOpenEdit={() => openEditorForDoc(doc)}
+                            onPromoteNoteToTask={() => openEditorForDoc(doc, { startAsTask: true })}
+                            onOpenHistory={() => openEditorForDoc(doc, { initialTab: "history" })}
+                            onDuplicateTask={() => {
+                              if (doc.task) {
+                                setView({
+                                  kind: "editor",
+                                  target: { kind: "duplicate-task", doc, taskId: doc.task.id }
+                                });
+                              }
+                            }}
+                            onAttachToChat={() =>
+                              onAttachToChat({
+                                zone: "uploaded_documents",
+                                path: doc.relativePath,
+                                kind: "file"
+                              })
+                            }
+                            onDownload={() => triggerDownload(rawDocumentUrl(doc.id), doc.filename)}
+                            onToggleArchive={() => void handleToggleArchive(doc)}
+                            onRequestDelete={() => setConfirmDeleteId(doc.id)}
+                          />
+                        </div>
+                      </div>
+
+                      {confirmDeleteId === doc.id && (
+                        <div
+                          role="alertdialog"
+                          aria-label={`Delete ${doc.title}?`}
+                          className="mx-3 mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs text-rose-200"
+                        >
+                          <span>Delete &ldquo;{doc.title}&rdquo;?</span>
+                          <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              disabled={revertingNote}
-                              onClick={() => void handleConfirmRevertNote(commit.hash)}
-                              className="min-h-8 rounded bg-rose-500 px-2 py-0.5 text-[11px] font-semibold text-zinc-950"
+                              disabled={isBusy}
+                              onClick={() => void handleConfirmDelete(doc)}
+                              className="min-h-8 rounded-lg bg-rose-600 px-2.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
                             >
-                              {revertingNote ? "Reverting…" : "Confirm Revert"}
+                              {isBusy ? "Deleting…" : "Confirm Delete"}
                             </button>
                             <button
                               type="button"
-                              onClick={() => setConfirmRevertCommit(null)}
-                              className="min-h-8 rounded border border-zinc-700 px-1.5 py-0.5 text-[11px] text-zinc-300"
+                              disabled={isBusy}
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="min-h-8 rounded-lg border border-zinc-700 px-2.5 text-xs text-zinc-200 hover:border-zinc-500"
                             >
                               Cancel
                             </button>
                           </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmRevertCommit(commit.hash)}
-                            className="min-h-8 shrink-0 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[11px] text-rose-200 hover:bg-rose-500/25"
-                          >
-                            Revert to Snapshot
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-
-              {noteDiff && (
-                <div className="min-h-0 flex-1 overflow-auto rounded-lg border border-zinc-800 bg-zinc-900/70 p-2 font-mono text-[11px]">
-                  {(noteDiff.unifiedDiff || "(empty diff)")
-                    .split("\n")
-                    .map((line, idx) => {
-                      const tone = line.startsWith("+")
-                        ? "bg-emerald-950/50 text-emerald-200"
-                        : line.startsWith("-")
-                          ? "bg-rose-950/50 text-rose-200"
-                          : line.startsWith("@@")
-                            ? "text-sky-300"
-                            : "text-zinc-300";
-                      return (
-                        <div key={idx} className={`whitespace-pre-wrap break-words px-1 ${tone}`}>
-                          {line || " "}
                         </div>
-                      );
-                    })}
-                </div>
+                      )}
+                    </div>
+                  );
+                })
               )}
             </div>
-          ) : selectedPreview ? (
-            <>
-              <div className="border-b border-zinc-800 pb-2">
-                <div className="font-medium text-zinc-100">{selectedPreview.document.title}</div>
-                <div className="font-mono text-[11px] text-zinc-400">
-                  {selectedPreview.document.relativePath} · {selectedPreview.document.mimeType} ·{" "}
-                  {selectedPreview.document.extractionStatus}
-                </div>
-              </div>
-              {selectedPreview.isBinary ? (
-                <p className="text-zinc-400">
-                  Binary asset stored immutably ({formatBytes(selectedPreview.document.sizeBytes)}).
-                </p>
-              ) : selectedPreview.previewText.length === 0 ? (
-                <p className="text-zinc-400">No extracted plain text available.</p>
-              ) : (
-                <pre className="whitespace-pre-wrap break-words font-mono text-[11px] text-zinc-200">
-                  {selectedPreview.previewText}
-                </pre>
-              )}
-            </>
-          ) : (
-            <p className="py-6 text-center text-zinc-400">
-              Select a document to preview, or click + New Note to author a living note.
-            </p>
-          )}
+          </div>
         </div>
-      </div>
       )}
     </DrawerSheet>
   );

@@ -11,8 +11,10 @@ import {
   buildPrdTemplate,
   DEFAULT_TASK_FIELDS,
   parsePrd,
+  PRD_TEMPLATE_BODY,
   serializePrd,
   slugifyTaskTitle,
+  stripHtmlComments,
   suggestTaskAutonomy
 } from "../prdTasks.js";
 
@@ -69,12 +71,32 @@ describe("PRD front matter", () => {
     expect(parsePrd("# Idea\nSomething").fields).toEqual({ ...DEFAULT_TASK_FIELDS, title: "Idea" });
   });
 
-  it("builds a template with every section heading", () => {
+  it("builds a clean template without HTML or YAML comments", () => {
     const template = buildPrdTemplate();
     for (const heading of ["## Goal", "## Context", "## Requirements", "## Acceptance criteria", "## Out of scope"]) {
       expect(template).toContain(heading);
     }
+    expect(PRD_TEMPLATE_BODY).not.toContain("<!--");
+    expect(template).not.toContain("<!--");
+    expect(serializePrd(FIELDS, "## Goal\n")).not.toMatch(/#\s*(claude|optional|target repository|none \| screenshots)/);
     expect(parsePrd(template).fields.verify).toBe("none");
+  });
+
+  it("strips HTML comments outside fenced code blocks while preserving comments inside fences", () => {
+    const raw = [
+      "## Goal",
+      "<!-- remove this instruction -->",
+      "Ship it <!-- inline note -->.",
+      "```html",
+      "<!-- keep inside code block -->",
+      "<div>hello</div>",
+      "```"
+    ].join("\n");
+    const cleaned = stripHtmlComments(raw);
+    expect(cleaned).not.toContain("remove this instruction");
+    expect(cleaned).not.toContain("inline note");
+    expect(cleaned).toContain("Ship it .");
+    expect(cleaned).toContain("<!-- keep inside code block -->");
   });
 
   it("slugifies titles and suggests autonomy", () => {
@@ -253,6 +275,91 @@ describe("task API", () => {
         eventBus: createSessionEventBus()
       });
       expect(db.getTaskByPath("tasks/q4/plan.md")?.title).toBe(FIELDS.title);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("locks active and done tasks from edits while keeping failed and cancelled editable, supports archiving, and deletes via /api/documents/:id", async () => {
+    const { app, db } = makeApp();
+    try {
+      const created = await app.request("/api/tasks", {
+        method: "POST",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ fields: FIELDS, body: "## Goal\nImplement auth.\n" })
+      });
+      const { task } = (await created.json()) as GetTaskResponse;
+      const doc = db.getDocumentByRelativePath(task.path)!.document;
+
+      // Snippet and FTS index exclude YAML front matter
+      const listed = (await (await app.request("/api/documents", { headers: AUTH })).json()) as {
+        documents: Array<{ id: string; snippet: string | null; task?: { id: string; state: string } | null }>;
+      };
+      expect(listed.documents[0]!.task).toMatchObject({ id: task.id, state: "draft" });
+      expect(listed.documents[0]!.snippet).not.toContain("title:");
+      expect(listed.documents[0]!.snippet).toContain("Implement auth.");
+
+      // Locked when queued, running, or done
+      for (const state of ["queued", "running", "done"] as const) {
+        db.updateTaskState(task.id, { state });
+        const blockedPut = await app.request(`/api/tasks/${task.id}`, {
+          method: "PUT",
+          headers: JSON_AUTH,
+          body: JSON.stringify({ fields: FIELDS, body: "## Goal\nUpdated.\n" })
+        });
+        expect(blockedPut.status).toBe(409);
+      }
+
+      // Editable when failed or cancelled
+      for (const state of ["failed", "cancelled"] as const) {
+        db.updateTaskState(task.id, { state });
+        const okPut = await app.request(`/api/tasks/${task.id}`, {
+          method: "PUT",
+          headers: JSON_AUTH,
+          body: JSON.stringify({ fields: FIELDS, body: `## Goal\nRetry ${state}.\n` })
+        });
+        expect(okPut.status).toBe(200);
+      }
+
+      // Archive syncs documents <-> tasks and filters GET /api/documents
+      const archiveRes = await app.request(`/api/documents/${doc.id}`, {
+        method: "PATCH",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ archived: true })
+      });
+      expect(archiveRes.status).toBe(200);
+      expect(db.getTask(task.id)!.archivedAt).toBeTruthy();
+
+      const activeDocs = (await (await app.request("/api/documents", { headers: AUTH })).json()) as {
+        documents: unknown[];
+      };
+      expect(activeDocs.documents).toHaveLength(0);
+
+      const archivedDocs = (await (await app.request("/api/documents?archived=archived", { headers: AUTH })).json()) as {
+        documents: Array<{ id: string }>;
+      };
+      expect(archivedDocs.documents.map((d) => d.id)).toEqual([doc.id]);
+
+      // Unarchive via /api/tasks/:id
+      const unarchiveRes = await app.request(`/api/tasks/${task.id}`, {
+        method: "PATCH",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ archived: false })
+      });
+      expect(unarchiveRes.status).toBe(200);
+      expect(db.getDocumentById(doc.id)!.document.archivedAt).toBeNull();
+
+      // Cannot delete while running
+      db.updateTaskState(task.id, { state: "running" });
+      const busyDel = await app.request(`/api/documents/${doc.id}`, { method: "DELETE", headers: AUTH });
+      expect(busyDel.status).toBe(409);
+
+      // Deleting via /api/documents/:id deletes both document and task
+      db.updateTaskState(task.id, { state: "done" });
+      const okDel = await app.request(`/api/documents/${doc.id}`, { method: "DELETE", headers: AUTH });
+      expect(okDel.status).toBe(200);
+      expect(db.getDocumentById(doc.id)).toBeNull();
+      expect(db.getTask(task.id)).toBeNull();
     } finally {
       db.close();
     }
