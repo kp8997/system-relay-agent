@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { VerificationJobRecord } from "../../shared/chat.js";
+import type { AgentRuntime, RunTurnInput } from "../acpRuntime.js";
 import { createRelayApp } from "../app.js";
 import {
   installBuiltinSkills,
@@ -12,7 +13,13 @@ import {
 import type { ServerConfig } from "../config.js";
 import { createDatabase } from "../db.js";
 import { createSessionEventBus } from "../eventBus.js";
-import { formatVerificationMessage, resolveVerifyEnv, type ContainerSpec } from "../verification.js";
+import { createDriveClient } from "../googleDrive.js";
+import {
+  collectVerificationOutput,
+  formatVerificationMessage,
+  hasVerificationOutput,
+  VERIFY_OUTPUT_REL
+} from "../verification.js";
 
 const AUTH = { "Tailscale-User-Login": "owner@example.com" };
 const JSON_AUTH = { ...AUTH, "Content-Type": "application/json" };
@@ -25,59 +32,46 @@ afterEach(() => {
 
 const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
 
-/** Stands in for `docker run … relay-verify`: writes a report and media into --out. */
-function fakeVerifyContainer(passed = true) {
-  const calls: ContainerSpec[] = [];
-  const run = async (spec: ContainerSpec) => {
-    calls.push(spec);
-    const workdirIndex = spec.args.indexOf("-v");
-    const hostRepo = spec.args[workdirIndex + 1]!.split(":")[0]!;
-    const outRel = spec.args[spec.args.indexOf("--out") + 1]!;
-    const out = path.join(hostRepo, outRel);
-    fs.mkdirSync(out, { recursive: true });
-    fs.writeFileSync(path.join(out, "1-home-desktop.png"), PNG);
-    const video = spec.args.includes("video");
-    if (video) {
-      fs.writeFileSync(path.join(out, "2-video.webm"), Buffer.from("webm"));
+function makeScriptedRuntime(onTurn: (input: RunTurnInput, count: number) => Promise<string> | string): AgentRuntime {
+  let count = 0;
+  return {
+    async runTurn(input) {
+      count += 1;
+      const text = await onTurn(input, count);
+      await input.onDelta(text);
+      return { fullText: text };
     }
-    fs.writeFileSync(
-      path.join(out, "report.json"),
-      JSON.stringify({
-        passed,
-        steps: [
-          { name: "Typecheck", status: "passed", durationMs: 1200, detail: "" },
-          { name: "Tests", status: passed ? "passed" : "failed", durationMs: 3400, detail: passed ? "" : "1 failing test" }
-        ],
-        media: [
-          { file: "1-home-desktop.png", kind: "screenshot" },
-          ...(video ? [{ file: "2-video.webm", kind: "video" }] : [])
-        ]
-      })
-    );
-    return { code: passed ? 0 : 1, output: "" };
   };
-  return { calls, run };
 }
 
-function setup(runner: ReturnType<typeof fakeVerifyContainer>) {
+function setupApp(options: {
+  runtime?: AgentRuntime;
+  driveFetch?: typeof fetch;
+  gitHead?: (repoHostPath: string) => Promise<string | null>;
+} = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "relay-verify-"));
   tempDirs.push(base);
   const reposRoot = path.join(base, "repos");
   fs.mkdirSync(path.join(reposRoot, "intro-hub", ".git", "info"), { recursive: true });
   fs.mkdirSync(path.join(base, "context"), { recursive: true });
+  fs.mkdirSync(path.join(base, "uploaded_documents", "tasks"), { recursive: true });
   const config: ServerConfig = {
     host: "127.0.0.1",
     port: 8787,
     dbPath: ":memory:",
     reposRoot,
-    auth: { allowedTailscaleUser: "owner@example.com", isProduction: false, devAuthBypass: false, devAuthUser: "dev@local.tailnet" },
+    auth: {
+      allowedTailscaleUser: "owner@example.com",
+      isProduction: false,
+      devAuthBypass: false,
+      devAuthUser: "dev@local.tailnet"
+    },
     runtimeMode: "fake-acp",
     sandbox: {
       dockerBin: "docker",
       image: "system-relay-sandbox:latest",
       network: "system-relay-internal",
       proxyUrl: "http://relay-proxy:3128",
-      verifyProxyUrl: "http://relay-proxy:3129",
       oauthVolume: "v",
       contextRoot: path.join(base, "context"),
       uploadedDocsRoot: path.join(base, "uploaded_documents"),
@@ -91,8 +85,16 @@ function setup(runner: ReturnType<typeof fakeVerifyContainer>) {
     }
   };
   const db = createDatabase(":memory:");
-  const app = createRelayApp({ config, db, eventBus: createSessionEventBus(), verificationContainerRunner: runner.run });
-  return { app, db, reposRoot };
+  const app = createRelayApp({
+    config,
+    db,
+    runtime: options.runtime,
+    eventBus: createSessionEventBus(),
+    driveFetch: options.driveFetch,
+    driveRetryDelaysMs: [0, 0],
+    verificationGitHead: options.gitHead ?? (async () => "abcdef1234567890")
+  });
+  return { app, db, base, reposRoot };
 }
 
 async function waitForJob(db: ReturnType<typeof createDatabase>, sessionId: string): Promise<VerificationJobRecord> {
@@ -106,109 +108,154 @@ async function waitForJob(db: ReturnType<typeof createDatabase>, sessionId: stri
   throw new Error("verification didn't finish");
 }
 
-describe("verification jobs", () => {
-  it("runs in a hardened low-priority container on the verification proxy, collects media and reports to the session", async () => {
-    const container = fakeVerifyContainer(true);
-    const { app, db, reposRoot } = setup(container);
+async function readFetchBody(body: BodyInit | null | undefined): Promise<string> {
+  if (!body) return "";
+  if (typeof body === "string") return body;
+  if (body instanceof URLSearchParams) return body.toString();
+  if (body instanceof ReadableStream) {
+    return Buffer.from(await new Response(body).arrayBuffer()).toString("utf8");
+  }
+  return String(body);
+}
+
+describe("Sandbox #1 verification collector", () => {
+  it("collects manifest, screenshots, and video, ignores symlinks escaping output dir, and cleans up", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "relay-collect-"));
+    tempDirs.push(base);
+    const reposRoot = path.join(base, "repos");
+    const repoPath = path.join(reposRoot, "intro-hub");
+    const mediaRoot = path.join(base, "verification_media");
+    fs.mkdirSync(path.join(repoPath, ".git", "info"), { recursive: true });
+    const outDir = path.join(repoPath, VERIFY_OUTPUT_REL);
+    fs.mkdirSync(outDir, { recursive: true });
+
+    const secretOutside = path.join(base, "secret.png");
+    fs.writeFileSync(secretOutside, PNG);
+    fs.symlinkSync(secretOutside, path.join(outDir, "escape.png"));
+    fs.writeFileSync(path.join(outDir, "1-home-desktop.png"), PNG);
+    fs.writeFileSync(path.join(outDir, "2-flow.webm"), Buffer.from("webm-data"));
+    fs.writeFileSync(
+      path.join(outDir, "manifest.json"),
+      JSON.stringify({
+        passed: true,
+        steps: [
+          { name: "Typecheck", status: "passed", durationMs: 800, detail: "" },
+          { name: "Playwright", status: "passed", durationMs: 2400, detail: "Captured desktop + video" }
+        ],
+        media: [
+          { file: "escape.png", kind: "screenshot" },
+          { file: "1-home-desktop.png", kind: "screenshot" },
+          { file: "2-flow.webm", kind: "video" }
+        ]
+      })
+    );
+
+    const db = createDatabase(":memory:");
     try {
-      const session = db.createSession({ repoName: "intro-hub", title: "Landing" });
-      db.addMessage({ sessionId: session.id, role: "user", content: "build it" });
-      const started = await app.request(`/api/sessions/${session.id}/verify`, {
-        method: "POST",
-        headers: JSON_AUTH,
-        body: JSON.stringify({ kind: "video" })
+      const session = db.createSession({ repoName: "intro-hub", title: "Collector" });
+      expect(hasVerificationOutput(repoPath)).toBe(true);
+
+      const job = await collectVerificationOutput({
+        db,
+        reposRoot,
+        mediaRoot,
+        sessionId: session.id,
+        repoName: "intro-hub",
+        kind: "video",
+        requireMedia: true,
+        gitHead: async () => "1234567890abcdef"
       });
-      expect(started.status).toBe(202);
 
-      const job = await waitForJob(db, session.id);
-      expect(job).toMatchObject({ state: "passed", kind: "video" });
-      expect(job.media.map((m) => m.kind)).toEqual(["screenshot", "video"]);
-
-      const args = container.calls[0]!.args;
-      expect(args).toEqual(
-        expect.arrayContaining([
-          "--label",
-          "system-relay.verification=1",
-          "--label",
-          `system-relay.verification-job=${job.id}`,
-          "--read-only",
-          "--cap-drop=ALL",
-          "--cpus",
-          "1",
-          "--cpu-shares",
-          "128"
-        ])
-      );
-      // Test suites run scripts they write to the temp folder: /tmp must be executable.
-      expect(args[args.indexOf("--tmpfs") + 1]).toBe("/tmp:rw,exec,nosuid,size=1g");
-      expect(args).toContain("HTTPS_PROXY=http://relay-proxy:3129");
-      expect(args.slice(-5)).toEqual(["relay-verify", "--mode", "video", "--out", `.relay/verify/out-${job.id}`]);
-
-      // Output in the repo is cleaned up and ignored by git.
-      expect(fs.existsSync(path.join(reposRoot, "intro-hub", ".relay", "verify", `out-${job.id}`))).toBe(false);
-      const exclude = fs.readFileSync(path.join(reposRoot, "intro-hub", ".git", "info", "exclude"), "utf8");
-      expect(exclude).toContain(".relay/verify/out-*/");
-      expect(exclude).toContain(".relay/verify/node_modules");
-
-      const media = await app.request(job.media[0]!.url, { headers: AUTH });
-      expect(media.headers.get("content-type")).toBe("image/png");
-      expect(Buffer.from(await media.arrayBuffer())).toEqual(PNG);
-
-      for (let i = 0; i < 50 && db.getSession(session.id)!.messages.length < 2; i += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-      const report = db.getSession(session.id)!.messages.at(-1)!;
-      expect(report.role).toBe("assistant");
-      expect(report.content).toContain("### Verification passed");
-      expect(report.content).toContain(`![1-home-desktop.png](${job.media[0]!.url})`);
-      expect(report.content).toContain("▶ [Screen recording");
+      expect(job.state).toBe("passed");
+      expect(job.commitSha).toBe("1234567890abcdef");
+      expect(job.steps).toHaveLength(2);
+      expect(job.media.map((m) => [m.filename, m.kind])).toEqual([
+        ["1-home-desktop.png", "screenshot"],
+        ["2-flow.webm", "video"]
+      ]);
+      // Output folder removed and git-excluded.
+      expect(fs.existsSync(outDir)).toBe(false);
+      const exclude = fs.readFileSync(path.join(repoPath, ".git", "info", "exclude"), "utf8");
+      expect(exclude).toContain(".relay/verify-output/");
     } finally {
       db.close();
     }
   });
 
-  it("retains up to 8,000 trailing chars of crash output when no report.json is written", async () => {
-    const earlyPrefix = "EARLY_PREFIX_DROPPED:";
-    const midMarker = "MID_MARKER_KEPT:";
-    const endMarker = ":END_MARKER_KEPT";
-    const fullOutput = `${earlyPrefix}${"a".repeat(6000)}${midMarker}${"b".repeat(5900)}${endMarker}`;
-    expect(fullOutput.length).toBeGreaterThan(11_900);
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "relay-verify-crash-"));
-    tempDirs.push(base);
-    const reposRoot = path.join(base, "repos");
-    fs.mkdirSync(path.join(reposRoot, "intro-hub", ".git", "info"), { recursive: true });
-    const db = createDatabase(":memory:");
+  it("collects captures automatically when a manual turn writes .relay/verify-output/ and serves media via stream", async () => {
+    const { app, db, reposRoot } = setupApp({
+      runtime: makeScriptedRuntime((input) => {
+        const outDir = path.join(input.repoPath, VERIFY_OUTPUT_REL);
+        fs.mkdirSync(outDir, { recursive: true });
+        fs.writeFileSync(path.join(outDir, "desktop.png"), PNG);
+        fs.writeFileSync(path.join(outDir, "walkthrough.webm"), Buffer.from("webm-bytes"));
+        return "Verified the UI.";
+      })
+    });
     try {
-      const app = createRelayApp({
-        config: {
-          host: "127.0.0.1",
-          port: 8787,
-          dbPath: ":memory:",
-          reposRoot,
-          auth: { allowedTailscaleUser: "owner@example.com", isProduction: false, devAuthBypass: false, devAuthUser: "dev@local.tailnet" },
-          runtimeMode: "fake-acp"
-        },
-        db,
-        eventBus: createSessionEventBus(),
-        verificationContainerRunner: async () => ({ code: 137, output: fullOutput })
-      });
-      const session = db.createSession({ repoName: "intro-hub", title: "Crash test" });
-      db.addMessage({ sessionId: session.id, role: "user", content: "verify" });
+      const session = db.createSession({ repoName: "intro-hub", title: "Manual Verify" });
       const res = await app.request(`/api/sessions/${session.id}/verify`, {
         method: "POST",
         headers: JSON_AUTH,
-        body: "{}"
+        body: JSON.stringify({ kind: "video" })
       });
       expect(res.status).toBe(202);
+
+      // While the turn or collection is active, verify rejects 409 if another turn is running,
+      // and once complete the job and report land cleanly.
       const job = await waitForJob(db, session.id);
-      expect(job.state).toBe("error");
-      expect(job.error).toContain("Verification didn't produce a report (exit 137):");
-      expect(job.error).toContain(midMarker);
-      expect(job.error).toContain(endMarker);
-      expect(job.error).not.toContain(earlyPrefix);
-      const tailPayload = job.error!.slice(job.error!.indexOf(": ") + 2);
-      expect(tailPayload.length).toBe(8_000);
+      expect(job).toMatchObject({ state: "passed", kind: "video" });
+      expect(job.media.map((m) => m.kind)).toEqual(["screenshot", "video"]);
+      expect(fs.existsSync(path.join(reposRoot, "intro-hub", VERIFY_OUTPUT_REL))).toBe(false);
+
+      const mediaRes = await app.request(job.media[0]!.url, { headers: AUTH });
+      expect(mediaRes.status).toBe(200);
+      expect(mediaRes.headers.get("content-type")).toBe("image/png");
+      expect(Buffer.from(await mediaRes.arrayBuffer())).toEqual(PNG);
+
+      for (let i = 0; i < 60 && db.getSession(session.id)!.messages.length < 3; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const report = db.getSession(session.id)!.messages.at(-1)!;
+      expect(report.role).toBe("assistant");
+      expect(report.content).toContain("### Verification passed");
+      expect(report.content).toContain(`![desktop.png](${job.media[0]!.url})`);
+      expect(report.content).toContain(`▶ [Screen recording: walkthrough.webm](${job.media[1]!.url})`);
     } finally {
+      db.close();
+    }
+  });
+
+  it("returns 409 from POST /api/sessions/:id/verify when a turn is already active", async () => {
+    let releaseTurn!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    const { app, db } = setupApp({
+      runtime: makeScriptedRuntime(async () => {
+        await gate;
+        return "Done";
+      })
+    });
+    try {
+      const session = db.createSession({ repoName: "intro-hub", title: "Busy" });
+      const sendRes = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ content: "work" })
+      });
+      expect(sendRes.status).toBe(202);
+
+      const verifyRes = await app.request(`/api/sessions/${session.id}/verify`, {
+        method: "POST",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ kind: "screenshots" })
+      });
+      expect(verifyRes.status).toBe(409);
+      releaseTurn();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    } finally {
+      releaseTurn?.();
       db.close();
     }
   });
@@ -222,8 +269,18 @@ describe("verification jobs", () => {
       kind: "screenshots",
       state: "failed",
       commitSha: "abcdef1234",
-      steps: [{ name: "Tests", status: "failed", durationMs: 2000, detail: "\u001b[41m\u001b[1m FAIL \u001b[22m\u001b[49m Expected 2, got 3\u001b[39m" }],
+      steps: [
+        {
+          name: "Tests",
+          status: "failed",
+          durationMs: 2000,
+          detail: "\u001b[41m\u001b[1m FAIL \u001b[22m\u001b[49m Expected 2, got 3\u001b[39m"
+        }
+      ],
       error: null,
+      driveStatus: null,
+      driveFolderUrl: null,
+      driveError: null,
       createdAt: "",
       startedAt: "",
       endedAt: "",
@@ -233,17 +290,8 @@ describe("verification jobs", () => {
     expect(message).toContain("| Tests | **Failed** | 2.0s |");
     expect(message).toContain(" FAIL  Expected 2, got 3");
     expect(message).toContain("**Tests output**");
-    // Readable in the chat: no terminal colour codes, no raw HTML.
     expect(message).not.toContain("\u001b");
     expect(message).not.toContain("<details>");
-  });
-
-  it("only passes VERIFY_* test logins named by the repo", () => {
-    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "relay-verify-env-"));
-    tempDirs.push(repo);
-    fs.mkdirSync(path.join(repo, ".relay"));
-    fs.writeFileSync(path.join(repo, ".relay", "verify.json"), JSON.stringify({ env: ["VERIFY_USER", "GITHUB_PAT", "VERIFY_MISSING"] }));
-    expect(resolveVerifyEnv(repo, { VERIFY_USER: "demo", GITHUB_PAT: "ghp_secret" })).toEqual({ VERIFY_USER: "demo" });
   });
 
   it("installs relay-managed skills without overwriting user edits", () => {
@@ -263,81 +311,240 @@ describe("verification jobs", () => {
   });
 });
 
-describe("Google Drive upload", () => {
-  it("uploads media into system-relay-agent/agent-media/<day> <subject> with traceable names", async () => {
+describe("Google Drive publisher & diagnostics", () => {
+  it("streams uploads to system-relay-agent/agent-media/<day> <subject> with transient retry & Drive health check", async () => {
     const previous = { ...process.env };
     process.env.GOOGLE_DRIVE_CLIENT_ID = "cid";
     process.env.GOOGLE_DRIVE_CLIENT_SECRET = "secret";
     process.env.GOOGLE_DRIVE_REFRESH_TOKEN = "1//refresh";
     delete process.env.GOOGLE_DRIVE_FOLDER_ID;
-    const requests: Array<{ url: string; method: string; body?: string }> = [];
+
+    const requests: Array<{ url: string; method: string; body: string; isStream?: boolean }> = [];
     let folderSeq = 0;
+    let putAttempts = 0;
     const driveFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = init?.method ?? "GET";
-      const body = typeof init?.body === "string" ? init.body : init?.body instanceof URLSearchParams ? init.body.toString() : undefined;
-      requests.push({ url, method, body });
-      const json = (data: unknown, headers: Record<string, string> = {}) =>
-        new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json", ...headers } });
+      const isStream = init?.body instanceof ReadableStream;
+      const body = await readFetchBody(init?.body);
+      requests.push({ url, method, body, isStream });
+      const json = (data: unknown, status = 200, headers: Record<string, string> = {}) =>
+        new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json", ...headers } });
+
       if (url === "https://oauth2.googleapis.com/token") return json({ access_token: "ya29.token", expires_in: 3600 });
       if (url.startsWith("https://www.googleapis.com/drive/v3/files?q=")) return json({ files: [] });
       if (url.startsWith("https://www.googleapis.com/drive/v3/files?fields")) {
         folderSeq += 1;
         return json({ id: `folder-${folderSeq}`, webViewLink: `https://drive.google.com/drive/folders/folder-${folderSeq}` });
       }
+      if (url.startsWith("https://www.googleapis.com/drive/v3/files/folder-")) {
+        return json({ id: "folder-2", name: "agent-media", webViewLink: "https://drive.google.com/drive/folders/folder-2", trashed: false });
+      }
       if (url.startsWith("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable")) {
         return new Response(null, { status: 200, headers: { location: "https://upload.example/session-1" } });
       }
-      if (url === "https://upload.example/session-1") return json({ id: "file-1", webViewLink: "https://drive.google.com/file/d/file-1/view" });
+      if (url === "https://upload.example/session-1") {
+        putAttempts += 1;
+        if (putAttempts === 1) {
+          return new Response("temporary outage", { status: 503 });
+        }
+        return json({ id: "file-1", webViewLink: "https://drive.google.com/file/d/file-1/view" });
+      }
       return new Response("unexpected", { status: 500 });
     }) as typeof fetch;
 
-    const container = fakeVerifyContainer(true);
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "relay-drive-"));
-    tempDirs.push(base);
-    const reposRoot = path.join(base, "repos");
-    fs.mkdirSync(path.join(reposRoot, "intro-hub", ".git", "info"), { recursive: true });
-    const db = createDatabase(":memory:");
+    const { app, db } = setupApp({
+      runtime: makeScriptedRuntime((input) => {
+        const outDir = path.join(input.repoPath, VERIFY_OUTPUT_REL);
+        fs.mkdirSync(outDir, { recursive: true });
+        fs.writeFileSync(path.join(outDir, "1-home-desktop.png"), PNG);
+        return "done";
+      }),
+      driveFetch
+    });
+
     try {
-      const app = createRelayApp({
-        config: {
-          host: "127.0.0.1",
-          port: 8787,
-          dbPath: ":memory:",
-          reposRoot,
-          auth: { allowedTailscaleUser: "owner@example.com", isProduction: false, devAuthBypass: false, devAuthUser: "dev@local.tailnet" },
-          runtimeMode: "fake-acp"
-        },
-        db,
-        eventBus: createSessionEventBus(),
-        verificationContainerRunner: container.run,
-        driveFetch
-      });
       const session = db.createSession({ repoName: "intro-hub", title: "Landing page" });
-      db.addMessage({ sessionId: session.id, role: "user", content: "go" });
       await app.request(`/api/sessions/${session.id}/verify`, { method: "POST", headers: JSON_AUTH, body: "{}" });
-      await waitForJob(db, session.id);
-      for (let i = 0; i < 100 && db.getSession(session.id)!.messages.length < 2; i += 1) {
+      const job = await waitForJob(db, session.id);
+
+      for (let i = 0; i < 60 && !db.getVerificationJob(job.id)?.driveStatus; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
 
-      const folders = requests.filter((r) => r.url.startsWith("https://www.googleapis.com/drive/v3/files?fields")).map((r) => JSON.parse(r.body!).name);
-      expect(folders[0]).toBe("system-relay-agent");
-      expect(folders[1]).toBe("agent-media");
-      expect(folders[2]).toMatch(/^\d{4}-\d{2}-\d{2} Landing page$/);
-      const start = requests.find((r) => r.url.includes("uploadType=resumable"))!;
-      const meta = JSON.parse(start.body!);
-      expect(meta.name).toMatch(/^landing-page__nocommit__1-home-desktop\.png$/);
-      expect(meta.appProperties).toMatchObject({ relaySessionId: session.id });
+      const updated = db.getVerificationJob(job.id)!;
+      expect(updated.driveStatus).toBe("uploaded");
+      expect(updated.driveFolderUrl).toBe("https://drive.google.com/drive/folders/folder-3");
+      expect(updated.media[0]!.driveUrl).toBe("https://drive.google.com/file/d/file-1/view");
+      expect(putAttempts).toBe(2);
 
-      const job = db.listVerificationJobs({ sessionId: session.id })[0]!;
-      expect(job.media[0]!.driveUrl).toBe("https://drive.google.com/file/d/file-1/view");
-      const report = db.getSession(session.id)!.messages.at(-1)!.content;
-      expect(report).toContain("Saved to [Google Drive](https://drive.google.com/drive/folders/folder-3)");
-      // The Drive secrets never reach the verification container: only VERIFY_* names are forwarded.
-      const forwarded = container.calls[0]!.args.filter((_arg, i, all) => all[i - 1] === "-e");
-      expect(forwarded.some((name) => name.startsWith("GOOGLE_DRIVE"))).toBe(false);
-      expect(JSON.stringify(container.calls[0]!.args)).not.toContain("1//refresh");
+      const putReq = requests.find((r) => r.url === "https://upload.example/session-1")!;
+      expect(putReq.isStream).toBe(true);
+
+      const statusRes = await app.request("/api/verification/drive/status", { headers: AUTH });
+      expect(statusRes.status).toBe(200);
+      expect(await statusRes.json()).toMatchObject({ configured: true, ok: true });
+
+      const testRes = await app.request("/api/verification/drive/test", { method: "POST", headers: AUTH });
+      expect(testRes.status).toBe(200);
+      expect(await testRes.json()).toMatchObject({
+        configured: true,
+        ok: true,
+        folderName: "agent-media",
+        folderUrl: "https://drive.google.com/drive/folders/folder-2"
+      });
+    } finally {
+      process.env = previous;
+      db.close();
+    }
+  });
+
+  it("explains invalid_grant, drive.file GOOGLE_DRIVE_FOLDER_ID 404, and self-heals trashed auto-managed root folder", async () => {
+    const db = createDatabase(":memory:");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "relay-drive-errs-"));
+    tempDirs.push(tmp);
+    const localFile = path.join(tmp, "shot.png");
+    fs.writeFileSync(localFile, PNG);
+
+    try {
+      const invalidGrantClient = createDriveClient(
+        { clientId: "cid", clientSecret: "sec", refreshToken: "old", folderId: null },
+        db,
+        (async () =>
+          new Response(JSON.stringify({ error: "invalid_grant", error_description: "Token has been expired or revoked." }), {
+            status: 400
+          })) as typeof fetch,
+        { retryDelaysMs: [0] }
+      );
+      const grantHealth = await invalidGrantClient.healthCheck();
+      expect(grantHealth.ok).toBe(false);
+      expect(grantHealth.error).toContain("Testing mode");
+      expect(grantHealth.error).toContain("setup-relay-env.sh");
+
+      const badFolderClient = createDriveClient(
+        { clientId: "cid", clientSecret: "sec", refreshToken: "rt", folderId: "manual-folder-123" },
+        db,
+        (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url === "https://oauth2.googleapis.com/token") {
+            return new Response(JSON.stringify({ access_token: "ya29", expires_in: 3600 }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ error: { code: 404, message: "File not found" } }), { status: 404 });
+        }) as typeof fetch,
+        { retryDelaysMs: [0] }
+      );
+      const folderHealth = await badFolderClient.healthCheck();
+      expect(folderHealth.ok).toBe(false);
+      expect(folderHealth.error).toContain("drive.file scope");
+      expect(folderHealth.error).toContain("GOOGLE_DRIVE_FOLDER_ID");
+
+      // Self-healing trashed root folder when folderId is auto-managed.
+      db.setRelaySetting("drive_media_folder_id", "stale-trashed-id");
+      let createdSeq = 0;
+      const healingClient = createDriveClient(
+        { clientId: "cid", clientSecret: "sec", refreshToken: "rt", folderId: null },
+        db,
+        (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url === "https://oauth2.googleapis.com/token") {
+            return new Response(JSON.stringify({ access_token: "ya29", expires_in: 3600 }), { status: 200 });
+          }
+          if (url.includes("files/stale-trashed-id")) {
+            return new Response(JSON.stringify({ id: "stale-trashed-id", name: "agent-media", trashed: true }), { status: 200 });
+          }
+          if (url.startsWith("https://www.googleapis.com/drive/v3/files?q=")) {
+            return new Response(JSON.stringify({ files: [] }), { status: 200 });
+          }
+          if (url.startsWith("https://www.googleapis.com/drive/v3/files?fields")) {
+            createdSeq += 1;
+            const id = createdSeq === 1 ? "new-top" : "new-media";
+            return new Response(JSON.stringify({ id, webViewLink: `https://drive.google.com/drive/folders/${id}` }), { status: 200 });
+          }
+          if (url.includes("files/new-media")) {
+            return new Response(
+              JSON.stringify({ id: "new-media", name: "agent-media", webViewLink: "https://drive.google.com/drive/folders/new-media", trashed: false }),
+              { status: 200 }
+            );
+          }
+          return new Response("unexpected", { status: 500 });
+        }) as typeof fetch,
+        { retryDelaysMs: [0] }
+      );
+      const healed = await healingClient.healthCheck();
+      expect(healed).toMatchObject({ ok: true, folderId: "new-media" });
+      expect(db.getRelaySetting("drive_media_folder_id")).toBe("new-media");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("retries failed Drive uploads idempotently via POST /api/verification/jobs/:id/retry-drive", async () => {
+    const previous = { ...process.env };
+    process.env.GOOGLE_DRIVE_CLIENT_ID = "cid";
+    process.env.GOOGLE_DRIVE_CLIENT_SECRET = "secret";
+    process.env.GOOGLE_DRIVE_REFRESH_TOKEN = "1//refresh";
+    delete process.env.GOOGLE_DRIVE_FOLDER_ID;
+
+    let failDrive = true;
+    const uploadedNames: string[] = [];
+    const driveFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = await readFetchBody(init?.body);
+      if (failDrive) {
+        return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+      }
+      if (url === "https://oauth2.googleapis.com/token") {
+        return new Response(JSON.stringify({ access_token: "ya29", expires_in: 3600 }), { status: 200 });
+      }
+      if (url.startsWith("https://www.googleapis.com/drive/v3/files?q=")) {
+        return new Response(JSON.stringify({ files: [] }), { status: 200 });
+      }
+      if (url.startsWith("https://www.googleapis.com/drive/v3/files?fields")) {
+        return new Response(JSON.stringify({ id: "f1", webViewLink: "https://drive.google.com/drive/folders/f1" }), { status: 200 });
+      }
+      if (url.startsWith("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable")) {
+        uploadedNames.push((JSON.parse(body) as { name: string }).name);
+        return new Response(null, { status: 200, headers: { location: "https://upload.example/retry" } });
+      }
+      if (url === "https://upload.example/retry") {
+        return new Response(JSON.stringify({ id: "file-retry", webViewLink: "https://drive.google.com/file/d/file-retry/view" }), { status: 200 });
+      }
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+
+    const { app, db } = setupApp({
+      runtime: makeScriptedRuntime((input) => {
+        const outDir = path.join(input.repoPath, VERIFY_OUTPUT_REL);
+        fs.mkdirSync(outDir, { recursive: true });
+        fs.writeFileSync(path.join(outDir, "shot.png"), PNG);
+        return "verified";
+      }),
+      driveFetch
+    });
+
+    try {
+      const session = db.createSession({ repoName: "intro-hub", title: "Retry job" });
+      await app.request(`/api/sessions/${session.id}/verify`, { method: "POST", headers: JSON_AUTH, body: "{}" });
+      const job = await waitForJob(db, session.id);
+      for (let i = 0; i < 60 && !db.getVerificationJob(job.id)?.driveStatus; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(db.getVerificationJob(job.id)).toMatchObject({ state: "passed", driveStatus: "failed" });
+
+      failDrive = false;
+      const retryRes = await app.request(`/api/verification/jobs/${job.id}/retry-drive`, {
+        method: "POST",
+        headers: AUTH
+      });
+      expect(retryRes.status).toBe(200);
+      const retried = (await retryRes.json()) as VerificationJobRecord;
+      expect(retried.driveStatus).toBe("uploaded");
+      expect(retried.driveError).toBeNull();
+      expect(retried.media[0]!.driveUrl).toBe("https://drive.google.com/file/d/file-retry/view");
+
+      // Second retry does not re-upload already uploaded files.
+      await app.request(`/api/verification/jobs/${job.id}/retry-drive`, { method: "POST", headers: AUTH });
+      expect(uploadedNames).toHaveLength(1);
     } finally {
       process.env = previous;
       db.close();
@@ -346,33 +553,79 @@ describe("Google Drive upload", () => {
 });
 
 describe("task verification end to end", () => {
-  it("a task with verify set is done only after verification, and its media is on the task", async () => {
-    const container = fakeVerifyContainer(true);
-    const { app, db } = setup(container);
+  it("nudges once when the agent forgot .relay/verify-output/, awaits Drive upload, and stays done even if Drive fails", async () => {
+    const previous = { ...process.env };
+    process.env.GOOGLE_DRIVE_CLIENT_ID = "cid";
+    process.env.GOOGLE_DRIVE_CLIENT_SECRET = "secret";
+    process.env.GOOGLE_DRIVE_REFRESH_TOKEN = "1//refresh";
+
+    const prompts: string[] = [];
+    const { app, db } = setupApp({
+      runtime: makeScriptedRuntime((input, turnNumber) => {
+        prompts.push(input.prompt);
+        if (turnNumber === 1) {
+          // First turn forgets to save captures.
+          return "RESULT: done — built the feature";
+        }
+        // Automatic 1-shot nudge turn writes the capture.
+        const outDir = path.join(input.repoPath, VERIFY_OUTPUT_REL);
+        fs.mkdirSync(outDir, { recursive: true });
+        fs.writeFileSync(path.join(outDir, "1-home.png"), PNG);
+        return "Saved verification screenshot.";
+      }),
+      driveFetch: (async () => new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 })) as typeof fetch
+    });
+
     try {
       const created = await app.request("/api/tasks", {
         method: "POST",
         headers: JSON_AUTH,
         body: JSON.stringify({
-          fields: { title: "Landing page", agent: null, model: null, repo: "intro-hub", branch: null, context: [], labels: [], verify: "screenshots", autonomy: "ask" },
+          fields: {
+            title: "Landing page",
+            agent: null,
+            model: null,
+            repo: "intro-hub",
+            branch: null,
+            context: [],
+            labels: [],
+            verify: "screenshots",
+            autonomy: "ask"
+          },
           body: "## Goal\nBuild it.\n"
         })
       });
       const { task } = (await created.json()) as { task: { id: string } };
-      await app.request(`/api/tasks/${task.id}`, { method: "PATCH", headers: JSON_AUTH, body: JSON.stringify({ autoRun: true }) });
+      await app.request(`/api/tasks/${task.id}`, {
+        method: "PATCH",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ autoRun: true })
+      });
+
       for (let i = 0; i < 300 && !["done", "failed"].includes(db.getTask(task.id)!.state); i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
+
+      // Task prompt asked for verification; 1 nudge ran; Drive failure did NOT fail the task.
+      expect(prompts).toHaveLength(2);
+      expect(prompts[0]).toContain("Verification is enabled (`screenshots`)");
+      expect(prompts[1]).toContain(".relay/verify-output/");
       expect(db.getTask(task.id)!.state).toBe("done");
-      expect(container.calls).toHaveLength(1);
+
       const detail = (await (await app.request(`/api/tasks/${task.id}`, { headers: AUTH })).json()) as {
         verifications: VerificationJobRecord[];
         runs: Array<{ summary: string | null }>;
       };
-      expect(detail.verifications[0]).toMatchObject({ state: "passed", taskId: task.id });
+      expect(detail.verifications[0]).toMatchObject({
+        state: "passed",
+        taskId: task.id,
+        driveStatus: "failed"
+      });
+      expect(detail.verifications[0]!.driveError).toContain("invalid_grant");
       expect(detail.verifications[0]!.media[0]!.kind).toBe("screenshot");
       expect(detail.runs[0]!.summary).toContain("verified");
     } finally {
+      process.env = previous;
       db.close();
     }
   });

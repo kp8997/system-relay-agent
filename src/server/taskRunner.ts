@@ -2,6 +2,7 @@ import type { TaskRecord, TaskState } from "../shared/chat.js";
 import type { RelayDatabase } from "./db.js";
 import { formatSlashCommandLine, parseLeadingSlashCommand } from "../shared/slashCommand.js";
 import { slugifyTaskTitle } from "./prdTasks.js";
+import { buildTaskVerificationInstructions } from "./verification.js";
 
 /**
  * PRD task runner: ticked tasks run on their own, in auto sessions, with no browser attached.
@@ -125,6 +126,8 @@ export function buildTaskPrompt(task: TaskRecord, body: string): string {
   const command = parseLeadingSlashCommand(body);
   const prd = command ? command.rest : body;
   const lead = command ? [formatSlashCommandLine(command), ""] : [];
+  const verifyRules =
+    task.verify !== "none" ? [buildTaskVerificationInstructions(task.verify)] : [];
   return [
     ...lead,
     "You are working on an automated task from the user's task queue. Nobody is watching live, so work",
@@ -137,6 +140,7 @@ export function buildTaskPrompt(task: TaskRecord, body: string): string {
     "  current branch if it doesn't exist. Never commit directly to main or master.",
     "- Commit your changes with clear messages when the work is done. Don't push unless the task says so.",
     "- Stay inside the task's scope; don't touch what it marks as out of scope.",
+    ...verifyRules,
     "- End your final reply with exactly one line, either",
     "  `RESULT: done — <one-sentence summary>` or `RESULT: failed — <why it couldn't be done>`.",
     "",
@@ -272,7 +276,9 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
           } else if (latest.verify !== "none" && deps.verifyTask && !stopping.has(task.id)) {
             // Done only once verification passes; the media lands in the run history.
             const verdict = await deps.verifyTask(latest, started.sessionId);
-            if (verdict.state === "passed") {
+            if (stopping.has(task.id)) {
+              finish(task, run.id, "cancelled", {});
+            } else if (verdict.state === "passed") {
               finish(task, run.id, "done", { summary: [result?.summary, "verified"].filter(Boolean).join(" · ") });
             } else {
               finish(task, run.id, "failed", {

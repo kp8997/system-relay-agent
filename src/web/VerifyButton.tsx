@@ -8,8 +8,8 @@ export interface VerifyButtonProps {
 }
 
 /**
- * Header control: run verification for the current session's repo as a background job
- * (typecheck, tests, screenshots; video only when asked). The report arrives in the chat.
+ * Header control: asks the session agent to verify the current changes in Sandbox #1
+ * (checks, app boot with local data, Playwright screenshots/video) and uploads captures to Drive.
  */
 export function VerifyButton({ disabled = false, onVerify }: VerifyButtonProps) {
   const [open, setOpen] = useState(false);
@@ -43,7 +43,7 @@ export function VerifyButton({ disabled = false, onVerify }: VerifyButtonProps) 
     setOpen(false);
     try {
       await onVerify(kind);
-      setStatus("Verification queued. The report will appear in this chat.");
+      setStatus("Verification started. Captures and Google Drive links will appear in this chat.");
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Couldn't start verification");
     }
@@ -56,21 +56,21 @@ export function VerifyButton({ disabled = false, onVerify }: VerifyButtonProps) 
         disabled={disabled}
         aria-haspopup="menu"
         aria-expanded={open}
-        title="Typecheck, test and screenshot this repository in the background"
+        title="Run checks and Playwright verification in this session"
         onClick={() => setOpen((prev) => !prev)}
         className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-50 sm:min-h-8"
       >
         Verify
       </button>
       {open && (
-        <div role="menu" aria-label="Verify" className="absolute left-0 top-full z-30 mt-1 flex w-60 flex-col rounded-xl border border-zinc-700 bg-zinc-900 p-1 text-xs shadow-xl sm:left-auto sm:right-0">
+        <div role="menu" aria-label="Verify" className="absolute left-0 top-full z-30 mt-1 flex w-64 flex-col rounded-xl border border-zinc-700 bg-zinc-900 p-1 text-xs shadow-xl sm:left-auto sm:right-0">
           <button type="button" role="menuitem" onClick={() => void start("screenshots")} className="flex min-h-10 flex-col items-start rounded-lg px-2.5 py-1.5 text-left hover:bg-zinc-800">
             <span className="font-medium text-zinc-100">Tests + screenshots</span>
-            <span className="text-[11px] text-zinc-400">Typecheck, tests, then desktop and phone screenshots</span>
+            <span className="text-[11px] text-zinc-400">Agent runs checks, Playwright screenshots, and uploads to Drive</span>
           </button>
           <button type="button" role="menuitem" onClick={() => void start("video")} className="flex min-h-10 flex-col items-start rounded-lg px-2.5 py-1.5 text-left hover:bg-zinc-800">
             <span className="font-medium text-zinc-100">… plus screen recording</span>
-            <span className="text-[11px] text-zinc-400">Adds a video (up to 60 s, 720p); uses more CPU</span>
+            <span className="text-[11px] text-zinc-400">Also records a 720p video (up to 60 s) for Google Drive</span>
           </button>
         </div>
       )}

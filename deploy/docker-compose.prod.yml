@@ -73,9 +73,6 @@ services:
       PROXY_PROVIDERS: ${PROXY_PROVIDERS:-agy}
       # Plan 23 B2: ask the relay about other hosts (the user approves them). Empty = off.
       PROXY_RELAY_SOCKET: ${PROXY_RELAY_SOCKET-/run/relay-egress/relay.sock}
-      # Verification jobs only (Phase 13): same allowlist plus the npm registry.
-      VERIFY_PROXY_PORT: "3129"
-      VERIFY_ALLOWED_HOSTS: ${VERIFY_ALLOWED_HOSTS:-registry.npmjs.org}
     volumes:
       - egress_control:/run/relay-egress:ro
     networks:
@@ -162,10 +159,6 @@ services:
       # Task queue (Phase 13): concurrent PRD tasks (1 per repo) and their sandbox CPU.
       TASK_MAX_CONCURRENT: "${TASK_MAX_CONCURRENT:-2}"
       TASK_SANDBOX_CPUS: "${TASK_SANDBOX_CPUS:-1}"
-      # Verification jobs (Phase 13): proxy port with the npm registry, and test logins.
-      SANDBOX_VERIFY_PROXY_URL: ${SANDBOX_VERIFY_PROXY_URL:-http://relay-proxy:3129}
-      VERIFY_USER: ${VERIFY_USER:-}
-      VERIFY_PASS: ${VERIFY_PASS:-}
       # Google Drive for verification media (relay only; never forwarded to sandboxes).
       GOOGLE_DRIVE_CLIENT_ID: ${GOOGLE_DRIVE_CLIENT_ID:-}
       GOOGLE_DRIVE_CLIENT_SECRET: ${GOOGLE_DRIVE_CLIENT_SECRET:-}

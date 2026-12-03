@@ -2,7 +2,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { TaskRecord } from "../../shared/chat.js";
+import type { TaskRecord, VerificationJobRecord } from "../../shared/chat.js";
 import { TasksPanel } from "../TasksPanel.js";
 
 const now = new Date().toISOString();
@@ -185,5 +185,74 @@ describe("TasksPanel", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Remove 0123456789abcdef.png" }));
     expect(screen.queryByAltText("PRD image 0123456789abcdef.png")).toBeNull();
+  });
+
+  it("displays verification steps, Drive errors, and retries Drive upload via Retry Drive upload", async () => {
+    let verifications: VerificationJobRecord[] = [
+      {
+        id: "job-1",
+        sessionId: "sess-1",
+        taskId: "t1",
+        repoName: "intro-hub",
+        kind: "screenshots",
+        state: "passed",
+        commitSha: "abcdef1234",
+        steps: [{ name: "Playwright", status: "passed", durationMs: 1200, detail: "" }],
+        error: null,
+        driveStatus: "failed",
+        driveFolderUrl: null,
+        driveError: "Token expired (invalid_grant)",
+        createdAt: now,
+        startedAt: now,
+        endedAt: now,
+        media: [
+          {
+            id: "m-1",
+            jobId: "job-1",
+            kind: "screenshot",
+            filename: "home.png",
+            sizeBytes: 1234,
+            url: "/api/verification/media/m-1",
+            driveUrl: null,
+            createdAt: now
+          }
+        ]
+      }
+    ];
+    const t = task({ state: "done", verify: "screenshots" });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url === "/api/tasks" && method === "GET") return json({ tasks: [t] });
+      if (url === "/api/settings/agents") return json({ defaultProviderId: "claude", defaultModels: {} });
+      if (url.startsWith("/api/providers/")) return json({ providerId: "claude", availableCommands: [], modes: [], configOptions: [] });
+      if (url === "/api/skills") return json({ skills: [], skillsRootConfigured: true });
+      if (url === `/api/tasks/${t.id}` && method === "GET") return json({ task: t, body: "## Goal\nDone\n", runs: [], verifications });
+      if (url === "/api/verification/jobs/job-1/retry-drive" && method === "POST") {
+        verifications = [
+          {
+            ...verifications[0]!,
+            driveStatus: "uploaded",
+            driveFolderUrl: "https://drive.google.com/drive/folders/folder-ok",
+            driveError: null
+          }
+        ];
+        return json(verifications[0]);
+      }
+      return json({});
+    });
+
+    render(<TasksPanel repos={[{ name: "intro-hub" }]} providers={[...providers]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Landing page" }));
+
+    const verifSection = await screen.findByLabelText("Verification");
+    expect(within(verifSection).getByText("Playwright: passed")).toBeTruthy();
+    expect(within(verifSection).getByText("Token expired (invalid_grant)")).toBeTruthy();
+
+    fireEvent.click(within(verifSection).getByRole("button", { name: "Retry Drive upload" }));
+    const link = await within(verifSection).findByRole("link", { name: "Google Drive folder" });
+    expect(link).toHaveAttribute("href", "https://drive.google.com/drive/folders/folder-ok");
   });
 });

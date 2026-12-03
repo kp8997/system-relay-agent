@@ -8,64 +8,86 @@ import path from "node:path";
 
 const MARKER = "relay-managed: true";
 
-export const VERIFY_FEATURE_SKILL_VERSION = 1;
-export const RELAY_DIAGNOSTICS_SKILL_VERSION = 2;
+export const VERIFY_FEATURE_SKILL_VERSION = 2;
+export const RELAY_DIAGNOSTICS_SKILL_VERSION = 3;
 
 export const VERIFY_FEATURE_SKILL = `---
 name: verify-feature
-description: Use after finishing a user-facing change in a web app, to set up the relay's automatic verification (typecheck, tests, screenshots, optional screen recording) for the pages and flows you changed.
+description: Use after finishing a user-facing change or verification-gated task to run checks, boot the app with realistic local data, capture Playwright screenshots/video into .relay/verify-output/, and publish to Google Drive.
 relay-managed: true
 relay-version: ${VERIFY_FEATURE_SKILL_VERSION}
 ---
 
-# Verify a finished feature
+# Verify a finished feature (Sandbox #1)
 
-The relay runs verification as a background job after your turn: it installs dependencies,
-runs the typecheck and tests, then opens the app in a headless browser to take screenshots
-(and record a video when asked). You don't run the browser yourself; you describe **what to
-look at** so the evidence is meaningful.
+Verification runs **directly inside this sandbox** where Playwright, headless Chromium, your repo's custom Dockerfile, \`/toolbox\`, \`/pnpm-store\`, and \`.relay/services.json\` sidecars are already available. The relay collects everything you save in \`.relay/verify-output/\` and uploads it to Google Drive automatically.
 
-## 1. Write a spec for the pages you changed
+## 1. Run checks first
 
-Create \`.relay/verify/<feature>.spec.ts\` with Playwright Test. Keep it short (under 60 s):
+Run the project's typecheck and relevant tests before spending time booting a browser.
 
-\`\`\`ts
-import { test, expect } from "@playwright/test";
+## 2. Boot the app with realistic local data
 
-test("landing page hero and projects", async ({ page }) => {
-  await page.goto("/");                                   // baseURL is provided by the relay
-  await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
-  await page.screenshot({ path: test.info().outputPath("hero.png") });
-  await page.getByRole("link", { name: "Projects" }).click();
-  await page.screenshot({ path: test.info().outputPath("projects.png"), fullPage: true });
-});
+Choose whichever strategy fits the repo so the UI renders populated, real states (not blank/error screens):
+
+- **Ephemeral DB + seed (full-stack):** Start against a temporary SQLite DB in \`/tmp/\` (or \`.relay/services.json\` sidecar DBs such as Postgres/Redis), run migrations + a seed script (or create demo records / test login), then start the app.
+- **Mocked APIs (\`page.route()\`):** Boot the frontend or server and intercept \`**/api/...\` requests in Playwright with realistic JSON payloads (great for UI-only changes or specific edge states).
+- **Hybrid:** Run your local DB/backend for real while stubbing external SaaS APIs (OAuth, Stripe, third-party LLMs).
+
+Always tear down any server you started when done (for example in a \`try / finally\`).
+
+## 3. Capture media into \`.relay/verify-output/\`
+
+Playwright and headless Chromium are pre-installed globally (\`NODE_PATH=/usr/local/lib/node_modules\`, \`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright\`). Write a small runner script in \`/tmp/\` or run Node inline via \`createRequire\`:
+
+\`\`\`mjs
+import fs from "node:fs";
+import { createRequire } from "node:module";
+
+const requireGlobal = createRequire("/usr/local/lib/node_modules/_.js");
+const { chromium } = requireGlobal("playwright");
+
+fs.mkdirSync(".relay/verify-output", { recursive: true });
+const browser = await chromium.launch();
+try {
+  // Desktop + phone screenshots:
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  await page.goto("http://127.0.0.1:4173/");
+  await page.screenshot({ path: ".relay/verify-output/1-desktop.png", fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.screenshot({ path: ".relay/verify-output/2-mobile.png", fullPage: true });
+  await page.close();
+
+  // Optional 720p video (only when video verification was requested):
+  // const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, recordVideo: { dir: ".relay/verify-output", size: { width: 1280, height: 720 } } });
+  // ... interact, then await ctx.close();
+} finally {
+  await browser.close();
+}
 \`\`\`
 
-- Cover only what this change touched, in the order a person would use it.
-- Take a screenshot after each meaningful step, named for what it shows.
-- Assert something visible on each page, so a blank or broken page fails the check.
-- Check a phone width too when the change is responsive:
-  \`await page.setViewportSize({ width: 390, height: 844 });\`
-
-## 2. Tell the relay how to start the app (only if it needs a server)
-
-A static site (an \`index.html\`, or a \`build\` script that outputs one) is served automatically.
-For anything else, add \`.relay/verify.json\`:
+Also write \`.relay/verify-output/manifest.json\` describing the checks you ran and the captures:
 
 \`\`\`json
-{ "start": "npm run preview -- --port 4173 --host 127.0.0.1", "url": "http://127.0.0.1:4173" }
+{
+  "passed": true,
+  "summary": "Verified feature on desktop and mobile",
+  "steps": [
+    { "name": "Typecheck", "status": "passed", "durationMs": 1200, "detail": "" },
+    { "name": "Playwright capture", "status": "passed", "durationMs": 3500, "detail": "Captured desktop & mobile screenshots" }
+  ],
+  "media": [
+    { "file": "1-desktop.png", "kind": "screenshot" },
+    { "file": "2-mobile.png", "kind": "screenshot" }
+  ]
+}
 \`\`\`
 
-## 3. Logins
+## 4. Publish (automatic or explicit)
 
-Never put passwords in the repo. If a page needs a test account, list env names in
-\`.relay/verify.json\` (they must start with \`VERIFY_\`, e.g. \`"env": ["VERIFY_USER", "VERIFY_PASS"]\`)
-and read them with \`process.env.VERIFY_USER\` in the spec. The user provides the values.
-
-## 4. Commit
-
-Commit \`.relay/verify/*.spec.ts\` and \`.relay/verify.json\` with your change. Generated output
-(\`.relay/verify/out-*\`) is ignored automatically.
+- **Automatic:** When your turn ends, the relay automatically collects \`.relay/verify-output/\`, uploads media to Google Drive, posts the report, and removes \`.relay/verify-output/\`.
+- **Optional immediate publish:** Run \`relay-ctl verify publish [--video]\` if you want the Drive links returned mid-turn.
+- Never commit \`.relay/verify-output/\` or throwaway \`/tmp/\` scripts to git.
 `;
 
 export const RELAY_DIAGNOSTICS_SKILL = `---
@@ -87,7 +109,7 @@ relay-ctl verifications [--all]  # verification jobs for the active repo
 relay-ctl verification <id>      # step outputs, crash errors, and media metadata
 relay-ctl sessions [--all]       # recent sessions for the active repo
 relay-ctl session <id>           # recent messages and approval decisions
-relay-ctl verify run [--video]   # trigger verification for the active session
+relay-ctl verify publish [--video] # collect .relay/verify-output/ and upload to Google Drive
 relay-ctl task run <id>          # re-run a task in the active repo
 relay-ctl task stop <id>         # stop a running task in the active repo
 relay-ctl logs [app|proxy|verify|storage] [--tail N] [--since 15m]

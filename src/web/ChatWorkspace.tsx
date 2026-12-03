@@ -3400,6 +3400,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
 
                 {activeSession?.repoName && (
                   <VerifyButton
+                    disabled={isSending}
                     onVerify={async (kind) => {
                       await startVerification(activeSession.id, kind);
                     }}

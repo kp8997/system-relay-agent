@@ -3,6 +3,7 @@ import fs from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { serve, type ServerType } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono, type Context } from "hono";
@@ -28,6 +29,7 @@ import type {
   DocumentZone,
   GetDocumentContentResponse,
   GitCommitRequest,
+  GoogleDriveHealthStatus,
   GitFetchRequest,
   GitPullRequest,
   GitPushRequest,
@@ -76,6 +78,7 @@ import type {
   ListVerificationsResponse,
   StartVerificationRequest,
   VerificationJobRecord,
+  VerificationKind,
   TaskAutonomy,
   TaskFields,
   TaskRecord,
@@ -180,7 +183,6 @@ import {
 } from "./egressGate.js";
 import {
   createDockerSocketLogReader,
-  VERIFICATION_CONTAINER_LABEL,
   type DockerLogReader
 } from "./dockerLogs.js";
 import { collectSecretValues, createSecretRedactor } from "./redactor.js";
@@ -188,6 +190,7 @@ import {
   BROKER_ACTIONS_SESSION_GRANT,
   BROKER_ADMIN_SESSION_GRANT,
   BROKER_PROMPT_TIMEOUT_MS,
+  BrokerRequestError,
   createBrokerIdentity,
   createRelayBroker,
   DEFAULT_SANDBOX_BROKER_VOLUME,
@@ -280,13 +283,19 @@ import { createPushNotifier, type PushSendFn } from "./pushNotifier.js";
 import { createCredentialSeeder } from "./credentialSeeder.js";
 import { buildPrdTemplate, MAX_TASK_IMAGES, PRD_TEMPLATE_BODY, TASK_IMAGE_NAME } from "./prdTasks.js";
 import { installBuiltinSkills } from "./builtinSkills.js";
-import { createDriveClient, driveFileName, loadDriveConfig } from "./googleDrive.js";
 import {
-  createVerificationRunner,
+  createDriveClient,
+  loadDriveConfig,
+  verificationMediaMimeType
+} from "./googleDrive.js";
+import {
+  buildVerificationNudgePrompt,
+  buildVerificationTurnPrompt,
+  collectVerificationOutput,
+  excludeVerifyOutput,
   formatVerificationMessage,
-  resolveVerifyEnv,
-  type VerificationRunner,
-  type VerificationRunnerDeps
+  hasVerificationOutput,
+  uploadVerificationJobToDrive
 } from "./verification.js";
 import {
   createTaskRunner,
@@ -338,10 +347,12 @@ export interface RelayAppDependencies {
   terminalIdleMs?: number;
   /** Web Push sender override (tests). */
   pushSend?: PushSendFn;
-  /** Verification container runner override (tests). */
-  verificationContainerRunner?: VerificationRunnerDeps["runContainer"];
+  /** Git HEAD lookup override for verification collector (tests). */
+  verificationGitHead?: (repoHostPath: string) => Promise<string | null>;
   /** fetch override for Google Drive (tests). */
   driveFetch?: typeof fetch;
+  /** Retry backoff overrides for Google Drive (tests). */
+  driveRetryDelaysMs?: readonly number[];
   /** Host/container metrics for the Monitor tab (tests inject a fake). */
   serverMetrics?: ServerMetricsCollector;
   /** Runs agent-volume file work (plan 20); defaults to a helper container in docker-acp mode. */
@@ -771,8 +782,9 @@ function createRelayAppWithResolvedRuntime(
     githubTransport,
     skillsGitCloneImpl,
     pushSend,
-    verificationContainerRunner,
+    verificationGitHead,
     driveFetch,
+    driveRetryDelaysMs,
     serverMetrics: providedServerMetrics,
     agentStorageRunner: providedAgentStorageRunner,
     objectStore: providedObjectStore,
@@ -949,9 +961,10 @@ function createRelayAppWithResolvedRuntime(
     console.warn("[tasks] tasks/ sync failed:", error);
   }
   const taskSandboxCpus = process.env.TASK_SANDBOX_CPUS?.trim() || "1";
-  const verificationRunnerRef: { current: VerificationRunner | null } = { current: null };
   const verificationMediaRootRef = { current: "" };
   const verificationListeners = new Set<(job: VerificationJobRecord) => void>();
+  const pendingManualVerificationBySession = new Map<string, { jobId: string; kind: VerificationKind }>();
+  const publishedJobBySessionTurn = new Map<string, { jobId: string; reportNote: string }>();
   // Routes are registered before the runner exists; they reach it through this ref.
   const taskRunnerRef: { current: TaskRunner | null } = { current: null };
   const taskRunnerProxy = {
@@ -3741,6 +3754,138 @@ function createRelayAppWithResolvedRuntime(
       })
     : null;
 
+  // ---- Verification collector & Google Drive publisher (Plan 29) ------------------------
+  const verificationMediaRoot = path.join(
+    path.dirname(resolveSessionAttachmentsRoot(config)),
+    "verification_media"
+  );
+  verificationMediaRootRef.current = verificationMediaRoot;
+  const driveConfig = loadDriveConfig();
+  const driveClient = driveConfig
+    ? createDriveClient(
+        driveConfig,
+        db,
+        driveFetch ?? fetch,
+        driveRetryDelaysMs ? { retryDelaysMs: driveRetryDelaysMs } : {}
+      )
+    : null;
+  const initialDriveFolderId =
+    driveConfig?.folderId ?? (db.getRelaySetting("drive_media_folder_id")?.trim() || null);
+  let driveHealthCache: GoogleDriveHealthStatus = driveConfig
+    ? {
+        configured: true,
+        ok: true,
+        folderId: initialDriveFolderId,
+        folderName: driveConfig.folderId ? null : "agent-media",
+        folderUrl: initialDriveFolderId
+          ? `https://drive.google.com/drive/folders/${initialDriveFolderId}`
+          : null,
+        error: null,
+        checkedAt: null
+      }
+    : {
+        configured: false,
+        ok: false,
+        folderId: null,
+        folderName: null,
+        folderUrl: null,
+        error:
+          "Google Drive is not configured. Add GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, and GOOGLE_DRIVE_REFRESH_TOKEN to .env.",
+        checkedAt: null
+      };
+
+  const updateDriveHealthCache = (next: GoogleDriveHealthStatus) => {
+    const folderId =
+      next.folderId ?? driveConfig?.folderId ?? (db.getRelaySetting("drive_media_folder_id")?.trim() || null);
+    driveHealthCache = {
+      ...next,
+      folderId,
+      folderUrl:
+        next.folderUrl ?? (folderId ? `https://drive.google.com/drive/folders/${folderId}` : null)
+    };
+  };
+
+  const postVerificationReportMessage = (
+    sessionId: string,
+    job: VerificationJobRecord,
+    driveNote: string
+  ) => {
+    if (!db.getSession(sessionId)) {
+      return;
+    }
+    const content = [formatVerificationMessage(job), driveNote].filter(Boolean).join("\n\n");
+    const message = db.addMessage({ sessionId, role: "assistant", content });
+    safeAppendAndPublish(sessionId, "turn_done", { message });
+  };
+
+  const collectAndPublishVerification = async (input: {
+    sessionId: string;
+    repoName: string;
+    kind: VerificationKind;
+    taskId?: string | null;
+    existingJobId?: string | null;
+    requireMedia?: boolean;
+    postToSession?: boolean;
+  }): Promise<{ job: VerificationJobRecord; driveNote: string }> => {
+    const collected = await collectVerificationOutput({
+      db,
+      reposRoot: config.reposRoot,
+      mediaRoot: verificationMediaRoot,
+      sessionId: input.sessionId,
+      repoName: input.repoName,
+      kind: input.kind,
+      taskId: input.taskId ?? null,
+      existingJobId: input.existingJobId ?? null,
+      requireMedia: input.requireMedia,
+      gitHead: verificationGitHead
+    });
+    const driveNote = await uploadVerificationJobToDrive(collected.id, {
+      db,
+      driveClient,
+      onDriveHealth: updateDriveHealthCache
+    });
+    const updated = db.getVerificationJob(collected.id) ?? collected;
+    if (input.postToSession !== false) {
+      postVerificationReportMessage(input.sessionId, updated, driveNote);
+    }
+    verificationListeners.forEach((listener) => listener(updated));
+    return { job: updated, driveNote };
+  };
+
+  const publishVerificationFromSandbox = async (input: {
+    sessionId: string;
+    repoName: string;
+    kind: VerificationKind;
+    taskId: string | null;
+  }): Promise<VerificationJobRecord> => {
+    const repoHostPath = resolveRepoPath(config.reposRoot, input.repoName);
+    if (!hasVerificationOutput(repoHostPath)) {
+      throw new BrokerRequestError(
+        400,
+        "bad_request",
+        "No verification media found in .relay/verify-output/. Save screenshots or video there before publishing."
+      );
+    }
+    const pending = pendingManualVerificationBySession.get(input.sessionId);
+    const turnActive = activeTurns.has(input.sessionId);
+    if (pending && turnActive) {
+      pendingManualVerificationBySession.delete(input.sessionId);
+    }
+    const { job, driveNote } = await collectAndPublishVerification({
+      sessionId: input.sessionId,
+      repoName: input.repoName,
+      kind: input.kind,
+      taskId: input.taskId,
+      existingJobId: turnActive ? pending?.jobId ?? null : null,
+      requireMedia: true,
+      postToSession: !turnActive
+    });
+    if (turnActive) {
+      publishedJobBySessionTurn.set(input.sessionId, { jobId: job.id, reportNote: driveNote });
+    }
+    return job;
+  };
+
   const brokerLogs =
     providedBrokerLogReader !== undefined
       ? providedBrokerLogReader
@@ -3764,7 +3909,7 @@ function createRelayAppWithResolvedRuntime(
           promptAdminRead: promptForBrokerAdmin,
           promptAction: promptForBrokerAction,
           promptTaskEscalation: promptForTaskEscalation,
-          startVerification: (input) => verificationRunnerRef.current!.enqueue(input),
+          startVerification: publishVerificationFromSandbox,
           runTask: (taskId) => taskRunnerProxy.runAgain(taskId),
           isTaskRunning: (taskId) => taskRunnerProxy.isRunning(taskId),
           stopTask: (taskId) => taskRunnerProxy.stop(taskId),
@@ -4095,6 +4240,7 @@ function createRelayAppWithResolvedRuntime(
       // What the agent has written so far, kept as its reply if the turn is cut off.
       let streamedText = "";
       let hadOutput = false;
+      const turnOutcome: { kind: "completed" | "failed" | "cancelled" } = { kind: "failed" };
       const savePartialReply = (kind: TurnInterruption): ChatMessage | undefined => {
         if (!streamedText.trim() && !hadOutput) {
           return undefined;
@@ -4108,6 +4254,7 @@ function createRelayAppWithResolvedRuntime(
         }
       };
       const endCancelled = () => {
+        turnOutcome.kind = "cancelled";
         const restart = interruptedForRestart.has(sessionId);
         tracker.onTurnSettled("cancelled");
         const message = savePartialReply(restart ? "restart" : "cancelled");
@@ -4144,6 +4291,9 @@ function createRelayAppWithResolvedRuntime(
           await repoServices
             .prepare({ repoName: detail.session.repoName, sessionId })
             .catch((error: unknown) => console.warn("Repo services check failed", error));
+        }
+        if (resolvedRepoPath) {
+          excludeVerifyOutput(resolvedRepoPath);
         }
         const { fullText, usage } = await activeRuntime.runTurn({
           sessionId,
@@ -4516,6 +4666,7 @@ function createRelayAppWithResolvedRuntime(
           return;
         }
 
+        turnOutcome.kind = "completed";
         tracker.onTurnSettled("completed");
         const assistantMessage = db.addMessage({
           sessionId,
@@ -4573,6 +4724,55 @@ function createRelayAppWithResolvedRuntime(
         tracker.dispose();
         activeTurns.delete(sessionId);
         providerControl.invalidateQuota?.(detail.session.providerId);
+        if (detail.session.origin !== "auto") {
+          const published = publishedJobBySessionTurn.get(sessionId);
+          const pending = pendingManualVerificationBySession.get(sessionId);
+          if (published) {
+            publishedJobBySessionTurn.delete(sessionId);
+            pendingManualVerificationBySession.delete(sessionId);
+            const publishedJob = db.getVerificationJob(published.jobId);
+            if (publishedJob) {
+              postVerificationReportMessage(sessionId, publishedJob, published.reportNote);
+            }
+          } else if (pending && turnOutcome.kind !== "completed") {
+            pendingManualVerificationBySession.delete(sessionId);
+            try {
+              const failedJob = db.updateVerificationJob(pending.jobId, {
+                state: turnOutcome.kind === "cancelled" ? "error" : "failed",
+                error:
+                  turnOutcome.kind === "cancelled"
+                    ? "Verification turn was cancelled."
+                    : "Verification turn failed before completing.",
+                endedAt: new Date().toISOString()
+              });
+              if (failedJob) {
+                verificationListeners.forEach((listener) => listener(failedJob));
+              }
+            } catch {
+              // Database closed during shutdown.
+            }
+          } else if (turnOutcome.kind === "completed" && resolvedRepoPath && detail.session.repoName) {
+            if (pending) {
+              pendingManualVerificationBySession.delete(sessionId);
+              await collectAndPublishVerification({
+                sessionId,
+                repoName: detail.session.repoName,
+                kind: pending.kind,
+                taskId: detail.session.taskId ?? null,
+                existingJobId: pending.jobId,
+                requireMedia: true
+              }).catch((err: unknown) => console.warn("[verify] post-turn verification failed:", err));
+            } else if (hasVerificationOutput(resolvedRepoPath)) {
+              await collectAndPublishVerification({
+                sessionId,
+                repoName: detail.session.repoName,
+                kind: "screenshots",
+                taskId: detail.session.taskId ?? null,
+                requireMedia: false
+              }).catch((err: unknown) => console.warn("[verify] auto-collect failed:", err));
+            }
+          }
+        }
       }
     })();
 
@@ -4706,115 +4906,16 @@ function createRelayAppWithResolvedRuntime(
     return { sessionId: session.id, outcome };
   };
 
-  // ---- Verification jobs (background, one at a time, low priority) ------------------------
-  const verificationMediaRoot = path.join(
-    path.dirname(resolveSessionAttachmentsRoot(config)),
-    "verification_media"
-  );
-  const driveConfig = loadDriveConfig();
-  const driveClient = driveConfig ? createDriveClient(driveConfig, db, driveFetch ?? fetch) : null;
-
-  /** Upload a job's media to Google Drive; returns the folder link, or a note why not. */
-  const uploadVerificationMedia = async (job: VerificationJobRecord): Promise<string> => {
-    if (job.media.length === 0) {
-      return "";
-    }
-    if (!driveClient) {
-      return "_Media is kept on the relay for 14 days. Add the GOOGLE_DRIVE_* keys to .env to also save it to Google Drive._";
-    }
-    const subject = (job.taskId ? db.getTask(job.taskId)?.title : null) ?? db.getSession(job.sessionId)?.session.title ?? "session";
-    const day = (job.endedAt ?? new Date().toISOString()).slice(0, 10);
-    let folderLink = "";
-    try {
-      for (const media of job.media) {
-        const stored = db.getVerificationMedia(media.id);
-        if (!stored || !fs.existsSync(stored.localPath)) {
-          continue;
-        }
-        const uploaded = await driveClient.upload({
-          folderName: `${day} ${subject}`.slice(0, 120),
-          fileName: driveFileName(subject, job.commitSha, media.filename),
-          mimeType: media.kind === "video" ? "video/webm" : "image/png",
-          localPath: stored.localPath,
-          appProperties: {
-            relaySessionId: job.sessionId,
-            relayJobId: job.id,
-            ...(job.taskId ? { relayTaskId: job.taskId } : {}),
-            ...(job.commitSha ? { commit: job.commitSha } : {})
-          }
-        });
-        db.setVerificationMediaDrive(media.id, uploaded.fileId, uploaded.webViewLink);
-        folderLink = uploaded.folderLink;
-      }
-      return folderLink ? `Saved to [Google Drive](${folderLink}).` : "";
-    } catch (error) {
-      console.warn("[drive] upload failed:", error);
-      return `_Couldn't upload to Google Drive: ${error instanceof Error ? error.message : String(error)}. Media is kept on the relay for 14 days._`;
-    }
-  };
-
-  /** Post a finished verification to its session (after any running turn there). */
-  const postVerificationReport = async (job: VerificationJobRecord) => {
-    const driveNote = await uploadVerificationMedia(job);
-    job = db.getVerificationJob(job.id) ?? job;
-    for (let waited = 0; activeTurns.has(job.sessionId) && waited < 10 * 60_000; waited += 2_000) {
-      await new Promise((resolve) => setTimeout(resolve, 2_000));
-    }
-    if (!db.getSession(job.sessionId)) {
-      return;
-    }
-    const content = [formatVerificationMessage(job), driveNote].filter(Boolean).join("\n\n");
-    const message = db.addMessage({ sessionId: job.sessionId, role: "assistant", content });
-    safeAppendAndPublish(job.sessionId, "turn_done", { message });
-  };
-  const verificationRunner = createVerificationRunner({
-    db,
-    reposRoot: config.reposRoot,
-    mediaRoot: verificationMediaRoot,
-    runContainer: verificationContainerRunner,
-    buildContainer(job, repoHostPath, outRel) {
-      const sandbox = config.sandbox ?? loadSandboxConfig({});
-      const verifyEnv = resolveVerifyEnv(repoHostPath);
-      const proxy = sandbox.verifyProxyUrl ?? sandbox.proxyUrl;
-      const workdir = `/workspace/repos/${job.repoName}`;
-      return {
-        command: sandbox.dockerBin,
-        args: [
-          "run", "--rm", "--init",
-          "--label", VERIFICATION_CONTAINER_LABEL,
-          "--label", `system-relay.verification-job=${job.id}`,
-          "--user", `${sandbox.uid}:${sandbox.gid}`,
-          // exec: Docker mounts tmpfs noexec unless told otherwise, and test suites run scripts
-          // they write to the temp folder (as in agent sandboxes since plan 23 A).
-          "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,size=1g", "--shm-size=256m",
-          "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
-          // Low priority: one CPU at most, and the lowest CPU share when the host is busy.
-          "--memory", "3g", "--memory-swap", "3g", "--cpus", "1", "--cpu-shares", "128", "--pids-limit", "512",
-          "--network", sandbox.network,
-          "-e", "HOME=/tmp",
-          "-e", `HTTP_PROXY=${proxy}`, "-e", `HTTPS_PROXY=${proxy}`,
-          "-e", `http_proxy=${proxy}`, "-e", `https_proxy=${proxy}`,
-          "-e", "NO_PROXY=localhost,127.0.0.1", "-e", "no_proxy=localhost,127.0.0.1",
-          "-e", "npm_config_cache=/tmp/.npm",
-          ...Object.keys(verifyEnv).flatMap((name) => ["-e", name]),
-          "-v", `${repoHostPath}:${workdir}:rw`,
-          "-w", workdir,
-          sandbox.image,
-          "relay-verify", "--mode", job.kind, "--out", outRel
-        ],
-        env: { ...process.env, ...verifyEnv }
-      };
-    },
-    onFinished(job) {
-      void postVerificationReport(job).catch(() => {});
-      verificationListeners.forEach((listener) => listener(job));
-    }
-  });
-  verificationRunnerRef.current = verificationRunner;
-  verificationMediaRootRef.current = verificationMediaRoot;
+  // ---- Verification startup maintenance & task verification hook (Plan 29) ----------------
   queueMicrotask(() => {
     try {
-      verificationRunner.recover();
+      for (const stale of db.listVerificationJobs({ states: ["queued", "running"] })) {
+        db.updateVerificationJob(stale.id, {
+          state: "error",
+          error: "Verification was interrupted when the relay restarted.",
+          endedAt: new Date().toISOString()
+        });
+      }
       db.pruneBrokerAuditBefore(new Date(Date.now() - 30 * 86_400_000).toISOString());
     } catch {
       // The database may already be closed (shutdown, or an app created only briefly).
@@ -4844,27 +4945,90 @@ function createRelayAppWithResolvedRuntime(
       }
       return runPromptInSession(sessionId, prompt);
     },
-    verifyTask: (task, sessionId) =>
-      new Promise((resolve) => {
-        const job = verificationRunner.enqueue({
-          sessionId,
-          repoName: task.repo ?? "",
-          kind: task.verify === "video" ? "video" : "screenshots",
-          taskId: task.id
-        });
-        const listener = (finished: VerificationJobRecord) => {
-          if (finished.id !== job.id) {
-            return;
-          }
-          verificationListeners.delete(listener);
-          const failedStep = finished.steps.find((step) => step.status === "failed");
-          resolve({
-            state: finished.state,
-            reason: failedStep ? `${failedStep.name} failed` : finished.error
-          });
+    verifyTask: async (task, sessionId) => {
+      const repoName = task.repo ?? "";
+      const repoHostPath = resolveRepoPath(config.reposRoot, repoName);
+      const kind: VerificationKind = task.verify === "video" ? "video" : "screenshots";
+
+      const consumePublished = () => {
+        const published = publishedJobBySessionTurn.get(sessionId);
+        if (!published) {
+          return null;
+        }
+        publishedJobBySessionTurn.delete(sessionId);
+        const job = db.getVerificationJob(published.jobId);
+        if (!job) {
+          return null;
+        }
+        postVerificationReportMessage(sessionId, job, published.reportNote);
+        const failedStep = job.steps.find((step) => step.status === "failed");
+        return {
+          state: job.state,
+          reason: failedStep ? `${failedStep.name} failed` : job.error
         };
-        verificationListeners.add(listener);
-      }),
+      };
+
+      const alreadyPublished = consumePublished();
+      if (alreadyPublished) {
+        return alreadyPublished;
+      }
+
+      if (!hasVerificationOutput(repoHostPath) && activeRuntime) {
+        try {
+          const nudge = await runPromptInSession(sessionId, buildVerificationNudgePrompt(kind));
+          const nudgeOutcome = await nudge.outcome;
+          if (nudgeOutcome.kind === "cancelled") {
+            return { state: "error", reason: "Verification was cancelled." };
+          }
+          if (nudgeOutcome.kind === "error" && !hasVerificationOutput(repoHostPath)) {
+            const failedJob = db.createVerificationJob({
+              sessionId,
+              taskId: task.id,
+              repoName,
+              kind
+            });
+            db.updateVerificationJob(failedJob.id, {
+              state: "error",
+              error: nudgeOutcome.error,
+              endedAt: new Date().toISOString()
+            });
+            return { state: "error", reason: nudgeOutcome.error };
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const failedJob = db.createVerificationJob({
+            sessionId,
+            taskId: task.id,
+            repoName,
+            kind
+          });
+          db.updateVerificationJob(failedJob.id, {
+            state: "error",
+            error: message,
+            endedAt: new Date().toISOString()
+          });
+          return { state: "error", reason: message };
+        }
+      }
+
+      const publishedAfterNudge = consumePublished();
+      if (publishedAfterNudge) {
+        return publishedAfterNudge;
+      }
+
+      const { job } = await collectAndPublishVerification({
+        sessionId,
+        repoName,
+        kind,
+        taskId: task.id,
+        requireMedia: true
+      });
+      const failedStep = job.steps.find((step) => step.status === "failed");
+      return {
+        state: job.state,
+        reason: failedStep ? `${failedStep.name} failed` : job.error
+      };
+    },
     quotaResetAt: (task) =>
       providerControl.latestRateLimitReset?.(
         task.agent && providerRegistry.has(task.agent) ? task.agent : resolveDefaultProviderId()
@@ -5506,19 +5670,100 @@ function createRelayAppWithResolvedRuntime(
     if (!detail.session.repoName) {
       return c.json(errorBody("bad_request", "Verification needs a session with a repository"), 400);
     }
+    if (activeTurns.has(detail.session.id) || pendingManualVerificationBySession.has(detail.session.id)) {
+      return c.json(
+        errorBody("conflict", "A turn is already running in this session; wait for it to finish before verifying."),
+        409
+      );
+    }
     const body = await c.req.json<StartVerificationRequest>().catch(() => ({}) as StartVerificationRequest);
-    const job = verificationRunnerRef.current!.enqueue({
+    const kind: VerificationKind = body.kind === "video" ? "video" : "screenshots";
+    const repoHostPath = resolveRepoPath(config.reposRoot, detail.session.repoName);
+
+    if (hasVerificationOutput(repoHostPath)) {
+      const job = db.createVerificationJob({
+        sessionId: detail.session.id,
+        repoName: detail.session.repoName,
+        kind,
+        taskId: detail.session.taskId ?? null
+      });
+      queueMicrotask(() => {
+        void collectAndPublishVerification({
+          sessionId: detail.session.id,
+          repoName: detail.session.repoName!,
+          kind,
+          taskId: detail.session.taskId ?? null,
+          existingJobId: job.id,
+          requireMedia: true
+        }).catch((err: unknown) => console.warn("[verify] immediate collection failed:", err));
+      });
+      return c.json(job, 202);
+    }
+
+    if (!activeRuntime) {
+      return c.json(errorBody("service_unavailable", "Agent runtime is unavailable to run verification"), 503);
+    }
+
+    const job = db.createVerificationJob({
       sessionId: detail.session.id,
       repoName: detail.session.repoName,
-      kind: body.kind === "video" ? "video" : "screenshots",
+      kind,
       taskId: detail.session.taskId ?? null
     });
-    return c.json(job, 202);
+    const running =
+      db.updateVerificationJob(job.id, {
+        state: "running",
+        startedAt: new Date().toISOString()
+      }) ?? job;
+    pendingManualVerificationBySession.set(detail.session.id, { jobId: job.id, kind });
+    try {
+      await runPromptInSession(detail.session.id, buildVerificationTurnPrompt(kind));
+    } catch (error) {
+      pendingManualVerificationBySession.delete(detail.session.id);
+      const message = error instanceof Error ? error.message : String(error);
+      db.updateVerificationJob(job.id, {
+        state: "error",
+        error: message,
+        endedAt: new Date().toISOString()
+      });
+      return c.json(errorBody("internal_error", message), 500);
+    }
+    return c.json(running, 202);
   });
 
   app.get("/api/sessions/:id/verifications", (c) => {
     const payload: ListVerificationsResponse = { jobs: db.listVerificationJobs({ sessionId: c.req.param("id") }) };
     return c.json(payload);
+  });
+
+  app.get("/api/verification/drive/status", (c) => {
+    c.header("Cache-Control", "no-store");
+    return c.json(driveHealthCache);
+  });
+
+  app.post("/api/verification/drive/test", async (c) => {
+    if (!driveClient) {
+      return c.json(driveHealthCache, 200);
+    }
+    const status = await driveClient.healthCheck();
+    updateDriveHealthCache(status);
+    return c.json(driveHealthCache, 200);
+  });
+
+  app.post("/api/verification/jobs/:id/retry-drive", async (c) => {
+    const job = db.getVerificationJob(c.req.param("id"));
+    if (!job) {
+      return c.json(errorBody("not_found", "Verification job not found"), 404);
+    }
+    if (!driveClient) {
+      return c.json(errorBody("bad_request", "Google Drive is not configured in .env"), 400);
+    }
+    await uploadVerificationJobToDrive(job.id, {
+      db,
+      driveClient,
+      onDriveHealth: updateDriveHealthCache
+    });
+    return c.json(db.getVerificationJob(job.id)!, 200);
   });
 
   app.get("/api/verification/media/:id", (c) => {
@@ -5534,10 +5779,15 @@ function createRelayAppWithResolvedRuntime(
         410
       );
     }
-    return new Response(fs.readFileSync(file), {
+    const size = fs.statSync(file).size;
+    const stream = fs.createReadStream(file);
+    return new Response(
+      Readable.toWeb(stream) as unknown as ConstructorParameters<typeof Response>[0],
+      {
       status: 200,
       headers: {
-        "Content-Type": media.kind === "video" ? "video/webm" : media.filename.endsWith(".png") ? "image/png" : "image/jpeg",
+        "Content-Type": verificationMediaMimeType(media.filename, media.kind),
+        "Content-Length": String(size),
         "Cache-Control": "private, max-age=86400",
         "X-Content-Type-Options": "nosniff"
       }

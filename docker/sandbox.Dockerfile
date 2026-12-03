@@ -34,8 +34,8 @@ RUN npm install -g --no-audit --no-fund "pnpm@${PNPM_VERSION}" \
   && npm cache clean --force \
   && command -v pnpm
 
-# Verification jobs (Phase 13): Playwright with the slim headless-only Chromium, plus the
-# relay-verify runner. Browsers live in a shared, read-only path the agent user can use.
+# Verification (Plan 29): Playwright with the slim headless-only Chromium runs directly in
+# this sandbox. Browsers live in a shared, read-only path the agent user can use.
 ARG PLAYWRIGHT_VERSION=1.65.1
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN npm install -g --no-audit --no-fund "playwright@${PLAYWRIGHT_VERSION}" "@playwright/test@${PLAYWRIGHT_VERSION}" \
@@ -43,10 +43,9 @@ RUN npm install -g --no-audit --no-fund "playwright@${PLAYWRIGHT_VERSION}" "@pla
   && npm cache clean --force \
   && rm -rf /var/lib/apt/lists/* \
   && chmod -R a+rX /ms-playwright
-COPY docker/relay-verify.mjs /usr/local/bin/relay-verify
 COPY docker/relay-ctl.mjs /usr/local/bin/relay-ctl
-RUN chmod 0755 /usr/local/bin/relay-verify /usr/local/bin/relay-ctl
-# Agent-written specs import @playwright/test from the global install.
+RUN chmod 0755 /usr/local/bin/relay-ctl
+# Agent-written scripts/specs import @playwright/test or playwright from the global install.
 ENV NODE_PATH=/usr/local/lib/node_modules
 
 RUN groupadd --gid "${AGENT_GID}" relay-agent \

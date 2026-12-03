@@ -125,6 +125,18 @@ export interface BrokerResponse {
   body: unknown;
 }
 
+export class BrokerRequestError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "BrokerRequestError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 export interface RelayBrokerDeps {
   identity: BrokerIdentity;
   db: RelayDatabase;
@@ -145,7 +157,7 @@ export interface RelayBrokerDeps {
     repoName: string;
     kind: VerificationKind;
     taskId: string | null;
-  }) => VerificationJobRecord;
+  }) => VerificationJobRecord | Promise<VerificationJobRecord>;
   runTask?: (taskId: string) => TaskRecord | null;
   isTaskRunning?: (taskId: string) => boolean;
   stopTask?: (taskId: string) => Promise<TaskRecord | null>;
@@ -785,7 +797,7 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
       return respond(caller, action, 200, "admin_read", "ok", await deps.getProviders());
     }
 
-    if (method === "POST" && pathname === "/broker/verify/run") {
+    if (method === "POST" && (pathname === "/broker/verify/publish" || pathname === "/broker/verify/run")) {
       if (caller.repoName === null) {
         return respond(caller, action, 403, "repo_action", "denied", {
           error: "forbidden",
@@ -847,12 +859,12 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
       const ok = await ensureActionAuthorized(
         caller,
         "verify:run",
-        `Start verification (${kind}) for ${caller.repoName}`
+        `Publish verification (${kind}) for ${caller.repoName}`
       );
       if (!ok) {
         return respond(caller, action, 403, "repo_action", "denied", {
           error: "forbidden",
-          message: "Verification start was not approved"
+          message: "Verification publish was not approved"
         });
       }
       const recheckActive = deps.db.listVerificationJobs({
@@ -866,14 +878,25 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
           message: `Verification job ${recheckActive[0]!.id} is already ${recheckActive[0]!.state}`
         });
       }
-      recordStamp(verifyHistory, caller.session.id);
-      const job = deps.startVerification({
-        sessionId: caller.session.id,
-        repoName: caller.repoName,
-        kind,
-        taskId: caller.session.taskId ?? null
-      });
-      return respond(caller, action, 202, "repo_action", "ok", { job }, { jobId: job.id, kind });
+      try {
+        const job = await deps.startVerification({
+          sessionId: caller.session.id,
+          repoName: caller.repoName,
+          kind,
+          taskId: caller.session.taskId ?? null
+        });
+        recordStamp(verifyHistory, caller.session.id);
+        const status = pathname === "/broker/verify/publish" ? 200 : 202;
+        return respond(caller, action, status, "repo_action", "ok", { job }, { jobId: job.id, kind });
+      } catch (error) {
+        if (error instanceof BrokerRequestError) {
+          return respond(caller, action, error.status, "repo_action", error.code, {
+            error: error.code,
+            message: error.message
+          });
+        }
+        throw error;
+      }
     }
 
     if (

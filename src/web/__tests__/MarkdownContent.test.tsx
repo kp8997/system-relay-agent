@@ -58,4 +58,22 @@ describe("MarkdownContent", () => {
     expect(screen.getByText("Click me")).toBeInTheDocument();
     expect(container.querySelector("script")).toBeNull();
   });
+
+  it("allows relative /api/verification/media/<id> recording links while neutralizing other relative routes", () => {
+    const sample = [
+      "▶ [Screen recording: walkthrough.webm](/api/verification/media/media-123_abc)",
+      "",
+      "[Settings](/api/settings/agents)"
+    ].join("\n");
+
+    render(<MarkdownContent content={sample} />);
+
+    const videoLink = screen.getByRole("link", { name: "Screen recording: walkthrough.webm" });
+    expect(videoLink).toHaveAttribute("href", "/api/verification/media/media-123_abc");
+    expect(videoLink).toHaveAttribute("target", "_blank");
+    expect(videoLink).toHaveAttribute("rel", "noopener noreferrer");
+
+    expect(screen.queryByRole("link", { name: "Settings" })).not.toBeInTheDocument();
+    expect(screen.getByText("Settings")).toBeInTheDocument();
+  });
 });

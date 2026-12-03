@@ -81,6 +81,15 @@ describe("task result parsing and prompt", () => {
     // A command below the first line is ordinary PRD text.
     expect(buildTaskPrompt(record, "## Goal\n/implement").startsWith("You are working")).toBe(true);
   });
+
+  it("includes Sandbox #1 verification guidance only when verify !== none", () => {
+    const base = { ...FIELDS, id: "t", path: "tasks/x.md", autoRun: true, state: "queued" as const, attempts: 0, nextAttemptAt: null, lastError: null, createdAt: "", updatedAt: "" };
+    expect(buildTaskPrompt({ ...base, verify: "none" }, "## Goal\nShip.")).not.toContain(".relay/verify-output/");
+    const videoPrompt = buildTaskPrompt({ ...base, verify: "video" }, "## Goal\nShip.");
+    expect(videoPrompt).toContain("Verification is enabled (`video`)");
+    expect(videoPrompt).toContain(".relay/verify-output/");
+    expect(videoPrompt).toContain("screen recording");
+  });
 });
 
 describe("task runner", () => {

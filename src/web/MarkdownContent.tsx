@@ -53,6 +53,9 @@ function sanitizeHref(rawHref?: string): string | null {
   if (trimmed.startsWith("#")) {
     return trimmed;
   }
+  if (/^\/api\/verification\/media\/[A-Za-z0-9_-]+$/.test(trimmed)) {
+    return trimmed;
+  }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:") {
@@ -194,11 +197,14 @@ function AnchorRenderer({ href, children }: { href?: string; children: ReactNode
   if (!safeHref) {
     return <span className="text-zinc-300">{children}</span>;
   }
-  const external = safeHref.startsWith("http:") || safeHref.startsWith("https:");
+  const openInNewTab =
+    safeHref.startsWith("http:") ||
+    safeHref.startsWith("https:") ||
+    safeHref.startsWith("/api/verification/media/");
   return (
     <a
       href={safeHref}
-      {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
+      {...(openInNewTab ? { target: "_blank", rel: "noopener noreferrer" } : {})}
       className="text-sky-400 underline decoration-sky-400/50 underline-offset-2 transition hover:text-sky-300"
     >
       {children}

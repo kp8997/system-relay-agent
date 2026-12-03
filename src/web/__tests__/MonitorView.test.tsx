@@ -5,7 +5,7 @@ import path from "node:path";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createRelayApp } from "../../server/app.js";
+import { createRelayApp, type RelayAppDependencies } from "../../server/app.js";
 import { loadStorageConfig, type ServerConfig } from "../../server/config.js";
 import { createFsObjectStore, type ObjectStore } from "../../server/storage/objectStore.js";
 import { createDatabase } from "../../server/db.js";
@@ -46,7 +46,11 @@ afterEach(() => {
   }
 });
 
-function wire(objectStore: ObjectStore | null = null, extraConfig: Partial<ServerConfig> = {}) {
+function wire(
+  objectStore: ObjectStore | null = null,
+  extraConfig: Partial<ServerConfig> = {},
+  extraDeps: Partial<RelayAppDependencies> = {}
+) {
   const reposRoot = fs.mkdtempSync(path.join(os.tmpdir(), "relay-monitor-"));
   tempDirs.push(reposRoot);
   fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
@@ -64,7 +68,8 @@ function wire(objectStore: ObjectStore | null = null, extraConfig: Partial<Serve
     config: objectStore ? { ...config, storage: { ...loadStorageConfig({}), backend: "fs" } } : config,
     db,
     serverMetrics: { snapshot: async () => snapshot },
-    objectStore
+    objectStore,
+    ...extraDeps
   });
   const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -232,6 +237,55 @@ describe("Relay access card (plan 28 C)", () => {
       expect(db.hasBrokerGrant("alpha", "admin_read")).toBe(false);
     } finally {
       db.close();
+    }
+  });
+});
+
+describe("Google Drive card (plan 29)", () => {
+  it("shows unconfigured guidance when GOOGLE_DRIVE_* keys are absent and tests connection when configured", async () => {
+    const { db } = wire();
+    try {
+      window.localStorage.setItem("relay.appTab", "monitor");
+      render(<App />);
+      const card = await screen.findByRole("region", { name: "Google Drive" });
+      expect(await within(card).findByText(/Not configured/)).toBeInTheDocument();
+    } finally {
+      db.close();
+    }
+    cleanup();
+
+    const prevEnv = { ...process.env };
+    process.env.GOOGLE_DRIVE_CLIENT_ID = "cid";
+    process.env.GOOGLE_DRIVE_CLIENT_SECRET = "sec";
+    process.env.GOOGLE_DRIVE_REFRESH_TOKEN = "rt";
+    delete process.env.GOOGLE_DRIVE_FOLDER_ID;
+    const { db: db2 } = wire(null, {}, {
+      driveFetch: (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "https://oauth2.googleapis.com/token") {
+          return new Response(JSON.stringify({ access_token: "ya29", expires_in: 3600 }), { status: 200 });
+        }
+        if (url.startsWith("https://www.googleapis.com/drive/v3/files?q=")) {
+          return new Response(JSON.stringify({ files: [{ id: "f-media", webViewLink: "https://drive.google.com/drive/folders/f-media" }] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({ id: "f-media", name: "agent-media", webViewLink: "https://drive.google.com/drive/folders/f-media", trashed: false }),
+          { status: 200 }
+        );
+      }) as typeof fetch
+    });
+    try {
+      const user = userEvent.setup();
+      window.localStorage.setItem("relay.appTab", "monitor");
+      render(<App />);
+      const card = await screen.findByRole("region", { name: "Google Drive" });
+      const testBtn = await within(card).findByRole("button", { name: "Test connection" });
+      await user.click(testBtn);
+      const link = await within(card).findByRole("link", { name: "agent-media" });
+      expect(link).toHaveAttribute("href", "https://drive.google.com/drive/folders/f-media");
+    } finally {
+      process.env = prevEnv;
+      db2.close();
     }
   });
 });

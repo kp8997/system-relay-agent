@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { ServerMetricsResponse } from "../shared/serverMetrics.js";
 import type { StorageStatusResponse } from "../shared/storage.js";
-import type { BrokerGrant, EgressHostGrant, ListBrokerGrantsResponse } from "../shared/chat.js";
+import type { BrokerGrant, EgressHostGrant, GoogleDriveHealthStatus, ListBrokerGrantsResponse } from "../shared/chat.js";
 
 /**
  * Monitor tab: the host's CPU, memory, disks and per-container usage, like a glance at htop.
@@ -539,6 +539,89 @@ function BackupsCard() {
   );
 }
 
+function GoogleDriveCard() {
+  const [status, setStatus] = useState<GoogleDriveHealthStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const response = await fetch("/api/verification/drive/status", { headers: { Accept: "application/json" } });
+      if (!response.ok) throw new Error(`Google Drive status failed (${response.status})`);
+      setStatus((await response.json()) as GoogleDriveHealthStatus);
+      setError(null);
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : "Google Drive status is unavailable.");
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const testConnection = async () => {
+    setTesting(true);
+    setError(null);
+    try {
+      const response = await fetch("/api/verification/drive/test", { method: "POST" });
+      if (!response.ok) throw new Error(`Google Drive test failed (${response.status})`);
+      setStatus((await response.json()) as GoogleDriveHealthStatus);
+    } catch (testError) {
+      setError(testError instanceof Error ? testError.message : "Google Drive test failed.");
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  return (
+    <Card title="Google Drive">
+      {!status ? (
+        <p className="text-xs text-zinc-500">{error ?? "Loading…"}</p>
+      ) : !status.configured ? (
+        <p className="text-xs text-zinc-500">
+          Not configured. Add <code className="text-zinc-300">GOOGLE_DRIVE_CLIENT_ID</code>,{" "}
+          <code className="text-zinc-300">GOOGLE_DRIVE_CLIENT_SECRET</code>, and{" "}
+          <code className="text-zinc-300">GOOGLE_DRIVE_REFRESH_TOKEN</code> to <code className="text-zinc-300">.env</code>{" "}
+          to back up verification screenshots and recordings to Google Drive.
+        </p>
+      ) : (
+        <div className="flex flex-col gap-3 text-xs">
+          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">
+            <dt className="text-zinc-500">Status</dt>
+            <dd className={status.ok ? "text-emerald-300" : "text-rose-300"}>
+              {status.ok ? "Connected" : "Error"}
+            </dd>
+            <dt className="text-zinc-500">Folder</dt>
+            <dd className="min-w-0 truncate text-zinc-200">
+              {status.folderUrl ? (
+                <a href={status.folderUrl} target="_blank" rel="noreferrer" className="text-sky-300 hover:underline">
+                  {status.folderName ?? "agent-media"}
+                </a>
+              ) : (
+                status.folderName ?? "system-relay-agent/agent-media (created on first upload)"
+              )}
+            </dd>
+            <dt className="text-zinc-500">Last checked</dt>
+            <dd className="text-zinc-200">{status.checkedAt ? formatWhen(status.checkedAt) : "Not tested yet"}</dd>
+          </dl>
+          {status.error && <p role="alert" className="text-rose-300">{status.error}</p>}
+          {error && <p role="alert" className="text-rose-300">{error}</p>}
+          <div>
+            <button
+              type="button"
+              onClick={() => void testConnection()}
+              disabled={testing}
+              className="rounded-lg border border-zinc-700 px-3 py-1.5 font-medium text-zinc-100 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {testing ? "Testing…" : "Test connection"}
+            </button>
+          </div>
+        </div>
+      )}
+    </Card>
+  );
+}
+
 export function MonitorView() {
   const [state, setState] = useState<MetricsState>({ kind: "loading" });
   const controllerRef = useRef<AbortController | null>(null);
@@ -622,6 +705,7 @@ export function MonitorView() {
         </>
       )}
       <BackupsCard />
+      <GoogleDriveCard />
       <AllowedHostsCard />
       <RelayAccessCard />
       <RepoImagesCard />

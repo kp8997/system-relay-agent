@@ -59,6 +59,7 @@ import {
   type TaskRunRecord,
   type TaskState,
   type TaskVerify,
+  type VerificationDriveStatus,
   type VerificationJobRecord,
   type VerificationKind,
   type VerificationMediaRecord,
@@ -364,7 +365,15 @@ export interface RelayDatabase {
   updateTaskState(id: string, patch: TaskStatePatch): TaskRecord | null;
   deleteTask(id: string): boolean;
   createVerificationJob(input: { sessionId: string; taskId: string | null; repoName: string; kind: VerificationKind }): VerificationJobRecord;
-  updateVerificationJob(id: string, patch: Partial<Pick<VerificationJobRecord, "state" | "commitSha" | "steps" | "error" | "startedAt" | "endedAt">>): VerificationJobRecord | null;
+  updateVerificationJob(
+    id: string,
+    patch: Partial<
+      Pick<
+        VerificationJobRecord,
+        "state" | "commitSha" | "steps" | "error" | "driveStatus" | "driveFolderUrl" | "driveError" | "startedAt" | "endedAt"
+      >
+    >
+  ): VerificationJobRecord | null;
   getVerificationJob(id: string): VerificationJobRecord | null;
   listVerificationJobs(filter: {
     sessionId?: string;
@@ -884,6 +893,9 @@ const AUXILIARY_TABLES_SQL = `
     commit_sha TEXT,
     steps_json TEXT NOT NULL DEFAULT '[]',
     error TEXT,
+    drive_status TEXT,
+    drive_folder_url TEXT,
+    drive_error TEXT,
     created_at TEXT NOT NULL,
     started_at TEXT,
     ended_at TEXT
@@ -1995,6 +2007,22 @@ function ensureSessionV11Columns(db: Database.Database): void {
   upgrade();
 }
 
+function ensureVerificationJobColumns(db: Database.Database): void {
+  const columns = getColumnNames(db, "verification_jobs");
+  const upgrade = db.transaction(() => {
+    if (!columns.has("drive_status")) {
+      db.exec("ALTER TABLE verification_jobs ADD COLUMN drive_status TEXT;");
+    }
+    if (!columns.has("drive_folder_url")) {
+      db.exec("ALTER TABLE verification_jobs ADD COLUMN drive_folder_url TEXT;");
+    }
+    if (!columns.has("drive_error")) {
+      db.exec("ALTER TABLE verification_jobs ADD COLUMN drive_error TEXT;");
+    }
+  });
+  upgrade();
+}
+
 function initializeOrMigrateSchema(db: Database.Database): void {
   const hasSessions = tableExists(db, "sessions");
   const version = getSchemaVersion(db);
@@ -2041,6 +2069,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     db.exec(AUXILIARY_TABLES_SQL);
     ensureDocumentsTasksZone(db);
     ensureSessionV11Columns(db);
+    ensureVerificationJobColumns(db);
     db.pragma("foreign_keys = ON");
     return;
   }
@@ -2105,6 +2134,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
 
     db.exec(`${AUXILIARY_TABLES_SQL}`);
     ensureDocumentsTasksZone(db);
+    ensureVerificationJobColumns(db);
 
     const turnUsageColumns = getColumnNames(db, "turn_usage");
     if (!turnUsageColumns.has("message_id")) {
@@ -2209,6 +2239,13 @@ export function createDatabase(dbPath: string): RelayDatabase {
     INSERT INTO relay_settings (key, value) VALUES (?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `);
+  const VALID_DRIVE_STATUSES: ReadonlySet<string> = new Set([
+    "not_configured",
+    "uploaded",
+    "partial",
+    "failed",
+    "skipped"
+  ]);
   const fetchVerificationJob = (id: string): VerificationJobRecord | null => {
     const row = db.prepare("SELECT * FROM verification_jobs WHERE id = ?").get(id) as
       | {
@@ -2221,6 +2258,9 @@ export function createDatabase(dbPath: string): RelayDatabase {
           commit_sha: string | null;
           steps_json: string;
           error: string | null;
+          drive_status: string | null;
+          drive_folder_url: string | null;
+          drive_error: string | null;
           created_at: string;
           started_at: string | null;
           ended_at: string | null;
@@ -2239,6 +2279,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
     const media = (
       db.prepare("SELECT * FROM verification_media WHERE job_id = ? ORDER BY created_at, filename").all(id) as VerificationMediaRow[]
     ).map(mapVerificationMediaRow);
+    const driveStatus =
+      row.drive_status && VALID_DRIVE_STATUSES.has(row.drive_status)
+        ? (row.drive_status as VerificationDriveStatus)
+        : null;
     return {
       id: row.id,
       sessionId: row.session_id,
@@ -2249,6 +2293,9 @@ export function createDatabase(dbPath: string): RelayDatabase {
       commitSha: row.commit_sha,
       steps,
       error: row.error,
+      driveStatus,
+      driveFolderUrl: row.drive_folder_url ?? null,
+      driveError: row.drive_error ?? null,
       createdAt: row.created_at,
       startedAt: row.started_at,
       endedAt: row.ended_at,
@@ -3818,12 +3865,15 @@ export function createDatabase(dbPath: string): RelayDatabase {
         return null;
       }
       db.prepare(
-        "UPDATE verification_jobs SET state = ?, commit_sha = ?, steps_json = ?, error = ?, started_at = ?, ended_at = ? WHERE id = ?"
+        "UPDATE verification_jobs SET state = ?, commit_sha = ?, steps_json = ?, error = ?, drive_status = ?, drive_folder_url = ?, drive_error = ?, started_at = ?, ended_at = ? WHERE id = ?"
       ).run(
         patch.state ?? current.state,
         patch.commitSha !== undefined ? patch.commitSha : current.commitSha,
         JSON.stringify(patch.steps ?? current.steps),
         patch.error !== undefined ? patch.error : current.error,
+        patch.driveStatus !== undefined ? patch.driveStatus : current.driveStatus,
+        patch.driveFolderUrl !== undefined ? patch.driveFolderUrl : current.driveFolderUrl,
+        patch.driveError !== undefined ? patch.driveError : current.driveError,
         patch.startedAt !== undefined ? patch.startedAt : current.startedAt,
         patch.endedAt !== undefined ? patch.endedAt : current.endedAt,
         id
