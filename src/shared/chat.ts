@@ -1181,6 +1181,8 @@ export interface UploadDocumentResponse {
   totalBytes: number;
   maxFileBytes: number;
   maxTotalBytes: number;
+  /** Attached images when uploading a .md note or task alongside images. */
+  images?: Array<NoteImageRef | TaskImageRef>;
 }
 
 export interface GetDocumentContentResponse {
@@ -1204,17 +1206,32 @@ export interface NoteCommitEntry {
   date: string;
 }
 
+export interface NoteImageRef {
+  /** Content-hash file name in notes/_images/, e.g. "3f2a9c0d1e4b5a67.png". */
+  name: string;
+  url: string;
+  sizeBytes?: number;
+}
+
+export interface UploadNoteImageResponse {
+  image: NoteImageRef;
+}
+
 export interface NoteRecordResponse {
   document: DocumentRecord;
   content: string;
   commitHash: string;
   commits: NoteCommitEntry[];
+  /** Images attached to this note (stored in notes/_images/). */
+  images?: NoteImageRef[];
 }
 
 export interface SaveNoteRequest {
   content: string;
   title?: string;
   commitMessage?: string;
+  /** Attached image names (NoteImageRef.name), at most MAX_IMAGES_PER_MESSAGE. */
+  images?: string[];
 }
 
 export interface SaveNoteResponse {
@@ -1222,6 +1239,8 @@ export interface SaveNoteResponse {
   content: string;
   commitHash: string;
   changed: boolean;
+  /** Attached images persisted with the note. */
+  images?: NoteImageRef[];
 }
 
 export interface NoteHistoryResponse {
@@ -1247,6 +1266,8 @@ export interface RevertNoteResponse {
   content: string;
   commitHash: string;
   commits: NoteCommitEntry[];
+  /** Attached images from the reverted snapshot. */
+  images?: NoteImageRef[];
 }
 
 export interface GitHubBrokerStatusResponse {

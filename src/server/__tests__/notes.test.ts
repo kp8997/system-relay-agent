@@ -4,13 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
+  GetTaskResponse,
   ListDocumentsResponse,
   NoteDiffResponse,
   NoteHistoryResponse,
   NoteRecordResponse,
   RevertNoteResponse,
   SaveNoteResponse,
-  SessionEvent
+  SessionEvent,
+  UploadDocumentResponse,
+  UploadNoteImageResponse
 } from "../../shared/chat.js";
 import { createRelayApp } from "../app.js";
 import { loadSandboxConfig, type ServerConfig } from "../config.js";
@@ -18,7 +21,9 @@ import { createDatabase } from "../db.js";
 import {
   computeProposedNoteDiff,
   NoteError,
-  saveLivingNote
+  parseNoteFrontMatterImages,
+  saveLivingNote,
+  serializeNoteWithImages
 } from "../notes.js";
 import { buildDockerSandboxArgs } from "../sandboxLauncher.js";
 
@@ -424,6 +429,194 @@ describe("Living Markdown Notes (notes/), Git snapshots, and Tier-2 AI Diff Appr
       expect(fs.readFileSync(path.join(uploadedDocsRoot, "notes", "career-log.md"), "utf8")).toBe(
         "# Career Log\n- Before denied edit\n"
       );
+    } finally {
+      db.close();
+    }
+  });
+});
+
+// A valid 1x1 PNG for note/task image upload integration tests.
+const PNG_1PX = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64"
+);
+
+describe("Living Note images (notes/_images/)", () => {
+  it("uploads and serves note images, persists them in front matter cleanly, keeps FTS clean, and reverts snapshots", async () => {
+    const baseDir = makeTempDir("relay-note-images-");
+    const reposRoot = path.join(baseDir, "repos");
+    const uploadedDocsRoot = path.join(baseDir, "uploaded_documents");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    fs.mkdirSync(uploadedDocsRoot, { recursive: true });
+
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config: createTestConfig(reposRoot, uploadedDocsRoot), db });
+
+    try {
+      // Non-image rejected
+      const badMime = await app.request("/api/documents/notes/images", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "text/plain", "X-Filename": "not-image.txt" },
+        body: "plain"
+      });
+      expect(badMime.status).toBe(400);
+
+      // Reserved _images folder rejected for Markdown note paths
+      const reservedRes = await app.request("/api/documents/notes/_images/bad.md", {
+        method: "PUT",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "# nope\n" })
+      });
+      expect(reservedRes.status).toBe(403);
+
+      // Valid image upload stored in notes/_images/
+      const upRes = await app.request("/api/documents/notes/images", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "image/png", "X-Filename": "wireframe.png" },
+        body: PNG_1PX
+      });
+      expect(upRes.status).toBe(201);
+      const { image } = (await upRes.json()) as UploadNoteImageResponse;
+      expect(image.name).toMatch(/^[a-f0-9]{16}\.png$/);
+      expect(image.url).toBe(`/api/documents/notes/images/${image.name}`);
+      expect(fs.existsSync(path.join(uploadedDocsRoot, "notes", "_images", image.name))).toBe(true);
+
+      const getImgRes = await app.request(image.url, { headers: AUTH_HEADERS });
+      expect(getImgRes.status).toBe(200);
+      expect(getImgRes.headers.get("content-type")).toBe("image/png");
+      expect(getImgRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(getImgRes.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+      expect((await app.request("/api/documents/notes/images/..%2Fsecret.png", { headers: AUTH_HEADERS })).status).toBe(404);
+
+      // Save note with attached image + bogus hash (bogus dropped)
+      const save1Res = await app.request("/api/documents/notes/design.md", {
+        method: "PUT",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Design Wireframe",
+          content: "# Design Wireframe\nSee layout attached.\n",
+          images: [image.name, "0000000000000000.png"],
+          commitMessage: "Add design note with image"
+        })
+      });
+      expect(save1Res.status).toBe(200);
+      const save1 = (await save1Res.json()) as SaveNoteResponse;
+      expect(save1.content).toBe("# Design Wireframe\nSee layout attached.\n");
+      expect(save1.images?.map((item) => item.name)).toEqual([image.name]);
+
+      const rawDiskV1 = fs.readFileSync(path.join(uploadedDocsRoot, "notes", "design.md"), "utf8");
+      expect(rawDiskV1).toContain(`images: [_images/${image.name}]`);
+      expect(parseNoteFrontMatterImages(rawDiskV1)).toEqual({
+        body: "# Design Wireframe\nSee layout attached.\n",
+        images: [image.name]
+      });
+
+      // FTS indexes body text, not front-matter image metadata
+      expect(db.searchDocuments("wireframe", { zone: "notes" })).toHaveLength(1);
+      expect(db.searchDocuments(image.name.split(".")[0]!, { zone: "notes" })).toEqual([]);
+
+      // GET note returns clean content and image refs
+      const getNoteRes = await app.request("/api/documents/notes/design.md", { headers: AUTH_HEADERS });
+      expect(getNoteRes.status).toBe(200);
+      const loadedNote = (await getNoteRes.json()) as NoteRecordResponse;
+      expect(loadedNote.content).toBe("# Design Wireframe\nSee layout attached.\n");
+      expect(loadedNote.images?.map((item) => item.name)).toEqual([image.name]);
+
+      // Clear images on save v2 -> strips front matter cleanly
+      const save2Res = await app.request("/api/documents/notes/design.md", {
+        method: "PUT",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Design Wireframe",
+          content: "# Design Wireframe\nUpdated text without images.\n",
+          images: []
+        })
+      });
+      expect(save2Res.status).toBe(200);
+      const save2 = (await save2Res.json()) as SaveNoteResponse;
+      expect(save2.images).toBeUndefined();
+      expect(fs.readFileSync(path.join(uploadedDocsRoot, "notes", "design.md"), "utf8")).toBe(
+        "# Design Wireframe\nUpdated text without images.\n"
+      );
+
+      // Revert back to v1 -> restores both text and image attachment
+      const revRes = await app.request("/api/documents/notes-revert", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "notes/design.md", commitHash: save1.commitHash })
+      });
+      expect(revRes.status).toBe(200);
+      const reverted = (await revRes.json()) as RevertNoteResponse;
+      expect(reverted.content).toBe("# Design Wireframe\nSee layout attached.\n");
+      expect(reverted.images?.map((item) => item.name)).toEqual([image.name]);
+
+      // Serialize plain note without images adds no front matter
+      expect(serializeNoteWithImages("# Plain\nBody\n", [])).toBe("# Plain\nBody\n");
+
+      // Multipart upload of .md note alongside images array
+      const form = new FormData();
+      form.set("kind", "note");
+      form.set("title", "Bundled Note");
+      form.set("file", new File(["# Bundled\nWith mockup\n"], "bundled.md", { type: "text/markdown" }));
+      form.set("images", JSON.stringify([image.name]));
+      const uploadRes = await app.request("/api/documents/upload", {
+        method: "POST",
+        headers: AUTH_HEADERS,
+        body: form
+      });
+      expect(uploadRes.status).toBe(201);
+      const uploadBody = (await uploadRes.json()) as UploadDocumentResponse;
+      expect(uploadBody.images?.map((item) => item.name)).toEqual([image.name]);
+
+      // Promoting a note image into a Task copies it into tasks/_images/
+      expect(fs.existsSync(path.join(uploadedDocsRoot, "tasks", "_images", image.name))).toBe(false);
+      const createTaskRes = await app.request("/api/tasks", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fields: {
+            title: "Promoted From Note",
+            agent: "claude",
+            model: null,
+            repo: "alpha",
+            branch: null,
+            context: [],
+            labels: [],
+            verify: "none",
+            autonomy: "ask"
+          },
+          body: "## Goal\nCarry image over.\n",
+          images: [image.name]
+        })
+      });
+      expect(createTaskRes.status).toBe(201);
+      const createdTask = (await createTaskRes.json()) as GetTaskResponse;
+      expect(createdTask.images?.map((item) => item.name)).toEqual([image.name]);
+      expect(fs.existsSync(path.join(uploadedDocsRoot, "tasks", "_images", image.name))).toBe(true);
+      const taskImgRes = await app.request(createdTask.images![0]!.url, { headers: AUTH_HEADERS });
+      expect(taskImgRes.status).toBe(200);
+
+      // Symmetrically, uploading a task image and saving it on a note copies from tasks/_images/ to notes/_images/
+      const taskOnlyUp = await app.request("/api/tasks/images", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "image/jpeg", "X-Filename": "task-shot.jpg" },
+        body: PNG_1PX
+      });
+      expect(taskOnlyUp.status).toBe(201);
+      const taskOnlyImg = ((await taskOnlyUp.json()) as { image: { name: string } }).image;
+      const crossNoteRes = await app.request("/api/documents/notes/from-task.md", {
+        method: "PUT",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: "# From Task\n",
+          images: [taskOnlyImg.name]
+        })
+      });
+      expect(crossNoteRes.status).toBe(200);
+      expect(((await crossNoteRes.json()) as SaveNoteResponse).images?.map((i) => i.name)).toEqual([
+        taskOnlyImg.name
+      ]);
+      expect(fs.existsSync(path.join(uploadedDocsRoot, "notes", "_images", taskOnlyImg.name))).toBe(true);
     } finally {
       db.close();
     }

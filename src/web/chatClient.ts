@@ -82,6 +82,7 @@ import type {
   RepoSummary,
   RepoTreeResponse,
   ResolveApprovalRequest,
+  NoteImageRef,
   ResolveApprovalResponse,
   ResourceZone,
   RetryMessageResponse,
@@ -103,6 +104,7 @@ import type {
   UpdateSkillRequest,
   UpdateSkillResponse,
   UploadDocumentResponse,
+  UploadNoteImageResponse,
   UploadSessionAttachmentResponse,
   UpsertPullRequestRequest,
   UpsertPullRequestResponse
@@ -186,9 +188,12 @@ export async function createTask(input: SaveTaskRequest): Promise<GetTaskRespons
   );
 }
 
-/** Paste an image into a task's PRD; the server optimizes and stores it once by content hash. */
-export async function uploadTaskImage(file: Blob, filename: string): Promise<TaskImageRef> {
-  const response = await fetch("/api/tasks/images", {
+async function uploadLibraryImage(
+  endpoint: string,
+  file: Blob,
+  filename: string
+): Promise<TaskImageRef | NoteImageRef> {
+  const response = await fetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": file.type || "image/png", "X-Filename": filename, Accept: "application/json" },
     body: file
@@ -196,7 +201,17 @@ export async function uploadTaskImage(file: Blob, filename: string): Promise<Tas
   if (!response.ok) {
     throw new Error(await readErrorMessage(response, "Failed to upload image"));
   }
-  return ((await response.json()) as UploadTaskImageResponse).image;
+  return ((await response.json()) as UploadTaskImageResponse | UploadNoteImageResponse).image;
+}
+
+/** Paste an image into a task's PRD; the server optimizes and stores it once by content hash. */
+export async function uploadTaskImage(file: Blob, filename: string): Promise<TaskImageRef> {
+  return (await uploadLibraryImage("/api/tasks/images", file, filename)) as TaskImageRef;
+}
+
+/** Attach or paste an image into a living note; the server optimizes and stores it once by content hash. */
+export async function uploadNoteImage(file: Blob, filename: string): Promise<NoteImageRef> {
+  return (await uploadLibraryImage("/api/documents/notes/images", file, filename)) as NoteImageRef;
 }
 
 export async function saveTask(id: string, input: SaveTaskRequest): Promise<GetTaskResponse> {
@@ -634,6 +649,8 @@ export async function uploadOriginalDocumentFile(input: {
   caption?: string;
   /** "task": a PRD for an agent (tasks/); "note" (default): notes/. */
   kind?: "task" | "note";
+  /** Pre-uploaded image filenames to attach when uploading a .md file. */
+  images?: readonly string[];
 }): Promise<UploadDocumentResponse> {
   const form = new FormData();
   form.set("file", input.file);
@@ -646,6 +663,9 @@ export async function uploadOriginalDocumentFile(input: {
   }
   if (input.caption?.trim()) {
     form.set("caption", input.caption.trim());
+  }
+  if (input.images && input.images.length > 0) {
+    form.set("images", JSON.stringify(input.images));
   }
 
   const response = await fetch("/api/documents/upload", {

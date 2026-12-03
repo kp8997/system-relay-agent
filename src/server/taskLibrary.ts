@@ -5,6 +5,7 @@ import type { TaskFields, TaskRecord } from "../shared/chat.js";
 import type { RelayDatabase } from "./db.js";
 import { DocumentLibraryError } from "./documents.js";
 import { MAX_TASK_IMAGES, parsePrd, serializePrd, slugifyTaskTitle, stripHtmlComments, TASK_IMAGE_NAME } from "./prdTasks.js";
+import { resolveNoteImage } from "./notes.js";
 
 /**
  * PRD task files in uploaded_documents/tasks/. Each file has a task row (state, auto-run) and a
@@ -89,9 +90,26 @@ export function saveTaskImage(uploadedDocsRoot: string, buffer: Buffer, extensio
   return name;
 }
 
+function ensureTaskImageAvailable(uploadedDocsRoot: string, name: string): boolean {
+  if (taskImageExists(uploadedDocsRoot, name)) {
+    return true;
+  }
+  const taskDest = resolveTaskImage(uploadedDocsRoot, name);
+  const noteSrc = resolveNoteImage(uploadedDocsRoot, name);
+  if (!taskDest || !noteSrc || !fs.existsSync(noteSrc)) {
+    return false;
+  }
+  fs.mkdirSync(path.dirname(taskDest), { recursive: true });
+  if (!fs.existsSync(taskDest)) {
+    fs.copyFileSync(noteSrc, taskDest);
+    fs.chmodSync(taskDest, 0o644);
+  }
+  return true;
+}
+
 function cleanImageList(uploadedDocsRoot: string, images: readonly string[]): string[] {
   return Array.from(new Set(images))
-    .filter((name) => taskImageExists(uploadedDocsRoot, name))
+    .filter((name) => ensureTaskImageAvailable(uploadedDocsRoot, name))
     .slice(0, MAX_TASK_IMAGES);
 }
 
