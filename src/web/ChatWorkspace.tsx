@@ -83,11 +83,14 @@ import { getCursorStore } from "./cursorStore.js";
 import { IconButton } from "./IconButton.js";
 import {
   BellIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
   ImageIcon,
   MessageSquareIcon,
   PanelLeftIcon,
   PlusIcon,
   RotateCcwIcon,
+  SlidersIcon,
   Undo2Icon,
   XIcon,
   ZapIcon
@@ -489,6 +492,11 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
   const [isSyncingRepo, setIsSyncingRepo] = useState<boolean>(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [isUpdatingSession, setIsUpdatingSession] = useState<boolean>(false);
+  const [mobileHeaderControlsOpen, setMobileHeaderControlsOpen] = useState<boolean>(false);
+  const [mobileComposerOptionsOpen, setMobileComposerOptionsOpen] = useState<boolean>(false);
+  const [dismissedChangedFilesBySession, setDismissedChangedFilesBySession] = useState<
+    Record<string, string>
+  >({});
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [hasMoreMessages, setHasMoreMessages] = useState<boolean>(false);
@@ -3499,55 +3507,79 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                       {activeAgentBadgeLabel}
                     </span>
                   )}
-                  <WorkspaceScopePopover
-                    repoName={activeSession.repoName}
-                    repos={repos}
-                    attachedResources={activeSession.attachedResources}
-                    repoSyncStatus={repoSyncStatus}
-                    isSyncingRepo={isSyncingRepo}
-                    syncNotice={syncNotice}
-                    disabled={isSending || isUpdatingSession}
-                    open={workspaceScopeOpen}
-                    onOpenChange={setWorkspaceScopeOpen}
-                    showPicker={workspacePickerOpen}
-                    onShowPickerChange={setWorkspacePickerOpen}
-                    onChangeRepo={(nextRepo) => {
-                      void handleUpdateActiveSession({ repoName: nextRepo });
-                    }}
-                    onSyncRepo={() => {
-                      if (activeSession.repoName) {
-                        void syncRepository(activeSession.repoName, {
-                          force: true,
-                          allowAutoPull: !isSending,
-                          showErrors: true
+                  <button
+                    type="button"
+                    aria-label={
+                      mobileHeaderControlsOpen ? "Hide workspace controls" : "Show workspace controls"
+                    }
+                    aria-expanded={mobileHeaderControlsOpen}
+                    onClick={() => setMobileHeaderControlsOpen((prev) => !prev)}
+                    className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 sm:hidden"
+                  >
+                    <span className="max-w-20 truncate">{activeSession.repoName ?? "Workspace"}</span>
+                    {mobileHeaderControlsOpen ? (
+                      <ChevronUpIcon className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <ChevronDownIcon className="h-3 w-3 shrink-0" />
+                    )}
+                  </button>
+                  <div
+                    className={
+                      mobileHeaderControlsOpen
+                        ? "flex w-full flex-wrap items-center gap-1.5 sm:contents"
+                        : "hidden sm:contents"
+                    }
+                  >
+                    <WorkspaceScopePopover
+                      repoName={activeSession.repoName}
+                      repos={repos}
+                      attachedResources={activeSession.attachedResources}
+                      repoSyncStatus={repoSyncStatus}
+                      isSyncingRepo={isSyncingRepo}
+                      syncNotice={syncNotice}
+                      disabled={isSending || isUpdatingSession}
+                      open={workspaceScopeOpen}
+                      onOpenChange={setWorkspaceScopeOpen}
+                      showPicker={workspacePickerOpen}
+                      onShowPickerChange={setWorkspacePickerOpen}
+                      onChangeRepo={(nextRepo) => {
+                        void handleUpdateActiveSession({ repoName: nextRepo });
+                      }}
+                      onSyncRepo={() => {
+                        if (activeSession.repoName) {
+                          void syncRepository(activeSession.repoName, {
+                            force: true,
+                            allowAutoPull: !isSending,
+                            showErrors: true
+                          });
+                        }
+                      }}
+                      onAttachResource={handleAttachActive}
+                      onRemoveResource={handleRemoveActiveAttachment}
+                      onOpenResource={(resource) => {
+                        setEditorTarget({
+                          zone: resource.zone,
+                          ...(resource.zone === "repos" && activeSession.repoName
+                            ? { repoName: activeSession.repoName }
+                            : {}),
+                          path: resource.path,
+                          mode: "code",
+                          requestId: Date.now()
                         });
-                      }
-                    }}
-                    onAttachResource={handleAttachActive}
-                    onRemoveResource={handleRemoveActiveAttachment}
-                    onOpenResource={(resource) => {
-                      setEditorTarget({
-                        zone: resource.zone,
-                        ...(resource.zone === "repos" && activeSession.repoName
-                          ? { repoName: activeSession.repoName }
-                          : {}),
-                        path: resource.path,
-                        mode: "code",
-                        requestId: Date.now()
-                      });
-                      setActiveRailTab("files");
-                      setMainView("editor");
-                    }}
-                  />
-                  {!onStreamStatusChange && streamStatus === "reconnecting" && (
-                    <span
-                      role="status"
-                      className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-950/40 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 tabular-nums"
-                    >
-                      <span className="h-1.5 w-1.5 rounded-full bg-amber-400 motion-safe:animate-pulse" />
-                      Reconnecting{reconnectingAfterId ? ` from #${reconnectingAfterId}` : "…"}
-                    </span>
-                  )}
+                        setActiveRailTab("files");
+                        setMainView("editor");
+                      }}
+                    />
+                    {!onStreamStatusChange && streamStatus === "reconnecting" && (
+                      <span
+                        role="status"
+                        className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-950/40 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 tabular-nums"
+                      >
+                        <span className="h-1.5 w-1.5 rounded-full bg-amber-400 motion-safe:animate-pulse" />
+                        Reconnecting{reconnectingAfterId ? ` from #${reconnectingAfterId}` : "…"}
+                      </span>
+                    )}
+                  </div>
                 </>
               ) : (
                 <span className="text-xs text-zinc-400">Select or create a session to begin</span>
@@ -3555,7 +3587,13 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
             </div>
 
             {(contextUsage || activeSession) && (
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div
+                className={
+                  mobileHeaderControlsOpen
+                    ? "flex w-full flex-wrap items-center gap-1.5 sm:w-auto"
+                    : "hidden sm:flex sm:flex-wrap sm:items-center sm:gap-1.5"
+                }
+              >
                 {contextUsage && (
                   <div
                     aria-label="Context window usage"
@@ -3889,12 +3927,12 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
             </div>
 
             {showJumpToLatest && (
-              <div className="pointer-events-none mx-auto flex w-full max-w-3xl justify-end gap-2">
+              <div className="pointer-events-none mx-auto flex w-full max-w-3xl justify-end gap-1.5 sm:gap-2">
                 <button
                   type="button"
                   aria-label="Jump to previous message"
                   onClick={jumpToPreviousUserMessage}
-                  className="pointer-events-auto min-h-9 rounded-full border border-zinc-700 bg-[#1a1a1f]/95 px-3 py-1 text-xs font-medium text-zinc-200 shadow-lg transition hover:border-zinc-500 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400"
+                  className="pointer-events-auto min-h-7 rounded-full border border-zinc-700 bg-[#1a1a1f]/95 px-2.5 py-0.5 text-[11px] font-medium text-zinc-200 shadow-lg transition hover:border-zinc-500 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-9 sm:px-3 sm:py-1 sm:text-xs"
                 >
                   ↑ Previous message
                 </button>
@@ -3902,17 +3940,38 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                   type="button"
                   aria-label="Jump to latest"
                   onClick={jumpToLatest}
-                  className="pointer-events-auto min-h-9 rounded-full border border-zinc-700 bg-[#1a1a1f]/95 px-3 py-1 text-xs font-medium text-zinc-200 shadow-lg transition hover:border-zinc-500 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400"
+                  className="pointer-events-auto min-h-7 rounded-full border border-zinc-700 bg-[#1a1a1f]/95 px-2.5 py-0.5 text-[11px] font-medium text-zinc-200 shadow-lg transition hover:border-zinc-500 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-9 sm:px-3 sm:py-1 sm:text-xs"
                 >
                   ↓ Latest
                 </button>
               </div>
             )}
 
-            <div className="mx-auto flex w-full max-w-3xl shrink-0 flex-col gap-2.5 pb-[max(0.25rem,env(safe-area-inset-bottom))]">
-              {activeRepoName &&
-                repoSyncStatus?.repoName === activeRepoName &&
-                repoSyncStatus.files.some((file) => file.unstaged || file.untracked) && (
+            <div className="mx-auto flex w-full max-w-3xl shrink-0 flex-col gap-2 pb-[max(0.25rem,env(safe-area-inset-bottom))] sm:gap-2.5">
+              {(() => {
+                if (
+                  !activeRepoName ||
+                  repoSyncStatus?.repoName !== activeRepoName
+                ) {
+                  return null;
+                }
+                const reviewFiles = repoSyncStatus.files.filter(
+                  (file) => file.unstaged || file.untracked
+                );
+                if (reviewFiles.length === 0) {
+                  return null;
+                }
+                const reviewSignature = reviewFiles
+                  .map((file) => file.path)
+                  .sort()
+                  .join("\n");
+                if (
+                  activeSessionId &&
+                  dismissedChangedFilesBySession[activeSessionId] === reviewSignature
+                ) {
+                  return null;
+                }
+                return (
                   <Suspense fallback={null}>
                     <ChangedFilesSummaryBar
                       repoName={activeRepoName}
@@ -3944,9 +4003,19 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                         setRepoSyncStatus(res.status);
                         setGitRefreshToken((prev) => prev + 1);
                       }}
+                      onDismiss={
+                        activeSessionId
+                          ? () =>
+                              setDismissedChangedFilesBySession((prev) => ({
+                                ...prev,
+                                [activeSessionId]: reviewSignature
+                              }))
+                          : undefined
+                      }
                     />
                   </Suspense>
-                )}
+                );
+              })()}
 
               {(pendingApprovals.length > 0 || pendingQuestions.length > 0) && (
                 <div
@@ -4165,7 +4234,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                       void handleUploadImageFiles(droppedFiles);
                     }
                   }}
-                  className={`flex flex-col gap-2 rounded-2xl border bg-zinc-900/90 p-3 shadow-lg transition focus-within:border-sky-500/70 ${
+                  className={`flex flex-col gap-1.5 rounded-2xl border bg-zinc-900/90 p-2 shadow-lg transition focus-within:border-sky-500/70 sm:gap-2 sm:p-3 ${
                     isDraggingImages ? "border-sky-400 bg-sky-950/20" : "border-zinc-700/80"
                   }`}
                 >
@@ -4252,7 +4321,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                   <textarea
                     ref={promptTextareaRef}
                     id="prompt-input"
-                    rows={3}
+                    rows={2}
                     value={promptInput}
                     onPaste={(e) => {
                       const pastedFiles: File[] = [];
@@ -4396,17 +4465,43 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                           aria-label="Slash commands"
                           aria-expanded={isSlashMenuVisible}
                           onClick={() => setSlashMenuOpen((prev) => !prev)}
-                          className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-1 font-mono text-xs font-semibold text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-8 sm:px-2.5"
+                          className="min-h-10 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-1 font-mono text-xs font-semibold text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-8"
                         >
                           /
                         </button>
                       )}
 
-                      <div
-                        className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950/70 p-0.5"
-                        role="group"
-                        aria-label="Session mode"
+                      <button
+                        type="button"
+                        aria-label={
+                          mobileComposerOptionsOpen
+                            ? "Hide composer options"
+                            : "Show composer options"
+                        }
+                        aria-expanded={mobileComposerOptionsOpen}
+                        onClick={() => setMobileComposerOptionsOpen((prev) => !prev)}
+                        className={`inline-flex min-h-10 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition sm:hidden ${
+                          mobileComposerOptionsOpen
+                            ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                            : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-600 hover:text-zinc-100"
+                        }`}
                       >
+                        <SlidersIcon className="h-3.5 w-3.5" />
+                        <span>{activeSession.mode === "plan" ? "Plan" : "Execute"}</span>
+                      </button>
+
+                      <div
+                        className={
+                          mobileComposerOptionsOpen
+                            ? "flex w-full flex-wrap items-center gap-1.5 pt-1 sm:contents"
+                            : "hidden sm:contents"
+                        }
+                      >
+                        <div
+                          className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950/70 p-0.5"
+                          role="group"
+                          aria-label="Session mode"
+                        >
                         <button
                           type="button"
                           aria-pressed={activeSession.mode === "plan"}
@@ -4540,6 +4635,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                           ))}
                         </select>
                       ))}
+                      </div>
                     </div>
 
                     <div className="flex shrink-0 items-center self-end gap-2">

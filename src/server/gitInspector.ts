@@ -205,6 +205,26 @@ function isHiddenPosixPath(relPath: string): boolean {
   return relPath.split("/").some((segment) => segment.length > 0 && segment.startsWith("."));
 }
 
+function stripTrailingSlashes(relPath: string): string {
+  return relPath.replace(/\/+$/, "");
+}
+
+function isEmbeddedGitRepo(hostPath: string): boolean {
+  try {
+    return fs.existsSync(path.join(hostPath, ".git"));
+  } catch {
+    return false;
+  }
+}
+
+function isDirectoryOnDisk(hostPath: string): boolean {
+  try {
+    return fs.lstatSync(hostPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function classifyEntryKind(indexStatus: string, workTreeStatus: string, isUnmerged = false): GitFileStatusKind {
   if (isUnmerged) {
     return "conflicted";
@@ -866,10 +886,14 @@ export async function stageGitFiles(
   } else {
     const status = await getGitStatus(reposRoot, repoName);
     for (const file of status.files) {
-      if (isHiddenPosixPath(file.path)) {
+      const candidatePath = stripTrailingSlashes(file.path);
+      if (!candidatePath || isHiddenPosixPath(candidatePath)) {
         continue;
       }
-      const { relPath } = resolveSafeRepoFilePath(repoReal, file.path);
+      const { relPath, hostPath } = resolveSafeRepoFilePath(repoReal, candidatePath);
+      if (file.path.endsWith("/") && isEmbeddedGitRepo(hostPath)) {
+        continue;
+      }
       stagedSet.add(relPath);
     }
   }
@@ -899,8 +923,15 @@ export async function revertAllGitFiles(
   let revertedCount = 0;
 
   for (const entry of currentStatus.files) {
-    if (isHiddenPosixPath(entry.path)) {
+    const candidatePath = stripTrailingSlashes(entry.path);
+    if (!candidatePath || isHiddenPosixPath(candidatePath)) {
       continue;
+    }
+    if (entry.untracked) {
+      const { hostPath } = resolveSafeRepoFilePath(repoReal, candidatePath);
+      if (entry.path.endsWith("/") || isDirectoryOnDisk(hostPath)) {
+        continue;
+      }
     }
     await revertEntryInRepo(repoReal, entry, headExists);
     revertedCount += 1;

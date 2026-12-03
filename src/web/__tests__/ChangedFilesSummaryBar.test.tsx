@@ -60,11 +60,14 @@ describe("ChangedFilesSummaryBar", () => {
     const region = screen.getByRole("region", { name: "Changed files review bar for alpha" });
     const summaryToggle = within(region).getByRole("button", { name: /2 Files With Changes/i });
     expect(summaryToggle).toBeInTheDocument();
+    expect(summaryToggle).toHaveAttribute("aria-expanded", "false");
     expect(within(summaryToggle).getByText("+16")).toBeInTheDocument();
     expect(within(summaryToggle).getByText("-2")).toBeInTheDocument();
     expect(within(region).queryByText("already-staged.ts")).not.toBeInTheDocument();
 
-    // Clicking file row opens WorkspaceEditorView Diff mode
+    // Expand file list, then click file row to open WorkspaceEditorView Diff mode
+    await user.click(summaryToggle);
+    expect(summaryToggle).toHaveAttribute("aria-expanded", "true");
     await user.click(within(region).getByRole("button", { name: /db\.ts/i }));
     expect(onOpenFileDiff).toHaveBeenCalledWith("src/server/db.ts");
 
@@ -155,5 +158,42 @@ describe("ChangedFilesSummaryBar", () => {
 
     rerender(<ChangedFilesSummaryBar {...props} disabled={false} />);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("allows dismissing action errors and hiding the bar", async () => {
+    const user = userEvent.setup();
+    const onDismiss = vi.fn();
+    const onAcceptAll = vi.fn().mockRejectedValue(new Error("Stage failed"));
+
+    const { container } = render(
+      <ChangedFilesSummaryBar
+        repoName="alpha"
+        files={[
+          {
+            path: "src/server/db.ts",
+            indexStatus: ".",
+            workTreeStatus: "M",
+            kind: "modified",
+            staged: false,
+            unstaged: true,
+            untracked: false
+          }
+        ]}
+        onOpenFileDiff={vi.fn()}
+        onAcceptAll={onAcceptAll}
+        onRejectAll={vi.fn().mockResolvedValue(undefined)}
+        onDismiss={onDismiss}
+      />
+    );
+
+    const view = within(container);
+    await user.click(view.getByRole("button", { name: "Accept all" }));
+    expect(view.getByRole("alert")).toHaveTextContent("Stage failed");
+
+    await user.click(view.getByRole("button", { name: "Dismiss error" }));
+    expect(view.queryByRole("alert")).not.toBeInTheDocument();
+
+    await user.click(view.getByRole("button", { name: "Dismiss changed files bar" }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 });

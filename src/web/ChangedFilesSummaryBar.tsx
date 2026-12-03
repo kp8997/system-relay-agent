@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { GitFileEntry } from "../shared/chat.js";
-import { ChevronDownIcon, ChevronUpIcon, FileDiffIcon } from "./icons.js";
+import { ChevronDownIcon, ChevronUpIcon, FileDiffIcon, XIcon } from "./icons.js";
 
 export interface ChangedFilesSummaryBarProps {
   repoName: string;
@@ -11,6 +11,7 @@ export interface ChangedFilesSummaryBarProps {
   onOpenFileDiff: (filePath: string) => void;
   onAcceptAll: () => Promise<void>;
   onRejectAll: () => Promise<void>;
+  onDismiss?: () => void;
 }
 
 /**
@@ -24,9 +25,10 @@ export function ChangedFilesSummaryBar({
   disabledReason,
   onOpenFileDiff,
   onAcceptAll,
-  onRejectAll
+  onRejectAll,
+  onDismiss
 }: ChangedFilesSummaryBarProps) {
-  const [expanded, setExpanded] = useState<boolean>(true);
+  const [expanded, setExpanded] = useState<boolean>(false);
   const [confirmingReject, setConfirmingReject] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<"accept" | "reject" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -116,12 +118,24 @@ export function ChangedFilesSummaryBar({
       )}
 
       {actionError && (
-        <div role="alert" className="border-b border-rose-500/30 bg-rose-950/30 px-3 py-1.5 text-[11px] text-rose-200">
-          {actionError}
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-2 border-b border-rose-500/30 bg-rose-950/30 px-3 py-1.5 text-[11px] text-rose-200"
+        >
+          <span className="min-w-0 flex-1 break-words">{actionError}</span>
+          <button
+            type="button"
+            aria-label="Dismiss error"
+            title="Dismiss error"
+            onClick={() => setActionError(null)}
+            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-rose-200/80 transition hover:bg-rose-500/20 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+          >
+            <XIcon className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 sm:gap-2 sm:px-3 sm:py-2">
         <button
           type="button"
           aria-expanded={expanded}
@@ -184,6 +198,18 @@ export function ChangedFilesSummaryBar({
           >
             {busyAction === "accept" ? "Accepting..." : "Accept all"}
           </button>
+
+          {onDismiss && (
+            <button
+              type="button"
+              aria-label="Dismiss changed files bar"
+              title="Hide changed files bar"
+              onClick={onDismiss}
+              className="inline-flex min-h-7 min-w-7 items-center justify-center rounded-md text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+            >
+              <XIcon className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </div>
     </section>
