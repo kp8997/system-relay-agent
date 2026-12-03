@@ -264,12 +264,15 @@ describe("relay-ctl CLI", () => {
       expect(providersRes.stdout).toContain("agy (default): authenticated");
 
       db.updateVerificationJob(job.id, { state: "passed" });
-      const verifyRunRes = await runCli(["verify", "run"], {
+      const verifyPublishRes = await runCli(["verify", "publish"], {
         RELAY_BROKER_SOCKET: socketPath,
         RELAY_BROKER_TOKEN: token
       });
-      expect(verifyRunRes.code).toBe(0);
-      expect(verifyRunRes.stdout).toContain("Started verification");
+      expect(verifyPublishRes.code).toBe(0);
+      expect(verifyPublishRes.stdout).toContain("Started verification");
+
+      // Wait or test alias parsing via --help; verify publish works end-to-end above.
+      expect(helpRes.stdout).toContain("verify publish");
 
       const taskRunRes = await runCli(["task", "run", alphaTask.id], {
         RELAY_BROKER_SOCKET: socketPath,

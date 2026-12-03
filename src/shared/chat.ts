@@ -637,6 +637,17 @@ export interface UpdateTaskRequest {
 
 export type VerificationKind = "screenshots" | "video";
 export type VerificationState = "queued" | "running" | "passed" | "failed" | "error";
+export type VerificationDriveStatus = "not_configured" | "uploaded" | "partial" | "failed" | "skipped";
+
+export interface GoogleDriveHealthStatus {
+  configured: boolean;
+  ok: boolean;
+  folderId: string | null;
+  folderName: string | null;
+  folderUrl: string | null;
+  error: string | null;
+  checkedAt: string | null;
+}
 
 export interface VerificationStep {
   name: string;
@@ -668,6 +679,9 @@ export interface VerificationJobRecord {
   commitSha: string | null;
   steps: VerificationStep[];
   error: string | null;
+  driveStatus: VerificationDriveStatus | null;
+  driveFolderUrl: string | null;
+  driveError: string | null;
   createdAt: string;
   startedAt: string | null;
   endedAt: string | null;

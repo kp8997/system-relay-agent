@@ -20,7 +20,8 @@ Commands:
   verifications [--all] [--session ID] [--task ID] [--state S] [--limit N]
                                           List verification jobs
   verification <id>                       Show verification steps, errors, and media
-  verify run [--video]                    Start verification for this session (PR D)
+  verify publish [--video]                Publish .relay/verify-output/ and upload to Drive
+  verify run [--video]                    Alias for verify publish
   sessions [--all] [--limit N]            List sessions
   session <id> [--limit N]                Show recent messages and approvals
   logs [target] [--tail N] [--since D]    Tail allowlisted relay container logs (PR C)
@@ -118,13 +119,23 @@ function resolveRoute(positionals, flags) {
       if (!sub) throw new Error("Usage: relay-ctl verification <id>");
       return { method: "GET", path: `/broker/verifications/${encodeURIComponent(sub)}`, view: "verification" };
     case "verify":
-      if (sub !== "run") throw new Error("Usage: relay-ctl verify run [--video]");
-      return {
-        method: "POST",
-        path: "/broker/verify/run",
-        body: { kind: flags.get("video") ? "video" : "screenshots" },
-        view: "verify_run"
-      };
+      if (sub === "publish") {
+        return {
+          method: "POST",
+          path: "/broker/verify/publish",
+          body: { kind: flags.get("video") ? "video" : "screenshots" },
+          view: "verify_publish"
+        };
+      }
+      if (sub === "run") {
+        return {
+          method: "POST",
+          path: "/broker/verify/run",
+          body: { kind: flags.get("video") ? "video" : "screenshots" },
+          view: "verify_run"
+        };
+      }
+      throw new Error("Usage: relay-ctl verify publish [--video] | verify run [--video]");
     case "sessions":
       return {
         method: "GET",
@@ -354,9 +365,21 @@ function formatText(view, data) {
         })
         .join("\n");
     }
+    case "verify_publish":
     case "verify_run": {
       const j = data.job ?? {};
-      return `Started verification ${j.id} [${j.state}] (${j.kind}) for ${j.repoName}`;
+      const lines = [
+        `${j.state === "passed" || j.state === "failed" ? "Published" : "Started"} verification ${j.id} [${j.state}] (${j.kind}) for ${j.repoName}`
+      ];
+      if (Array.isArray(j.media) && j.media.length > 0) {
+        lines.push(`Media (${j.media.length}): ${j.media.map((m) => m.filename).join(", ")}`);
+      }
+      if (j.driveFolderUrl) {
+        lines.push(`Google Drive: ${j.driveFolderUrl}`);
+      } else if (j.driveError) {
+        lines.push(`Google Drive error: ${j.driveError}`);
+      }
+      return lines.join("\n");
     }
     case "task_run": {
       const t = data.task ?? {};

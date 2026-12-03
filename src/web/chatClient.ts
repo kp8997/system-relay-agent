@@ -22,6 +22,7 @@ import type {
   ListTasksResponse,
   SaveTaskRequest,
   TaskRecord,
+  GoogleDriveHealthStatus,
   VerificationJobRecord,
   VerificationKind,
   ExtendTurnResponse,
@@ -224,6 +225,34 @@ export async function startVerification(
     `/api/sessions/${encodeURIComponent(sessionId)}/verify`,
     { method: "POST", body: JSON.stringify({ kind }) },
     "Couldn't start verification"
+  );
+}
+
+export async function retryVerificationDriveUpload(
+  jobId: string
+): Promise<VerificationJobRecord> {
+  return await requestJson<VerificationJobRecord>(
+    `/api/verification/jobs/${encodeURIComponent(jobId)}/retry-drive`,
+    { method: "POST" },
+    "Couldn't retry Google Drive upload"
+  );
+}
+
+export async function fetchDriveStatus(
+  signal?: AbortSignal
+): Promise<GoogleDriveHealthStatus> {
+  return await requestJson<GoogleDriveHealthStatus>(
+    "/api/verification/drive/status",
+    { signal },
+    "Couldn't load Google Drive status"
+  );
+}
+
+export async function testDriveConnection(): Promise<GoogleDriveHealthStatus> {
+  return await requestJson<GoogleDriveHealthStatus>(
+    "/api/verification/drive/test",
+    { method: "POST" },
+    "Couldn't test Google Drive connection"
   );
 }
 

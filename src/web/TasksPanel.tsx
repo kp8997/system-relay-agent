@@ -28,6 +28,7 @@ import {
   fetchAgentSettings,
   fetchProviderCapabilities,
   fetchSkills,
+  retryVerificationDriveUpload,
   uploadTaskImage
 } from "./chatClient.js";
 import { modelChoices } from "./AgentDefaultsPanel.js";
@@ -134,6 +135,7 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [uploadingImages, setUploadingImages] = useState(0);
   const [imageError, setImageError] = useState<string | null>(null);
+  const [retryingDriveJobId, setRetryingDriveJobId] = useState<string | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const [defaultAgentId, setDefaultAgentId] = useState<string>("");
   const [modelsByAgent, setModelsByAgent] = useState<Record<string, Array<{ value: string; name: string; description?: string }>>>({});
@@ -374,6 +376,26 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
     setDraft((prev) => (prev ? { ...prev, images: prev.images.filter((image) => image.name !== name) } : prev));
     setImageError(null);
     setDirty(true);
+  };
+
+  const retryDriveUpload = async (jobId: string) => {
+    setRetryingDriveJobId(jobId);
+    setMessage(null);
+    try {
+      const updatedJob = await retryVerificationDriveUpload(jobId);
+      setDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              verifications: prev.verifications.map((item) => (item.id === updatedJob.id ? updatedJob : item))
+            }
+          : prev
+      );
+    } catch (error) {
+      setMessage({ tone: "error", text: error instanceof Error ? error.message : "Couldn't retry Google Drive upload" });
+    } finally {
+      setRetryingDriveJobId(null);
+    }
   };
 
   const remove = async () => {
@@ -810,6 +832,25 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                         </span>
                         <span className="font-mono text-zinc-500">{new Date(job.createdAt).toLocaleString()}</span>
                       </div>
+                      {job.error && <p className="text-rose-300">{job.error}</p>}
+                      {job.steps.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {job.steps.map((step, idx) => (
+                            <span
+                              key={`${step.name}-${idx}`}
+                              className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                                step.status === "passed"
+                                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                                  : step.status === "failed"
+                                    ? "border-rose-500/40 bg-rose-500/10 text-rose-200"
+                                    : "border-zinc-700 bg-zinc-900 text-zinc-400"
+                              }`}
+                            >
+                              {step.name}: {step.status}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       {job.media.length > 0 && (
                         <div className="flex flex-wrap gap-1.5">
                           {job.media.map((media) =>
@@ -822,6 +863,29 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                                 ▶ Recording
                               </a>
                             )
+                          )}
+                        </div>
+                      )}
+                      {(job.driveFolderUrl || job.driveStatus === "failed" || job.driveStatus === "partial" || job.driveStatus === "not_configured") && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/70 pt-1.5 text-[10px]">
+                          {job.driveFolderUrl ? (
+                            <a href={job.driveFolderUrl} target="_blank" rel="noreferrer" className="text-sky-300 hover:underline">
+                              Google Drive folder
+                            </a>
+                          ) : job.driveStatus === "not_configured" ? (
+                            <span className="text-zinc-500">Local only (Google Drive not configured)</span>
+                          ) : (
+                            <span className="text-amber-300">{job.driveError ?? "Google Drive upload failed"}</span>
+                          )}
+                          {(job.driveStatus === "failed" || job.driveStatus === "partial") && (
+                            <button
+                              type="button"
+                              disabled={retryingDriveJobId === job.id}
+                              onClick={() => void retryDriveUpload(job.id)}
+                              className="rounded border border-zinc-700 px-2 py-0.5 text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                            >
+                              {retryingDriveJobId === job.id ? "Retrying…" : "Retry Drive upload"}
+                            </button>
                           )}
                         </div>
                       )}

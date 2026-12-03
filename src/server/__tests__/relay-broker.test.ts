@@ -882,7 +882,7 @@ describe("relay broker Tier A reads & security boundaries", () => {
     }
   });
 
-  it("wires Tier B verify/run, task escalation prompt, and task stop through createRelayAppHandle", async () => {
+  it("wires Tier B verify/publish, verify/run, task escalation prompt, and task stop through createRelayAppHandle", async () => {
     const dir = makeTempDir("relay-broker-tierb-app-");
     const reposRoot = path.join(dir, "repos");
     fs.mkdirSync(path.join(reposRoot, "alpha", ".git", "info"), { recursive: true });
@@ -904,14 +904,17 @@ describe("relay broker Tier A reads & security boundaries", () => {
     };
     const handle = createRelayAppHandle({
       config,
-      db,
-      verificationContainerRunner: async () => ({ code: 0, output: "" })
+      db
     });
     const authHeaders = { "Tailscale-User-Login": "owner@example.com" };
     try {
       const session = db.createSession({ repoName: "alpha", title: "Tier B app" });
       db.setSessionAutonomy(session.id, "auto");
       const token = createBrokerIdentity(secret).bearerFor(session.id);
+
+      const secondSession = db.createSession({ repoName: "alpha", title: "Tier B run alias" });
+      db.setSessionAutonomy(secondSession.id, "auto");
+      const secondToken = createBrokerIdentity(secret).bearerFor(secondSession.id);
 
       const fullTask = db.upsertTaskFromFile("tasks/alpha-full.md", {
         title: "Deploy check",
@@ -925,13 +928,39 @@ describe("relay broker Tier A reads & security boundaries", () => {
         autonomy: "full"
       });
 
+      // Empty .relay/verify-output/ refuses publish with 400.
+      const emptyRes = await handle.relayBroker!.handle({
+        method: "POST",
+        url: "/broker/verify/publish",
+        authorization: `Bearer ${token}`
+      });
+      expect(emptyRes.status).toBe(400);
+
+      // Save a capture and publish via /broker/verify/publish -> 200.
+      const outDir = path.join(reposRoot, "alpha", ".relay", "verify-output");
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, "shot.png"), Buffer.from("89504e470d0a1a0a", "hex"));
+      const publishRes = await handle.relayBroker!.handle({
+        method: "POST",
+        url: "/broker/verify/publish",
+        authorization: `Bearer ${token}`
+      });
+      expect(publishRes.status).toBe(200);
+      const publishedJob = (publishRes.body as { job: { id: string; state: string; media: unknown[] } }).job;
+      expect(publishedJob.state).toBe("passed");
+      expect(publishedJob.media).toHaveLength(1);
+
+      // Backwards-compatible /broker/verify/run alias also collects & returns 202.
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, "shot2.png"), Buffer.from("89504e470d0a1a0a", "hex"));
       const verifyRes = await handle.relayBroker!.handle({
         method: "POST",
         url: "/broker/verify/run",
-        authorization: `Bearer ${token}`
+        authorization: `Bearer ${secondToken}`
       });
       expect(verifyRes.status).toBe(202);
       const jobId = (verifyRes.body as { job: { id: string } }).job.id;
+      expect(db.getVerificationJob(jobId)?.state).toBe("passed");
 
       // Trigger Tier 2 escalation prompt for full-autonomy task from Auto chat session.
       const pendingRun = handle.relayBroker!.handle({
