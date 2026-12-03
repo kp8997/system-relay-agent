@@ -73,6 +73,11 @@ import {
   type BrokerGrant,
   type BrokerGrantScope
 } from "../shared/chat.js";
+import type {
+  BrainNoteKind,
+  BrainNoteStatus
+} from "../shared/memory.js";
+import { isBrainNotePath } from "./brainNotes.js";
 import { createStorageJobStore, STORAGE_JOBS_TABLE_SQL, type StorageJobStore } from "./storage/jobStore.js";
 import { createSessionArchiveStore, type SessionArchiveStore } from "./storage/sessionArchiveStore.js";
 import { createConversationBackupStore, type ConversationBackupStore } from "./storage/conversationBackups.js";
@@ -259,6 +264,8 @@ export interface UpsertDocumentInput {
   sha256: string;
   extractedText: string;
   extractionStatus: DocumentExtractionStatus;
+  brainKind?: BrainNoteKind | null;
+  brainStatus?: BrainNoteStatus | null;
 }
 
 export interface StoredDocumentWithText {
@@ -604,6 +611,8 @@ interface DocumentRow {
   sha256: string;
   extracted_text: string;
   extraction_status: DocumentExtractionStatus;
+  brain_kind?: BrainNoteKind | null;
+  brain_status?: BrainNoteStatus | null;
   archived_at: string | null;
   created_at: string;
   updated_at: string;
@@ -2163,6 +2172,8 @@ function ensurePlan32Columns(db: Database.Database): void {
     addIfMissing("approvals", "exported_at", "TEXT");
     addIfMissing("broker_audit", "exported_at", "TEXT");
     addIfMissing("git_action_audit", "exported_at", "TEXT");
+    addIfMissing("documents", "brain_kind", "TEXT");
+    addIfMissing("documents", "brain_status", "TEXT");
   });
   upgrade();
 }
@@ -2897,22 +2908,22 @@ export function createDatabase(dbPath: string): RelayDatabase {
 
   const getDocumentByIdStmt = db.prepare(`
     SELECT id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
-           extracted_text, extraction_status, archived_at, created_at, updated_at
+           extracted_text, extraction_status, brain_kind, brain_status, archived_at, created_at, updated_at
     FROM documents
     WHERE id = ?
   `);
   const getDocumentByPathStmt = db.prepare(`
     SELECT id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
-           extracted_text, extraction_status, archived_at, created_at, updated_at
+           extracted_text, extraction_status, brain_kind, brain_status, archived_at, created_at, updated_at
     FROM documents
     WHERE relative_path = ?
   `);
   const insertDocumentStmt = db.prepare(`
     INSERT INTO documents (
       id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
-      extracted_text, extraction_status, created_at, updated_at
+      extracted_text, extraction_status, brain_kind, brain_status, created_at, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(relative_path) DO UPDATE SET
       zone = excluded.zone,
       title = excluded.title,
@@ -2923,6 +2934,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
       sha256 = excluded.sha256,
       extracted_text = excluded.extracted_text,
       extraction_status = excluded.extraction_status,
+      brain_kind = excluded.brain_kind,
+      brain_status = excluded.brain_status,
       updated_at = excluded.updated_at
   `);
   const deleteDocumentFtsStmt = db.prepare(`
@@ -2937,7 +2950,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
   `);
   const DOCUMENT_WITH_TASK_SELECT = `
     d.id, d.zone, d.relative_path, d.title, d.filename, d.mime_type, d.extension, d.size_bytes,
-    d.sha256, d.extracted_text, d.extraction_status, d.archived_at, d.created_at, d.updated_at,
+    d.sha256, d.extracted_text, d.extraction_status, d.brain_kind, d.brain_status, d.archived_at, d.created_at, d.updated_at,
     t.id AS task_id, t.state AS task_state, t.auto_run AS task_auto_run, t.repo AS task_repo,
     t.agent AS task_agent, t.model AS task_model, t.labels_json AS task_labels_json,
     t.attempts AS task_attempts, t.last_error AS task_last_error,
@@ -3065,6 +3078,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
       input.sha256,
       input.extractedText,
       input.extractionStatus,
+      input.brainKind ?? null,
+      input.brainStatus ?? null,
       createdAt,
       now
     );
@@ -4623,7 +4638,14 @@ export function createDatabase(dbPath: string): RelayDatabase {
         ...mapDocumentRow(row),
         snippet: buildDocumentSnippet(row.extracted_text),
         rank: null,
-        task: mapDocumentTaskSummary(row)
+        task: mapDocumentTaskSummary(row),
+        ...(isBrainNotePath(row.relative_path)
+          ? {
+              isBrainNote: true,
+              brainKind: row.brain_kind ?? "til",
+              brainStatus: row.brain_status ?? "active"
+            }
+          : {})
       }));
     },
     searchDocuments(
@@ -4665,7 +4687,14 @@ export function createDatabase(dbPath: string): RelayDatabase {
         ...mapDocumentRow(row),
         snippet: row.snippet ?? null,
         rank: row.rank ?? null,
-        task: mapDocumentTaskSummary(row)
+        task: mapDocumentTaskSummary(row),
+        ...(isBrainNotePath(row.relative_path)
+          ? {
+              isBrainNote: true,
+              brainKind: row.brain_kind ?? "til",
+              brainStatus: row.brain_status ?? "active"
+            }
+          : {})
       }));
     },
     setDocumentArchived(id: string, archived: boolean): DocumentRecord | null {

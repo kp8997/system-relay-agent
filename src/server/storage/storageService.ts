@@ -53,8 +53,12 @@ export interface StorageServiceOptions {
   backupTimeZone?: string | null;
   /** Bucket size cap in bytes; uploads that would pass it fail. */
   maxBytes?: number;
-  /** The nightly set after `backup_db`: volumes, workspace parts. `prune` is always queued last. */
+  /** Plan 21: nightly targets after `backup_db`. */
   nightlyTargets?: () => Array<{ kind: StorageJobKind; target: string }>;
+  /** Plan 32: enable background ADB jobs even when object storage backups are off. */
+  adbEnabled?: boolean;
+  /** Plan 32: nightly ADB jobs (`adb_export_history`, `adb_rollup_usage`, `adb_health_check`). */
+  nightlyAdbTargets?: () => Array<{ kind: StorageJobKind; target: string }>;
   /** Plan 26: also back up the database every this many hours (0 = only with the nightly set). */
   databaseEveryHours?: number;
   /** Sessions to archive tonight (queued after `prune`). */
@@ -141,7 +145,9 @@ function errorMessage(error: unknown): string {
 export function createStorageService(options: StorageServiceOptions): StorageService {
   const now = options.now ?? (() => new Date());
   const { jobs, store } = options;
-  const enabled = options.backend !== "off" && store !== null;
+  const backupEnabled = options.backend !== "off" && store !== null;
+  const adbEnabled = Boolean(options.adbEnabled);
+  const enabled = backupEnabled || adbEnabled;
   const busy: Record<StorageJobLane, Promise<void> | null> = { background: null, interactive: null };
   let paused = false;
   let stopped = false;
@@ -237,7 +243,8 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
   };
 
   const enqueue: StorageService["enqueue"] = (kind, enqueueOptions = {}) => {
-    if (!enabled) {
+    const isAdbJob = kind.startsWith("adb_");
+    if (isAdbJob ? !adbEnabled : !backupEnabled) {
       return null;
     }
     const job = jobs.enqueue({ kind, target: enqueueOptions.target ?? null, lane: enqueueOptions.lane }, now());
@@ -257,12 +264,19 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
 
   const runNightly = () => {
     jobs.pruneFinished(new Date(now().getTime() - FINISHED_JOB_RETENTION_MS));
-    queueBackupSet();
-    for (const sessionId of options.archiveCandidates?.() ?? []) {
-      enqueue("archive_session", { target: sessionId });
+    if (backupEnabled) {
+      queueBackupSet();
+      for (const sessionId of options.archiveCandidates?.() ?? []) {
+        enqueue("archive_session", { target: sessionId });
+      }
+      if (now().getDay() === 0) {
+        enqueue("restore_test");
+      }
     }
-    if (now().getDay() === 0) {
-      enqueue("restore_test");
+    if (adbEnabled) {
+      for (const { kind, target } of options.nightlyAdbTargets?.() ?? []) {
+        enqueue(kind, { target });
+      }
     }
   };
 
@@ -316,14 +330,23 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
         options.onGiveUp?.(job);
       }
       // `prune` runs only with the nightly set (the database is also backed up on its own).
-      const last = jobs.lastDone("prune");
-      if (!last?.finishedAt || now().getTime() - Date.parse(last.finishedAt) > DAY_MS) {
-        // The relay was down at backup time (or this is the first start): catch up now.
-        runNightly();
+      if (backupEnabled) {
+        const last = jobs.lastDone("prune");
+        if (!last?.finishedAt || now().getTime() - Date.parse(last.finishedAt) > DAY_MS) {
+          // The relay was down at backup time (or this is the first start): catch up now.
+          runNightly();
+        }
+      } else if (adbEnabled) {
+        const lastAdb = jobs.lastDone("adb_health_check");
+        if (!lastAdb?.finishedAt || now().getTime() - Date.parse(lastAdb.finishedAt) > DAY_MS) {
+          for (const { kind, target } of options.nightlyAdbTargets?.() ?? []) {
+            enqueue(kind, { target });
+          }
+        }
       }
       scheduleNightly();
       const everyHours = options.databaseEveryHours ?? 0;
-      if (everyHours > 0) {
+      if (backupEnabled && everyHours > 0) {
         databaseTimer = setInterval(() => enqueue("backup_db"), everyHours * 3_600_000);
         databaseTimer.unref?.();
       }
@@ -353,7 +376,7 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
 
     enqueue,
     backupNow: () => {
-      if (!enabled) {
+      if (!backupEnabled) {
         return null;
       }
       // A manual backup should not wait out the retry delay of a job that failed earlier.
@@ -364,26 +387,26 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
     kick,
 
     status() {
-      const last = enabled ? jobs.lastDone("backup_db") : null;
+      const last = backupEnabled ? jobs.lastDone("backup_db") : null;
       const key = typeof last?.result?.key === "string" ? last.result.key : null;
       const size = typeof last?.result?.size === "number" ? last.result.size : null;
       // One full backup: the parts queued in the same run as that database backup (a run
       // queues them together). A part dropped from the set, or one from an older run, doesn't count.
       const runAt = last?.createdAt ? Date.parse(last.createdAt) : 0;
-      const setSize = enabled
+      const setSize = backupEnabled
         ? jobs
             .lastDoneEach(["backup_db", "backup_volume", "backup_workspace"])
             .filter((job) => Math.abs(Date.parse(job.createdAt) - runAt) < 60_000)
             .reduce((total, job) => total + (typeof job.result?.size === "number" ? job.result.size : 0), 0)
         : 0;
       return {
-        backend: enabled ? options.backend : "off",
-        location: enabled ? store!.location : null,
+        backend: backupEnabled ? options.backend : "off",
+        location: backupEnabled ? store!.location : null,
         lastBackup:
           last?.finishedAt && key !== null && size !== null
             ? { finishedAt: last.finishedAt, key, sizeBytes: size, setSizeBytes: Math.max(setSize, size) }
             : null,
-        nextBackupAt: enabled && nextBackupAt ? nextBackupAt.toISOString() : null,
+        nextBackupAt: backupEnabled && nextBackupAt ? nextBackupAt.toISOString() : null,
         counts: jobs.counts(),
         failed: jobs.recentFailed(5).map((job) => ({
           id: job.id,
@@ -394,7 +417,7 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
           finishedAt: job.finishedAt
         })),
         lastError: jobs.lastRetryError(),
-        usage: enabled && usage ? { ...usage, capBytes: maxBytes } : null
+        usage: backupEnabled && usage ? { ...usage, capBytes: maxBytes } : null
       };
     }
   };

@@ -14,6 +14,7 @@ import type {
   SaveNoteResponse
 } from "../shared/chat.js";
 import type { RelayDatabase } from "./db.js";
+import { isBrainNotePath, parseBrainNote } from "./brainNotes.js";
 import { parseUnifiedDiff } from "./gitInspector.js";
 
 const execFileAsync = promisify(execFile);
@@ -482,18 +483,32 @@ export async function saveLivingNote({
   const buffer = Buffer.from(content, "utf8");
   const sha256 = createHash("sha256").update(buffer).digest("hex");
   const filename = path.basename(safe.noteRelPath);
+  const isBrain = isBrainNotePath(safe.docRelativePath);
+  const parsedBrain = isBrain
+    ? parseBrainNote(content, { fallbackTitle: title?.trim() || filename })
+    : null;
+  const effectiveTitle = parsedBrain
+    ? title?.trim() || parsedBrain.frontmatter.title || filename
+    : title?.trim() || filename;
+  const extractedText = parsedBrain ? parsedBrain.cleanBody : content;
 
   const document = db.upsertDocument({
     zone: "notes",
     relativePath: safe.docRelativePath,
-    title: title?.trim() || filename,
+    title: effectiveTitle,
     filename,
     mimeType: "text/markdown",
     extension: ".md",
     sizeBytes: buffer.length,
     sha256,
-    extractedText: content,
-    extractionStatus: content.trim().length > 0 ? "indexed" : "empty"
+    extractedText,
+    extractionStatus: extractedText.trim().length > 0 ? "indexed" : "empty",
+    ...(parsedBrain
+      ? {
+          brainKind: parsedBrain.frontmatter.kind,
+          brainStatus: parsedBrain.frontmatter.status
+        }
+      : {})
   });
 
   return {
@@ -527,19 +542,30 @@ export async function getLivingNote(
   let stored = db.getDocumentByRelativePath(safe.docRelativePath);
   if (!stored) {
     const buf = Buffer.from(content, "utf8");
+    const isBrain = isBrainNotePath(safe.docRelativePath);
+    const parsedBrain = isBrain
+      ? parseBrainNote(content, { fallbackTitle: path.basename(safe.noteRelPath) })
+      : null;
+    const extracted = parsedBrain ? parsedBrain.cleanBody : content;
     const doc = db.upsertDocument({
       zone: "notes",
       relativePath: safe.docRelativePath,
-      title: path.basename(safe.noteRelPath),
+      title: parsedBrain ? parsedBrain.frontmatter.title : path.basename(safe.noteRelPath),
       filename: path.basename(safe.noteRelPath),
       mimeType: "text/markdown",
       extension: ".md",
       sizeBytes: buf.length,
       sha256: createHash("sha256").update(buf).digest("hex"),
-      extractedText: content,
-      extractionStatus: content.trim().length > 0 ? "indexed" : "empty"
+      extractedText: extracted,
+      extractionStatus: extracted.trim().length > 0 ? "indexed" : "empty",
+      ...(parsedBrain
+        ? {
+            brainKind: parsedBrain.frontmatter.kind,
+            brainStatus: parsedBrain.frontmatter.status
+          }
+        : {})
     });
-    stored = { document: doc, extractedText: content };
+    stored = { document: doc, extractedText: extracted };
   }
 
   return {

@@ -310,6 +310,21 @@ import {
   OracleHistoryStore,
   type HistoryStore
 } from "./adb/historyStore.js";
+import {
+  indexArtifactIntoMemory,
+  indexDocumentIntoMemory,
+  indexSessionIntoMemory,
+  indexVerificationIntoMemory,
+  reindexAllIntoMemory,
+  type IndexerContext
+} from "./adb/indexer.js";
+import {
+  MemoryMemoryIndex,
+  NoopMemoryIndex,
+  OracleMemoryIndex,
+  type MemoryIndex
+} from "./adb/memoryIndex.js";
+import { registerAdbRoutes } from "./adb/routes.js";
 import { loadAdbConfig } from "./config.js";
 import {
   createTaskRunner,
@@ -383,8 +398,9 @@ export interface RelayAppDependencies {
   repoServicesDocker?: ServiceDockerOps | null;
   /** Plan 28 C: allowlisted container log reader override (tests). */
   brokerLogReader?: DockerLogReader | null;
-  /** Plan 32: Oracle ADB client and history store overrides (tests). */
+  /** Plan 32: Oracle ADB client, memory index, and history store overrides (tests). */
   adbClient?: AdbClient | null;
+  memoryIndex?: MemoryIndex | null;
   historyStore?: HistoryStore | null;
 }
 
@@ -811,6 +827,7 @@ function createRelayAppWithResolvedRuntime(
     repoServicesDocker: providedRepoServicesDocker,
     brokerLogReader: providedBrokerLogReader,
     adbClient: providedAdbClient,
+    memoryIndex: providedMemoryIndex,
     historyStore: providedHistoryStore
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
@@ -1032,9 +1049,17 @@ function createRelayAppWithResolvedRuntime(
     return c.json(await serverMetrics.snapshot());
   });
 
-  // ---- Plan 32: Oracle Autonomous AI DB client & history store --------------------------
+  // ---- Plan 32: Oracle Autonomous AI DB client, memory index & history store -----------
   const adbConfig = config.adb ?? loadAdbConfig({});
   const adbClient = providedAdbClient ?? new AdbClient({ config: adbConfig });
+  const memoryIndex: MemoryIndex =
+    providedMemoryIndex !== undefined && providedMemoryIndex !== null
+      ? providedMemoryIndex
+      : adbConfig.backend === "oracle"
+        ? new OracleMemoryIndex(adbClient)
+        : adbConfig.backend === "memory"
+          ? new MemoryMemoryIndex()
+          : new NoopMemoryIndex();
   const historyStore: HistoryStore =
     providedHistoryStore !== undefined && providedHistoryStore !== null
       ? providedHistoryStore
@@ -1043,6 +1068,23 @@ function createRelayAppWithResolvedRuntime(
         : adbConfig.backend === "memory"
           ? new MemoryHistoryStore()
           : new NoopHistoryStore();
+  const adbRedactor = createSecretRedactor({
+    secretValues: collectSecretValues(
+      process.env,
+      [config.broker?.secret, config.egress?.secret, db.getRelaySetting("vapid_private_key")].filter(
+        (v): v is string => Boolean(v)
+      )
+    )
+  });
+  const indexerCtx: IndexerContext = {
+    db,
+    memoryIndex,
+    adbClient,
+    redactor: adbRedactor,
+    uploadedDocsRoot: workspaceRoots.uploadedDocsRoot
+  };
+  const sessionIndexTimers = new Map<string, NodeJS.Timeout>();
+  const SESSION_INDEX_DEBOUNCE_MS = 5 * 60_000;
 
   const flushSessionHistoryBeforeDelete = async (sessionId: string): Promise<void> => {
     if (!historyStore.enabled) {
@@ -1144,6 +1186,13 @@ function createRelayAppWithResolvedRuntime(
         : null;
   const objectStore =
     providedObjectStore !== undefined ? providedObjectStore : createConfiguredObjectStore(storageConfig);
+  const archiveSessionBaseHandler = createArchiveSessionHandler({
+    archive: db.sessionArchive,
+    agentStorageFor,
+    agentFiles: agentFilesArchiver,
+    cutoff: archiveCutoff,
+    isBusy: (sessionId) => activeTurns.has(sessionId) || db.hasPendingTurn(sessionId)
+  });
   const storageService = createStorageService({
     backend: objectStore ? (storageConfig?.backend ?? "fs") : "off",
     store: objectStore,
@@ -1152,12 +1201,18 @@ function createRelayAppWithResolvedRuntime(
     backupTimeZone: storageConfig?.backupTimeZone ?? null,
     databaseEveryHours: storageConfig?.databaseEveryHours ?? 0,
     maxBytes: storageConfig?.maxBytes ?? DEFAULT_STORAGE_MAX_BYTES,
+    adbEnabled: adbClient.enabled,
     nightlyTargets: () => [
       // Plan 27: changed conversations, one object each; images not yet in the bucket.
       ...(agentStorageRunner && agentFilesArchiver ? [{ kind: "backup_conversations" as const, target: "agents" }] : []),
       { kind: "backup_attachments" as const, target: "all" },
       ...backupVolumes().map((target) => ({ kind: "backup_volume" as const, target })),
       ...Object.keys(workspaceBackupParts()).map((target) => ({ kind: "backup_workspace" as const, target }))
+    ],
+    nightlyAdbTargets: () => [
+      { kind: "adb_export_history", target: "all" },
+      { kind: "adb_rollup_usage", target: "daily" },
+      { kind: "adb_health_check", target: "health" }
     ],
     handlers: {
       backup_db: createDatabaseBackupHandler({
@@ -1207,18 +1262,87 @@ function createRelayAppWithResolvedRuntime(
         filePath: (sessionId, storedName) => attachmentStore.attachmentFilePath(sessionId, storedName)
       }),
       restore_test: createRestoreTestHandler(),
-      archive_session: createArchiveSessionHandler({
-        archive: db.sessionArchive,
-        agentStorageFor,
-        agentFiles: agentFilesArchiver,
-        cutoff: archiveCutoff,
-        isBusy: (sessionId) => activeTurns.has(sessionId) || db.hasPendingTurn(sessionId)
-      }),
+      archive_session: async (job, context) => {
+        const result = await archiveSessionBaseHandler(job, context);
+        if (job.target && memoryIndex.enabled) {
+          storageService.enqueue("adb_index_session", { target: job.target });
+        }
+        return result;
+      },
       restore_session: createRestoreSessionHandler({
         archive: db.sessionArchive,
         agentStorageFor,
         agentFiles: agentFilesArchiver
-      })
+      }),
+      adb_index_session: async (job) => {
+        if (!job.target) return { upserted: 0, deduped: 0 };
+        return await indexSessionIntoMemory(indexerCtx, job.target);
+      },
+      adb_unindex_session: async (job) => {
+        if (!job.target || !memoryIndex.enabled) return { deleted: 0 };
+        return { deleted: await memoryIndex.deleteBySession(job.target) };
+      },
+      adb_index_document: async (job) => {
+        if (!job.target) return { upserted: 0, deduped: 0 };
+        return await indexDocumentIntoMemory(indexerCtx, job.target);
+      },
+      adb_unindex_document: async (job) => {
+        if (!job.target || !memoryIndex.enabled) return { deleted: 0 };
+        const delDoc = await memoryIndex.deleteById(`doc:${job.target}`);
+        const delBrain = await memoryIndex.deleteById(`brain:${job.target}`);
+        const delTask = await memoryIndex.deleteById(`task:${job.target}`);
+        return { deleted: delDoc + delBrain + delTask };
+      },
+      adb_index_artifact: async (job) => {
+        if (!job.target) return { upserted: 0, deduped: 0 };
+        return await indexArtifactIntoMemory(indexerCtx, job.target);
+      },
+      adb_index_verification: async (job) => {
+        if (!job.target) return { upserted: 0, deduped: 0 };
+        return await indexVerificationIntoMemory(indexerCtx, job.target);
+      },
+      adb_reindex_all: async () => await reindexAllIntoMemory(indexerCtx),
+      adb_export_history: async () => {
+        if (!historyStore.enabled) return { exported: 0 };
+        const status = adbClient.getSnapshot();
+        if (status.quotaStage === "hard_stop") return { exported: 0, skipped: "hard_stop" };
+        const batch = db.collectUnexportedHistory({ limit: 500 });
+        const total =
+          batch.turnUsage.length +
+          batch.approvals.length +
+          batch.gitActions.length +
+          batch.brokerAudits.length;
+        if (total === 0) return { exported: 0 };
+        const res = await historyStore.exportBatch(batch);
+        db.markHistoryExported({
+          turnUsageIds: batch.turnUsage.map((r) => r.id),
+          approvalIds: batch.approvals.map((r) => r.id),
+          gitActionIds: batch.gitActions.map((r) => r.id),
+          brokerAuditIds: batch.brokerAudits.map((r) => r.id)
+        });
+        return res;
+      },
+      adb_rollup_usage: async () => {
+        if (!historyStore.enabled) return { rows: 0 };
+        return { rows: await historyStore.rollupDaily() };
+      },
+      adb_health_check: async () => {
+        const status = await adbClient.healthCheck();
+        let pruned = 0;
+        if (status.quotaStage === "prune" && memoryIndex.enabled) {
+          pruned = await memoryIndex.pruneOldestSessions(200);
+        }
+        if (status.quotaStage !== "ok") {
+          void pushNotifier
+            .sendSystemAlert({
+              title: "Oracle ADB storage warning",
+              body: `ADB storage stage: ${status.quotaStage}${pruned > 0 ? ` (pruned ${pruned} old session chunks)` : ""}`,
+              tag: "adb:quota"
+            })
+            .catch(() => {});
+        }
+        return { state: status.state, quotaStage: status.quotaStage, usedBytes: status.usedBytes, pruned };
+      }
     },
     archiveCandidates: () =>
       archiveRetentionDays > 0 ? db.sessionArchive.listCandidates(archiveCutoff().toISOString()) : [],
@@ -1245,6 +1369,42 @@ function createRelayAppWithResolvedRuntime(
     }
   });
   storageService.start();
+  const scheduleSessionIndex = (sessionId: string) => {
+    if (!memoryIndex.enabled) return;
+    const prev = sessionIndexTimers.get(sessionId);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => {
+      sessionIndexTimers.delete(sessionId);
+      storageService.enqueue("adb_index_session", { target: sessionId });
+    }, SESSION_INDEX_DEBOUNCE_MS);
+    timer.unref?.();
+    sessionIndexTimers.set(sessionId, timer);
+  };
+  const adbExportTimer = historyStore.enabled
+    ? setInterval(() => {
+        try {
+          if (db.countUnexportedHistory() > 0) {
+            storageService.enqueue("adb_export_history", { target: "periodic" });
+          }
+        } catch {
+          // Ignore when DB is closed during shutdown.
+        }
+      }, 5 * 60_000)
+    : null;
+  adbExportTimer?.unref?.();
+
+  registerAdbRoutes({
+    app,
+    db,
+    adbClient,
+    memoryIndex,
+    historyStore,
+    indexerCtx,
+    uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+    enqueueStorageJob: (kind, target) => {
+      storageService.enqueue(kind, { target });
+    }
+  });
   /** Plan 26: each image sent with a message is copied to the bucket once, right away. */
   const backUpAttachments = (sessionId: string, rows: readonly { storedName: string }[]) => {
     for (const row of rows) {
@@ -1275,7 +1435,7 @@ function createRelayAppWithResolvedRuntime(
     if (!after?.archivedAt) {
       return null;
     }
-    const error = !storageService.enabled
+    const error = !objectStore
       ? "Backups are off (STORAGE_BACKEND=off), so the archive can't be read"
       : job?.lastError ?? "Still restoring from the archive; try again in a moment";
     return { archivedAt: after.archivedAt, error };
@@ -2316,6 +2476,7 @@ function createRelayAppWithResolvedRuntime(
     let buffer: Buffer | null = null;
     let folder: string | undefined;
     let title: string | undefined;
+    let caption: string | undefined;
     let kind: "task" | "note" = "note";
 
     try {
@@ -2337,9 +2498,11 @@ function createRelayAppWithResolvedRuntime(
       }
       const rawFolder = formData.get("folder");
       const rawTitle = formData.get("title");
+      const rawCaption = formData.get("caption");
       kind = formData.get("kind") === "task" ? "task" : "note";
       folder = typeof rawFolder === "string" ? rawFolder : undefined;
       title = typeof rawTitle === "string" ? rawTitle : undefined;
+      caption = typeof rawCaption === "string" ? rawCaption : undefined;
       filename = typeof (fileEntry as File).name === "string" ? (fileEntry as File).name : "";
       mimeType = fileEntry.type;
       buffer = Buffer.from(await fileEntry.arrayBuffer());
@@ -2359,6 +2522,7 @@ function createRelayAppWithResolvedRuntime(
         buffer = parsed.file.buffer;
         folder = parsed.fields.folder;
         title = parsed.fields.title;
+        caption = parsed.fields.caption;
         kind = parsed.fields.kind === "task" ? "task" : "note";
       } catch (fallbackError) {
         return respondDocumentError(c, fallbackError);
@@ -2389,6 +2553,7 @@ function createRelayAppWithResolvedRuntime(
           title,
           commitMessage: `Upload ${notePath}`
         });
+        storageService.enqueue("adb_index_document", { target: saved.document.id });
         return c.json(
           { document: saved.document, totalBytes: db.getTotalDocumentBytes(), maxFileBytes, maxTotalBytes },
           201
@@ -2402,6 +2567,7 @@ function createRelayAppWithResolvedRuntime(
         mimeType,
         folder,
         title,
+        caption,
         buffer,
         maxFileBytes,
         maxTotalBytes
@@ -2410,6 +2576,7 @@ function createRelayAppWithResolvedRuntime(
         // An uploaded PRD becomes a task (draft until "Run automatically" is ticked).
         registerTaskFile(db, workspaceRoots.uploadedDocsRoot, document.relativePath);
       }
+      storageService.enqueue("adb_index_document", { target: document.id });
 
       return c.json(
         {
@@ -2494,7 +2661,8 @@ function createRelayAppWithResolvedRuntime(
           context: list(raw.context, 10, 200),
           labels: list(raw.labels, 12, 32),
           verify,
-          autonomy
+          autonomy,
+          ...(typeof raw.autoBrief === "boolean" ? { autoBrief: raw.autoBrief } : {})
         }
       };
     } catch (error) {
@@ -2593,6 +2761,10 @@ function createRelayAppWithResolvedRuntime(
     }
     const markdown = typeof body?.body === "string" ? body.body : PRD_TEMPLATE_BODY;
     const task = createTaskFile(db, workspaceRoots.uploadedDocsRoot, parsed.fields, markdown, parseTaskImages(body?.images));
+    const taskDoc = db.getDocumentByRelativePath(task.path);
+    if (taskDoc) {
+      storageService.enqueue("adb_index_document", { target: taskDoc.document.id });
+    }
     return c.json(taskResponse(task), 201);
   });
 
@@ -2626,6 +2798,10 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("bad_request", parsed.ok ? "body must be Markdown text" : parsed.message), 400);
     }
     const saved = saveTaskFile(db, workspaceRoots.uploadedDocsRoot, task, parsed.fields, body.body, parseTaskImages(body.images));
+    const savedDoc = db.getDocumentByRelativePath(saved.path);
+    if (savedDoc) {
+      storageService.enqueue("adb_index_document", { target: savedDoc.document.id });
+    }
     // A task that failed on its settings (e.g. no repository) never reached the agent. Saving the fix
     // with "Run automatically" on queues it again, instead of leaving the old error in place.
     const lastRun = db.listTaskRuns(saved.id)[0];
@@ -2662,6 +2838,10 @@ function createRelayAppWithResolvedRuntime(
     }
     if (typeof body.archived === "boolean") {
       updated = db.setTaskArchived(existing.id, body.archived);
+      const taskDoc = db.getDocumentByRelativePath(existing.path);
+      if (taskDoc) {
+        storageService.enqueue("adb_index_document", { target: taskDoc.document.id });
+      }
     }
     return c.json({ task: db.getTask(existing.id) ?? updated });
   });
@@ -2693,7 +2873,11 @@ function createRelayAppWithResolvedRuntime(
     if (task.state === "running" || task.state === "blocked") {
       return c.json(errorBody("conflict", "Stop the task before deleting it"), 409);
     }
+    const existingTaskDoc = db.getDocumentByRelativePath(task.path);
     deleteTaskFile(db, workspaceRoots.uploadedDocsRoot, task);
+    if (existingTaskDoc) {
+      storageService.enqueue("adb_unindex_document", { target: existingTaskDoc.document.id });
+    }
     return c.json({ deleted: true, id: task.id });
   });
   app.post("/api/documents/originals", handleDocumentUpload);
@@ -2752,11 +2936,15 @@ function createRelayAppWithResolvedRuntime(
   app.delete("/api/documents/notes/*", async (c) => {
     const notePath = extractNotesRoutePath(c.req.path);
     try {
+      const existingNote = db.getDocumentByRelativePath(`notes/${notePath.replace(/^notes\//, "")}`);
       const result = await deleteLivingNote({
         db,
         uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
         notePath
       });
+      if (existingNote) {
+        storageService.enqueue("adb_unindex_document", { target: existingNote.document.id });
+      }
       return c.json(result, 200);
     } catch (error) {
       return respondNoteError(c, error);
@@ -2783,6 +2971,7 @@ function createRelayAppWithResolvedRuntime(
     if (!document) {
       return c.json(errorBody("not_found", "Document not found"), 404);
     }
+    storageService.enqueue("adb_index_document", { target: document.id });
     const payload: ArchiveDocumentResponse = { document };
     return c.json(payload, 200);
   });
@@ -2801,6 +2990,7 @@ function createRelayAppWithResolvedRuntime(
         }
         try {
           deleteTaskFile(db, workspaceRoots.uploadedDocsRoot, linkedTask);
+          storageService.enqueue("adb_unindex_document", { target: id });
           const payload: DeleteDocumentResponse = {
             deleted: true,
             id,
@@ -2814,6 +3004,7 @@ function createRelayAppWithResolvedRuntime(
     }
     try {
       const result = deleteOriginalDocument(db, workspaceRoots.uploadedDocsRoot, id);
+      storageService.enqueue("adb_unindex_document", { target: result.id });
       const payload: DeleteDocumentResponse = {
         deleted: true,
         id: result.id,
@@ -2911,6 +3102,7 @@ function createRelayAppWithResolvedRuntime(
         notePath: body.path,
         commitHash
       });
+      storageService.enqueue("adb_index_document", { target: reverted.document.id });
       return c.json(reverted, 200);
     } catch (error) {
       return respondNoteError(c, error);
@@ -2942,6 +3134,7 @@ function createRelayAppWithResolvedRuntime(
         title: typeof body.title === "string" ? body.title : undefined,
         commitMessage: typeof body.commitMessage === "string" ? body.commitMessage : undefined
       });
+      storageService.enqueue("adb_index_document", { target: saved.document.id });
       return c.json(saved, 200);
     } catch (error) {
       return respondNoteError(c, error);
@@ -3061,7 +3254,8 @@ function createRelayAppWithResolvedRuntime(
       mode,
       model: parsedModel.value ?? defaultModel,
       effort: parsedEffort.value ?? null,
-      title: typeof body.title === "string" ? body.title : undefined
+      title: typeof body.title === "string" ? body.title : undefined,
+      autoBrief: typeof body.autoBrief === "boolean" ? body.autoBrief : false
     });
     const payload: CreateSessionResponse = { session };
     return c.json(payload, 201);
@@ -3328,7 +3522,8 @@ function createRelayAppWithResolvedRuntime(
       attachedResources: nextAttachedResources,
       model: persistedModel,
       effort: persistedEffort,
-      acpConfig: nextAcpConfig
+      acpConfig: nextAcpConfig,
+      ...(typeof body.autoBrief === "boolean" ? { autoBrief: body.autoBrief } : {})
     });
     if (!updated) {
       return c.json(errorBody("not_found", "Session not found"), 404);
@@ -3430,6 +3625,12 @@ function createRelayAppWithResolvedRuntime(
     if (!deleted) {
       return c.json(errorBody("not_found", "Session not found"), 404);
     }
+    const pendingIdxTimer = sessionIndexTimers.get(sessionId);
+    if (pendingIdxTimer) {
+      clearTimeout(pendingIdxTimer);
+      sessionIndexTimers.delete(sessionId);
+    }
+    storageService.enqueue("adb_unindex_session", { target: sessionId });
     attachmentStore.deleteSessionDirectory(sessionId);
     if (agentSessionId) {
       forgetAgentSession(detail.session.providerId, agentSessionId);
@@ -4018,6 +4219,7 @@ function createRelayAppWithResolvedRuntime(
       onDriveHealth: updateDriveHealthCache
     });
     const updated = db.getVerificationJob(collected.id) ?? collected;
+    storageService.enqueue("adb_index_verification", { target: updated.id });
     if (input.postToSession !== false) {
       postVerificationReportMessage(input.sessionId, updated, driveNote);
     }
@@ -4870,11 +5072,13 @@ function createRelayAppWithResolvedRuntime(
             ...candidate
           });
           safeAppendAndPublish(sessionId, "artifact_saved", { artifact });
+          storageService.enqueue("adb_index_artifact", { target: artifact.id });
         }
         safeAppendAndPublish(sessionId, "turn_done", {
           message: assistantMessage,
           ...(recordedUsage ? { usage: recordedUsage } : {})
         });
+        scheduleSessionIndex(sessionId);
       } catch (error) {
         const err = error instanceof Error ? error : new Error(String(error));
         rejectSessionWaiters(sessionId, err);
@@ -6145,6 +6349,11 @@ function createRelayAppWithResolvedRuntime(
       for (const timer of agentStorageTimers) {
         clearTimeout(timer);
       }
+      for (const timer of sessionIndexTimers.values()) {
+        clearTimeout(timer);
+      }
+      sessionIndexTimers.clear();
+      if (adbExportTimer) clearInterval(adbExportTimer);
       storageService.stop();
       if (servicesSweepTimer) clearInterval(servicesSweepTimer);
       taskRunnerRef.current?.dispose();
@@ -6165,12 +6374,13 @@ export async function startRelayServer({
   terminalSpawner,
   terminalIdleMs,
   adbClient,
+  memoryIndex,
   historyStore
 }: RelayAppDependencies): Promise<RunningRelayServer> {
   const providerRegistry = resolveProviderRegistry(config, providedRegistry);
   const activeRuntime = resolveActiveRuntime(config, runtime, providerRegistry);
   const { app, dispose, drain, egressGate, relayBroker } = createRelayAppWithResolvedRuntime(
-    { config, db, runtime: activeRuntime, providerRegistry, eventBus, githubTransport, adbClient, historyStore },
+    { config, db, runtime: activeRuntime, providerRegistry, eventBus, githubTransport, adbClient, memoryIndex, historyStore },
     activeRuntime
   );
   const verificationMediaRoot = path.join(

@@ -1,0 +1,477 @@
+import fs from "node:fs";
+import path from "node:path";
+import type {
+  MemoryEdgeRecord,
+  MemoryItemRecord,
+  MemorySearchHit,
+  MemorySearchResponse,
+  MemorySearchScope
+} from "../../shared/memory.js";
+import {
+  extractBrainEdges,
+  isBrainNotePath,
+  parseBrainNote
+} from "../brainNotes.js";
+import type { RelayDatabase } from "../db.js";
+import { stripHtmlComments } from "../prdTasks.js";
+import type { SecretRedactor } from "../redactor.js";
+import type { AdbClient } from "./client.js";
+import { computeContentSha256 } from "./dedup.js";
+import { buildSnippet, resolveSourceKindsForScope, type MemoryIndex } from "./memoryIndex.js";
+
+/**
+ * Plan 32: fail-closed indexing pipeline from SQLite + Git notes into Oracle ADB
+ * and SQLite FTS5 fallback search when ADB is off/degraded.
+ */
+
+export interface IndexerContext {
+  db: RelayDatabase;
+  memoryIndex: MemoryIndex;
+  adbClient: AdbClient;
+  redactor: SecretRedactor;
+  uploadedDocsRoot: string;
+}
+
+function redactStrict(redactor: SecretRedactor, text: string): string {
+  // Fail-closed: if redaction throws, the caller aborts indexing and never writes to ADB.
+  return redactor.redactValue(text);
+}
+
+function buildEdgeId(srcId: string, relType: string, dstId: string): string {
+  return computeContentSha256(`${srcId}\0${relType}\0${dstId}`).slice(0, 32);
+}
+
+function resolveBrainNoteRef(db: RelayDatabase, ref: string): string | null {
+  const cleaned = ref.trim().replace(/^\/+/, "");
+  if (!cleaned) return null;
+  if (cleaned.startsWith("brain:") || cleaned.startsWith("brain_")) {
+    return cleaned.startsWith("brain:") ? cleaned : `brain:${cleaned}`;
+  }
+  const candidates = [
+    cleaned,
+    cleaned.endsWith(".md") ? cleaned : `${cleaned}.md`,
+    cleaned.startsWith("notes/") ? cleaned : `notes/brain/${cleaned}`,
+    cleaned.startsWith("notes/") || cleaned.endsWith(".md") ? cleaned : `notes/brain/${cleaned}.md`
+  ];
+  for (const rel of candidates) {
+    const doc = db.getDocumentByRelativePath(rel);
+    if (doc) {
+      return isBrainNotePath(doc.document.relativePath)
+        ? `brain:${doc.document.id}`
+        : `doc:${doc.document.id}`;
+    }
+  }
+  return null;
+}
+
+export async function indexSessionIntoMemory(
+  ctx: IndexerContext,
+  sessionId: string
+): Promise<{ upserted: number; deduped: number }> {
+  if (!ctx.memoryIndex.enabled) return { upserted: 0, deduped: 0 };
+  const snapshot = ctx.adbClient.getSnapshot();
+  if (snapshot.quotaStage === "pause_index" || snapshot.quotaStage === "hard_stop") {
+    return { upserted: 0, deduped: 0 };
+  }
+
+  const detail = ctx.db.getSession(sessionId, { limit: 1000 });
+  if (!detail) {
+    await ctx.memoryIndex.deleteBySession(sessionId);
+    return { upserted: 0, deduped: 0 };
+  }
+
+  const items: MemoryItemRecord[] = [];
+  for (const msg of detail.messages) {
+    const attachmentNames = (msg.attachments ?? []).map((a) => a.filename).filter(Boolean);
+    const attachmentPrefix =
+      attachmentNames.length > 0
+        ? `[Attached image${attachmentNames.length > 1 ? "s" : ""}: ${attachmentNames.join(", ")}]\n`
+        : "";
+    const rawText = `${attachmentPrefix}${msg.content}`.trim();
+    if (!rawText) continue;
+    const safeContent = redactStrict(ctx.redactor, rawText);
+    const safeTitle = redactStrict(
+      ctx.redactor,
+      `${detail.session.title} (${msg.role === "user" ? "User" : "Assistant"})`
+    );
+    items.push({
+      id: `msg:${msg.id}`,
+      sourceKind: "session_message",
+      authorityTier: 1,
+      status: "active",
+      sourceGroupKey: `session:${sessionId}`,
+      repoName: detail.session.repoName,
+      sessionId,
+      messageId: msg.id,
+      filePath: null,
+      title: safeTitle,
+      content: safeContent,
+      contentSha256: computeContentSha256(safeContent),
+      metadata: {
+        role: msg.role,
+        sessionTitle: redactStrict(ctx.redactor, detail.session.title),
+        attachmentNames
+      },
+      createdAt: msg.createdAt,
+      updatedAt: msg.createdAt
+    });
+  }
+
+  if (items.length === 0) {
+    return { upserted: 0, deduped: 0 };
+  }
+  return ctx.memoryIndex.upsertItems(items);
+}
+
+export async function indexDocumentIntoMemory(
+  ctx: IndexerContext,
+  docIdOrPath: string
+): Promise<{ upserted: number; deduped: number }> {
+  if (!ctx.memoryIndex.enabled) return { upserted: 0, deduped: 0 };
+  const snapshot = ctx.adbClient.getSnapshot();
+  if (snapshot.quotaStage === "pause_index" || snapshot.quotaStage === "hard_stop") {
+    return { upserted: 0, deduped: 0 };
+  }
+
+  const stored =
+    ctx.db.getDocumentById(docIdOrPath) ?? ctx.db.getDocumentByRelativePath(docIdOrPath);
+  if (!stored) {
+    await ctx.memoryIndex.deleteById(`doc:${docIdOrPath}`);
+    await ctx.memoryIndex.deleteById(`brain:${docIdOrPath}`);
+    return { upserted: 0, deduped: 0 };
+  }
+
+  const doc = stored.document;
+  if (isBrainNotePath(doc.relativePath)) {
+    const absPath = path.join(ctx.uploadedDocsRoot, doc.relativePath);
+    const rawMarkdown = fs.existsSync(absPath)
+      ? fs.readFileSync(absPath, "utf8")
+      : stored.extractedText;
+    const parsed = parseBrainNote(rawMarkdown, {
+      fallbackTitle: doc.title,
+      fallbackId: doc.id,
+      nowIso: doc.updatedAt
+    });
+    const safeBody = redactStrict(ctx.redactor, parsed.cleanBody || parsed.frontmatter.title);
+    const safeTitle = redactStrict(ctx.redactor, parsed.frontmatter.title);
+    const itemId = `brain:${doc.id}`;
+    const primaryRepo =
+      parsed.frontmatter.repos.length === 1 ? parsed.frontmatter.repos[0]! : null;
+    const status = doc.archivedAt
+      ? "archived"
+      : parsed.frontmatter.status === "superseded"
+        ? "superseded"
+        : "active";
+
+    const item: MemoryItemRecord = {
+      id: itemId,
+      sourceKind: "brain_note",
+      authorityTier: 3,
+      status,
+      sourceGroupKey: `brain:${doc.id}`,
+      repoName: primaryRepo,
+      sessionId: null,
+      messageId: null,
+      filePath: doc.relativePath,
+      title: safeTitle,
+      content: safeBody,
+      contentSha256: computeContentSha256(safeBody),
+      metadata: {
+        brainId: parsed.frontmatter.id,
+        kind: parsed.frontmatter.kind,
+        repos: parsed.frontmatter.repos,
+        tags: parsed.frontmatter.tags,
+        derived_from: parsed.frontmatter.derivedFrom,
+        supersedes: parsed.frontmatter.supersedes
+      },
+      createdAt: doc.createdAt,
+      updatedAt: doc.updatedAt
+    };
+
+    const edgeCandidates = extractBrainEdges(
+      parsed.frontmatter,
+      parsed.wikilinks,
+      (ref) => resolveBrainNoteRef(ctx.db, ref)
+    );
+    const edges: MemoryEdgeRecord[] = edgeCandidates.map((c) => ({
+      id: buildEdgeId(itemId, c.relType, c.dstId),
+      srcId: itemId,
+      dstId: c.dstId,
+      relType: c.relType,
+      createdAt: doc.updatedAt
+    }));
+
+    // Keep superseded targets updated too if referenced
+    for (const oldRef of parsed.frontmatter.supersedes) {
+      const oldDoc =
+        ctx.db.getDocumentById(oldRef.replace(/^brain:/, "")) ??
+        ctx.db.getDocumentByRelativePath(oldRef);
+      if (oldDoc) {
+        await ctx.memoryIndex.setStatus(`brain:${oldDoc.document.id}`, "superseded").catch(() => {});
+      }
+    }
+
+    return ctx.memoryIndex.upsertItems([item], edges);
+  }
+
+  // Regular document or PRD task
+  const isTask = doc.zone === "tasks";
+  const taskRecord = isTask ? ctx.db.getTaskByPath(doc.relativePath) : null;
+  const rawBody = stripHtmlComments(stored.extractedText || "").trim();
+  const textForIndex =
+    rawBody.length > 0
+      ? rawBody
+      : `${doc.title}\nFile: ${doc.filename} (${doc.mimeType})`;
+  const safeContent = redactStrict(ctx.redactor, textForIndex);
+  const safeTitle = redactStrict(ctx.redactor, doc.title);
+
+  const item: MemoryItemRecord = {
+    id: isTask && taskRecord ? `task:${taskRecord.id}` : `doc:${doc.id}`,
+    sourceKind: isTask ? "task" : "document",
+    authorityTier: 2,
+    status: doc.archivedAt ? "archived" : "active",
+    sourceGroupKey: `doc:${doc.id}`,
+    repoName: taskRecord?.repo ?? null,
+    sessionId: null,
+    messageId: null,
+    filePath: doc.relativePath,
+    title: safeTitle,
+    content: safeContent,
+    contentSha256: computeContentSha256(safeContent),
+    metadata: {
+      zone: doc.zone,
+      mimeType: doc.mimeType,
+      extractionStatus: doc.extractionStatus,
+      ...(taskRecord ? { taskState: taskRecord.state, labels: taskRecord.labels } : {})
+    },
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt
+  };
+  return ctx.memoryIndex.upsertItems([item]);
+}
+
+export async function indexArtifactIntoMemory(
+  ctx: IndexerContext,
+  artifactId: string
+): Promise<{ upserted: number; deduped: number }> {
+  if (!ctx.memoryIndex.enabled) return { upserted: 0, deduped: 0 };
+  const snapshot = ctx.adbClient.getSnapshot();
+  if (snapshot.quotaStage === "pause_index" || snapshot.quotaStage === "hard_stop") {
+    return { upserted: 0, deduped: 0 };
+  }
+  const art = ctx.db.getArtifact(artifactId);
+  if (!art) return { upserted: 0, deduped: 0 };
+
+  const safeContent = redactStrict(ctx.redactor, art.content);
+  const safeTitle = redactStrict(ctx.redactor, art.title);
+  const item: MemoryItemRecord = {
+    id: `art:${art.id}`,
+    sourceKind: "artifact",
+    authorityTier: 2,
+    status: "active",
+    sourceGroupKey: `session:${art.sessionId}`,
+    repoName: art.repoName,
+    sessionId: art.sessionId,
+    messageId: art.messageId,
+    filePath: art.filePath,
+    title: safeTitle,
+    content: safeContent,
+    contentSha256: computeContentSha256(safeContent),
+    metadata: { artifactKind: art.kind, sourceHash: art.sourceHash },
+    createdAt: art.createdAt,
+    updatedAt: art.createdAt
+  };
+  return ctx.memoryIndex.upsertItems([item]);
+}
+
+export async function indexVerificationIntoMemory(
+  ctx: IndexerContext,
+  jobId: string
+): Promise<{ upserted: number; deduped: number }> {
+  if (!ctx.memoryIndex.enabled) return { upserted: 0, deduped: 0 };
+  const snapshot = ctx.adbClient.getSnapshot();
+  if (snapshot.quotaStage === "pause_index" || snapshot.quotaStage === "hard_stop") {
+    return { upserted: 0, deduped: 0 };
+  }
+  const job = ctx.db.getVerificationJob(jobId);
+  if (!job) return { upserted: 0, deduped: 0 };
+
+  const stepLines = job.steps.map(
+    (s) => `- ${s.name}: ${s.status}${s.detail ? ` (${s.detail})` : ""}`
+  );
+  const mediaNames = job.media.map((m) => `${m.kind}:${m.filename}`);
+  const summaryLines = [
+    `Verification ${job.kind} on ${job.repoName}: ${job.state}`,
+    ...(job.commitSha ? [`Commit: ${job.commitSha}`] : []),
+    ...(stepLines.length > 0 ? ["Steps:", ...stepLines] : []),
+    ...(job.error ? [`Error: ${job.error}`] : []),
+    ...(mediaNames.length > 0 ? [`Media: ${mediaNames.join(", ")}`] : []),
+    ...(job.driveFolderUrl ? [`Drive: ${job.driveFolderUrl}`] : [])
+  ];
+  const safeContent = redactStrict(ctx.redactor, summaryLines.join("\n"));
+  const item: MemoryItemRecord = {
+    id: `ver:${job.id}`,
+    sourceKind: "verification",
+    authorityTier: 2,
+    status: "active",
+    sourceGroupKey: `session:${job.sessionId}`,
+    repoName: job.repoName,
+    sessionId: job.sessionId,
+    messageId: null,
+    filePath: null,
+    title: `Verification ${job.state}: ${job.repoName} (${job.kind})`,
+    content: safeContent,
+    contentSha256: computeContentSha256(safeContent),
+    metadata: {
+      kind: job.kind,
+      state: job.state,
+      taskId: job.taskId,
+      mediaCount: job.media.length,
+      driveFolderUrl: job.driveFolderUrl
+    },
+    createdAt: job.createdAt,
+    updatedAt: job.endedAt ?? job.createdAt
+  };
+  return ctx.memoryIndex.upsertItems([item]);
+}
+
+export async function reindexAllIntoMemory(
+  ctx: IndexerContext
+): Promise<{ sessions: number; documents: number; artifacts: number; verifications: number }> {
+  if (!ctx.memoryIndex.enabled) {
+    return { sessions: 0, documents: 0, artifacts: 0, verifications: 0 };
+  }
+  await ctx.memoryIndex.clearAll();
+  let sessions = 0;
+  let documents = 0;
+  let artifacts = 0;
+  let verifications = 0;
+
+  // Index curated docs & brain notes first so Layer 2 authority wins SHA dedup cleanly
+  const allDocs = [
+    ...ctx.db.listDocuments({ archived: "all", limit: 2000 })
+  ].sort((a, b) => Number(isBrainNotePath(b.relativePath)) - Number(isBrainNotePath(a.relativePath)));
+  for (const doc of allDocs) {
+    await indexDocumentIntoMemory(ctx, doc.id);
+    documents += 1;
+  }
+  for (const art of ctx.db.listArtifacts({ limit: 500 })) {
+    await indexArtifactIntoMemory(ctx, art.id);
+    artifacts += 1;
+  }
+  for (const job of ctx.db.listVerificationJobs({ limit: 500 })) {
+    await indexVerificationIntoMemory(ctx, job.id);
+    verifications += 1;
+  }
+  for (const session of ctx.db.listSessions({ nonEmptyOnly: true })) {
+    await indexSessionIntoMemory(ctx, session.id);
+    sessions += 1;
+  }
+  return { sessions, documents, artifacts, verifications };
+}
+
+/**
+ * Local SQLite FTS5 + session title fallback when Oracle ADB is off or degraded.
+ */
+export function searchLocalFallback(
+  db: RelayDatabase,
+  options: {
+    query: string;
+    scope?: MemorySearchScope;
+    repoName?: string | null;
+    limit?: number;
+    state?: "off" | "degraded" | "stopped";
+    degradedReason?: string;
+  }
+): MemorySearchResponse {
+  const limit = Math.min(50, Math.max(1, options.limit ?? 20));
+  const scope = options.scope ?? "all";
+  const allowedKinds = new Set(resolveSourceKindsForScope(scope));
+  const trimmed = options.query.trim();
+  const hits: MemorySearchHit[] = [];
+
+  if (allowedKinds.has("brain_note") || allowedKinds.has("document") || allowedKinds.has("task")) {
+    const docs = trimmed
+      ? db.searchDocuments(trimmed, { archived: "active", limit })
+      : db.listDocuments({ archived: "active", limit });
+    for (const doc of docs) {
+      const isBrain = isBrainNotePath(doc.relativePath);
+      const isTask = doc.zone === "tasks";
+      const sourceKind = isBrain ? "brain_note" : isTask ? "task" : "document";
+      if (!allowedKinds.has(sourceKind)) continue;
+      if (options.repoName && doc.task?.repo && doc.task.repo !== options.repoName) continue;
+      hits.push({
+        id: isBrain ? `brain:${doc.id}` : isTask && doc.task ? `task:${doc.task.id}` : `doc:${doc.id}`,
+        sourceKind,
+        authorityTier: isBrain ? 3 : 2,
+        status: doc.brainStatus ?? "active",
+        sourceGroupKey: isBrain ? `brain:${doc.id}` : `doc:${doc.id}`,
+        repoName: doc.task?.repo ?? null,
+        sessionId: null,
+        messageId: null,
+        filePath: doc.relativePath,
+        title: doc.title,
+        snippet: doc.snippet ?? doc.relativePath,
+        score: isBrain ? 0.9 : 0.7,
+        ...(doc.brainKind ? { brainKind: doc.brainKind } : {}),
+        createdAt: doc.createdAt,
+        updatedAt: doc.updatedAt
+      });
+    }
+  }
+
+  if (allowedKinds.has("artifact")) {
+    for (const art of db.listArtifacts({ query: trimmed || undefined, limit })) {
+      if (options.repoName && art.repoName !== options.repoName) continue;
+      hits.push({
+        id: `art:${art.id}`,
+        sourceKind: "artifact",
+        authorityTier: 2,
+        status: "active",
+        sourceGroupKey: `session:${art.sessionId}`,
+        repoName: art.repoName,
+        sessionId: art.sessionId,
+        messageId: art.messageId,
+        filePath: art.filePath,
+        title: art.title,
+        snippet: buildSnippet(art.content, trimmed),
+        score: 0.65,
+        createdAt: art.createdAt,
+        updatedAt: art.createdAt
+      });
+    }
+  }
+
+  if (allowedKinds.has("session_message")) {
+    const qLower = trimmed.toLowerCase();
+    for (const session of db.listSessions({ nonEmptyOnly: true })) {
+      if (options.repoName && session.repoName !== options.repoName) continue;
+      if (!qLower || session.title.toLowerCase().includes(qLower)) {
+        hits.push({
+          id: `session:${session.id}`,
+          sourceKind: "session_message",
+          authorityTier: 1,
+          status: "active",
+          sourceGroupKey: `session:${session.id}`,
+          repoName: session.repoName,
+          sessionId: session.id,
+          messageId: null,
+          filePath: null,
+          title: session.title,
+          snippet: `${session.repoName ?? "Context session"} · ${session.providerId}`,
+          score: 0.45,
+          createdAt: session.createdAt,
+          updatedAt: session.updatedAt
+        });
+      }
+      if (hits.length >= limit) break;
+    }
+  }
+
+  return {
+    state: options.state ?? "off",
+    fallback: "sqlite_fts",
+    ...(options.degradedReason ? { degradedReason: options.degradedReason } : {}),
+    hits: hits.slice(0, limit)
+  };
+}
