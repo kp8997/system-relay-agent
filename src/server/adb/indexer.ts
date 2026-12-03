@@ -41,12 +41,25 @@ function buildEdgeId(srcId: string, relType: string, dstId: string): string {
   return computeContentSha256(`${srcId}\0${relType}\0${dstId}`).slice(0, 32);
 }
 
-function resolveBrainNoteRef(db: RelayDatabase, ref: string): string | null {
+function resolveBrainNoteRef(
+  db: RelayDatabase,
+  uploadedDocsRoot: string,
+  ref: string
+): string | null {
   const cleaned = ref.trim().replace(/^\/+/, "");
   if (!cleaned) return null;
-  if (cleaned.startsWith("brain:") || cleaned.startsWith("brain_")) {
-    return cleaned.startsWith("brain:") ? cleaned : `brain:${cleaned}`;
+  if (/^(?:doc|task|art|ver|msg):/.test(cleaned)) {
+    return cleaned;
   }
+
+  const stripped = cleaned.startsWith("brain:") ? cleaned.slice("brain:".length) : cleaned;
+  const directDoc = db.getDocumentById(stripped);
+  if (directDoc) {
+    return isBrainNotePath(directDoc.document.relativePath)
+      ? `brain:${directDoc.document.id}`
+      : `doc:${directDoc.document.id}`;
+  }
+
   const candidates = [
     cleaned,
     cleaned.endsWith(".md") ? cleaned : `${cleaned}.md`,
@@ -59,6 +72,27 @@ function resolveBrainNoteRef(db: RelayDatabase, ref: string): string | null {
       return isBrainNotePath(doc.document.relativePath)
         ? `brain:${doc.document.id}`
         : `doc:${doc.document.id}`;
+    }
+  }
+
+  const normalizedSlug = stripped.toLowerCase();
+  const docs = db.listDocuments({ zone: "notes", archived: "all", limit: 2000 });
+  for (const doc of docs) {
+    if (!isBrainNotePath(doc.relativePath)) continue;
+    const abs = path.join(uploadedDocsRoot, doc.relativePath);
+    const raw = fs.existsSync(abs)
+      ? fs.readFileSync(abs, "utf8")
+      : (db.getDocumentById(doc.id)?.extractedText ?? "");
+    const parsed = parseBrainNote(raw, {
+      fallbackTitle: doc.title,
+      fallbackId: doc.id,
+      nowIso: doc.updatedAt
+    });
+    if (
+      parsed.frontmatter.id === stripped ||
+      parsed.frontmatter.title.trim().toLowerCase() === normalizedSlug
+    ) {
+      return `brain:${doc.id}`;
     }
   }
   return null;
@@ -191,7 +225,7 @@ export async function indexDocumentIntoMemory(
     const edgeCandidates = extractBrainEdges(
       parsed.frontmatter,
       parsed.wikilinks,
-      (ref) => resolveBrainNoteRef(ctx.db, ref)
+      (ref) => resolveBrainNoteRef(ctx.db, ctx.uploadedDocsRoot, ref)
     );
     const edges: MemoryEdgeRecord[] = edgeCandidates.map((c) => ({
       id: buildEdgeId(itemId, c.relType, c.dstId),
@@ -203,11 +237,9 @@ export async function indexDocumentIntoMemory(
 
     // Keep superseded targets updated too if referenced
     for (const oldRef of parsed.frontmatter.supersedes) {
-      const oldDoc =
-        ctx.db.getDocumentById(oldRef.replace(/^brain:/, "")) ??
-        ctx.db.getDocumentByRelativePath(oldRef);
-      if (oldDoc) {
-        await ctx.memoryIndex.setStatus(`brain:${oldDoc.document.id}`, "superseded").catch(() => {});
+      const resolvedOldId = resolveBrainNoteRef(ctx.db, ctx.uploadedDocsRoot, oldRef);
+      if (resolvedOldId?.startsWith("brain:")) {
+        await ctx.memoryIndex.setStatus(resolvedOldId, "superseded").catch(() => {});
       }
     }
 

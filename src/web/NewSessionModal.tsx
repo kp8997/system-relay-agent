@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { defaultChoiceLabel, selectValue, withoutAgentDefault } from "./modelLabels.js";
 import type {
   AcpConfigOptionChoice,
@@ -8,10 +8,12 @@ import type {
   RepoSummary,
   SessionMode
 } from "../shared/chat.js";
+import type { MemorySearchHit } from "../shared/memory.js";
+import { searchMemory } from "./chatClient.js";
 import { DrawerSheet } from "./DrawerSheet.js";
 import { IconButton } from "./IconButton.js";
-import { XIcon } from "./icons.js";
-import { ResourceChips } from "./ResourceChips.js";
+import { BrainIcon, XIcon } from "./icons.js";
+import { isSameResource, ResourceChips } from "./ResourceChips.js";
 
 const ResourcePicker = lazy(() =>
   import("./ResourcePicker.js").then((mod) => ({ default: mod.ResourcePicker }))
@@ -38,6 +40,8 @@ export interface NewSessionModalProps {
   draftAttachments: readonly AttachedResource[];
   onAttachDraft: (resource: AttachedResource) => void;
   onRemoveDraft: (resource: AttachedResource) => void;
+  draftAutoBrief?: boolean;
+  onChangeDraftAutoBrief?: (next: boolean) => void;
   canCreateSession: boolean;
   isCreatingSession: boolean;
   errorMessage?: string | null;
@@ -71,6 +75,8 @@ export function NewSessionModal({
   draftAttachments,
   onAttachDraft,
   onRemoveDraft,
+  draftAutoBrief = false,
+  onChangeDraftAutoBrief,
   canCreateSession,
   isCreatingSession,
   errorMessage = null,
@@ -79,6 +85,39 @@ export function NewSessionModal({
   onClose
 }: NewSessionModalProps) {
   const [showDraftPicker, setShowDraftPicker] = useState(false);
+  const [suggestedHits, setSuggestedHits] = useState<MemorySearchHit[]>([]);
+
+  useEffect(() => {
+    if (!open || sessionTitle.trim().length < 3) {
+      setSuggestedHits([]);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void searchMemory(
+        {
+          query: sessionTitle.trim(),
+          scope: "brain",
+          repo: selectedRepo || null,
+          limit: 3
+        },
+        controller.signal
+      )
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          setSuggestedHits(
+            res.hits.filter((h) => h.status === "active" && Boolean(h.filePath)).slice(0, 3)
+          );
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setSuggestedHits([]);
+        });
+    }, 280);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, sessionTitle, selectedRepo]);
 
   const effectiveDraftMode: SessionMode = selectedRepo === "" ? "plan" : draftMode;
 
@@ -275,6 +314,58 @@ export function NewSessionModal({
             + Attach Folder / File
           </button>
         </div>
+
+        <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/60 px-2.5 py-2 text-xs text-zinc-300 select-none">
+          <input
+            type="checkbox"
+            checked={draftAutoBrief}
+            onChange={(e) => onChangeDraftAutoBrief?.(e.target.checked)}
+            aria-label="Auto-brief from Brain"
+            className="h-4 w-4 rounded border-zinc-700 bg-zinc-950 text-sky-500 focus:ring-sky-400"
+          />
+          <span className="inline-flex items-center gap-1.5">
+            <BrainIcon className="h-3.5 w-3.5 text-sky-400" />
+            <span>Auto-brief from Brain on turn 1</span>
+          </span>
+        </label>
+
+        {suggestedHits.length > 0 && (
+          <div
+            data-testid="suggested-memory-chips"
+            className="flex flex-col gap-1.5 rounded-xl border border-sky-500/25 bg-sky-950/20 p-2.5"
+          >
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-sky-200">
+              <BrainIcon className="h-3.5 w-3.5" />
+              <span>Suggested Memory</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {suggestedHits.map((hit) => {
+                const resource: AttachedResource = {
+                  zone: "uploaded_documents",
+                  path: hit.filePath!,
+                  kind: "file"
+                };
+                const attached = draftAttachments.some((item) => isSameResource(item, resource));
+                return (
+                  <button
+                    key={hit.id}
+                    type="button"
+                    disabled={attached}
+                    onClick={() => onAttachDraft(resource)}
+                    className={`inline-flex min-h-8 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition ${
+                      attached
+                        ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-200 opacity-75"
+                        : "border-sky-500/40 bg-zinc-900 text-zinc-200 hover:border-sky-400 hover:text-white"
+                    }`}
+                  >
+                    <span>{attached ? "✓" : "+"}</span>
+                    <span className="max-w-[14rem] truncate">{hit.title}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <ResourceChips resources={draftAttachments} onRemove={onRemoveDraft} />
 

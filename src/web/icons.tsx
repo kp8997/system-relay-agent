@@ -512,3 +512,34 @@ export function ExternalLinkIcon(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function BrainIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M8 3.2v9.6" />
+      <path d="M8 4.4a2.3 2.3 0 0 0-4.2-.1 2.2 2.2 0 0 0-.8 3.8 2.2 2.2 0 0 0 1 3.7A2.1 2.1 0 0 0 8 11.6" />
+      <path d="M8 4.4a2.3 2.3 0 0 1 4.2-.1 2.2 2.2 0 0 1 .8 3.8 2.2 2.2 0 0 1-1 3.7A2.1 2.1 0 0 1 8 11.6" />
+      <path d="M5.2 6.8h1.2" />
+      <path d="M9.6 8.8h1.2" />
+    </BaseIcon>
+  );
+}
+
+export function LinkIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M6.8 9.2a2.8 2.8 0 0 0 4 .2l2-2a2.8 2.8 0 1 0-4-4l-1.1 1.1" />
+      <path d="M9.2 6.8a2.8 2.8 0 0 0-4-.2l-2 2a2.8 2.8 0 1 0 4 4l1.1-1.1" />
+    </BaseIcon>
+  );
+}
+
+export function DatabaseIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <ellipse cx="8" cy="4" rx="5" ry="1.8" />
+      <path d="M3 4v8c0 1 2.2 1.8 5 1.8s5-.8 5-1.8V4" />
+      <path d="M3 8c0 1 2.2 1.8 5 1.8s5-.8 5-1.8" />
+    </BaseIcon>
+  );
+}

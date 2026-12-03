@@ -12,6 +12,7 @@ import { createPortal } from "react-dom";
 import { type DocumentSearchItem, isTaskLocked } from "../shared/chat.js";
 import {
   ArchiveIcon,
+  BrainIcon,
   ClockIcon,
   CopyIcon,
   DownloadIcon,
@@ -38,6 +39,8 @@ export interface DocumentRowMenuProps {
   onOpenHistory: () => void;
   onDuplicateTask: () => void;
   onAttachToChat: () => void;
+  onDistillToBrain?: () => void;
+  onSupersedeBrainNote?: () => void;
   onDownload: () => void;
   onToggleArchive: () => void;
   onRequestDelete: () => void;
@@ -74,6 +77,8 @@ export function DocumentRowMenu({
   onOpenHistory,
   onDuplicateTask,
   onAttachToChat,
+  onDistillToBrain,
+  onSupersedeBrainNote,
   onDownload,
   onToggleArchive,
   onRequestDelete
@@ -242,6 +247,24 @@ export function DocumentRowMenu({
     icon: <PaperclipIcon className="h-3.5 w-3.5" />,
     onSelect: onAttachToChat
   });
+
+  const isBrainDoc = Boolean(doc.isBrainNote || doc.relativePath.startsWith("notes/brain/"));
+  if (!isBrainDoc && onDistillToBrain) {
+    entries.push({
+      id: "distill-to-brain",
+      label: "Distill to Brain",
+      icon: <BrainIcon className="h-3.5 w-3.5" />,
+      onSelect: onDistillToBrain
+    });
+  }
+  if (isBrainDoc && doc.brainStatus !== "superseded" && onSupersedeBrainNote) {
+    entries.push({
+      id: "supersede-brain",
+      label: "Supersede",
+      icon: <BrainIcon className="h-3.5 w-3.5" />,
+      onSelect: onSupersedeBrainNote
+    });
+  }
 
   entries.push({
     id: "download",

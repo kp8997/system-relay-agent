@@ -175,6 +175,19 @@ export function registerAdbRoutes({
     return snap;
   };
 
+  const resolveMemoryItemId = (rawId: string): string => {
+    const trimmed = rawId.trim();
+    if (!trimmed) return trimmed;
+    if (/^(?:doc|task|art|ver|msg):/.test(trimmed)) {
+      return trimmed;
+    }
+    if (trimmed.startsWith("brain:") && db.getDocumentById(trimmed.slice("brain:".length))) {
+      return trimmed;
+    }
+    const found = loadBrainNoteRecord(db, uploadedDocsRoot, trimmed);
+    return found ? `brain:${found.docId}` : trimmed;
+  };
+
   app.get("/api/adb/status", async (c) => {
     c.header("Cache-Control", "no-store");
     return c.json(await enrichedSnapshot());
@@ -245,14 +258,19 @@ export function registerAdbRoutes({
   });
 
   app.get("/api/memory/items/:id", async (c) => {
-    const id = decodeURIComponent(c.req.param("id"));
-    const item = memoryIndex.enabled ? await memoryIndex.getItem(id) : null;
+    const rawId = decodeURIComponent(c.req.param("id"));
+    const resolvedId = resolveMemoryItemId(rawId);
+    const item = memoryIndex.enabled ? await memoryIndex.getItem(resolvedId) : null;
     if (item) {
       return c.json({ state: adbClient.state, item });
     }
     // Local fallback when ADB is off or item is a brain note/document
-    if (id.startsWith("brain:") || id.startsWith("brain_")) {
-      const found = loadBrainNoteRecord(db, uploadedDocsRoot, id);
+    if (
+      resolvedId.startsWith("brain:") ||
+      rawId.startsWith("brain:") ||
+      rawId.startsWith("brain_")
+    ) {
+      const found = loadBrainNoteRecord(db, uploadedDocsRoot, rawId);
       if (found) {
         return c.json({
           state: adbClient.state,
@@ -287,13 +305,14 @@ export function registerAdbRoutes({
   });
 
   app.get("/api/memory/items/:id/related", async (c) => {
-    const id = decodeURIComponent(c.req.param("id"));
+    const rawId = decodeURIComponent(c.req.param("id"));
+    const resolvedId = resolveMemoryItemId(rawId);
     const includeSuperseded = c.req.query("includeSuperseded") === "1";
     const limit = Math.min(30, Math.max(1, Number(c.req.query("limit") ?? 12) || 12));
     if (!memoryIndex.enabled) {
       return c.json({ state: "off", item: null, related: [] });
     }
-    const related = await memoryIndex.getRelated(id, { limit, includeSuperseded });
+    const related = await memoryIndex.getRelated(resolvedId, { limit, includeSuperseded });
     return c.json(related);
   });
 
@@ -306,11 +325,12 @@ export function registerAdbRoutes({
     if (!title && !content) {
       return c.json({ state: adbClient.state, matches: [] });
     }
+    const excludeId = body?.excludeId ? resolveMemoryItemId(body.excludeId) : undefined;
     if (memoryIndex.enabled) {
       const res = await memoryIndex.findSimilarBrainNotes({
         title,
         content,
-        excludeId: body?.excludeId,
+        excludeId,
         minScore: 0.85,
         limit: 5
       });
@@ -322,7 +342,7 @@ export function registerAdbRoutes({
     const notes = listBrainNotesFromDisk(db, uploadedDocsRoot, { status: "active", archived: "active" });
     const probe = `${title}\n${content}`;
     const matches = notes
-      .filter((n) => !body?.excludeId || (n.id !== body.excludeId && !body.excludeId.endsWith(n.id)))
+      .filter((n) => !excludeId || (n.id !== excludeId && `brain:${n.id}` !== excludeId && !excludeId.endsWith(n.id)))
       .map((n) => ({
         id: n.id,
         title: n.title,
@@ -346,6 +366,19 @@ export function registerAdbRoutes({
       archivedRaw === "archived" || archivedRaw === "all" ? archivedRaw : "active";
     const notes = listBrainNotesFromDisk(db, uploadedDocsRoot, { kind, repo, status, archived });
     return c.json({ notes });
+  });
+
+  app.get("/api/memory/brain/:id", (c) => {
+    const targetId = decodeURIComponent(c.req.param("id"));
+    const found = loadBrainNoteRecord(db, uploadedDocsRoot, targetId);
+    if (!found) {
+      return c.json({ error: "not_found", message: "Brain note not found" }, 404);
+    }
+    return c.json({
+      note: found.note,
+      docId: found.docId,
+      memoryItemId: `brain:${found.docId}`
+    });
   });
 
   app.post("/api/memory/brain", async (c) => {
