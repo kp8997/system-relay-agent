@@ -40,6 +40,7 @@ export interface DriveUploadResult {
 
 export interface DriveClient {
   upload(input: DriveUploadInput): Promise<DriveUploadResult>;
+  download(fileId: string, range?: string | null): Promise<Response>;
   healthCheck(): Promise<GoogleDriveHealthStatus>;
 }
 
@@ -364,6 +365,28 @@ export function createDriveClient(
         }
         throw error;
       }
+    },
+
+    async download(fileId, range) {
+      const url = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+      return await withRetry(async () => {
+        const makeHeaders = (bearer: string): Record<string, string> => ({
+          Authorization: `Bearer ${bearer}`,
+          ...(range ? { Range: range } : {})
+        });
+        let currentToken = await accessToken();
+        let response = await fetchImpl(url, { headers: makeHeaders(currentToken) });
+        if (response.status === 401) {
+          token = null;
+          currentToken = await accessToken(true);
+          response = await fetchImpl(url, { headers: makeHeaders(currentToken) });
+        }
+        if (response.ok || response.status === 404 || response.status === 416) {
+          return response;
+        }
+        const detail = (await response.text().catch(() => "")).slice(0, 300);
+        throw new DriveHttpError(response.status, detail);
+      });
     },
 
     async healthCheck(): Promise<GoogleDriveHealthStatus> {

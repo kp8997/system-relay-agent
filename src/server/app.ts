@@ -295,6 +295,7 @@ import {
   excludeVerifyOutput,
   formatVerificationMessage,
   hasVerificationOutput,
+  pruneVerificationMedia,
   uploadVerificationJobToDrive
 } from "./verification.js";
 import {
@@ -5766,32 +5767,127 @@ function createRelayAppWithResolvedRuntime(
     return c.json(db.getVerificationJob(job.id)!, 200);
   });
 
-  app.get("/api/verification/media/:id", (c) => {
+  const parseByteRange = (rangeHeader: string, totalSize: number): { start: number; end: number } | "unsatisfiable" | null => {
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+    if (!match) return null;
+    const [, rawStart, rawEnd] = match;
+    if (!rawStart && !rawEnd) return "unsatisfiable";
+    let start: number;
+    let end: number;
+    if (!rawStart) {
+      const suffix = Number.parseInt(rawEnd!, 10);
+      if (!Number.isFinite(suffix) || suffix <= 0) return "unsatisfiable";
+      start = Math.max(0, totalSize - suffix);
+      end = totalSize - 1;
+    } else {
+      start = Number.parseInt(rawStart, 10);
+      end = rawEnd ? Math.min(Number.parseInt(rawEnd, 10), totalSize - 1) : totalSize - 1;
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || start > end) {
+      return "unsatisfiable";
+    }
+    return { start, end };
+  };
+
+  app.get("/api/verification/media/:id", async (c) => {
     const media = db.getVerificationMedia(c.req.param("id"));
     if (!media) {
       return c.json(errorBody("not_found", "Media not found"), 404);
     }
+    const contentType = verificationMediaMimeType(media.filename, media.kind);
+    const rangeHeader = c.req.header("range");
     const root = path.resolve(verificationMediaRootRef.current);
     const file = path.resolve(media.localPath);
-    if (!file.startsWith(`${root}${path.sep}`) || !fs.existsSync(file)) {
-      return c.json(
-        errorBody("gone", media.driveUrl ? `Local copy expired; it's on Google Drive: ${media.driveUrl}` : "Local copy expired"),
-        410
+
+    if (file.startsWith(`${root}${path.sep}`) && fs.existsSync(file)) {
+      const size = fs.statSync(file).size;
+      if (rangeHeader && size > 0) {
+        const parsed = parseByteRange(rangeHeader, size);
+        if (parsed === "unsatisfiable") {
+          return new Response(null, {
+            status: 416,
+            headers: { "Content-Range": `bytes */${size}` }
+          });
+        }
+        if (parsed) {
+          const stream = fs.createReadStream(file, { start: parsed.start, end: parsed.end });
+          return new Response(
+            Readable.toWeb(stream) as unknown as ConstructorParameters<typeof Response>[0],
+            {
+              status: 206,
+              headers: {
+                "Content-Type": contentType,
+                "Content-Length": String(parsed.end - parsed.start + 1),
+                "Content-Range": `bytes ${parsed.start}-${parsed.end}/${size}`,
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "private, max-age=86400",
+                "X-Content-Type-Options": "nosniff"
+              }
+            }
+          );
+        }
+      }
+      const stream = fs.createReadStream(file);
+      return new Response(
+        Readable.toWeb(stream) as unknown as ConstructorParameters<typeof Response>[0],
+        {
+          status: 200,
+          headers: {
+            "Content-Type": contentType,
+            "Content-Length": String(size),
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff"
+          }
+        }
       );
     }
-    const size = fs.statSync(file).size;
-    const stream = fs.createReadStream(file);
-    return new Response(
-      Readable.toWeb(stream) as unknown as ConstructorParameters<typeof Response>[0],
-      {
-      status: 200,
-      headers: {
-        "Content-Type": verificationMediaMimeType(media.filename, media.kind),
-        "Content-Length": String(size),
-        "Cache-Control": "private, max-age=86400",
-        "X-Content-Type-Options": "nosniff"
+
+    if (media.driveFileId && driveClient) {
+      try {
+        const driveRes = await driveClient.download(media.driveFileId, rangeHeader);
+        if (driveRes.status === 404) {
+          return c.json(
+            errorBody("gone", "Local copy expired and the file was deleted from Google Drive"),
+            410
+          );
+        }
+        const headers: Record<string, string> = {
+          "Content-Type": driveRes.headers.get("content-type") || contentType,
+          "Accept-Ranges": driveRes.headers.get("accept-ranges") || "bytes",
+          "Cache-Control": "private, max-age=86400",
+          "X-Content-Type-Options": "nosniff"
+        };
+        const contentLength = driveRes.headers.get("content-length");
+        if (contentLength) {
+          headers["Content-Length"] = contentLength;
+        }
+        const contentRange = driveRes.headers.get("content-range");
+        if (contentRange) {
+          headers["Content-Range"] = contentRange;
+        }
+        return new Response(driveRes.body as unknown as ConstructorParameters<typeof Response>[0], {
+          status: driveRes.status,
+          headers
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return c.json(
+          errorBody(
+            "bad_gateway",
+            media.driveUrl
+              ? `Couldn't stream from Google Drive (${message}). Open directly: ${media.driveUrl}`
+              : `Couldn't stream from Google Drive (${message})`
+          ),
+          502
+        );
       }
-    });
+    }
+
+    return c.json(
+      errorBody("gone", media.driveUrl ? `Local copy expired; it's on Google Drive: ${media.driveUrl}` : "Local copy expired"),
+      410
+    );
   });
 
   /** "Keep going": push the running turn's total time limit out by 30 minutes. */
@@ -5902,6 +5998,31 @@ export async function startRelayServer({
     { config, db, runtime: activeRuntime, providerRegistry, eventBus, githubTransport },
     activeRuntime
   );
+  const verificationMediaRoot = path.join(
+    path.dirname(resolveSessionAttachmentsRoot(config)),
+    "verification_media"
+  );
+  let mediaPruneInFlight = false;
+  const runMediaPruneSafely = () => {
+    if (mediaPruneInFlight) {
+      return;
+    }
+    mediaPruneInFlight = true;
+    try {
+      pruneVerificationMedia(db, verificationMediaRoot, {
+        driveRetentionDays: 1,
+        localRetentionDays: 14
+      });
+    } catch (error) {
+      console.warn("[verify-prune] sweep failed:", error);
+    } finally {
+      mediaPruneInFlight = false;
+    }
+  };
+  const mediaPruneStartup = setTimeout(runMediaPruneSafely, 60_000);
+  const mediaPruneInterval = setInterval(runMediaPruneSafely, 6 * 60 * 60 * 1000);
+  mediaPruneStartup.unref?.();
+  mediaPruneInterval.unref?.();
   // Plan 23 B2: the proxy's questions about hosts (a socket only the relay and proxy mount).
   const egressServer =
     config.egress && egressGate
@@ -5940,6 +6061,8 @@ export async function startRelayServer({
           close: () =>
             new Promise<void>((resolveClose) => {
               const finishClose = () => {
+                clearTimeout(mediaPruneStartup);
+                clearInterval(mediaPruneInterval);
                 void egressServer?.close();
                 void brokerServer?.close();
                 try {

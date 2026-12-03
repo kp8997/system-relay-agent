@@ -140,17 +140,63 @@ export function hasVerificationOutput(repoHostPath: string): boolean {
   );
 }
 
-function pruneOldMedia(mediaRoot: string, retentionDays: number): void {
-  if (!fs.existsSync(mediaRoot)) {
-    return;
-  }
-  const cutoff = Date.now() - retentionDays * 86_400_000;
-  for (const entry of fs.readdirSync(mediaRoot, { withFileTypes: true })) {
-    const dir = path.join(mediaRoot, entry.name);
-    if (entry.isDirectory() && fs.statSync(dir).mtimeMs < cutoff) {
-      fs.rmSync(dir, { recursive: true, force: true });
+/**
+ * Two-tier local media cleanup:
+ * - Drive-backed files (`drive_file_id IS NOT NULL`) are kept locally for 1 day (then streamed from Drive).
+ * - Un-uploaded / Drive-disabled files are kept locally for 14 days so retries remain possible.
+ * SQLite `verification_media` rows are preserved so Drive links and streaming keep working.
+ */
+export function pruneVerificationMedia(
+  db: RelayDatabase,
+  mediaRoot: string,
+  options: { driveRetentionDays?: number; localRetentionDays?: number; nowMs?: number } = {}
+): { deletedFiles: number } {
+  const driveDays = options.driveRetentionDays ?? 1;
+  const localDays = options.localRetentionDays ?? 14;
+  const now = options.nowMs ?? Date.now();
+  const driveCutoffIso = new Date(now - driveDays * 86_400_000).toISOString();
+  const localOnlyCutoffIso = new Date(now - localDays * 86_400_000).toISOString();
+
+  const resolvedRoot = path.resolve(mediaRoot);
+  let deletedFiles = 0;
+
+  for (const row of db.listVerificationMediaForPrune(driveCutoffIso, localOnlyCutoffIso)) {
+    const file = path.resolve(row.localPath);
+    if (!file.startsWith(`${resolvedRoot}${path.sep}`)) {
+      continue;
+    }
+    try {
+      if (fs.existsSync(file)) {
+        fs.unlinkSync(file);
+        deletedFiles += 1;
+      }
+      const jobDir = path.dirname(file);
+      if (jobDir !== resolvedRoot && fs.existsSync(jobDir) && fs.readdirSync(jobDir).length === 0) {
+        fs.rmdirSync(jobDir);
+      }
+    } catch (error) {
+      console.warn(`[verify-prune] failed to delete ${file}:`, error);
     }
   }
+
+  if (fs.existsSync(resolvedRoot)) {
+    const orphanCutoff = now - localDays * 86_400_000;
+    for (const entry of fs.readdirSync(resolvedRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      const dir = path.join(resolvedRoot, entry.name);
+      try {
+        if (fs.statSync(dir).mtimeMs < orphanCutoff) {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      } catch {
+        // Best effort.
+      }
+    }
+  }
+
+  return { deletedFiles };
 }
 
 interface ManifestMediaEntry {
@@ -364,7 +410,10 @@ export async function collectVerificationOutput(input: CollectVerificationInput)
   } finally {
     fs.rmSync(outHost, { recursive: true, force: true });
     try {
-      pruneOldMedia(input.mediaRoot, input.retentionDays ?? 14);
+      pruneVerificationMedia(input.db, input.mediaRoot, {
+        driveRetentionDays: 1,
+        localRetentionDays: input.retentionDays ?? 14
+      });
     } catch {
       // Best effort.
     }

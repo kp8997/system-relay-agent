@@ -41,6 +41,11 @@ const LazyMediaLightbox = lazy(async () => {
   return { default: mod.MediaLightbox };
 });
 
+const LazyVerificationMediaLightbox = lazy(async () => {
+  const mod = await import("./VerificationMediaLightbox.js");
+  return { default: mod.VerificationMediaLightbox };
+});
+
 function downloadImage(src: string, filename: string) {
   const link = document.createElement("a");
   link.href = src;
@@ -151,6 +156,12 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
   const [imageError, setImageError] = useState<string | null>(null);
   const [retryingDriveJobId, setRetryingDriveJobId] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; title: string; alt: string } | null>(null);
+  const [lightboxVerifMedia, setLightboxVerifMedia] = useState<{
+    kind: "image" | "video";
+    src: string;
+    title: string;
+    driveUrl: string | null;
+  } | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const [defaultAgentId, setDefaultAgentId] = useState<string>("");
   const [modelsByAgent, setModelsByAgent] = useState<Record<string, Array<{ value: string; name: string; description?: string }>>>({});
@@ -887,10 +898,11 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                                 aria-label={`Inspect screenshot ${media.filename}`}
                                 title={media.filename}
                                 onClick={() =>
-                                  setLightboxImage({
+                                  setLightboxVerifMedia({
+                                    kind: "image",
                                     src: media.url,
                                     title: media.filename,
-                                    alt: media.filename
+                                    driveUrl: media.driveUrl
                                   })
                                 }
                                 className="cursor-zoom-in overflow-hidden rounded border border-zinc-800 bg-zinc-950 transition hover:border-sky-400/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
@@ -898,9 +910,23 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
                                 <img src={media.url} alt={media.filename} loading="lazy" className="h-16 w-24 object-cover object-top" />
                               </button>
                             ) : (
-                              <a key={media.id} href={media.driveUrl ?? media.url} target="_blank" rel="noreferrer" className="inline-flex h-16 items-center rounded border border-zinc-800 px-2 text-sky-300 hover:underline">
+                              <button
+                                key={media.id}
+                                type="button"
+                                aria-label={`Play recording ${media.filename}`}
+                                title={media.filename}
+                                onClick={() =>
+                                  setLightboxVerifMedia({
+                                    kind: "video",
+                                    src: media.url,
+                                    title: media.filename,
+                                    driveUrl: media.driveUrl
+                                  })
+                                }
+                                className="inline-flex h-16 cursor-pointer items-center rounded border border-zinc-800 bg-zinc-950 px-2 text-sky-300 transition hover:border-sky-400/70 hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                              >
                                 ▶ Recording
-                              </a>
+                              </button>
                             )
                           )}
                         </div>
@@ -968,6 +994,22 @@ export function TasksPanel({ repos, providers, onOpenSession }: TasksPanelProps)
             media={{ kind: "image", src: lightboxImage.src, alt: lightboxImage.alt }}
             onDownload={() => downloadImage(lightboxImage.src, lightboxImage.title)}
             downloadLabel="Download image"
+          />
+        </Suspense>
+      )}
+      {lightboxVerifMedia && (
+        <Suspense fallback={null}>
+          <LazyVerificationMediaLightbox
+            open
+            onClose={() => setLightboxVerifMedia(null)}
+            title={lightboxVerifMedia.title}
+            driveUrl={lightboxVerifMedia.driveUrl}
+            media={
+              lightboxVerifMedia.kind === "video"
+                ? { kind: "video", src: lightboxVerifMedia.src, filename: lightboxVerifMedia.title }
+                : { kind: "image", src: lightboxVerifMedia.src, alt: lightboxVerifMedia.title }
+            }
+            onDownload={() => downloadImage(lightboxVerifMedia.src, lightboxVerifMedia.title)}
           />
         </Suspense>
       )}

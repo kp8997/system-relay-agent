@@ -23,6 +23,11 @@ const LazyMediaLightbox = lazy(async () => {
   return { default: mod.MediaLightbox };
 });
 
+const LazyVerificationMediaLightbox = lazy(async () => {
+  const mod = await import("./VerificationMediaLightbox.js");
+  return { default: mod.VerificationMediaLightbox };
+});
+
 const StreamingMarkdownContext = createContext(false);
 
 interface ExplorerLinkContextValue {
@@ -39,7 +44,13 @@ interface LightboxImageTarget {
   alt: string;
 }
 
+interface LightboxVideoTarget {
+  src: string;
+  filename: string;
+}
+
 const ImageLightboxContext = createContext<((target: LightboxImageTarget) => void) | null>(null);
+const VideoLightboxContext = createContext<((target: LightboxVideoTarget) => void) | null>(null);
 
 function downloadImage(src: string, filename: string) {
   const link = document.createElement("a");
@@ -213,6 +224,7 @@ const markdownComponents: Components = {
 
 function AnchorRenderer({ href, children }: { href?: string; children: ReactNode }) {
   const { activeRepoName, onOpenExplorerFile } = useContext(ExplorerLinkContext);
+  const onOpenVideo = useContext(VideoLightboxContext);
   if (href && onOpenExplorerFile) {
     const target = parseWorkspaceFileHref(href, activeRepoName);
     if (target) {
@@ -231,6 +243,19 @@ function AnchorRenderer({ href, children }: { href?: string; children: ReactNode
   const safeHref = sanitizeHref(href);
   if (!safeHref) {
     return <span className="text-zinc-300">{children}</span>;
+  }
+  if (safeHref.startsWith("/api/verification/media/") && onOpenVideo) {
+    const rawLabel = extractTextContent(children);
+    const filename = rawLabel.replace(/^(?:▶\s*)?Screen recording:\s*/i, "").trim() || "recording.webm";
+    return (
+      <button
+        type="button"
+        onClick={() => onOpenVideo({ src: safeHref, filename })}
+        className="cursor-pointer text-left text-sky-400 underline decoration-sky-400/50 underline-offset-2 transition hover:text-sky-300"
+      >
+        {children}
+      </button>
+    );
   }
   const openInNewTab =
     safeHref.startsWith("http:") ||
@@ -482,6 +507,7 @@ export function MarkdownContent({
   onOpenExplorerFile
 }: MarkdownContentProps) {
   const [lightboxImage, setLightboxImage] = useState<LightboxImageTarget | null>(null);
+  const [lightboxVideo, setLightboxVideo] = useState<LightboxVideoTarget | null>(null);
   const prepared = useMemo(() => prepareMathContent(content), [content]);
   const explorerLinkCtx = useMemo(
     () => ({ activeRepoName, onOpenExplorerFile }),
@@ -502,34 +528,48 @@ export function MarkdownContent({
     <StreamingMarkdownContext.Provider value={isStreaming}>
       <ExplorerLinkContext.Provider value={explorerLinkCtx}>
         <ImageLightboxContext.Provider value={setLightboxImage}>
-          <div className="min-w-0 break-words">
-            {prepared.hasMath ? (
-              <Suspense fallback={plainMarkdown}>
-                <LazyMathMarkdown
-                  content={prepared.text}
-                  components={markdownComponents}
-                  urlTransform={transformMarkdownUrl}
+          <VideoLightboxContext.Provider value={setLightboxVideo}>
+            <div className="min-w-0 break-words">
+              {prepared.hasMath ? (
+                <Suspense fallback={plainMarkdown}>
+                  <LazyMathMarkdown
+                    content={prepared.text}
+                    components={markdownComponents}
+                    urlTransform={transformMarkdownUrl}
+                  />
+                </Suspense>
+              ) : (
+                plainMarkdown
+              )}
+            </div>
+            {lightboxImage && (
+              <Suspense fallback={null}>
+                <LazyMediaLightbox
+                  open
+                  onClose={() => setLightboxImage(null)}
+                  title={lightboxImage.alt || "Image preview"}
+                  ariaLabel={
+                    lightboxImage.alt ? `Image preview: ${lightboxImage.alt}` : "Image preview"
+                  }
+                  media={{ kind: "image", src: lightboxImage.src, alt: lightboxImage.alt }}
+                  onDownload={() => downloadImage(lightboxImage.src, lightboxImage.alt || "image.png")}
+                  downloadLabel="Download image"
                 />
               </Suspense>
-            ) : (
-              plainMarkdown
             )}
-          </div>
-          {lightboxImage && (
-            <Suspense fallback={null}>
-              <LazyMediaLightbox
-                open
-                onClose={() => setLightboxImage(null)}
-                title={lightboxImage.alt || "Image preview"}
-                ariaLabel={
-                  lightboxImage.alt ? `Image preview: ${lightboxImage.alt}` : "Image preview"
-                }
-                media={{ kind: "image", src: lightboxImage.src, alt: lightboxImage.alt }}
-                onDownload={() => downloadImage(lightboxImage.src, lightboxImage.alt || "image.png")}
-                downloadLabel="Download image"
-              />
-            </Suspense>
-          )}
+            {lightboxVideo && (
+              <Suspense fallback={null}>
+                <LazyVerificationMediaLightbox
+                  open
+                  onClose={() => setLightboxVideo(null)}
+                  title={lightboxVideo.filename}
+                  media={{ kind: "video", src: lightboxVideo.src, filename: lightboxVideo.filename }}
+                  onDownload={() => downloadImage(lightboxVideo.src, lightboxVideo.filename)}
+                  downloadLabel="Download video"
+                />
+              </Suspense>
+            )}
+          </VideoLightboxContext.Provider>
         </ImageLightboxContext.Provider>
       </ExplorerLinkContext.Provider>
     </StreamingMarkdownContext.Provider>
