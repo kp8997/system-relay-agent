@@ -1229,31 +1229,36 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       const libraryDialog = await screen.findByRole("dialog", { name: "Document Library" });
       expect(libraryDialog).toBeInTheDocument();
 
-      const fileInput = screen.getByLabelText("Upload document") as HTMLInputElement;
+      // Upload strip is collapsed by default; toggle it open
+      expect(within(libraryDialog).queryByLabelText("Upload document")).not.toBeInTheDocument();
+      await user.click(within(libraryDialog).getByRole("button", { name: "Upload file" }));
+
+      const fileInput = within(libraryDialog).getByLabelText("Upload document") as HTMLInputElement;
       const specFile = new File(["# API Spec\nSupports FTS5 full text lookup.\n"], "api-spec.md", {
         type: "text/markdown"
       });
       await user.upload(fileInput, specFile);
-      await user.type(screen.getByLabelText("Document title"), "API Spec");
-      await user.click(screen.getByRole("checkbox", { name: "This is a task for an agent" }));
-      await user.click(screen.getByRole("button", { name: /^Upload$/i }));
+      await user.type(within(libraryDialog).getByLabelText("Document title"), "API Spec");
+      await user.click(within(libraryDialog).getByRole("checkbox", { name: "This is a task for an agent" }));
+      await user.click(within(libraryDialog).getByRole("button", { name: /^Upload$/i }));
 
-      expect(await screen.findByText(/tasks\/api-spec\.md/)).toBeInTheDocument();
+      expect(await within(libraryDialog).findByText("API Spec")).toBeInTheDocument();
 
       // FTS5 Search filter
-      await user.type(screen.getByLabelText("Search documents"), "FTS5");
+      await user.type(within(libraryDialog).getByLabelText("Search documents"), "FTS5");
       await waitFor(() => {
-        expect(screen.getByText("API Spec")).toBeInTheDocument();
+        expect(within(libraryDialog).getByText("API Spec")).toBeInTheDocument();
       });
 
-      // Preview document
-      await user.click(screen.getByRole("button", { name: "Preview" }));
-      expect(
-        await screen.findByText(/Supports FTS5 full text lookup\./, { selector: "pre" })
-      ).toBeInTheDocument();
+      // Open row in editor/viewer and verify content + Attach to Chat
+      await user.click(within(libraryDialog).getByRole("button", { name: "Open API Spec" }));
+      const editorField = await within(libraryDialog).findByLabelText("Markdown editor");
+      await waitFor(() => {
+        expect(editorField).toHaveValue("# API Spec\nSupports FTS5 full text lookup.\n");
+      });
 
       // Attach to Chat closes drawer and attaches tasks/api-spec.md to active session
-      await user.click(screen.getByRole("button", { name: "Attach to Chat" }));
+      await user.click(within(libraryDialog).getByRole("button", { name: "Attach to Chat" }));
       await waitFor(() => {
         expect(screen.queryByRole("dialog", { name: "Document Library" })).not.toBeInTheDocument();
       });
@@ -1261,16 +1266,16 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       expect(await screen.findByText("uploaded_documents/tasks/api-spec.md")).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: "Close workspace scope" }));
 
-      // Reopen library and delete original behind confirmation
+      // Reopen library and delete via ⋮ menu behind confirmation
       await user.click(screen.getByRole("button", { name: "Documents" }));
       const reopenedLibrary = await screen.findByRole("dialog", { name: "Document Library" });
-      await user.click(await within(reopenedLibrary).findByRole("button", { name: /^Delete$/i }));
+      await user.click(await within(reopenedLibrary).findByRole("button", { name: "Actions for API Spec" }));
+      const rowMenu = await screen.findByRole("menu", { name: "Actions for API Spec" });
+      await user.click(within(rowMenu).getByRole("menuitem", { name: "Delete" }));
       await user.click(within(reopenedLibrary).getByRole("button", { name: "Confirm Delete" }));
 
       await waitFor(() => {
-        expect(
-          within(reopenedLibrary).queryByText(/tasks\/api-spec\.md/)
-        ).not.toBeInTheDocument();
+        expect(within(reopenedLibrary).queryByText("API Spec")).not.toBeInTheDocument();
       });
       expect(fs.existsSync(path.join(uploadedDocsRoot, "tasks", "api-spec.md"))).toBe(false);
     } finally {
@@ -1309,39 +1314,41 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       // Open Document Library and create a new living note
       await user.click(screen.getByRole("button", { name: "Documents" }));
       const dialog = await screen.findByRole("dialog", { name: "Document Library" });
-      await user.click(within(dialog).getByRole("button", { name: "+ New Note" }));
-      await user.type(within(dialog).getByLabelText("New note filename"), "career-log.md");
-      await user.click(within(dialog).getByRole("button", { name: "Create Note" }));
+      await user.click(within(dialog).getByRole("button", { name: "New note" }));
 
-      const editor = await within(dialog).findByLabelText("Note markdown editor");
-      await user.clear(editor);
+      await user.type(within(dialog).getByLabelText("Title"), "career-log.md");
+      const editor = await within(dialog).findByLabelText("Markdown editor");
       await user.type(editor, "# Career Log\n- Initial entry\n");
-      await user.type(within(dialog).getByLabelText("Snapshot commit message"), "Seed career log");
-      await user.click(within(dialog).getByRole("button", { name: "Save Snapshot" }));
+      await user.click(within(dialog).getByRole("button", { name: "Create" }));
 
-      expect(await within(dialog).findByText(/notes\/career-log\.md ·/)).toBeInTheDocument();
+      // Back on list: click row to edit & save second snapshot
+      await user.click(await within(dialog).findByRole("button", { name: "Open career-log.md" }));
+      const editEditor = await within(dialog).findByLabelText("Markdown editor");
+      await waitFor(() => expect(editEditor).toHaveValue("# Career Log\n- Initial entry\n"));
 
-      // Save second snapshot & verify Rendered Preview tab
-      await user.type(editor, "- Temporary draft line\n");
+      await user.type(editEditor, "- Temporary draft line\n");
       await user.type(within(dialog).getByLabelText("Snapshot commit message"), "Second snapshot");
-      await user.click(within(dialog).getByRole("button", { name: "Save Snapshot" }));
-      await waitFor(() => {
-        expect(within(dialog).getByRole("button", { name: "Save Snapshot" })).toBeEnabled();
-        expect(within(dialog).getByLabelText("Snapshot commit message")).toHaveValue("");
-      });
-      await user.click(within(dialog).getByRole("button", { name: "Rendered Preview" }));
-      expect(await within(dialog).findByLabelText("Markdown note preview")).toHaveTextContent(
+      await user.click(within(dialog).getByRole("button", { name: "Save" }));
+
+      // Reopen note, verify Rendered Preview tab, then inspect History & Revert
+      await user.click(await within(dialog).findByRole("button", { name: "Open career-log.md" }));
+      await waitFor(() =>
+        expect(within(dialog).getByLabelText("Markdown editor")).toHaveValue(
+          "# Career Log\n- Initial entry\n- Temporary draft line\n"
+        )
+      );
+      await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+      expect(await within(dialog).findByLabelText("Markdown preview")).toHaveTextContent(
         "Temporary draft line"
       );
 
-      // Inspect History & Revert to first snapshot ("Seed career log")
       await user.click(within(dialog).getByRole("button", { name: "History" }));
-      expect(await within(dialog).findByText("Seed career log")).toBeInTheDocument();
+      expect(await within(dialog).findByText("Second snapshot")).toBeInTheDocument();
 
       const revertButtons = await within(dialog).findAllByRole("button", {
         name: "Revert to Snapshot"
       });
-      // Commits ordered newest-first; second button reverts to "Seed career log"
+      // Commits ordered newest-first; second button reverts to initial snapshot
       await user.click(revertButtons[1]!);
       await user.click(within(dialog).getByRole("button", { name: "Confirm Revert" }));
 

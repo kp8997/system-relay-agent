@@ -17,9 +17,11 @@ import {
   type BackgroundTaskStatus,
   type ChatMessage,
   type ChatRole,
+  type DocumentArchiveFilter,
   type DocumentExtractionStatus,
   type DocumentRecord,
   type DocumentSearchItem,
+  type DocumentTaskSummary,
   type DocumentZone,
   type GetSessionResponse,
   type ListNotificationsResponse,
@@ -362,6 +364,7 @@ export interface RelayDatabase {
   getTaskByPath(path: string): TaskRecord | null;
   listTasks(): TaskRecord[];
   setTaskAutoRun(id: string, autoRun: boolean): TaskRecord | null;
+  setTaskArchived(id: string, archived: boolean): TaskRecord | null;
   updateTaskState(id: string, patch: TaskStatePatch): TaskRecord | null;
   deleteTask(id: string): boolean;
   createVerificationJob(input: { sessionId: string; taskId: string | null; repoName: string; kind: VerificationKind }): VerificationJobRecord;
@@ -447,11 +450,12 @@ export interface RelayDatabase {
   upsertDocument(input: UpsertDocumentInput): DocumentRecord;
   getDocumentById(id: string): StoredDocumentWithText | null;
   getDocumentByRelativePath(relativePath: string): StoredDocumentWithText | null;
-  listDocuments(options?: { zone?: DocumentZone; limit?: number }): DocumentSearchItem[];
+  listDocuments(options?: { zone?: DocumentZone; archived?: DocumentArchiveFilter; limit?: number }): DocumentSearchItem[];
   searchDocuments(
     query: string,
-    options?: { zone?: DocumentZone; limit?: number }
+    options?: { zone?: DocumentZone; archived?: DocumentArchiveFilter; limit?: number }
   ): DocumentSearchItem[];
+  setDocumentArchived(id: string, archived: boolean): DocumentRecord | null;
   deleteDocument(id: string): DocumentRecord | null;
   getTotalDocumentBytes(): number;
   recordTurnUsage(input: RecordTurnUsageInput): TurnUsageRecord;
@@ -568,11 +572,25 @@ interface DocumentRow {
   sha256: string;
   extracted_text: string;
   extraction_status: DocumentExtractionStatus;
+  archived_at: string | null;
   created_at: string;
   updated_at: string;
 }
 
-interface DocumentSearchRow extends DocumentRow {
+interface DocumentWithTaskRow extends DocumentRow {
+  task_id: string | null;
+  task_state: string | null;
+  task_auto_run: number | null;
+  task_repo: string | null;
+  task_agent: string | null;
+  task_model: string | null;
+  task_labels_json: string | null;
+  task_attempts: number | null;
+  task_last_error: string | null;
+  task_latest_session_id: string | null;
+}
+
+interface DocumentSearchRow extends DocumentWithTaskRow {
   snippet: string | null;
   rank: number | null;
 }
@@ -726,6 +744,7 @@ const AUXILIARY_TABLES_SQL = `
     sha256 TEXT NOT NULL,
     extracted_text TEXT NOT NULL DEFAULT '',
     extraction_status TEXT NOT NULL CHECK (extraction_status IN ('indexed', 'empty', 'binary', 'failed')),
+    archived_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -864,6 +883,7 @@ const AUXILIARY_TABLES_SQL = `
     attempts INTEGER NOT NULL DEFAULT 0,
     next_attempt_at TEXT,
     last_error TEXT,
+    archived_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -1041,6 +1061,7 @@ interface TaskRow {
   attempts: number;
   next_attempt_at: string | null;
   last_error: string | null;
+  archived_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -1072,6 +1093,7 @@ function mapTaskRow(row: TaskRow): TaskRecord {
     attempts: row.attempts,
     nextAttemptAt: row.next_attempt_at,
     lastError: row.last_error,
+    archivedAt: row.archived_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
@@ -1244,9 +1266,44 @@ function mapDocumentRow(row: DocumentRow): DocumentRecord {
     sizeBytes: row.size_bytes,
     sha256: row.sha256,
     extractionStatus: row.extraction_status,
+    archivedAt: row.archived_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
+}
+
+function mapDocumentTaskSummary(row: DocumentWithTaskRow): DocumentTaskSummary | null {
+  if (!row.task_id) {
+    return null;
+  }
+  const state = (TASK_STATES as readonly string[]).includes(row.task_state ?? "")
+    ? (row.task_state as TaskState)
+    : "draft";
+  return {
+    id: row.task_id,
+    state,
+    autoRun: row.task_auto_run === 1,
+    repo: row.task_repo ?? null,
+    agent: row.task_agent ?? null,
+    model: row.task_model ?? null,
+    labels: row.task_labels_json ? parseStringArray(row.task_labels_json) : [],
+    attempts: row.task_attempts ?? 0,
+    lastError: row.task_last_error ?? null,
+    latestSessionId: row.task_latest_session_id ?? null
+  };
+}
+
+function buildDocumentSnippet(extractedText: string): string | null {
+  if (!extractedText) {
+    return null;
+  }
+  const clean = extractedText
+    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clean ? clean.slice(0, 180) : null;
 }
 
 function mapArtifactRow(row: ArtifactRow): ArtifactRecord {
@@ -1970,6 +2027,20 @@ function ensureDocumentsTasksZone(db: Database.Database): void {
   rebuild();
 }
 
+function ensureDocumentArchiveColumns(db: Database.Database): void {
+  const docCols = getColumnNames(db, "documents");
+  const taskCols = getColumnNames(db, "tasks");
+  const upgrade = db.transaction(() => {
+    if (docCols.size > 0 && !docCols.has("archived_at")) {
+      db.exec("ALTER TABLE documents ADD COLUMN archived_at TEXT;");
+    }
+    if (taskCols.size > 0 && !taskCols.has("archived_at")) {
+      db.exec("ALTER TABLE tasks ADD COLUMN archived_at TEXT;");
+    }
+  });
+  upgrade();
+}
+
 function ensureSessionV11Columns(db: Database.Database): void {
   const columns = getColumnNames(db, "sessions");
   const upgrade = db.transaction(() => {
@@ -2070,6 +2141,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     ensureEventsTableTypes(db);
     db.exec(AUXILIARY_TABLES_SQL);
     ensureDocumentsTasksZone(db);
+    ensureDocumentArchiveColumns(db);
     ensureSessionV11Columns(db);
     ensureVerificationJobColumns(db);
     db.pragma("foreign_keys = ON");
@@ -2136,6 +2208,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
 
     db.exec(`${AUXILIARY_TABLES_SQL}`);
     ensureDocumentsTasksZone(db);
+    ensureDocumentArchiveColumns(db);
     ensureVerificationJobColumns(db);
 
     const turnUsageColumns = getColumnNames(db, "turn_usage");
@@ -2749,13 +2822,13 @@ export function createDatabase(dbPath: string): RelayDatabase {
 
   const getDocumentByIdStmt = db.prepare(`
     SELECT id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
-           extracted_text, extraction_status, created_at, updated_at
+           extracted_text, extraction_status, archived_at, created_at, updated_at
     FROM documents
     WHERE id = ?
   `);
   const getDocumentByPathStmt = db.prepare(`
     SELECT id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
-           extracted_text, extraction_status, created_at, updated_at
+           extracted_text, extraction_status, archived_at, created_at, updated_at
     FROM documents
     WHERE relative_path = ?
   `);
@@ -2787,43 +2860,20 @@ export function createDatabase(dbPath: string): RelayDatabase {
   const deleteDocumentStmt = db.prepare(`
     DELETE FROM documents WHERE id = ?
   `);
-  const listDocumentsStmt = db.prepare(`
-    SELECT id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
-           extracted_text, extraction_status, created_at, updated_at
-    FROM documents
-    ORDER BY updated_at DESC, rowid DESC
-    LIMIT ?
-  `);
-  const listDocumentsByZoneStmt = db.prepare(`
-    SELECT id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
-           extracted_text, extraction_status, created_at, updated_at
-    FROM documents
-    WHERE zone = ?
-    ORDER BY updated_at DESC, rowid DESC
-    LIMIT ?
-  `);
-  const searchDocumentsStmt = db.prepare(`
-    SELECT d.id, d.zone, d.relative_path, d.title, d.filename, d.mime_type, d.extension, d.size_bytes,
-           d.sha256, d.extracted_text, d.extraction_status, d.created_at, d.updated_at,
-           snippet(documents_fts, 4, '', '', '…', 24) AS snippet,
-           bm25(documents_fts, 0.0, 1.0, 2.0, 1.5, 1.0) AS rank
-    FROM documents_fts
-    JOIN documents d ON d.id = documents_fts.document_id
-    WHERE documents_fts MATCH ?
-    ORDER BY rank ASC, d.updated_at DESC
-    LIMIT ?
-  `);
-  const searchDocumentsByZoneStmt = db.prepare(`
-    SELECT d.id, d.zone, d.relative_path, d.title, d.filename, d.mime_type, d.extension, d.size_bytes,
-           d.sha256, d.extracted_text, d.extraction_status, d.created_at, d.updated_at,
-           snippet(documents_fts, 4, '', '', '…', 24) AS snippet,
-           bm25(documents_fts, 0.0, 1.0, 2.0, 1.5, 1.0) AS rank
-    FROM documents_fts
-    JOIN documents d ON d.id = documents_fts.document_id
-    WHERE documents_fts MATCH ? AND d.zone = ?
-    ORDER BY rank ASC, d.updated_at DESC
-    LIMIT ?
-  `);
+  const DOCUMENT_WITH_TASK_SELECT = `
+    d.id, d.zone, d.relative_path, d.title, d.filename, d.mime_type, d.extension, d.size_bytes,
+    d.sha256, d.extracted_text, d.extraction_status, d.archived_at, d.created_at, d.updated_at,
+    t.id AS task_id, t.state AS task_state, t.auto_run AS task_auto_run, t.repo AS task_repo,
+    t.agent AS task_agent, t.model AS task_model, t.labels_json AS task_labels_json,
+    t.attempts AS task_attempts, t.last_error AS task_last_error,
+    (
+      SELECT tr.session_id
+      FROM task_runs tr
+      WHERE tr.task_id = t.id AND tr.session_id IS NOT NULL
+      ORDER BY tr.started_at DESC
+      LIMIT 1
+    ) AS task_latest_session_id
+  `;
   const sumDocumentBytesStmt = db.prepare(`
     SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM documents
   `);
@@ -3775,6 +3825,28 @@ export function createDatabase(dbPath: string): RelayDatabase {
         .run(autoRun ? 1 : 0, new Date().toISOString(), id);
       return result.changes > 0 ? fetchTask(id) : null;
     },
+    setTaskArchived(id: string, archived: boolean): TaskRecord | null {
+      const tx = db.transaction(() => {
+        const current = fetchTask(id);
+        if (!current) {
+          return null;
+        }
+        const now = new Date().toISOString();
+        const nextArchivedAt = archived ? (current.archivedAt ?? now) : null;
+        db.prepare("UPDATE tasks SET archived_at = ?, updated_at = ? WHERE id = ?").run(
+          nextArchivedAt,
+          now,
+          id
+        );
+        db.prepare("UPDATE documents SET archived_at = ?, updated_at = ? WHERE relative_path = ?").run(
+          nextArchivedAt,
+          now,
+          current.path
+        );
+        return fetchTask(id);
+      });
+      return tx();
+    },
     updateTaskState(id: string, patch: TaskStatePatch): TaskRecord | null {
       const current = fetchTask(id);
       if (!current) {
@@ -4437,38 +4509,105 @@ export function createDatabase(dbPath: string): RelayDatabase {
         ? { document: mapDocumentRow(row), extractedText: row.extracted_text }
         : null;
     },
-    listDocuments(options: { zone?: DocumentZone; limit?: number } = {}): DocumentSearchItem[] {
+    listDocuments(
+      options: { zone?: DocumentZone; archived?: DocumentArchiveFilter; limit?: number } = {}
+    ): DocumentSearchItem[] {
       const limit = options.limit ?? 100;
-      const rows = (
-        options.zone
-          ? listDocumentsByZoneStmt.all(options.zone, limit)
-          : listDocumentsStmt.all(limit)
-      ) as DocumentRow[];
+      const archived = options.archived ?? "active";
+      const clauses: string[] = [];
+      const params: Array<string | number> = [];
+      if (options.zone) {
+        clauses.push("d.zone = ?");
+        params.push(options.zone);
+      }
+      if (archived === "active") {
+        clauses.push("d.archived_at IS NULL");
+      } else if (archived === "archived") {
+        clauses.push("d.archived_at IS NOT NULL");
+      }
+      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      params.push(limit);
+      const rows = db
+        .prepare(
+          `SELECT ${DOCUMENT_WITH_TASK_SELECT}
+           FROM documents d
+           LEFT JOIN tasks t ON t.path = d.relative_path
+           ${whereSql}
+           ORDER BY d.updated_at DESC, d.rowid DESC
+           LIMIT ?`
+        )
+        .all(...params) as DocumentWithTaskRow[];
       return rows.map((row) => ({
         ...mapDocumentRow(row),
-        snippet: row.extracted_text ? row.extracted_text.slice(0, 180) : null,
-        rank: null
+        snippet: buildDocumentSnippet(row.extracted_text),
+        rank: null,
+        task: mapDocumentTaskSummary(row)
       }));
     },
     searchDocuments(
       query: string,
-      options: { zone?: DocumentZone; limit?: number } = {}
+      options: { zone?: DocumentZone; archived?: DocumentArchiveFilter; limit?: number } = {}
     ): DocumentSearchItem[] {
       const limit = options.limit ?? 100;
       const safeQuery = buildSafeFtsQuery(query);
       if (!safeQuery) {
         return this.listDocuments(options);
       }
-      const rows = (
-        options.zone
-          ? searchDocumentsByZoneStmt.all(safeQuery, options.zone, limit)
-          : searchDocumentsStmt.all(safeQuery, limit)
-      ) as DocumentSearchRow[];
+      const archived = options.archived ?? "active";
+      const clauses: string[] = ["documents_fts MATCH ?"];
+      const params: Array<string | number> = [safeQuery];
+      if (options.zone) {
+        clauses.push("d.zone = ?");
+        params.push(options.zone);
+      }
+      if (archived === "active") {
+        clauses.push("d.archived_at IS NULL");
+      } else if (archived === "archived") {
+        clauses.push("d.archived_at IS NOT NULL");
+      }
+      params.push(limit);
+      const rows = db
+        .prepare(
+          `SELECT ${DOCUMENT_WITH_TASK_SELECT},
+                  snippet(documents_fts, 4, '', '', '…', 24) AS snippet,
+                  bm25(documents_fts, 0.0, 1.0, 2.0, 1.5, 1.0) AS rank
+           FROM documents_fts
+           JOIN documents d ON d.id = documents_fts.document_id
+           LEFT JOIN tasks t ON t.path = d.relative_path
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY rank ASC, d.updated_at DESC
+           LIMIT ?`
+        )
+        .all(...params) as DocumentSearchRow[];
       return rows.map((row) => ({
         ...mapDocumentRow(row),
         snippet: row.snippet ?? null,
-        rank: row.rank ?? null
+        rank: row.rank ?? null,
+        task: mapDocumentTaskSummary(row)
       }));
+    },
+    setDocumentArchived(id: string, archived: boolean): DocumentRecord | null {
+      const tx = db.transaction(() => {
+        const existing = getDocumentByIdStmt.get(id) as DocumentRow | undefined;
+        if (!existing) {
+          return null;
+        }
+        const now = new Date().toISOString();
+        const nextArchivedAt = archived ? (existing.archived_at ?? now) : null;
+        db.prepare("UPDATE documents SET archived_at = ?, updated_at = ? WHERE id = ?").run(
+          nextArchivedAt,
+          now,
+          id
+        );
+        db.prepare("UPDATE tasks SET archived_at = ?, updated_at = ? WHERE path = ?").run(
+          nextArchivedAt,
+          now,
+          existing.relative_path
+        );
+        const updated = getDocumentByIdStmt.get(id) as DocumentRow;
+        return mapDocumentRow(updated);
+      });
+      return tx();
     },
     deleteDocument(id: string): DocumentRecord | null {
       return deleteDocumentTx(id);

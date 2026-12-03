@@ -3,6 +3,7 @@ import type {
   AnswerQuestionResponse,
   ApprovalDecision,
   ApprovalRecord,
+  ArchiveDocumentResponse,
   ArtifactKind,
   CancelTurnResponse,
   ChatApiErrorResponse,
@@ -14,6 +15,7 @@ import type {
   UploadTaskImageResponse,
   DeleteArtifactResponse,
   DeleteDocumentResponse,
+  DeleteNoteResponse,
   DeleteSessionAttachmentResponse,
   DeleteSessionResponse,
   AgentSettingsResponse,
@@ -27,6 +29,8 @@ import type {
   VerificationKind,
   ExtendTurnResponse,
   DeleteSkillResponse,
+  DocumentArchiveFilter,
+  DocumentRecord,
   DocumentZone,
   ExplorerFileResponse,
   GetDocumentContentResponse,
@@ -194,6 +198,15 @@ export async function setTaskAutoRun(id: string, autoRun: boolean): Promise<Task
   const data = await requestJson<{ task: TaskRecord }>(
     `/api/tasks/${encodeURIComponent(id)}`,
     { method: "PATCH", body: JSON.stringify({ autoRun }) },
+    "Failed to update task"
+  );
+  return data.task;
+}
+
+export async function setTaskArchived(id: string, archived: boolean): Promise<TaskRecord> {
+  const data = await requestJson<{ task: TaskRecord }>(
+    `/api/tasks/${encodeURIComponent(id)}`,
+    { method: "PATCH", body: JSON.stringify({ archived }) },
     "Failed to update task"
   );
   return data.task;
@@ -556,7 +569,7 @@ export async function initGitHubRepo(input: InitRepoRequest): Promise<InitRepoRe
 }
 
 export async function fetchDocuments(
-  params: { query?: string; zone?: DocumentZone } = {},
+  params: { query?: string; zone?: DocumentZone; archived?: DocumentArchiveFilter } = {},
   signal?: AbortSignal
 ): Promise<ListDocumentsResponse> {
   const searchParams = new URLSearchParams();
@@ -566,11 +579,38 @@ export async function fetchDocuments(
   if (params.zone) {
     searchParams.set("zone", params.zone);
   }
+  if (params.archived && params.archived !== "active") {
+    searchParams.set("archived", params.archived);
+  }
   const suffix = searchParams.toString();
   return requestJson<ListDocumentsResponse>(
     `/api/documents${suffix ? `?${suffix}` : ""}`,
     { signal },
     "Failed to load documents"
+  );
+}
+
+export function rawDocumentUrl(documentId: string): string {
+  return `/api/documents/${encodeURIComponent(documentId)}/content?raw=1`;
+}
+
+export async function setDocumentArchived(
+  documentId: string,
+  archived: boolean
+): Promise<DocumentRecord> {
+  const data = await requestJson<ArchiveDocumentResponse>(
+    `/api/documents/${encodeURIComponent(documentId)}`,
+    { method: "PATCH", body: JSON.stringify({ archived }) },
+    archived ? "Failed to archive document" : "Failed to unarchive document"
+  );
+  return data.document;
+}
+
+export async function deleteLivingNoteByPath(notePath: string): Promise<DeleteNoteResponse> {
+  return requestJson<DeleteNoteResponse>(
+    `/api/documents/notes/${encodeNotePathSegments(notePath)}`,
+    { method: "DELETE" },
+    "Failed to delete note"
   );
 }
 

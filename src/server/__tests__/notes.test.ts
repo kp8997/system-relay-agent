@@ -237,6 +237,19 @@ describe("Living Markdown Notes (notes/), Git snapshots, and Tier-2 AI Diff Appr
       });
       const postRevertList = (await postRevertSearch.json()) as ListDocumentsResponse;
       expect(postRevertList.documents).toEqual([]);
+
+      // Delete living note -> removes disk file, SQLite/FTS5 index, and commits removal in notes/.git
+      const deleteRes = await app.request("/api/documents/notes/architecture.md", {
+        method: "DELETE",
+        headers: AUTH_HEADERS
+      });
+      expect(deleteRes.status).toBe(200);
+      expect(fs.existsSync(path.join(uploadedDocsRoot, "notes", "architecture.md"))).toBe(false);
+      expect(db.getDocumentByRelativePath("notes/architecture.md")).toBeNull();
+      const postDeleteSearch = await app.request("/api/documents?q=gateway&zone=notes", {
+        headers: AUTH_HEADERS
+      });
+      expect(((await postDeleteSearch.json()) as ListDocumentsResponse).documents).toEqual([]);
     } finally {
       db.close();
     }

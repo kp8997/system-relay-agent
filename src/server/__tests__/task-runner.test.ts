@@ -90,6 +90,17 @@ describe("task result parsing and prompt", () => {
     expect(videoPrompt).toContain(".relay/verify-output/");
     expect(videoPrompt).toContain("screen recording");
   });
+
+  it("strips HTML comment boilerplate from PRDs while keeping comments inside fenced code blocks", () => {
+    const base = { ...FIELDS, id: "t", path: "tasks/x.md", autoRun: true, state: "queued" as const, attempts: 0, nextAttemptAt: null, lastError: null, createdAt: "", updatedAt: "" };
+    const prompt = buildTaskPrompt(
+      base,
+      "## Goal\n<!-- secret template hint -->\nBuild feature.\n```md\n<!-- code example -->\n```\n"
+    );
+    expect(prompt).not.toContain("secret template hint");
+    expect(prompt).toContain("Build feature.");
+    expect(prompt).toContain("<!-- code example -->");
+  });
 });
 
 describe("task runner", () => {

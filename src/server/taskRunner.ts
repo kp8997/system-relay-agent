@@ -1,7 +1,7 @@
 import type { TaskRecord, TaskState } from "../shared/chat.js";
 import type { RelayDatabase } from "./db.js";
 import { formatSlashCommandLine, parseLeadingSlashCommand } from "../shared/slashCommand.js";
-import { slugifyTaskTitle } from "./prdTasks.js";
+import { slugifyTaskTitle, stripHtmlComments } from "./prdTasks.js";
 import { buildTaskVerificationInstructions } from "./verification.js";
 
 /**
@@ -124,7 +124,7 @@ export function buildTaskPrompt(task: TaskRecord, body: string): string {
   const branch = taskBranchName(task);
   // A leading `/skill` must start the prompt, or Claude Code reads it as plain text.
   const command = parseLeadingSlashCommand(body);
-  const prd = command ? command.rest : body;
+  const prd = stripHtmlComments(command ? command.rest : body);
   const lead = command ? [formatSlashCommandLine(command), ""] : [];
   const verifyRules =
     task.verify !== "none" ? [buildTaskVerificationInstructions(task.verify)] : [];

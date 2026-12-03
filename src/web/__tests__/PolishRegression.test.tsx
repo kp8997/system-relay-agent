@@ -244,12 +244,10 @@ describe("Polish regression checks", () => {
     );
 
     const dialog = await screen.findByRole("dialog", { name: "Document Library" });
-    await user.click(within(dialog).getByRole("button", { name: "+ New Note" }));
-    await user.type(within(dialog).getByLabelText("New note filename"), "roadmap.md");
-    await user.click(within(dialog).getByRole("button", { name: "Create Note" }));
+    await user.click(within(dialog).getByRole("button", { name: "New note" }));
+    await user.type(within(dialog).getByLabelText("Title"), "roadmap.md");
 
-    const editor = await within(dialog).findByLabelText("Note markdown editor");
-    await user.clear(editor);
+    const editor = await within(dialog).findByLabelText("Markdown editor");
     fireEvent.change(editor, {
       target: {
         value: [
@@ -269,8 +267,8 @@ describe("Polish regression checks", () => {
       }
     });
 
-    await user.click(within(dialog).getByRole("button", { name: "Rendered Preview" }));
-    const preview = await within(dialog).findByLabelText("Markdown note preview");
+    await user.click(within(dialog).getByRole("button", { name: "Preview" }));
+    const preview = await within(dialog).findByLabelText("Markdown preview");
     expect(within(preview).getByRole("table")).toBeInTheDocument();
     expect(within(preview).getByText("const ok = true;")).toBeInTheDocument();
 
@@ -281,7 +279,7 @@ describe("Polish regression checks", () => {
     }
   });
 
-  it("guards unsaved note edits behind a discard prompt when switching documents", async () => {
+  it("guards unsaved note edits behind a discard prompt when returning to the list", async () => {
     const user = userEvent.setup();
     const now = "2026-11-26T00:00:00.000Z";
     const noteDoc = {
@@ -289,6 +287,8 @@ describe("Polish regression checks", () => {
       zone: "notes",
       relativePath: "notes/a.md",
       title: "a.md",
+      filename: "a.md",
+      extension: ".md",
       mimeType: "text/markdown",
       sizeBytes: 10,
       extractionStatus: "indexed",
@@ -299,7 +299,7 @@ describe("Polish regression checks", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.startsWith("/api/documents/notes/")) {
-        return jsonResponse({ document: noteDoc, content: "# A\n", commitHash: "abc1234" });
+        return jsonResponse({ document: noteDoc, content: "# A\n", commitHash: "abc1234", commits: [] });
       }
       if (url.startsWith("/api/documents")) {
         return jsonResponse({
@@ -317,18 +317,18 @@ describe("Polish regression checks", () => {
     );
 
     const dialog = await screen.findByRole("dialog", { name: "Document Library" });
-    await user.click(await within(dialog).findByRole("button", { name: "Edit" }));
-    const editor = await within(dialog).findByLabelText("Note markdown editor");
+    await user.click(await within(dialog).findByRole("button", { name: "Open a.md" }));
+    const editor = await within(dialog).findByLabelText("Markdown editor");
     await waitFor(() => expect(editor).toHaveValue("# A\n"));
 
     await user.type(editor, "extra");
     expect(within(dialog).getByText("Unsaved changes")).toBeInTheDocument();
 
-    await user.click(within(dialog).getByRole("button", { name: "History" }));
-    expect(await within(dialog).findByText(/unsaved changes in notes\/a\.md/i)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Back to list" }));
+    expect(await within(dialog).findByText(/you have unsaved changes/i)).toBeInTheDocument();
 
     await user.click(within(dialog).getByRole("button", { name: "Keep Editing" }));
-    expect(within(dialog).queryByText(/unsaved changes in notes\/a\.md/i)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(/you have unsaved changes/i)).not.toBeInTheDocument();
     expect(editor).toHaveValue("# A\nextra");
   });
 

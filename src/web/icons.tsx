@@ -431,3 +431,84 @@ export function ZapIcon(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function SearchIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <circle cx="7" cy="7" r="4.5" />
+      <path d="m10.4 10.4 3.1 3.1" />
+    </BaseIcon>
+  );
+}
+
+export function UploadIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M8 10.5V3" />
+      <path d="m5 5.8 3-3 3 3" />
+      <path d="M3 12.8h10" />
+    </BaseIcon>
+  );
+}
+
+export function ArrowLeftIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M13 8H3.5" />
+      <path d="m7.2 4-4 4 4 4" />
+    </BaseIcon>
+  );
+}
+
+export function PlayIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M4.5 3.2 12.5 8l-8 4.8V3.2Z" />
+    </BaseIcon>
+  );
+}
+
+export function SquareIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="4" y="4" width="8" height="8" rx="1.2" />
+    </BaseIcon>
+  );
+}
+
+export function ArchiveIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="2.2" y="3" width="11.6" height="3" rx="0.8" />
+      <path d="M3.2 6v6.5a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V6" />
+      <path d="M6.4 9.2h3.2" />
+    </BaseIcon>
+  );
+}
+
+export function PaperclipIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="m11.8 6.5-5 5a2.6 2.6 0 0 1-3.7-3.7l5.4-5.4a1.7 1.7 0 0 1 2.4 2.4l-5.3 5.3a.8.8 0 0 1-1.1-1.1l4.6-4.6" />
+    </BaseIcon>
+  );
+}
+
+export function LockIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="3.5" y="7.2" width="9" height="6.3" rx="1.4" />
+      <path d="M5.5 7.2V5.3a2.5 2.5 0 0 1 5 0v1.9" />
+    </BaseIcon>
+  );
+}
+
+export function ExternalLinkIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M9.5 2.5h4v4" />
+      <path d="M13.5 2.5 7.2 8.8" />
+      <path d="M11.5 8.8v3.7a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1h3.7" />
+    </BaseIcon>
+  );
+}

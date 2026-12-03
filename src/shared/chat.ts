@@ -546,6 +546,20 @@ export const TASK_STATES: readonly TaskState[] = [
   "cancelled"
 ];
 
+/** Active or completed tasks cannot be edited directly; duplicate to iterate. */
+export const LOCKED_TASK_STATES: readonly TaskState[] = [
+  "queued",
+  "running",
+  "blocked",
+  "retrying",
+  "waiting_quota",
+  "done"
+];
+
+export function isTaskLocked(state: TaskState): boolean {
+  return (LOCKED_TASK_STATES as readonly string[]).includes(state);
+}
+
 export type TaskVerify = "none" | "screenshots" | "video";
 /** Approvals in unattended runs: ask (push), auto-approve in-repo edits, or approve everything. */
 export type TaskAutonomy = "ask" | "auto_edits" | "full";
@@ -579,6 +593,7 @@ export interface TaskRecord extends TaskFields {
   attempts: number;
   nextAttemptAt: string | null;
   lastError: string | null;
+  archivedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -631,6 +646,7 @@ export interface SaveTaskRequest {
 
 export interface UpdateTaskRequest {
   autoRun?: boolean;
+  archived?: boolean;
 }
 
 // ---- Verification jobs (Phase 13) -------------------------------------------------------
@@ -1091,6 +1107,21 @@ export type DocumentZone = "tasks" | "notes" | "originals";
 
 export type DocumentExtractionStatus = "indexed" | "empty" | "binary" | "failed";
 
+export type DocumentArchiveFilter = "active" | "archived" | "all";
+
+export interface DocumentTaskSummary {
+  id: string;
+  state: TaskState;
+  autoRun: boolean;
+  repo: string | null;
+  agent: string | null;
+  model: string | null;
+  labels: string[];
+  attempts: number;
+  lastError: string | null;
+  latestSessionId: string | null;
+}
+
 export interface DocumentRecord {
   id: string;
   zone: DocumentZone;
@@ -1102,6 +1133,7 @@ export interface DocumentRecord {
   sizeBytes: number;
   sha256: string;
   extractionStatus: DocumentExtractionStatus;
+  archivedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -1109,6 +1141,21 @@ export interface DocumentRecord {
 export interface DocumentSearchItem extends DocumentRecord {
   snippet: string | null;
   rank: number | null;
+  task?: DocumentTaskSummary | null;
+}
+
+export interface ArchiveDocumentRequest {
+  archived: boolean;
+}
+
+export interface ArchiveDocumentResponse {
+  document: DocumentRecord;
+}
+
+export interface DeleteNoteResponse {
+  deleted: true;
+  relativePath: string;
+  totalBytes: number;
 }
 
 export interface ListDocumentsResponse {
