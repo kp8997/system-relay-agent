@@ -1,6 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import type { ArtifactKind, ArtifactRecord } from "../shared/chat.js";
-import { deleteArtifact, fetchArtifacts } from "./chatClient.js";
+import {
+  artifactDownloadUrl,
+  canPreviewArtifactInline,
+  deleteArtifact,
+  fetchArtifacts,
+  formatArtifactSize
+} from "./chatClient.js";
+import { FileTypeIcon } from "./FileTypeIcon.js";
 import { IconButton } from "./IconButton.js";
 import { XIcon } from "./icons.js";
 import { useEscapeLayer } from "./keyboardLayers.js";
@@ -23,8 +30,57 @@ type ArtifactScope = "session" | "all";
 const KIND_LABELS: Record<ArtifactKind, string> = {
   plan: "Plan",
   file: "Doc",
-  mermaid: "Diagram"
+  mermaid: "Diagram",
+  output: "File"
 };
+
+/** Plan 34: preview for a downloadable file — images and PDFs inline, otherwise a summary. */
+function OutputFilePreview({ artifact }: { artifact: ArtifactRecord }) {
+  const name = artifact.filePath?.split("/").pop() ?? artifact.title;
+  const mime = artifact.mimeType ?? "application/octet-stream";
+  const inlineUrl = artifactDownloadUrl(artifact.id, { inline: true });
+  const where =
+    artifact.location === "repo"
+      ? `Repository · ${artifact.filePath}`
+      : `Session outputs · ${artifact.filePath}`;
+  let preview: ReactNode = null;
+  if (mime.startsWith("image/") && mime !== "image/svg+xml") {
+    preview = (
+      <img
+        src={inlineUrl}
+        alt={name}
+        className="max-h-[60vh] max-w-full rounded-lg border border-zinc-800 bg-zinc-950 object-contain"
+      />
+    );
+  } else if (mime === "application/pdf") {
+    preview = (
+      <iframe
+        src={inlineUrl}
+        title={`Preview of ${name}`}
+        className="h-[70vh] w-full rounded-lg border border-zinc-800 bg-white"
+      />
+    );
+  }
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center gap-3 rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-2.5">
+        <FileTypeIcon filename={name} />
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm font-medium text-zinc-100">{name}</p>
+          <p className="truncate font-mono text-[11px] text-zinc-400">
+            {[mime, formatArtifactSize(artifact.sizeBytes)].filter(Boolean).join(" · ")}
+          </p>
+          <p className="truncate text-[11px] text-zinc-500">{where}</p>
+        </div>
+      </div>
+      {preview ?? (
+        <p className="text-xs text-zinc-400">
+          No in-app preview for this file type. Use Download to save it.
+        </p>
+      )}
+    </div>
+  );
+}
 
 function formatArtifactTime(iso: string): string {
   const date = new Date(iso);
@@ -227,13 +283,14 @@ export function ArtifactsDrawer({
             aria-label="Search artifacts"
             value={searchInput}
             onChange={(event) => setSearchInput(event.target.value)}
-            placeholder="Search plans, docs, or diagrams…"
+            placeholder="Search files, plans, docs, or diagrams…"
             className="min-h-9 min-w-[200px] flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
           />
           <div className="flex flex-wrap items-center gap-1 text-xs">
             {(
               [
                 { value: undefined, label: "All" },
+                { value: "output", label: "Files" },
                 { value: "plan", label: "Plans" },
                 { value: "file", label: "Docs" },
                 { value: "mermaid", label: "Diagrams" }
@@ -302,7 +359,11 @@ export function ArtifactsDrawer({
                           {item.title}
                         </span>
                         <span className="truncate font-mono text-[10px] text-zinc-400">
-                          {item.filePath ?? item.sessionTitle ?? item.repoName ?? "Chat turn"}
+                          {item.kind === "output"
+                            ? [formatArtifactSize(item.sizeBytes), item.filePath]
+                                .filter(Boolean)
+                                .join(" · ")
+                            : (item.filePath ?? item.sessionTitle ?? item.repoName ?? "Chat turn")}
                         </span>
                       </button>
                     </li>
@@ -327,7 +388,7 @@ export function ArtifactsDrawer({
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                    {selected.filePath && onOpenRepoFile ? (
+                    {selected.filePath && onOpenRepoFile && selected.kind !== "output" ? (
                       <button
                         type="button"
                         onClick={() => {
@@ -349,20 +410,44 @@ export function ArtifactsDrawer({
                     >
                       Jump to Conversation
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopy(selected)}
-                      className="min-h-8 cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-500"
-                    >
-                      {copiedId === selected.id ? "Copied" : "Copy"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDownload(selected)}
-                      className="min-h-8 cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-500"
-                    >
-                      Download .md
-                    </button>
+                    {selected.kind === "output" ? (
+                      <>
+                        {canPreviewArtifactInline(selected.mimeType) ? (
+                          <a
+                            href={artifactDownloadUrl(selected.id, { inline: true })}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="min-h-8 cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-500"
+                          >
+                            Open
+                          </a>
+                        ) : null}
+                        <a
+                          href={artifactDownloadUrl(selected.id)}
+                          download={buildDownloadFilename(selected)}
+                          className="min-h-8 cursor-pointer rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25"
+                        >
+                          Download
+                        </a>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(selected)}
+                          className="min-h-8 cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-500"
+                        >
+                          {copiedId === selected.id ? "Copied" : "Copy"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownload(selected)}
+                          className="min-h-8 cursor-pointer rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-500"
+                        >
+                          Download .md
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       disabled={deletingId === selected.id}
@@ -374,12 +459,16 @@ export function ArtifactsDrawer({
                   </div>
                 </div>
                 <div className="min-h-0 flex-1 overflow-y-auto p-4 text-sm text-zinc-200">
-                  <MarkdownContent
-                    content={selected.content}
-                    isStreaming={false}
-                    activeRepoName={selected.repoName ?? activeRepoName}
-                    onOpenExplorerFile={onOpenExplorerFile}
-                  />
+                  {selected.kind === "output" ? (
+                    <OutputFilePreview artifact={selected} />
+                  ) : (
+                    <MarkdownContent
+                      content={selected.content}
+                      isStreaming={false}
+                      activeRepoName={selected.repoName ?? activeRepoName}
+                      onOpenExplorerFile={onOpenExplorerFile}
+                    />
+                  )}
                 </div>
               </>
             ) : (

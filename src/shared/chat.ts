@@ -746,7 +746,12 @@ export type SessionEventType =
   | "turn_cancelled"
   | "agent_session_opened";
 
-export type ArtifactKind = "file" | "mermaid" | "plan";
+export type ArtifactKind = "file" | "mermaid" | "plan" | "output";
+
+export const ARTIFACT_KINDS: readonly ArtifactKind[] = ["file", "mermaid", "plan", "output"];
+
+/** Where an `output` artifact's bytes live: the session outputs folder or the session repo. */
+export type ArtifactLocation = "outputs" | "repo";
 
 export interface ArtifactRecord {
   id: string;
@@ -760,6 +765,10 @@ export interface ArtifactRecord {
   content: string;
   sourceHash: string;
   createdAt: string;
+  /** Plan 34: set on `output` artifacts (files the agent produced; downloadable). */
+  location?: ArtifactLocation;
+  sizeBytes?: number;
+  mimeType?: string;
 }
 
 export interface ListArtifactsResponse {

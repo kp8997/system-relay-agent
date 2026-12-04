@@ -22,7 +22,15 @@ export interface SessionPathScope {
   roots: WorkspaceRoots;
   repoName: string | null;
   attachedResources: readonly AttachedResource[];
+  /**
+   * Plan 34: host folder mounted at `/workspace/outputs` for this session. Readable and writable
+   * (even in sessions without a repo); absent = no outputs folder.
+   */
+  sessionOutputsDir?: string;
 }
+
+/** Container path of the session outputs folder (Plan 34). */
+const CONTAINER_OUTPUTS_PREFIX = "/workspace/outputs";
 
 export interface NoteDiffProposalInput {
   noteRelPath: string;
@@ -178,6 +186,38 @@ function isSameOrWithin(allowed: AllowedTarget, candidateRealPath: string): bool
   return !hasHiddenRelativeSegment(relative);
 }
 
+/** True when the path is inside the session outputs folder (no hidden segments). */
+function isWithinSessionOutputs(scope: SessionPathScope, candidateRealPath: string): boolean {
+  if (!scope.sessionOutputsDir) {
+    return false;
+  }
+  let outputsReal: string;
+  try {
+    outputsReal = fs.realpathSync(scope.sessionOutputsDir);
+  } catch {
+    return false;
+  }
+  return isSameOrWithin({ kind: "directory", realPath: outputsReal }, candidateRealPath);
+}
+
+/** True when every path maps inside the session outputs folder (Plan 34). */
+function allPathsInSessionOutputs(paths: ReadonlySet<string>, scope: SessionPathScope): boolean {
+  if (!scope.sessionOutputsDir || paths.size === 0) {
+    return false;
+  }
+  for (const rawPath of paths) {
+    try {
+      const real = resolveDeepestRealPath(mapWorkspacePathToHost(rawPath, scope));
+      if (!isWithinSessionOutputs(scope, real)) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 function resolveActiveRepoRealPath(scope: {
   roots: WorkspaceRoots;
   repoName: string | null;
@@ -298,6 +338,7 @@ export function mapWorkspacePathToHost(
     roots: WorkspaceRoots;
     repoName: string | null;
     attachedResources?: readonly AttachedResource[];
+    sessionOutputsDir?: string;
   }
 ): string {
   const cleaned = rawPath.startsWith("file://") ? rawPath.slice("file://".length) : rawPath;
@@ -305,6 +346,15 @@ export function mapWorkspacePathToHost(
 
   if (cleaned.startsWith("/")) {
     const posixNormalized = path.posix.normalize(cleaned);
+    if (scope.sessionOutputsDir) {
+      if (posixNormalized === CONTAINER_OUTPUTS_PREFIX) {
+        return path.resolve(scope.sessionOutputsDir);
+      }
+      if (posixNormalized.startsWith(`${CONTAINER_OUTPUTS_PREFIX}/`)) {
+        const subPath = posixNormalized.slice(CONTAINER_OUTPUTS_PREFIX.length + 1);
+        return path.resolve(scope.sessionOutputsDir, subPath);
+      }
+    }
     for (const entry of CONTAINER_ZONE_PREFIXES) {
       if (posixNormalized === entry.prefix) {
         return path.resolve(scope.roots[entry.zone]);
@@ -336,6 +386,10 @@ export function assertPathWithinScope(
 ): string {
   const hostPath = mapWorkspacePathToHost(rawPath, scope);
   const candidateRealPath = resolveDeepestRealPath(hostPath);
+
+  if (isWithinSessionOutputs(scope, candidateRealPath)) {
+    return candidateRealPath;
+  }
 
   if (mode === "write") {
     if (scope.repoName === null) {
@@ -995,8 +1049,16 @@ export function classifyPermissionRequest(
   }
 
   try {
-    if (accessMode === "write" && scope.repoName === null) {
-      throw new PathGuardError("Write operations are not permitted in read-only context sessions");
+    if (
+      accessMode === "write" &&
+      scope.repoName === null &&
+      !allPathsInSessionOutputs(primaryPaths, scope)
+    ) {
+      throw new PathGuardError(
+        scope.sessionOutputsDir
+          ? `Write operations are not permitted in read-only context sessions (except under ${CONTAINER_OUTPUTS_PREFIX}/)`
+          : "Write operations are not permitted in read-only context sessions"
+      );
     }
     if (command) {
       assertCommandParentPathsWithinScope(command, accessMode, scope);

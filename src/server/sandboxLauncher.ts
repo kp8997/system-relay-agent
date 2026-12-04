@@ -18,6 +18,7 @@ import {
   isValidResourceZone,
   normalizeRelativeResourcePath
 } from "./resources.js";
+import { CONTAINER_SESSION_OUTPUTS_DIR, ensureSessionOutputsDir } from "./sessionOutputs.js";
 import { WarmAcpSessionPool } from "./sessionPool.js";
 import { computeSkillsFingerprint, resolveProviderSkillsDir } from "./skillsManager.js";
 
@@ -139,6 +140,8 @@ export interface DockerSandboxOptions extends Partial<SandboxConfig> {
   /** Receives the provider's launch spec (for ACP session parameters such as extra folders). */
   onLaunchSpec?: (spec: ProviderLaunchSpec) => void;
   sessionAttachmentsRoot?: string;
+  /** Plan 34: per-session writable outputs folders, mounted at `/workspace/outputs`. */
+  sessionOutputsRoot?: string;
   timeoutMs?: number;
   provider?: AgentProviderAdapter;
   providerRegistry?: ProviderRegistry;
@@ -343,6 +346,20 @@ export function buildDockerSandboxArgs(
       addDirs.push(attachment.containerDir);
     }
   }
+  const outputsSessionId =
+    typeof targetOrRepoName === "object" && targetOrRepoName !== null
+      ? targetOrRepoName.sessionId?.trim()
+      : undefined;
+  const sessionOutputsHostDir =
+    outputsSessionId && options.sessionOutputsRoot
+      ? ensureSessionOutputsDir(
+          assertNonEmptyOption(options.sessionOutputsRoot, "sessionOutputsRoot"),
+          outputsSessionId
+        )
+      : null;
+  if (sessionOutputsHostDir && workdir !== CONTAINER_SESSION_OUTPUTS_DIR) {
+    addDirs.push(CONTAINER_SESSION_OUTPUTS_DIR);
+  }
 
   const launchSpec = adapter.buildLaunchSpec({
     image: requestedImage,
@@ -427,6 +444,10 @@ export function buildDockerSandboxArgs(
       "-v",
       `${sessionAttachmentsDir}:${CONTAINER_WORKSPACE_ROOT}/session_attachments:ro`
     );
+  }
+
+  if (sessionOutputsHostDir) {
+    volumeArgs.push("-v", `${sessionOutputsHostDir}:${CONTAINER_SESSION_OUTPUTS_DIR}:rw`);
   }
 
   if (options.skillsRoot !== undefined && launchSpec.skillsContainerDir) {

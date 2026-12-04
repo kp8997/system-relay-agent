@@ -11,6 +11,7 @@ import {
   type ApprovalTier,
   type SessionAutonomy,
   type ArtifactKind,
+  type ArtifactLocation,
   type ArtifactRecord,
   type AttachedResource,
   type BackgroundTaskRecord,
@@ -290,6 +291,10 @@ export interface UpsertArtifactInput {
   filePath: string | null;
   content: string;
   sourceHash: string;
+  /** Plan 34: `output` artifacts only. */
+  location?: ArtifactLocation | null;
+  sizeBytes?: number | null;
+  mimeType?: string | null;
 }
 
 export interface BrokerAuditRecord {
@@ -502,6 +507,8 @@ export interface RelayDatabase {
   upsertArtifact(input: UpsertArtifactInput): ArtifactRecord;
   listArtifacts(options?: ListArtifactsOptions): ArtifactRecord[];
   getArtifact(id: string): ArtifactRecord | null;
+  /** Plan 34: whether the session already has an artifact with this source hash (any turn). */
+  hasSessionArtifactSource(sessionId: string, sourceHash: string): boolean;
   deleteArtifact(id: string): boolean;
   countSessionArtifacts(sessionId: string): number;
 }
@@ -597,6 +604,9 @@ interface ArtifactRow {
   content: string;
   source_hash: string;
   created_at: string;
+  location?: ArtifactLocation | null;
+  size_bytes?: number | null;
+  mime_type?: string | null;
 }
 
 interface DocumentRow {
@@ -831,7 +841,7 @@ const AUXILIARY_TABLES_SQL = `
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
     repo_name TEXT,
-    kind TEXT NOT NULL CHECK (kind IN ('file', 'mermaid', 'plan')),
+    kind TEXT NOT NULL CHECK (kind IN ('file', 'mermaid', 'plan', 'output')),
     title TEXT NOT NULL,
     file_path TEXT,
     content TEXT NOT NULL,
@@ -1380,7 +1390,10 @@ function mapArtifactRow(row: ArtifactRow): ArtifactRecord {
     filePath: row.file_path ?? null,
     content: row.content,
     sourceHash: row.source_hash,
-    createdAt: row.created_at
+    createdAt: row.created_at,
+    ...(row.location ? { location: row.location } : {}),
+    ...(typeof row.size_bytes === "number" ? { sizeBytes: row.size_bytes } : {}),
+    ...(row.mime_type ? { mimeType: row.mime_type } : {})
   };
 }
 
@@ -2181,6 +2194,51 @@ function ensurePlan32Columns(db: Database.Database): void {
   upgrade();
 }
 
+/**
+ * Plan 34: artifacts gain the 'output' kind (files the agent produced, downloadable) plus
+ * location/size/MIME columns. SQLite can't alter a CHECK constraint, so the table is rebuilt
+ * once, losslessly (ids are kept, so artifacts_fts rows stay valid).
+ */
+function ensureArtifactOutputs(db: Database.Database): void {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'artifacts'")
+    .get() as { sql: string } | undefined;
+  if (!row) {
+    return;
+  }
+  const upgrade = db.transaction(() => {
+    if (!row.sql.includes("'output'")) {
+      const createSql = row.sql
+        .replace(/CREATE TABLE\s+"?artifacts"?/i, "CREATE TABLE artifacts_v34")
+        .replace(
+          /kind IN \('file',\s*'mermaid',\s*'plan'\)/,
+          "kind IN ('file', 'mermaid', 'plan', 'output')"
+        );
+      db.exec(createSql);
+      db.exec(`
+        INSERT INTO artifacts_v34 SELECT * FROM artifacts;
+        DROP TABLE artifacts;
+        ALTER TABLE artifacts_v34 RENAME TO artifacts;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_dedupe
+          ON artifacts(session_id, COALESCE(message_id, ''), source_hash);
+        CREATE INDEX IF NOT EXISTS idx_artifacts_session_created
+          ON artifacts(session_id, created_at DESC);
+      `);
+    }
+    const cols = getColumnNames(db, "artifacts");
+    if (!cols.has("location")) {
+      db.exec("ALTER TABLE artifacts ADD COLUMN location TEXT;");
+    }
+    if (!cols.has("size_bytes")) {
+      db.exec("ALTER TABLE artifacts ADD COLUMN size_bytes INTEGER;");
+    }
+    if (!cols.has("mime_type")) {
+      db.exec("ALTER TABLE artifacts ADD COLUMN mime_type TEXT;");
+    }
+  });
+  upgrade();
+}
+
 function initializeOrMigrateSchema(db: Database.Database): void {
   const hasSessions = tableExists(db, "sessions");
   const version = getSchemaVersion(db);
@@ -2198,6 +2256,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
         ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
     ensurePlan32Columns(db);
+    ensureArtifactOutputs(db);
     db.pragma("foreign_keys = ON");
     return;
   }
@@ -2231,6 +2290,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     ensureSessionV11Columns(db);
     ensureVerificationJobColumns(db);
     ensurePlan32Columns(db);
+    ensureArtifactOutputs(db);
     db.pragma("foreign_keys = ON");
     return;
   }
@@ -2298,6 +2358,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     ensureDocumentArchiveColumns(db);
     ensureVerificationJobColumns(db);
     ensurePlan32Columns(db);
+    ensureArtifactOutputs(db);
 
     const turnUsageColumns = getColumnNames(db, "turn_usage");
     if (!turnUsageColumns.has("message_id")) {
@@ -2993,9 +3054,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
   `);
   const insertArtifactStmt = db.prepare(`
     INSERT INTO artifacts (
-      id, session_id, message_id, repo_name, kind, title, file_path, content, source_hash, created_at
+      id, session_id, message_id, repo_name, kind, title, file_path, content, source_hash, created_at,
+      location, size_bytes, mime_type
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const deleteArtifactFtsStmt = db.prepare(`
     DELETE FROM artifacts_fts WHERE artifact_id = ?
@@ -3006,13 +3068,17 @@ export function createDatabase(dbPath: string): RelayDatabase {
   `);
   const getArtifactStmt = db.prepare(`
     SELECT a.id, a.session_id, s.title AS session_title, a.message_id, a.repo_name,
-           a.kind, a.title, a.file_path, a.content, a.source_hash, a.created_at
+           a.kind, a.title, a.file_path, a.content, a.source_hash, a.created_at,
+           a.location, a.size_bytes, a.mime_type
     FROM artifacts a
     LEFT JOIN sessions s ON s.id = a.session_id
     WHERE a.id = ?
   `);
   const deleteArtifactStmt = db.prepare(`
     DELETE FROM artifacts WHERE id = ?
+  `);
+  const hasSessionArtifactSourceStmt = db.prepare(`
+    SELECT 1 AS found FROM artifacts WHERE session_id = ? AND source_hash = ? LIMIT 1
   `);
   const countSessionArtifactsStmt = db.prepare(`
     SELECT COUNT(*) AS count
@@ -3133,7 +3199,10 @@ export function createDatabase(dbPath: string): RelayDatabase {
       input.filePath,
       input.content,
       input.sourceHash,
-      createdAt
+      createdAt,
+      input.location ?? null,
+      input.sizeBytes ?? null,
+      input.mimeType ?? null
     );
     deleteArtifactFtsStmt.run(id);
     insertArtifactFtsStmt.run(id, input.title, input.filePath ?? "", input.content);
@@ -4808,7 +4877,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
         const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
         const stmt = db.prepare(`
           SELECT a.id, a.session_id, s.title AS session_title, a.message_id, a.repo_name,
-                 a.kind, a.title, a.file_path, a.content, a.source_hash, a.created_at
+                 a.kind, a.title, a.file_path, a.content, a.source_hash, a.created_at,
+           a.location, a.size_bytes, a.mime_type
           FROM artifacts_fts
           JOIN artifacts a ON a.id = artifacts_fts.artifact_id
           LEFT JOIN sessions s ON s.id = a.session_id
@@ -4831,7 +4901,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
       const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
       const stmt = db.prepare(`
         SELECT a.id, a.session_id, s.title AS session_title, a.message_id, a.repo_name,
-               a.kind, a.title, a.file_path, a.content, a.source_hash, a.created_at
+               a.kind, a.title, a.file_path, a.content, a.source_hash, a.created_at,
+           a.location, a.size_bytes, a.mime_type
         FROM artifacts a
         LEFT JOIN sessions s ON s.id = a.session_id
         ${whereSql}
@@ -4844,6 +4915,9 @@ export function createDatabase(dbPath: string): RelayDatabase {
     getArtifact(id: string): ArtifactRecord | null {
       const row = getArtifactStmt.get(id) as ArtifactRow | undefined;
       return row ? mapArtifactRow(row) : null;
+    },
+    hasSessionArtifactSource(sessionId: string, sourceHash: string): boolean {
+      return hasSessionArtifactSourceStmt.get(sessionId, sourceHash) !== undefined;
     },
     deleteArtifact(id: string): boolean {
       return deleteArtifactTx(id);
