@@ -121,6 +121,50 @@ describe("Monitor tab", () => {
       db.close();
     }
   });
+
+  it("avoids horizontal min-width overflow on Services table, keeps CPU/Memory nowrap, and nests inline status on mobile", async () => {
+    const { db } = wire();
+    try {
+      window.localStorage.setItem("relay.appTab", "monitor");
+      render(<App />);
+
+      const services = await screen.findByRole("region", { name: "Services" });
+      const table = within(services).getByRole("table");
+      expect(table.className).not.toContain("min-w-[28rem]");
+
+      const rows = within(services).getAllByRole("row");
+      const headers = within(rows[0]!).getAllByRole("columnheader");
+      expect(headers).toHaveLength(4);
+      const statusHeader = headers[3]!;
+      expect(statusHeader).toHaveTextContent("Status");
+      expect(statusHeader.className).toContain("hidden");
+      expect(statusHeader.className).toContain("sm:table-cell");
+
+      for (const row of rows.slice(1)) {
+        const cells = row.querySelectorAll("td");
+        expect(cells).toHaveLength(4);
+        const containerCell = cells[0]!;
+        const cpuCell = cells[1]!;
+        const memoryCell = cells[2]!;
+        const statusCell = cells[3]!;
+
+        expect(containerCell.className).toContain("w-full");
+        expect(containerCell.className).toContain("max-w-0");
+        const mobileStatus = containerCell.querySelector(".sm\\:hidden");
+        expect(mobileStatus).not.toBeNull();
+        expect(mobileStatus).toHaveTextContent("Up 2 days");
+
+        expect(cpuCell.className).toContain("whitespace-nowrap");
+        expect(memoryCell.className).toContain("whitespace-nowrap");
+
+        expect(statusCell.className).toContain("hidden");
+        expect(statusCell.className).toContain("sm:table-cell");
+        expect(statusCell).toHaveTextContent("Up 2 days");
+      }
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("Backups card", () => {
