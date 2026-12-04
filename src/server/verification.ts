@@ -10,6 +10,7 @@ import type {
 } from "../shared/chat.js";
 import type { RelayDatabase } from "./db.js";
 import { driveFileName, verificationMediaMimeType, type DriveClient } from "./googleDrive.js";
+import { ensureGitExcluded } from "./gitExclude.js";
 
 /**
  * Pure Sandbox #1 verification collector & Google Drive publisher (Plan 29).
@@ -56,18 +57,8 @@ export const defaultGitHead = (repoHostPath: string) =>
 
 /** Keep verification handoff folders out of the user's commits. */
 export function excludeVerifyOutput(repoHostPath: string): void {
-  const exclude = path.join(repoHostPath, ".git", "info", "exclude");
   try {
-    if (!fs.existsSync(path.dirname(exclude))) {
-      return;
-    }
-    const current = fs.existsSync(exclude) ? fs.readFileSync(exclude, "utf8") : "";
-    const missing = [".relay/verify-output/", ".relay/verify/out-*/"].filter(
-      (pattern) => !current.split(/\r?\n/).includes(pattern)
-    );
-    if (missing.length > 0) {
-      fs.appendFileSync(exclude, `${current.endsWith("\n") || !current ? "" : "\n"}${missing.join("\n")}\n`);
-    }
+    ensureGitExcluded(repoHostPath, [".relay/verify-output/", ".relay/verify/out-*/"]);
   } catch {
     // Best effort.
   }
