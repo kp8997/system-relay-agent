@@ -11,6 +11,9 @@ describe("relay-question protocol note", () => {
     expect(withNote.startsWith("Commit and push\n\n---\nRelay app note")).toBe(true);
     expect(withNote.endsWith(RELAY_QUESTION_PROTOCOL_NOTE)).toBe(true);
     expect(withNote).toContain("```relay-question");
+    // Worktrees go outside `.claude/`, where Claude Code refuses edits.
+    expect(withNote).toContain("git worktree add .worktrees/<name>");
+    expect(withNote).toContain("Never create worktrees under `.claude/`");
 
     expect(formatPromptWithContext({ prompt: "Commit and push", repoName: "intro-hub" })).toBe(
       "Commit and push"

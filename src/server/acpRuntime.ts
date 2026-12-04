@@ -32,6 +32,7 @@ import {
 import type { RawToolCallMetadata } from "./backgroundTaskTracker.js";
 import { WarmAcpSessionPool, type WarmPoolEntrySnapshot } from "./sessionPool.js";
 import { formatSlashCommandLine, parseLeadingSlashCommand } from "../shared/slashCommand.js";
+import { AGENT_WORKTREES_DIR } from "./gitExclude.js";
 
 export class TurnCancelledError extends Error {
   constructor(message = "Turn cancelled") {
@@ -367,7 +368,9 @@ export const RELAY_QUESTION_PROTOCOL_NOTE = [
   "```relay-question",
   '{"question":"Which identity should I use for the commit?","options":[{"label":"Short label","description":"One-line detail"}],"multiSelect":false,"allowFreeText":true}',
   "```",
-  "Use 2-6 options with short labels. Only use the block for real choices, not for every reply."
+  "Use 2-6 options with short labels. Only use the block for real choices, not for every reply.",
+  "",
+  `If you need a separate git worktree, create it under \`${AGENT_WORKTREES_DIR}/<name>\` at the repository root (the app keeps that folder git-ignored), for example \`git worktree add ${AGENT_WORKTREES_DIR}/<name> -b <branch> <base>\`. Never create worktrees under \`.claude/\` (and don't use a built-in worktree tool that puts them there): edits inside \`.claude/\` are refused.`
 ].join("\n");
 
 const SELF_APPROVING_MODE_IDS = new Set(["auto", "bypassPermissions", "dontAsk"]);

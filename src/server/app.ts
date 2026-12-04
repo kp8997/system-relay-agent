@@ -245,6 +245,7 @@ import {
 } from "./repoExplorer.js";
 import { createRepoTerminalManager, type TerminalSpawner } from "./repoTerminal.js";
 import { discoverRepos, RepoPathError, resolveRepoPath } from "./repos.js";
+import { excludeAgentWorktrees } from "./gitExclude.js";
 import {
   getGitFileDiff,
   getGitStatus,
@@ -5023,6 +5024,7 @@ function createRelayAppWithResolvedRuntime(
         }
         if (resolvedRepoPath) {
           excludeVerifyOutput(resolvedRepoPath);
+          excludeAgentWorktrees(resolvedRepoPath);
         }
         let effectivePromptText = runtimePromptText;
         if (priorMessages.length === 0 && detail.session.autoBrief && memoryIndex.enabled) {
