@@ -232,6 +232,7 @@ import {
 import { extractMarkdownPathsFromToolText, extractTurnArtifacts } from "./artifacts.js";
 import {
   classifyPermissionRequest,
+  type PermissionClassification,
   parseMutatingRelayCtlAction,
   type SessionPathScope
 } from "./pathGuard.js";
@@ -4120,6 +4121,49 @@ function createRelayAppWithResolvedRuntime(
     }
   };
 
+  /**
+   * Auto-denied requests never reach the user, so record them as already-denied approvals with
+   * the reason. Only `approval_resolved` is published: no prompt, notification, or push.
+   */
+  function recordAutoDeny(
+    sessionId: string,
+    params: Record<string, unknown> | undefined,
+    classification: PermissionClassification
+  ): void {
+    const reason = classification.denyReason ?? "Blocked by the session's path policy";
+    console.warn(
+      `[relay] session ${sessionId}: auto-denied ${classification.toolName} (${classification.accessMode}): ${reason}`
+    );
+    try {
+      const approval = db.createApproval({
+        sessionId,
+        toolName: classification.toolName,
+        tier: classification.tier,
+        title: formatApprovalTitle(
+          params,
+          classification.toolName,
+          classification.targetPaths,
+          classification.command
+        ),
+        detail: {
+          tier: classification.tier,
+          accessMode: classification.accessMode,
+          targetPaths: classification.targetPaths,
+          resolvedPaths: classification.resolvedPaths,
+          ...(classification.command ? { command: classification.command } : {}),
+          autoDenied: true,
+          denyReason: reason
+        }
+      });
+      const outcome = db.resolveApproval(sessionId, approval.id, "deny");
+      if (outcome.outcome === "resolved") {
+        safeAppendAndPublish(sessionId, "approval_resolved", { approval: outcome.approval });
+      }
+    } catch {
+      // Database may already be closed during shutdown.
+    }
+  }
+
   function awaitApprovalDecision(
     approval: ApprovalRecord,
     timeoutMs: number
@@ -5172,6 +5216,7 @@ function createRelayAppWithResolvedRuntime(
 
             const classification = classifyPermissionRequest(params, pathScope);
             if (classification.action === "auto_deny") {
+              recordAutoDeny(sessionId, params, classification);
               return buildPermissionOutcome(params, "deny");
             }
             if (classification.action === "allow") {

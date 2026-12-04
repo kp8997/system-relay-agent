@@ -232,7 +232,10 @@ function formatApprovalReceiptLabel(approval: ApprovalRecord): string {
     return `Approved for session · ${approval.toolName}`;
   }
   if (approval.decision === "deny") {
-    return `Denied · ${approval.toolName}`;
+    const reason = approval.detail.autoDenied ? approval.detail.denyReason : null;
+    return typeof reason === "string" && reason
+      ? `Blocked · ${approval.toolName} · ${reason}`
+      : `Denied · ${approval.toolName}`;
   }
   return `Approved · ${approval.toolName}`;
 }
