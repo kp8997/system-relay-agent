@@ -2085,4 +2085,39 @@ describe("Header status unification and pinned header actions", () => {
       db.close();
     }
   });
+
+  it("keeps the top header bar non-wrapping with shrink-0 controls and compact Refresh button", async () => {
+    const { db, spy } = wireAppFetch("owner@example.com");
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      expect(await screen.findByText("Connected")).toBeInTheDocument();
+
+      const headerBar = screen.getByTestId("app-header-bar");
+      expect(headerBar.className).toContain("flex-nowrap");
+      expect(headerBar.className).not.toContain("flex-wrap");
+
+      const nav = screen.getByRole("navigation", { name: "App sections" });
+      expect(nav.className).toContain("shrink-0");
+
+      const refreshBtn = screen.getByRole("button", { name: "Refresh" });
+      expect(refreshBtn.parentElement).not.toBeNull();
+      expect(refreshBtn.parentElement!.className).toContain("shrink-0");
+      expect(refreshBtn.className).toContain("min-h-8");
+      expect(refreshBtn.className).toContain("min-w-8");
+      expect(refreshBtn.className).not.toContain("min-h-10");
+      expect(refreshBtn.className).not.toContain("min-w-10");
+
+      await user.click(refreshBtn);
+      await waitFor(() => {
+        const healthCalls = spy.mock.calls.filter(([input]) =>
+          String(input).includes("/api/health")
+        );
+        expect(healthCalls).toHaveLength(2);
+      });
+    } finally {
+      db.close();
+    }
+  });
 });
