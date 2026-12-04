@@ -154,6 +154,15 @@ export interface MemorySimilarResponse {
   degradedReason?: string;
 }
 
+/** Brain index jobs (`adb_*`) in the storage queue. */
+export interface AdbJobsStatus {
+  running: number;
+  queued: number;
+  failed: number;
+  /** Error of a job waiting to retry; null while nothing is waiting on an error. */
+  lastError: string | null;
+}
+
 export interface AdbStatusResponse {
   backend: AdbBackend;
   state: AdbHealthState;
@@ -170,6 +179,7 @@ export interface AdbStatusResponse {
   };
   lastHealthCheckAt: string | null;
   degradedReason: string | null;
+  jobs?: AdbJobsStatus;
 }
 
 export interface UsageDailyRow {

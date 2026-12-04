@@ -660,6 +660,26 @@ function AdbStatusCard() {
     return () => controller.abort();
   }, []);
 
+  // Refresh while index jobs run. Item counts come from the health check, so run one when the
+  // jobs finish to show the final numbers.
+  const indexActive = status?.jobs ? status.jobs.running + status.jobs.queued > 0 : false;
+  const wasIndexActive = useRef(false);
+  useEffect(() => {
+    if (wasIndexActive.current && !indexActive) {
+      void testAdbConnection()
+        .then(setStatus)
+        .catch(() => {});
+    }
+    wasIndexActive.current = indexActive;
+    if (!indexActive) return;
+    const timer = setInterval(() => {
+      void fetchAdbStatus()
+        .then(setStatus)
+        .catch(() => {});
+    }, 5_000);
+    return () => clearInterval(timer);
+  }, [indexActive]);
+
   const handleTest = async () => {
     setTesting(true);
     setError(null);
@@ -743,7 +763,22 @@ function AdbStatusCard() {
             {status.counts.items} items ({status.counts.brainNotes} Brain notes, {status.counts.edges} edges,{" "}
             {status.counts.historyRows} history rows)
           </dd>
+          {status.jobs && status.backend !== "off" && (
+            <>
+              <dt className="text-zinc-500">Index jobs</dt>
+              <dd className="text-zinc-200">
+                {status.jobs.running + status.jobs.queued > 0
+                  ? `${status.jobs.running} running · ${status.jobs.queued} queued`
+                  : "Idle"}
+                {status.jobs.failed > 0 && <span className="text-rose-300"> · {status.jobs.failed} failed</span>}
+              </dd>
+            </>
+          )}
         </dl>
+
+        {status.jobs?.lastError && (
+          <p className="text-amber-300">Index job retrying after an error: {status.jobs.lastError}</p>
+        )}
 
         {status.backend === "off" && (
           <p className="text-zinc-400">

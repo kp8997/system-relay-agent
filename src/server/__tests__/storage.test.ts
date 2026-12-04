@@ -62,6 +62,28 @@ describe("storage job store", () => {
     expect(storageJobs.claim("background", t1)?.id).toBe(job.id);
   });
 
+  it("separates backup and Brain (adb_*) jobs, and hides the error of a job running again", () => {
+    // A running reindex showed as "Backing up…" with its previous attempt's error on the Backups card.
+    const { storageJobs } = openDb();
+    const t0 = at("2026-12-04T08:00:00Z");
+    const reindex = storageJobs.enqueue({ kind: "adb_reindex_all", target: "all" }, t0);
+    storageJobs.claim("background", t0);
+    storageJobs.fail(reindex.id, "ORA-03146", at("2026-12-04T09:00:00Z"), t0);
+    storageJobs.enqueue({ kind: "backup_db" }, t0);
+
+    expect(storageJobs.counts("backup")).toMatchObject({ queued: 1, running: 0 });
+    expect(storageJobs.counts("adb")).toMatchObject({ queued: 1, running: 0 });
+    expect(storageJobs.counts()).toMatchObject({ queued: 2 });
+    expect(storageJobs.lastRetryError("backup")).toBeNull();
+    expect(storageJobs.lastRetryError("adb")).toBe("ORA-03146");
+
+    const t1 = at("2026-12-04T09:00:00Z");
+    expect(storageJobs.claim("background", t1)?.kind).toBe("backup_db");
+    expect(storageJobs.claim("background", t1)?.id).toBe(reindex.id);
+    expect(storageJobs.counts("adb")).toMatchObject({ running: 1, queued: 0 });
+    expect(storageJobs.lastRetryError("adb")).toBeNull();
+  });
+
   it("claims due jobs per lane, oldest first, and skips jobs waiting for a retry", () => {
     const { storageJobs } = openDb();
     const now = at("2026-11-30T03:00:00Z");

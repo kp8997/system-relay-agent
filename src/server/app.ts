@@ -1448,6 +1448,7 @@ function createRelayAppWithResolvedRuntime(
     historyStore,
     indexerCtx,
     uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+    adbJobs: () => storageService.adbJobs(),
     enqueueStorageJob: (kind, target, options) => {
       storageService.enqueue(kind, { target, ...(options?.runNow ? { runNow: true } : {}) });
     }

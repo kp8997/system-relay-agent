@@ -4,6 +4,7 @@ import type { Hono } from "hono";
 import {
   BRAIN_NOTE_KINDS,
   type AuditHistorySource,
+  type AdbJobsStatus,
   type BrainNoteKind,
   type BrainNoteRecord,
   type BrainNoteStatus,
@@ -41,6 +42,8 @@ export interface RegisterAdbRoutesDeps {
   historyStore: HistoryStore;
   indexerCtx: IndexerContext;
   uploadedDocsRoot: string;
+  /** Brain jobs in the storage queue, shown on the ADB card. */
+  adbJobs?: () => AdbJobsStatus;
   enqueueStorageJob: (
     kind: "adb_index_document" | "adb_reindex_all" | "adb_health_check",
     target?: string | null,
@@ -155,10 +158,11 @@ export function registerAdbRoutes({
   historyStore,
   indexerCtx,
   uploadedDocsRoot,
+  adbJobs,
   enqueueStorageJob
 }: RegisterAdbRoutesDeps): void {
   const enrichedSnapshot = async () => {
-    const snap = adbClient.getSnapshot();
+    const snap = { ...adbClient.getSnapshot(), ...(adbJobs ? { jobs: adbJobs() } : {}) };
     if (adbClient.config.backend === "memory") {
       const [stats, historyRows] = await Promise.all([
         memoryIndex.countStats(),
