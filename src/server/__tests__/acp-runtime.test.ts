@@ -915,23 +915,48 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
 });
 
 describe("relay instructions", () => {
-  function runtimeEchoingSession(advertiseSystemPrompt: boolean): StdioAcpRuntime {
-    const caps = advertiseSystemPrompt ? { sessionCapabilities: { systemPrompt: { mode: { override: {} } } } } : {};
+  type ResumeBehavior = "none" | "accept" | "reject-system-prompt" | "reject";
+  interface Seen {
+    systemPrompt: unknown;
+    prompt: string;
+    /** Each session open the agent saw: method, and whether it carried a systemPrompt. */
+    opens: string[];
+    sessionId: string;
+  }
+
+  function runtimeEchoingSession(advertiseSystemPrompt: boolean, resume: ResumeBehavior = "none"): StdioAcpRuntime {
+    const sessionCapabilities: Record<string, unknown> = {};
+    if (advertiseSystemPrompt) {
+      sessionCapabilities.systemPrompt = { mode: { override: {} } };
+    }
+    if (resume !== "none") {
+      sessionCapabilities.resume = {};
+    }
+    const caps = { sessionCapabilities };
     const script = [
       "const readline = require('node:readline');",
       "const rl = readline.createInterface({ input: process.stdin });",
-      "let newParams = null;",
+      `const resume = ${JSON.stringify(resume)};`,
+      "let openParams = null;",
+      "const opens = [];",
+      "const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');",
+      "const fail = (id) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid params' } }) + '\\n');",
       "rl.on('line', (line) => {",
       "  const msg = JSON.parse(line);",
       "  if (msg.method === 'initialize') {",
-      `    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: ${JSON.stringify(caps)} } }) + '\\n');`,
-      "  } else if (msg.method === 'session/new') {",
-      "    newParams = msg.params;",
-      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-sp' } }) + '\\n');",
+      `    reply(msg.id, { protocolVersion: 1, agentCapabilities: ${JSON.stringify(caps)} });`,
+      "  } else if (msg.method === 'session/new' || msg.method === 'session/resume') {",
+      "    opens.push(msg.method + (msg.params.systemPrompt ? '+sp' : ''));",
+      "    if (msg.method === 'session/resume' && (resume === 'reject' || (resume === 'reject-system-prompt' && msg.params.systemPrompt))) {",
+      "      fail(msg.id);",
+      "      return;",
+      "    }",
+      "    openParams = msg.params;",
+      "    reply(msg.id, msg.method === 'session/new' ? { sessionId: 'acp-new' } : {});",
       "  } else if (msg.method === 'session/prompt') {",
-      "    const text = JSON.stringify({ systemPrompt: newParams.systemPrompt ?? null, prompt: msg.params.prompt[0].text });",
+      "    const text = JSON.stringify({ systemPrompt: openParams.systemPrompt ?? null, prompt: msg.params.prompt[0].text, opens, sessionId: msg.params.sessionId });",
       "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } }) + '\\n');",
-      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');",
+      "    reply(msg.id, { stopReason: 'end_turn' });",
       "  }",
       "});"
     ].join("\n");
@@ -940,15 +965,16 @@ describe("relay instructions", () => {
     });
   }
 
-  async function firstTurn(runtime: StdioAcpRuntime): Promise<{ systemPrompt: unknown; prompt: string }> {
+  async function firstTurn(runtime: StdioAcpRuntime, agentSessionId?: string): Promise<Seen> {
     const result = await runtime.runTurn({
       sessionId: "sess-sp",
       repoName: "demo",
       repoPath: makeTempDir("relay-acp-sp-"),
       prompt: "hello",
+      ...(agentSessionId ? { agentSessionId } : {}),
       onDelta() {}
     });
-    return JSON.parse(result.fullText) as { systemPrompt: unknown; prompt: string };
+    return JSON.parse(result.fullText) as Seen;
   }
 
   it("go in the system prompt when the agent supports one, not in the first message", async () => {
@@ -965,6 +991,29 @@ describe("relay instructions", () => {
     const seen = await firstTurn(runtimeEchoingSession(false));
     expect(seen.systemPrompt).toBeNull();
     expect(seen.prompt).toContain(RELAY_AGENT_INSTRUCTIONS);
+  });
+
+  it("ride along when the agent reopens the session", async () => {
+    const seen = await firstTurn(runtimeEchoingSession(true, "accept"), "agent-old");
+    expect(seen.opens).toEqual(["session/resume+sp"]);
+    expect(seen.sessionId).toBe("agent-old");
+    expect(seen.prompt).not.toContain("Relay app note");
+  });
+
+  it("are dropped, not the history, when the agent refuses them on reopen", async () => {
+    const seen = await firstTurn(runtimeEchoingSession(true, "reject-system-prompt"), "agent-old");
+    // Same session, so the conversation's history is kept; the instructions go out as the note.
+    expect(seen.opens).toEqual(["session/resume+sp", "session/resume"]);
+    expect(seen.sessionId).toBe("agent-old");
+    expect(seen.systemPrompt).toBeNull();
+    expect(seen.prompt).toContain(RELAY_AGENT_INSTRUCTIONS);
+  });
+
+  it("still start a new session when the reopen fails for another reason", async () => {
+    const seen = await firstTurn(runtimeEchoingSession(true, "reject"), "agent-gone");
+    expect(seen.opens).toEqual(["session/resume+sp", "session/resume", "session/new+sp"]);
+    expect(seen.sessionId).toBe("acp-new");
+    expect(seen.prompt).not.toContain("Relay app note");
   });
 });
 

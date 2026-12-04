@@ -2152,6 +2152,10 @@ export class LiveAcpConnection {
   /**
    * Reopens the stored agent session when the agent supports it. Returns null (start a new
    * session) when there is nothing to reopen, the agent can't, or reopening fails.
+   *
+   * When a reopen carrying the relay `systemPrompt` fails, it is retried once without it, so an
+   * agent that refuses a system prompt on reopen keeps the conversation's history; the relay
+   * instructions then go out as the first-message note instead.
    */
   private async reopenAgentSession(
     sessionParams: Record<string, unknown>
@@ -2164,15 +2168,31 @@ export class LiveAcpConnection {
     if (!method) {
       return null;
     }
-    this.replayingHistory = method === "session/load";
+    const how: AgentSessionOpenMode = method === "session/resume" ? "resumed" : "loaded";
+    const attempt = async (params: Record<string, unknown>) => {
+      this.replayingHistory = method === "session/load";
+      try {
+        return await this.sendRequest(method, { ...params, sessionId: agentSessionId });
+      } finally {
+        this.replayingHistory = false;
+      }
+    };
     try {
-      const result = await this.sendRequest(method, { ...sessionParams, sessionId: agentSessionId });
-      return { agentSessionId, how: method === "session/resume" ? "resumed" : "loaded", result };
+      return { agentSessionId, how, result: await attempt(sessionParams) };
     } catch {
-      // Missing transcript, unknown ID, agent error: fall back to a new session.
+      if (!("systemPrompt" in sessionParams)) {
+        // Missing transcript, unknown ID, agent error: fall back to a new session.
+        return null;
+      }
+    }
+    const withoutSystemPrompt = { ...sessionParams };
+    delete withoutSystemPrompt.systemPrompt;
+    try {
+      const result = await attempt(withoutSystemPrompt);
+      this.questionProtocolSent = false;
+      return { agentSessionId, how, result };
+    } catch {
       return null;
-    } finally {
-      this.replayingHistory = false;
     }
   }
 
