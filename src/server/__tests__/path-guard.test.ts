@@ -360,6 +360,78 @@ describe("Layer 2 canonical realpath Path Guard", () => {
 
 // Plan 26 follow-up: the guard refused any command containing "../", including a test file's
 // `import("../providers/x.js")` written through a heredoc. It now resolves where paths lead.
+describe("agent worktrees under .worktrees/", () => {
+  function setup() {
+    const { roots } = createWorkspaceFixtures();
+    const repo = path.join(roots.reposRoot, "app-a");
+    fs.mkdirSync(path.join(repo, ".worktrees", "feat", "src"), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".worktrees", "feat", ".git"), "gitdir: ../../.git/worktrees/feat\n");
+    fs.mkdirSync(path.join(roots.contextRoot, "team-a", ".worktrees", "x"), { recursive: true });
+    const scope: SessionPathScope = {
+      roots,
+      repoName: "app-a",
+      attachedResources: [{ zone: "context", path: "team-a", kind: "directory" }]
+    };
+    return { roots, repo: fs.realpathSync(repo), scope };
+  }
+
+  it("allows reading and writing a worktree's files in the active repo", () => {
+    const { repo, scope } = setup();
+    expect(assertPathWithinScope(".worktrees/feat/src/app.ts", "write", scope)).toBe(
+      path.join(repo, ".worktrees", "feat", "src", "app.ts")
+    );
+    expect(assertPathWithinScope("/workspace/repos/app-a/.worktrees/new/README.md", "write", scope)).toBe(
+      path.join(repo, ".worktrees", "new", "README.md")
+    );
+    expect(assertPathWithinScope(".worktrees/feat/src", "read", scope)).toBe(
+      path.join(repo, ".worktrees", "feat", "src")
+    );
+  });
+
+  it("lets `git worktree add .worktrees/<name>` through as a write", () => {
+    const { scope } = setup();
+    const classification = classifyPermissionRequest(
+      { toolCall: { kind: "execute", rawInput: { command: "git worktree add .worktrees/feat2 -b feat2 master" } } },
+      scope
+    );
+    expect(classification.action).not.toBe("auto_deny");
+  });
+
+  it("keeps hidden paths inside a worktree blocked", () => {
+    const { scope } = setup();
+    for (const target of [".worktrees/feat/.git", ".worktrees/feat/.env", ".worktrees/feat/.claude/settings.json", ".worktrees/.hidden/x"]) {
+      expect(() => assertPathWithinScope(target, "write", scope)).toThrow(PathGuardError);
+    }
+    expect(() => assertPathWithinScope(".worktrees/feat/.env", "read", scope)).toThrow(PathGuardError);
+  });
+
+  it("keeps other hidden repo paths blocked, with a message that says why", () => {
+    const { scope } = setup();
+    expect(() => assertPathWithinScope(".claude/worktrees/x/a.ts", "write", scope)).toThrow(
+      /hidden paths are not permitted/
+    );
+    expect(() => assertPathWithinScope("/workspace/repos/app-b/a.ts", "write", scope)).toThrow(
+      /escapes active repository/
+    );
+  });
+
+  it("does not open .worktrees in attached folders", () => {
+    const { scope } = setup();
+    expect(() => assertPathWithinScope("/workspace/context/team-a/.worktrees/x", "read", scope)).toThrow(
+      PathGuardError
+    );
+  });
+
+  it("does not follow a symlink out of a worktree into a hidden path", () => {
+    const { repo, scope } = setup();
+    fs.mkdirSync(path.join(repo, ".claude"), { recursive: true });
+    fs.symlinkSync(path.join(repo, ".claude"), path.join(repo, ".worktrees", "feat", "cfg"));
+    expect(() => assertPathWithinScope(".worktrees/feat/cfg/settings.json", "write", scope)).toThrow(
+      PathGuardError
+    );
+  });
+});
+
 describe("commands with parent paths", () => {
   const run = (command: string, scope: SessionPathScope) =>
     classifyPermissionRequest({ toolCall: { toolName: "Bash", kind: "execute", rawInput: { command } } }, scope);

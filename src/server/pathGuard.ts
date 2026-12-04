@@ -7,6 +7,7 @@ import {
   ResourcePathError,
   type WorkspaceRoots
 } from "./resources.js";
+import { AGENT_WORKTREES_DIR } from "./gitExclude.js";
 
 export class PathGuardError extends Error {
   constructor(message: string) {
@@ -46,6 +47,8 @@ export interface PermissionClassification {
 interface AllowedTarget {
   kind: "directory" | "file";
   realPath: string;
+  /** The active repo: its agent worktrees folder (`.worktrees/<name>/...`) is allowed despite the dot. */
+  allowAgentWorktrees?: boolean;
 }
 
 const CONTAINER_ZONE_PREFIXES: ReadonlyArray<{
@@ -152,6 +155,15 @@ function hasHiddenRelativeSegment(relative: string): boolean {
     .some((segment) => segment.length > 0 && segment !== "." && segment.startsWith("."));
 }
 
+/**
+ * `.worktrees`, `.worktrees/<name>` or a path under it with no other hidden segment, so a worktree's
+ * own `.git`, `.env` or `.claude/` stay blocked like the main checkout's.
+ */
+function isAgentWorktreePath(relative: string): boolean {
+  const [first, ...rest] = relative.split(path.sep);
+  return first === AGENT_WORKTREES_DIR && !hasHiddenRelativeSegment(rest.join(path.sep));
+}
+
 function isSameOrWithin(allowed: AllowedTarget, candidateRealPath: string): boolean {
   const relative = path.relative(allowed.realPath, candidateRealPath);
   if (relative.startsWith("..") || path.isAbsolute(relative)) {
@@ -159,6 +171,9 @@ function isSameOrWithin(allowed: AllowedTarget, candidateRealPath: string): bool
   }
   if (allowed.kind === "file") {
     return relative === "";
+  }
+  if (allowed.allowAgentWorktrees && isAgentWorktreePath(relative)) {
+    return true;
   }
   return !hasHiddenRelativeSegment(relative);
 }
@@ -327,8 +342,19 @@ export function assertPathWithinScope(
       throw new PathGuardError("Write operations are not permitted in read-only sessions");
     }
     const activeRepoReal = resolveActiveRepoRealPath(scope);
-    if (!isSameOrWithin({ kind: "directory", realPath: activeRepoReal }, candidateRealPath)) {
-      throw new PathGuardError(`Write path escapes active repository "${scope.repoName}": "${rawPath}"`);
+    if (
+      !isSameOrWithin(
+        { kind: "directory", realPath: activeRepoReal, allowAgentWorktrees: true },
+        candidateRealPath
+      )
+    ) {
+      const relative = path.relative(activeRepoReal, candidateRealPath);
+      const inside = !relative.startsWith("..") && !path.isAbsolute(relative);
+      throw new PathGuardError(
+        inside
+          ? `Writes to hidden paths are not permitted (except ${AGENT_WORKTREES_DIR}/<name>/): "${rawPath}"`
+          : `Write path escapes active repository "${scope.repoName}": "${rawPath}"`
+      );
     }
     return candidateRealPath;
   }
@@ -337,7 +363,8 @@ export function assertPathWithinScope(
   if (scope.repoName !== null) {
     allowedTargets.push({
       kind: "directory",
-      realPath: resolveActiveRepoRealPath(scope)
+      realPath: resolveActiveRepoRealPath(scope),
+      allowAgentWorktrees: true
     });
   }
   for (const resource of scope.attachedResources) {
