@@ -216,8 +216,10 @@ services:
       - gemini_oauth:/var/lib/system-relay-agent/providers/agy:rw
       - egress_control:/run/relay-egress:rw
       - agent_broker:/run/relay-broker:rw
-      # Plan 32: uncomment after extracting the ADB instance wallet to ~/adb-wallet/wallet (700/600).
-      # - ${ADB_WALLET_HOST_DIR:-/home/ubuntu/adb-wallet/wallet}:/run/adb-wallet:ro
+      # Plan 32: the ADB instance wallet (tnsnames.ora + ewallet.pem). deploy-compose.sh creates the
+      # folder and gives it to the relay user (700/600); scripts/setup-adb.sh installs the wallet.
+      # Empty is fine: the relay stays on local search while ADB_BACKEND=off.
+      - ${ADB_WALLET_HOST_DIR:-/home/ubuntu/adb-wallet/wallet}:/run/adb-wallet:ro
       # Optional: bind-mount host SSH-installed skill directories read-only and list them in EXTRA_SKILLS_DIRS:
       # - /home/ubuntu/.agents/skills:/srv/host-skills/agents:ro
       - /var/run/docker.sock:/var/run/docker.sock

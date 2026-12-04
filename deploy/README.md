@@ -116,3 +116,19 @@ alerted, never billed.
 `bash scripts/restore-from-backup.sh 2026-11-30` (see `--help`). The Monitor tab's **Backups** card shows the last backup, failures,
 and a **Back up now** button. A job that fails 8 times in a row sends a push notification.
 
+
+## Step 7: Brain on Oracle Autonomous AI Database (plan 32)
+
+Without it, Brain uses local SQLite search (the "Local search (ADB offline)" badge). To bring the database online,
+download the instance wallet from the OCI console (Autonomous Database → Database connection → Download wallet),
+copy it to the server (`scp ~/Downloads/Wallet_*.zip <user>@<host>:~/`), then run from your Mac:
+
+```bash
+bash scripts/setup-adb.sh
+```
+
+The wizard installs the wallet into `~/adb-wallet/wallet` (owned by the relay user, `700`/`600`, mounted read-only at
+`/run/adb-wallet`), fills `ADB_BACKEND=oracle`, `ADB_USER`, `ADB_PASSWORD`, `ADB_WALLET_PASSWORD`, `ADB_CONNECT_STRING`
+and, optionally, `ADB_HISTORY_*` and `ADB_EMBED_MODEL_URI` in the server `.env` (backup first), redeploys, and asks the
+relay to test the connection. The first connect creates Brain's tables. Every deploy re-applies the wallet folder's
+owner and permissions.

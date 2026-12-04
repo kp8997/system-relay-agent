@@ -18,8 +18,11 @@ read_env_value() {
   raw="$(grep -E "^${key}=" "$ENV_FILE" | tail -n 1 | cut -d '=' -f 2- || true)"
   raw="${raw#"${raw%%[![:space:]]*}"}"
   raw="${raw%"${raw##*[![:space:]]}"}"
-  raw="${raw#\"}"
-  raw="${raw%\"}"
+  # Wizard-written values are single-quoted (KEY='value'); plain dotenv may use double quotes.
+  case "$raw" in
+    \'*\') raw="${raw:1:${#raw}-2}" ;;
+    \"*\") raw="${raw:1:${#raw}-2}" ;;
+  esac
   if [ -n "$raw" ]; then
     printf '%s' "$raw"
   else
@@ -31,6 +34,9 @@ ALLOWED_TAILSCALE_USER="$(read_env_value "ALLOWED_TAILSCALE_USER" "")"
 SANDBOX_UID="$(read_env_value "SANDBOX_UID" "1001")"
 SANDBOX_GID="$(read_env_value "SANDBOX_GID" "1001")"
 SANDBOX_IMAGE="$(read_env_value "SANDBOX_IMAGE" "system-relay-sandbox:latest")"
+# Plan 32: host folder holding the ADB wallet, mounted read-only into the relay at /run/adb-wallet.
+ADB_WALLET_HOST_DIR="$(read_env_value "ADB_WALLET_HOST_DIR" "${HOME}/adb-wallet/wallet")"
+export ADB_WALLET_HOST_DIR
 TS_AUTHKEY="$(read_env_value "TS_AUTHKEY" "")"
 
 if [ -z "$ALLOWED_TAILSCALE_USER" ] || [ "$ALLOWED_TAILSCALE_USER" = "you@example.com" ]; then
@@ -67,6 +73,14 @@ docker run --rm --user 0:0 --entrypoint chown \
   -v system-relay-agent-broker:/run/relay-broker \
   "$SANDBOX_IMAGE" \
   -R "${SANDBOX_UID}:${SANDBOX_GID}" /run/relay-broker
+
+echo "==> Ensuring ADB wallet folder ownership (${ADB_WALLET_HOST_DIR}, ${SANDBOX_UID}:${SANDBOX_GID})"
+mkdir -p "$(dirname "$ADB_WALLET_HOST_DIR")"
+docker run --rm --user 0:0 --entrypoint sh \
+  -v "$(dirname "$ADB_WALLET_HOST_DIR"):/wallet-parent" \
+  "$SANDBOX_IMAGE" \
+  -c 'dir="/wallet-parent/$1"; mkdir -p "$dir" && chown -R "$2" "$dir" && chmod 700 "$dir" && find "$dir" -type f -exec chmod 600 {} +' \
+  sh "$(basename "$ADB_WALLET_HOST_DIR")" "${SANDBOX_UID}:${SANDBOX_GID}"
 
 echo "==> Building and starting Docker Compose stack"
 docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" up -d --build
