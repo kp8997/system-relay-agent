@@ -14,6 +14,9 @@ describe("relay-question protocol note", () => {
     // Worktrees go outside `.claude/`, where Claude Code refuses edits.
     expect(withNote).toContain("git worktree add .worktrees/<name>");
     expect(withNote).toContain("Never create worktrees under `.claude/`");
+    // PDF tooling is preinstalled, so agents don't go looking in other repos for it.
+    expect(withNote).toContain("/ms-playwright");
+    expect(withNote).toContain("pdftoppm -png");
 
     expect(formatPromptWithContext({ prompt: "Commit and push", repoName: "intro-hub" })).toBe(
       "Commit and push"

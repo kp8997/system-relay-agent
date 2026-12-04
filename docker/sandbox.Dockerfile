@@ -5,10 +5,12 @@ ARG AGENT_GID=1001
 
 # Plan 23: a lean, common base. python3 + build-essential let native modules (better-sqlite3,
 # node-gyp, Python wheels) compile when no prebuilt binary fits; jq/ripgrep are everyday tools.
+# poppler-utils (pdftoppm, pdfinfo, pdftotext) lets agents render PDFs they make back to PNGs
+# and check page breaks; headless Chromium can write PDFs but not display them.
 # Language-specific toolchains belong in a repo's own sandbox image (plan 23 PR C).
 RUN apt-get update \
   && apt-get install -y --no-install-recommends git ca-certificates curl gh \
-     python3 python3-venv build-essential jq ripgrep unzip xz-utils \
+     python3 python3-venv build-essential jq ripgrep unzip xz-utils poppler-utils \
   && rm -rf /var/lib/apt/lists/*
 
 # uv: fast Python package and tool manager (user-level installs land on the /toolbox volume).

@@ -57,7 +57,15 @@ interface AllowedTarget {
   realPath: string;
   /** The active repo: its agent worktrees folder (`.worktrees/<name>/...`) is allowed despite the dot. */
   allowAgentWorktrees?: boolean;
+  /** The session outputs folder: its scratch folder (`.scratch/...`) is allowed despite the dot. */
+  allowOutputsScratch?: boolean;
 }
+
+/**
+ * Scratch space inside the session outputs folder for working files the user doesn't need, such as
+ * PNG previews of a PDF's pages. The artifact library skips dot-folders, so nothing here is listed.
+ */
+export const OUTPUTS_SCRATCH_DIR = ".scratch";
 
 const CONTAINER_ZONE_PREFIXES: ReadonlyArray<{
   prefix: string;
@@ -168,8 +176,13 @@ function hasHiddenRelativeSegment(relative: string): boolean {
  * own `.git`, `.env` or `.claude/` stay blocked like the main checkout's.
  */
 function isAgentWorktreePath(relative: string): boolean {
+  return isUnderTopLevelDir(relative, AGENT_WORKTREES_DIR);
+}
+
+/** `dir`, or a path under it with no other hidden segment. */
+function isUnderTopLevelDir(relative: string, dir: string): boolean {
   const [first, ...rest] = relative.split(path.sep);
-  return first === AGENT_WORKTREES_DIR && !hasHiddenRelativeSegment(rest.join(path.sep));
+  return first === dir && !hasHiddenRelativeSegment(rest.join(path.sep));
 }
 
 function isSameOrWithin(allowed: AllowedTarget, candidateRealPath: string): boolean {
@@ -183,10 +196,13 @@ function isSameOrWithin(allowed: AllowedTarget, candidateRealPath: string): bool
   if (allowed.allowAgentWorktrees && isAgentWorktreePath(relative)) {
     return true;
   }
+  if (allowed.allowOutputsScratch && isUnderTopLevelDir(relative, OUTPUTS_SCRATCH_DIR)) {
+    return true;
+  }
   return !hasHiddenRelativeSegment(relative);
 }
 
-/** True when the path is inside the session outputs folder (no hidden segments). */
+/** True when the path is inside the session outputs folder (no hidden segments except `.scratch/`). */
 function isWithinSessionOutputs(scope: SessionPathScope, candidateRealPath: string): boolean {
   if (!scope.sessionOutputsDir) {
     return false;
@@ -197,7 +213,10 @@ function isWithinSessionOutputs(scope: SessionPathScope, candidateRealPath: stri
   } catch {
     return false;
   }
-  return isSameOrWithin({ kind: "directory", realPath: outputsReal }, candidateRealPath);
+  return isSameOrWithin(
+    { kind: "directory", realPath: outputsReal, allowOutputsScratch: true },
+    candidateRealPath
+  );
 }
 
 /** True when every path maps inside the session outputs folder (Plan 34). */

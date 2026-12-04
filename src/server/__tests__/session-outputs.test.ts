@@ -348,6 +348,46 @@ describe("Plan 34: Path Guard outputs zone", () => {
     expect(noOutputs.action).toBe("auto_deny");
   });
 
+  it("allows the .scratch folder in outputs but no other hidden path", () => {
+    const { roots, outputsDir } = fixtures();
+    const scope: SessionPathScope = {
+      roots,
+      repoName: "app-a",
+      attachedResources: [],
+      sessionOutputsDir: outputsDir
+    };
+    const outputsReal = fs.realpathSync(outputsDir);
+
+    expect(assertPathWithinScope("/workspace/outputs/.scratch/cv-1.png", "write", scope)).toBe(
+      path.join(outputsReal, ".scratch", "cv-1.png")
+    );
+    expect(assertPathWithinScope("/workspace/outputs/.scratch/cv-1.png", "read", scope)).toBe(
+      path.join(outputsReal, ".scratch", "cv-1.png")
+    );
+    for (const target of [
+      "/workspace/outputs/.scratch/.env",
+      "/workspace/outputs/.scratch/x/.git/config",
+      "/workspace/outputs/.other/x.png",
+      "/workspace/repos/app-a/.scratch/x.png"
+    ]) {
+      expect(() => assertPathWithinScope(target, "write", scope)).toThrow(PathGuardError);
+    }
+
+    const render = classifyPermissionRequest(
+      {
+        toolCall: {
+          kind: "execute",
+          title: "Bash",
+          rawInput: {
+            command: "mkdir -p /workspace/outputs/.scratch && pdftoppm -png -r 80 /workspace/outputs/cv.pdf /workspace/outputs/.scratch/cv"
+          }
+        }
+      },
+      scope
+    );
+    expect(render.action).toBe("prompt");
+  });
+
   it("refuses a symlink in the outputs folder that points outside it", () => {
     const { roots, outputsDir } = fixtures();
     const outside = makeTempDir("relay-out-guard-outside-");
