@@ -18,6 +18,7 @@ import {
 } from "../../shared/memory.js";
 import type { AdbClient } from "./client.js";
 import { ADB_INDEX_MODE_META_KEY } from "./ddl.js";
+import { truncateUtf8 } from "./historyStore.js";
 import { applyAuthorityAndDiversity, lexicalCosineSimilarity } from "./dedup.js";
 
 /**
@@ -634,7 +635,7 @@ export class OracleMemoryIndex implements MemoryIndex {
         "SELECT value AS VALUE FROM memory_meta WHERE key = :key",
         { key: ADB_INDEX_MODE_META_KEY }
       );
-      const indexMode = modeRes.rows?.[0]?.VALUE === "chunks" ? "chunks" : "hvx";
+      const indexMode = modeRes.rows?.[0]?.VALUE === "hvx" ? "hvx" : "chunks";
 
       for (const item of items) {
         const dupRes = await conn.execute<{
@@ -654,31 +655,40 @@ export class OracleMemoryIndex implements MemoryIndex {
           continue;
         }
         const indexedContent = this.prefixIndexText(`${item.title}\n\n${item.content}`);
+        // Each bind appears once (values flow through the USING row), and long text is bound
+        // as a CLOB: see AdbClient.clobBind. VARCHAR2 limits are bytes, so truncate on bytes.
         await conn.execute(
           `MERGE INTO memory_items t
-           USING (SELECT :id AS id FROM DUAL) s ON (t.id = s.id)
+           USING (
+             SELECT :id AS id, :sourceKind AS source_kind, :authorityTier AS authority_tier,
+                    :status AS status, :sourceGroupKey AS source_group_key, :repoName AS repo_name,
+                    :sessionId AS session_id, :messageId AS message_id, :filePath AS file_path,
+                    :title AS title, :content AS content, :contentSha256 AS content_sha256,
+                    :metadata AS metadata, :createdAt AS created_at, :updatedAt AS updated_at
+             FROM DUAL
+           ) s ON (t.id = s.id)
            WHEN MATCHED THEN UPDATE SET
-             source_kind = :sourceKind,
-             authority_tier = :authorityTier,
-             status = :status,
-             source_group_key = :sourceGroupKey,
-             repo_name = :repoName,
-             session_id = :sessionId,
-             message_id = :messageId,
-             file_path = :filePath,
-             title = :title,
-             content = :content,
-             content_sha256 = :contentSha256,
-             metadata = :metadata,
-             updated_at = :updatedAt
+             t.source_kind = s.source_kind,
+             t.authority_tier = s.authority_tier,
+             t.status = s.status,
+             t.source_group_key = s.source_group_key,
+             t.repo_name = s.repo_name,
+             t.session_id = s.session_id,
+             t.message_id = s.message_id,
+             t.file_path = s.file_path,
+             t.title = s.title,
+             t.content = s.content,
+             t.content_sha256 = s.content_sha256,
+             t.metadata = s.metadata,
+             t.updated_at = s.updated_at
            WHEN NOT MATCHED THEN INSERT (
              id, source_kind, authority_tier, status, source_group_key, repo_name,
              session_id, message_id, file_path, title, content, content_sha256,
              metadata, created_at, updated_at
            ) VALUES (
-             :id, :sourceKind, :authorityTier, :status, :sourceGroupKey, :repoName,
-             :sessionId, :messageId, :filePath, :title, :content, :contentSha256,
-             :metadata, :createdAt, :updatedAt
+             s.id, s.source_kind, s.authority_tier, s.status, s.source_group_key, s.repo_name,
+             s.session_id, s.message_id, s.file_path, s.title, s.content, s.content_sha256,
+             s.metadata, s.created_at, s.updated_at
            )`,
           {
             id: item.id,
@@ -689,9 +699,9 @@ export class OracleMemoryIndex implements MemoryIndex {
             repoName: item.repoName,
             sessionId: item.sessionId,
             messageId: item.messageId,
-            filePath: item.filePath,
-            title: item.title.slice(0, 512),
-            content: indexedContent,
+            filePath: item.filePath === null ? null : truncateUtf8(item.filePath, 512),
+            title: truncateUtf8(item.title, 512),
+            content: this.client.clobBind(indexedContent),
             contentSha256: item.contentSha256,
             metadata: JSON.stringify(item.metadata),
             createdAt: new Date(item.createdAt),
@@ -710,8 +720,9 @@ export class OracleMemoryIndex implements MemoryIndex {
             {
               chunkId: `${item.id}:0`,
               itemId: item.id,
-              content: item.content,
-              embedInput: indexedContent.slice(0, 3500)
+              content: this.client.clobBind(item.content),
+              // Fits VARCHAR2 under either MAX_STRING_SIZE; the model reads far less than this.
+              embedInput: truncateUtf8(indexedContent, 4000)
             }
           );
         }
@@ -808,7 +819,7 @@ export class OracleMemoryIndex implements MemoryIndex {
           "SELECT value AS VALUE FROM memory_meta WHERE key = :key",
           { key: ADB_INDEX_MODE_META_KEY }
         );
-        const indexMode = modeRes.rows?.[0]?.VALUE === "chunks" ? "chunks" : "hvx";
+        const indexMode = modeRes.rows?.[0]?.VALUE === "hvx" ? "hvx" : "chunks";
 
         const kindPlaceholders = allowedKinds.map((_, i) => `:k${i}`).join(", ");
         const binds: Record<string, unknown> = {

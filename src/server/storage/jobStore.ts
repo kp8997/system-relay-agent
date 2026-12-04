@@ -37,6 +37,11 @@ export interface EnqueueStorageJobInput {
   kind: StorageJobKind;
   target?: string | null;
   lane?: StorageJobLane;
+  /**
+   * A manual request: when the same job is already queued (possibly waiting out a retry delay),
+   * make it due now instead of leaving it on its backoff.
+   */
+  runNow?: boolean;
 }
 
 export interface StorageJobStore {
@@ -157,6 +162,7 @@ export function createStorageJobStore(db: Database.Database): StorageJobStore {
     SET state = 'failed', interruptions = interruptions + 1, last_error = ?, finished_at = ?
     WHERE id = ?
   `);
+  const makeOneDueStmt = db.prepare("UPDATE storage_jobs SET next_attempt_at = ? WHERE id = ?");
   const makeDueStmt = db.prepare(
     "UPDATE storage_jobs SET next_attempt_at = ? WHERE state = 'queued' AND next_attempt_at > ?"
   );
@@ -198,6 +204,10 @@ export function createStorageJobStore(db: Database.Database): StorageJobStore {
     const target = input.target ?? null;
     const open = findOpenStmt.get(input.kind, target) as StorageJobRow | undefined;
     if (open) {
+      if (input.runNow && open.state === "queued" && open.next_attempt_at > nowIso) {
+        makeOneDueStmt.run(nowIso, open.id);
+        return get(open.id)!;
+      }
       return toRecord(open);
     }
     const id = randomUUID();

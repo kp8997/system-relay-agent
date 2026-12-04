@@ -2,7 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AdbHealthState, AdbQuotaStage, AdbStatusResponse } from "../../shared/memory.js";
 import type { AdbConfig } from "../config.js";
-import { ADB_EMBED_MODEL_META_KEY, bootstrapAdbSchema, type OracleConnectionLike } from "./ddl.js";
+import {
+  ADB_EMBED_MODEL_META_KEY,
+  bootstrapAdbSchema,
+  embedModelExists,
+  type OracleConnectionLike
+} from "./ddl.js";
 
 /**
  * Plan 32: lazy Oracle ADB 26ai thin-mode pool with circuit breaker and 20 GB quota classification.
@@ -87,6 +92,7 @@ export class AdbClient {
   private readonly cooldownMs: number;
   private readonly now: () => number;
 
+  private oracleModule: OracleModuleLike | null = null;
   private mainPool: OraclePoolLike | null = null;
   private historyPool: OraclePoolLike | null = null;
   private schemaReady = false;
@@ -107,7 +113,18 @@ export class AdbClient {
     this.failureThreshold = options.failureThreshold ?? 3;
     this.cooldownMs = options.cooldownMs ?? 60_000;
     this.now = options.now ?? (() => Date.now());
-    this.lastState = options.config.backend === "off" ? "off" : "ok";
+    const missingOracleCreds =
+      options.config.backend === "oracle" &&
+      !(options.config.user && options.config.password && options.config.connectString);
+    this.lastState =
+      options.config.backend === "off"
+        ? "off"
+        : missingOracleCreds
+          ? "degraded"
+          : "ok";
+    this.lastError = missingOracleCreds
+      ? "Oracle ADB credentials are not configured (set ADB_USER, ADB_PASSWORD, ADB_CONNECT_STRING)"
+      : null;
     this.lastHealthStatus = {
       backend: options.config.backend,
       state: this.lastState,
@@ -118,7 +135,7 @@ export class AdbClient {
       embedModel: options.config.backend === "off" ? null : options.config.embedModel,
       counts: { items: 0, brainNotes: 0, edges: 0, historyRows: 0 },
       lastHealthCheckAt: null,
-      degradedReason: null
+      degradedReason: this.lastError
     };
   }
 
@@ -207,6 +224,7 @@ export class AdbClient {
       return existing;
     }
     const oracledb = await this.loadOracle();
+    this.oracleModule = oracledb;
     if (typeof oracledb.OUT_FORMAT_OBJECT === "number") {
       oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT;
     }
@@ -240,6 +258,16 @@ export class AdbClient {
     return pool;
   }
 
+  /**
+   * Bind long text as a CLOB. In thin mode a plain string longer than the database's max string
+   * size is sent as a LONG bind, which Oracle rejects in MERGE/INSERT ... SELECT statements
+   * (seen as ORA-03146 while indexing long messages and documents).
+   */
+  clobBind(text: string): unknown {
+    const type = this.oracleModule?.DB_TYPE_CLOB ?? this.oracleModule?.CLOB;
+    return type === undefined ? text : { val: text, type };
+  }
+
   async withConnection<T>(
     fn: (conn: OracleConnectionLike) => Promise<T>,
     options: { role?: "main" | "history"; ensureSchema?: boolean } = {}
@@ -270,9 +298,12 @@ export class AdbClient {
     }
   }
 
-  async healthCheck(): Promise<AdbStatusResponse> {
+  async healthCheck(options: { bypassCircuit?: boolean } = {}): Promise<AdbStatusResponse> {
     if (this.config.backend === "off") {
       return this.getSnapshot();
+    }
+    if (options.bypassCircuit) {
+      this.circuitOpenUntil = 0;
     }
     if (this.config.backend === "memory") {
       this.setCachedSnapshot({
@@ -336,10 +367,15 @@ export class AdbClient {
         } catch {
           // Schema tables may not have rows yet.
         }
-        return { usedBytes, items, brainNotes, edges, historyRows, embedModel };
+        // A reachable database without the model can't index or search (ORA-40284), so the
+        // health check must not report it as ok.
+        const modelPresent = await embedModelExists(conn, this.config.embedModel);
+        return { usedBytes, items, brainNotes, edges, historyRows, embedModel, modelPresent };
       });
       const quotaStage = classifyQuotaStage(measured.usedBytes, this.config);
-      const nextState: AdbHealthState = quotaStage === "hard_stop" ? "degraded" : "ok";
+      const modelMissing = measured.modelPresent === false;
+      const nextState: AdbHealthState =
+        quotaStage === "hard_stop" || modelMissing ? "degraded" : "ok";
       this.setCachedSnapshot({
         backend: "oracle",
         state: nextState,
@@ -358,7 +394,9 @@ export class AdbClient {
         degradedReason:
           quotaStage === "hard_stop"
             ? "ADB storage reached 19 GB hard-stop guardrail"
-            : null
+            : modelMissing
+              ? `Embedding model ${this.config.embedModel} is not loaded in this database: load it with DBMS_VECTOR.LOAD_ONNX_MODEL or set ADB_EMBED_MODEL_URI`
+              : null
       });
       return this.getSnapshot();
     } catch (error) {

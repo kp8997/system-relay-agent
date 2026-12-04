@@ -1448,8 +1448,8 @@ function createRelayAppWithResolvedRuntime(
     historyStore,
     indexerCtx,
     uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
-    enqueueStorageJob: (kind, target) => {
-      storageService.enqueue(kind, { target });
+    enqueueStorageJob: (kind, target, options) => {
+      storageService.enqueue(kind, { target, ...(options?.runNow ? { runNow: true } : {}) });
     }
   });
   /** Plan 26: each image sent with a message is copied to the bucket once, right away. */
