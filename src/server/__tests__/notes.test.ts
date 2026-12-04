@@ -622,3 +622,31 @@ describe("Living Note images (notes/_images/)", () => {
     }
   });
 });
+
+describe("Concurrent living note writes", () => {
+  it("serializes git writes so parallel saves never collide on index.lock", async () => {
+    const uploadedDocsRoot = makeTempDir("relay-notes-concurrent-");
+    const db = createDatabase(":memory:");
+    try {
+      const results = await Promise.all(
+        Array.from({ length: 40 }, (_, i) =>
+          saveLivingNote({
+            db,
+            uploadedDocsRoot,
+            notePath: `parallel/note-${i}.md`,
+            content: `# Note ${i}\n\nBody ${i}\n`,
+            commitMessage: `Add note ${i}`
+          })
+        )
+      );
+      expect(results.every((r) => r.changed)).toBe(true);
+      const log = execFileSync("git", ["log", "--oneline"], {
+        cwd: path.join(uploadedDocsRoot, "notes"),
+        encoding: "utf8"
+      });
+      expect(log.trim().split("\n")).toHaveLength(40);
+    } finally {
+      db.close();
+    }
+  });
+});

@@ -12,7 +12,7 @@ import {
   lexicalCosineSimilarity,
   normalizeForHash
 } from "../adb/dedup.js";
-import { MemoryHistoryStore } from "../adb/historyStore.js";
+import { MemoryHistoryStore, truncateDetailJson, truncateUtf8 } from "../adb/historyStore.js";
 import { MemoryMemoryIndex } from "../adb/memoryIndex.js";
 import { loadAdbConfig, type ServerConfig } from "../config.js";
 import { createDatabase, type RelayDatabase } from "../db.js";
@@ -509,5 +509,23 @@ describe("Plan 32 HTTP API, FTS fallback, supersede workflow & autoBrief injecti
         process.env.ADB_PASSWORD = prevSecret;
       }
     }
+  });
+});
+
+describe("Oracle byte-length limits for history rows", () => {
+  it("truncates to UTF-8 bytes, not characters (ORA-12899 on multi-byte titles)", () => {
+    const title = `Edit · ${"é".repeat(600)}`;
+    expect(title.length).toBeLessThan(700);
+    const cut = truncateUtf8(title, 512);
+    expect(Buffer.byteLength(cut, "utf8")).toBeLessThanOrEqual(512);
+    expect(title.startsWith(cut)).toBe(true);
+    expect(truncateUtf8("short", 512)).toBe("short");
+  });
+
+  it("keeps detail JSON within 4000 bytes even with multi-byte content", () => {
+    const raw = JSON.stringify({ command: "…".repeat(3000) });
+    const cut = truncateDetailJson(raw);
+    expect(Buffer.byteLength(cut, "utf8")).toBeLessThanOrEqual(4000);
+    expect(cut.endsWith("…[truncated]")).toBe(true);
   });
 });

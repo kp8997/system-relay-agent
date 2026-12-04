@@ -159,6 +159,26 @@ export class NoteError extends Error {
   }
 }
 
+/**
+ * Writers share one git index per notes repo. Concurrent `add`/`commit` calls collide on
+ * `.git/index.lock`, so note writes run one at a time per notes root.
+ */
+const notesWriteQueues = new Map<string, Promise<unknown>>();
+
+function withNotesWriteLock<T>(uploadedDocsRoot: string, task: () => Promise<T>): Promise<T> {
+  const key = path.resolve(uploadedDocsRoot);
+  const previous = notesWriteQueues.get(key) ?? Promise.resolve();
+  const run = previous.then(task, task);
+  const tail = run.catch(() => undefined);
+  notesWriteQueues.set(key, tail);
+  void tail.then(() => {
+    if (notesWriteQueues.get(key) === tail) {
+      notesWriteQueues.delete(key);
+    }
+  });
+  return run;
+}
+
 interface GitResult {
   stdout: string;
   stderr: string;
@@ -167,7 +187,7 @@ interface GitResult {
 
 async function runNotesGit(notesReal: string, args: string[]): Promise<GitResult> {
   try {
-    const { stdout, stderr } = await execFileAsync("git", args, {
+    const { stdout, stderr } = await execFileAsync("git", ["--no-optional-locks", ...args], {
       cwd: notesReal,
       env: {
         ...process.env,
@@ -558,7 +578,11 @@ export interface SaveLivingNoteInput {
   images?: readonly string[];
 }
 
-export async function saveLivingNote({
+export function saveLivingNote(input: SaveLivingNoteInput): Promise<SaveNoteResponse> {
+  return withNotesWriteLock(input.uploadedDocsRoot, () => saveLivingNoteUnlocked(input));
+}
+
+async function saveLivingNoteUnlocked({
   db,
   uploadedDocsRoot,
   notePath,
@@ -905,7 +929,15 @@ export async function revertLivingNote({
   };
 }
 
-export async function deleteLivingNote({
+export function deleteLivingNote(input: {
+  db: RelayDatabase;
+  uploadedDocsRoot: string;
+  notePath: string;
+}): Promise<DeleteNoteResponse> {
+  return withNotesWriteLock(input.uploadedDocsRoot, () => deleteLivingNoteUnlocked(input));
+}
+
+async function deleteLivingNoteUnlocked({
   db,
   uploadedDocsRoot,
   notePath

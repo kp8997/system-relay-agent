@@ -89,13 +89,34 @@ export interface HistoryStore {
   countRows(): Promise<number>;
 }
 
-const MAX_DETAIL_JSON_CHARS = 3500;
+/** Oracle `VARCHAR2(n)` defaults to n BYTES, so limits are enforced on UTF-8 bytes, not characters. */
+const MAX_DETAIL_JSON_BYTES = 3900;
+const TRUNCATION_MARK = "…[truncated]";
+
+/** Cuts `value` to at most `maxBytes` UTF-8 bytes without splitting a character. */
+export function truncateUtf8(value: string, maxBytes: number): string {
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) {
+    return value;
+  }
+  let out = "";
+  let bytes = 0;
+  for (const ch of value) {
+    const size = Buffer.byteLength(ch, "utf8");
+    if (bytes + size > maxBytes) {
+      break;
+    }
+    out += ch;
+    bytes += size;
+  }
+  return out;
+}
 
 export function truncateDetailJson(raw: string): string {
-  if (raw.length <= MAX_DETAIL_JSON_CHARS) {
+  if (Buffer.byteLength(raw, "utf8") <= MAX_DETAIL_JSON_BYTES) {
     return raw;
   }
-  return `${raw.slice(0, MAX_DETAIL_JSON_CHARS)}…[truncated]`;
+  const markBytes = Buffer.byteLength(TRUNCATION_MARK, "utf8");
+  return `${truncateUtf8(raw, MAX_DETAIL_JSON_BYTES - markBytes)}${TRUNCATION_MARK}`;
 }
 
 export class NoopHistoryStore implements HistoryStore {
@@ -357,7 +378,7 @@ export class OracleHistoryStore implements HistoryStore {
               repoName: row.repoName,
               toolName: row.toolName,
               tier: row.tier,
-              title: row.title.slice(0, 512),
+              title: truncateUtf8(row.title, 512),
               status: row.status,
               decision: row.decision,
               detailJson: truncateDetailJson(row.detailJson),
@@ -383,7 +404,7 @@ export class OracleHistoryStore implements HistoryStore {
               action: row.action,
               branch: row.branch,
               outcome: row.outcome,
-              url: row.url,
+              url: row.url ? truncateUtf8(row.url, 1024) : row.url,
               detailJson: truncateDetailJson(row.detailJson),
               createdAt: new Date(row.createdAt)
             }
