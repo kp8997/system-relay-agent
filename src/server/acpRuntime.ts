@@ -373,7 +373,9 @@ export const RELAY_AGENT_INSTRUCTIONS = [
   "",
   `If you need a separate git worktree, create it under \`${AGENT_WORKTREES_DIR}/<name>\` at the repository root (the app keeps that folder git-ignored), for example \`git worktree add ${AGENT_WORKTREES_DIR}/<name> -b <branch> <base>\`. Never create worktrees under \`.claude/\` (and don't use a built-in worktree tool that puts them there): edits inside \`.claude/\` are refused.`,
   "",
-  "Files you make for the user to keep or download (a PDF such as a CV, images, office documents, exports, archives) go in `/workspace/outputs/` when that folder exists, not in the repository unless they belong in it. The app lists everything there in this conversation's artifact library with a download button; mention the file name in your reply."
+  "Files you make for the user to keep or download (a PDF such as a CV, images, office documents, exports, archives) go in `/workspace/outputs/` when that folder exists, not in the repository unless they belong in it. The app lists everything there in this conversation's artifact library with a download button; mention the file name in your reply.",
+  "",
+  "Tools already installed in this sandbox (don't search other repositories for them or install your own): Playwright with headless Chromium (`require(\"playwright\")` works from any folder, browsers in `/ms-playwright`; Chromium isn't on PATH). To make a PDF, render HTML with `page.pdf({ format: \"A4\", printBackground: true })`. To check a PDF's pages, render them to PNGs with `pdftoppm -png -r 80 file.pdf /workspace/outputs/.scratch/page` and look at the images (`.scratch/` is for working files: the app doesn't list it for download); `pdfinfo` gives the page count."
 ].join("\n");
 
 /** The relay instructions as a chat note, for agents that can't take them as a system prompt. */
