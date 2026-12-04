@@ -75,7 +75,7 @@ END;`;
 export const MEMORY_ITEMS_HVX_DDL = `
 CREATE HYBRID VECTOR INDEX memory_items_hvx
   ON memory_items (content)
-  FILTER BY (source_kind, status, repo_name, authority_tier)
+  FILTER BY source_kind, status, repo_name, authority_tier
   PARAMETERS ('VECTORIZER relay_memory_vectorizer MAINTENANCE MANUAL SYNC (MANUAL)')`;
 
 export const MEMORY_CHUNKS_FALLBACK_DDL = `
@@ -248,6 +248,29 @@ async function execIgnoreExisting(conn: OracleConnectionLike, sql: string): Prom
 export interface BootstrapSchemaResult {
   indexMode: "hvx" | "chunks";
   onnxLoaded: boolean;
+  /** Whether the embedding model exists in the schema after bootstrap (null when unknown). */
+  modelPresent: boolean | null;
+}
+
+/**
+ * Whether `modelName` is loaded in the connected schema. Unquoted Oracle names are stored in
+ * upper case. Returns null when the dictionary view can't be read, so callers don't misreport.
+ */
+export async function embedModelExists(
+  conn: OracleConnectionLike,
+  modelName: string
+): Promise<boolean | null> {
+  const name = modelName.replace(/[^A-Za-z0-9_]/g, "").toUpperCase();
+  if (!name) return false;
+  try {
+    const res = await conn.execute<{ N?: number }>(
+      "SELECT COUNT(*) AS N FROM user_mining_models WHERE model_name = :name",
+      { name }
+    );
+    return Number(res.rows?.[0]?.N ?? 0) > 0;
+  } catch {
+    return null;
+  }
 }
 
 export async function bootstrapAdbSchema(
@@ -274,9 +297,11 @@ export async function bootstrapAdbSchema(
   // Graph creation (SQL:2023 SQL/PGQ)
   await execIgnoreExisting(conn, RELAY_BRAIN_GRAPH_DDL);
 
-  // Optional in-DB ONNX load from OCI Object Storage URI when provided
-  let onnxLoaded = false;
-  if (options.embedModelUri) {
+  // Optional in-DB ONNX load from an Object Storage URI, only when the model isn't there yet:
+  // loading again on every start would re-download the file and fail with "already exists".
+  let modelPresent = await embedModelExists(conn, options.embedModel);
+  let onnxLoaded = modelPresent === true;
+  if (options.embedModelUri && modelPresent !== true) {
     try {
       await conn.execute(
         buildLoadOnnxModelSql({
@@ -285,30 +310,25 @@ export async function bootstrapAdbSchema(
         })
       );
       onnxLoaded = true;
+      modelPresent = true;
     } catch (error) {
       if (isAlreadyExistsOracleError(error)) {
         onnxLoaded = true;
+        modelPresent = true;
       } else {
         console.warn("[adb] ONNX model load skipped/failed:", error instanceof Error ? error.message : error);
       }
     }
   }
 
-  let indexMode: "hvx" | "chunks" = "hvx";
-  try {
-    await execIgnoreExisting(conn, buildCreateVectorizerSql(options.embedModel));
-    await execIgnoreExisting(conn, MEMORY_ITEMS_HVX_DDL);
-  } catch (error) {
-    // Fallback to explicit memory_chunks + IVF vector index + Oracle Text CONTEXT index
-    console.warn(
-      "[adb] Hybrid Vector Index setup fell back to memory_chunks:",
-      error instanceof Error ? error.message : error
-    );
-    indexMode = "chunks";
-    await execIgnoreExisting(conn, MEMORY_CHUNKS_FALLBACK_DDL);
-    for (const ddl of MEMORY_CHUNKS_INDEXES_DDL) {
-      await execIgnoreExisting(conn, ddl);
-    }
+  // Chunks mode: memory_chunks + vector index + Oracle Text index. The hybrid vector index path
+  // (MEMORY_ITEMS_HVX_DDL + DBMS_HYBRID_VECTOR.SEARCH in memoryIndex.ts) has never run against
+  // a real database and its search payload doesn't match the documented API yet, so it stays
+  // off until it is fixed and tested end to end.
+  const indexMode: "hvx" | "chunks" = "chunks";
+  await execIgnoreExisting(conn, MEMORY_CHUNKS_FALLBACK_DDL);
+  for (const ddl of MEMORY_CHUNKS_INDEXES_DDL) {
+    await execIgnoreExisting(conn, ddl);
   }
 
   await conn.execute(
@@ -331,5 +351,5 @@ export async function bootstrapAdbSchema(
   );
   await conn.commit();
 
-  return { indexMode, onnxLoaded };
+  return { indexMode, onnxLoaded, modelPresent };
 }

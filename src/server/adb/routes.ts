@@ -41,7 +41,11 @@ export interface RegisterAdbRoutesDeps {
   historyStore: HistoryStore;
   indexerCtx: IndexerContext;
   uploadedDocsRoot: string;
-  enqueueStorageJob: (kind: "adb_index_document" | "adb_reindex_all" | "adb_health_check", target?: string | null) => void;
+  enqueueStorageJob: (
+    kind: "adb_index_document" | "adb_reindex_all" | "adb_health_check",
+    target?: string | null,
+    options?: { runNow?: boolean }
+  ) => void;
   runReindexAll?: () => Promise<void>;
 }
 
@@ -194,7 +198,7 @@ export function registerAdbRoutes({
   });
 
   app.post("/api/adb/test", async (c) => {
-    await adbClient.healthCheck();
+    await adbClient.healthCheck({ bypassCircuit: true });
     return c.json(await enrichedSnapshot());
   });
 
@@ -600,7 +604,8 @@ export function registerAdbRoutes({
       const counts = await reindexAllIntoMemory(indexerCtx);
       return c.json({ queued: false, counts });
     }
-    enqueueStorageJob("adb_reindex_all", "all");
+    // A click must not wait out the retry delay of an earlier reindex that failed.
+    enqueueStorageJob("adb_reindex_all", "all", { runNow: true });
     return c.json({ queued: true }, 202);
   });
 

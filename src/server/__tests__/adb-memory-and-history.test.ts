@@ -4,7 +4,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRelayAppHandle } from "../app.js";
 import type { AgentRuntime, RunTurnInput } from "../acpRuntime.js";
-import { AdbClient, classifyQuotaStage } from "../adb/client.js";
+import { AdbClient, classifyQuotaStage, type OracleModuleLike } from "../adb/client.js";
+import { bootstrapAdbSchema, type OracleConnectionLike } from "../adb/ddl.js";
 import {
   applyAuthorityAndDiversity,
   authorityBoostForTier,
@@ -13,7 +14,7 @@ import {
   normalizeForHash
 } from "../adb/dedup.js";
 import { MemoryHistoryStore, truncateDetailJson, truncateUtf8 } from "../adb/historyStore.js";
-import { MemoryMemoryIndex } from "../adb/memoryIndex.js";
+import { MemoryMemoryIndex, OracleMemoryIndex } from "../adb/memoryIndex.js";
 import { loadAdbConfig, type ServerConfig } from "../config.js";
 import { createDatabase, type RelayDatabase } from "../db.js";
 import { parsePrd, serializePrd } from "../prdTasks.js";
@@ -527,5 +528,134 @@ describe("Oracle byte-length limits for history rows", () => {
     const cut = truncateDetailJson(raw);
     expect(Buffer.byteLength(cut, "utf8")).toBeLessThanOrEqual(4000);
     expect(cut.endsWith("…[truncated]")).toBe(true);
+  });
+});
+
+/** Fake Oracle connection: records SQL and answers the model lookup from `models`. */
+function fakeOracleConnection(models: string[]): OracleConnectionLike & { sql: string[] } {
+  const sql: string[] = [];
+  return {
+    sql,
+    async execute<T>(statement: string, binds?: unknown) {
+      sql.push(statement);
+      if (/FROM user_mining_models/i.test(statement)) {
+        const name = (binds as { name?: string } | undefined)?.name ?? "";
+        return { rows: [{ N: models.includes(name) ? 1 : 0 } as T] };
+      }
+      return { rows: [] as T[] };
+    },
+    async commit() {},
+    async close() {}
+  };
+}
+
+describe("ADB schema bootstrap and model checks", () => {
+  it("skips the ONNX load when the model already exists and pins memory_chunks mode", async () => {
+    const conn = fakeOracleConnection(["RELAY_EMBED_MODEL"]);
+    const result = await bootstrapAdbSchema(conn, {
+      embedModel: "RELAY_EMBED_MODEL",
+      embedModelUri: "https://example.invalid/model.onnx"
+    });
+    expect(result).toMatchObject({ indexMode: "chunks", onnxLoaded: true, modelPresent: true });
+    expect(conn.sql.some((s) => /LOAD_ONNX_MODEL_CLOUD/.test(s))).toBe(false);
+    expect(conn.sql.some((s) => /HYBRID VECTOR INDEX|VECTORIZER/.test(s))).toBe(false);
+    expect(conn.sql.some((s) => /CREATE TABLE memory_chunks/.test(s))).toBe(true);
+  });
+
+  it("loads the ONNX model from the URI only when it is missing", async () => {
+    const conn = fakeOracleConnection([]);
+    const result = await bootstrapAdbSchema(conn, {
+      embedModel: "RELAY_EMBED_MODEL",
+      embedModelUri: "https://example.invalid/model.onnx"
+    });
+    expect(result.modelPresent).toBe(true);
+    expect(conn.sql.filter((s) => /LOAD_ONNX_MODEL_CLOUD/.test(s))).toHaveLength(1);
+
+    const noUri = fakeOracleConnection([]);
+    expect((await bootstrapAdbSchema(noUri, { embedModel: "RELAY_EMBED_MODEL" })).modelPresent).toBe(false);
+  });
+
+  it("reports degraded with a clear reason when the embedding model is missing", async () => {
+    const config = loadAdbConfig({
+      ADB_BACKEND: "oracle",
+      ADB_USER: "u",
+      ADB_PASSWORD: "p",
+      ADB_CONNECT_STRING: "c"
+    });
+    const clientWith = (models: string[]) =>
+      new AdbClient({
+        config,
+        oracleModuleLoader: async (): Promise<OracleModuleLike> => ({
+          createPool: async () => ({
+            getConnection: async () => fakeOracleConnection(models),
+            close: async () => {}
+          })
+        })
+      });
+
+    const missing = await clientWith([]).healthCheck();
+    expect(missing.state).toBe("degraded");
+    expect(missing.degradedReason).toMatch(/RELAY_EMBED_MODEL is not loaded/);
+
+    const loaded = await clientWith(["RELAY_EMBED_MODEL"]).healthCheck();
+    expect(loaded.state).toBe("ok");
+    expect(loaded.degradedReason).toBeNull();
+  });
+});
+
+describe("OracleMemoryIndex upsert binds", () => {
+  it("binds long text as CLOB, uses each bind once, and keeps VARCHAR2 values within byte limits", async () => {
+    // ORA-03146 while reindexing: thin mode sent long strings as LONG binds, which Oracle
+    // rejects in MERGE / INSERT ... SELECT (and :content appeared twice in the MERGE).
+    const CLOB = Symbol("DB_TYPE_CLOB");
+    const calls: Array<{ sql: string; binds: Record<string, unknown> }> = [];
+    const conn: OracleConnectionLike = {
+      async execute<T>(sql: string, binds?: unknown) {
+        calls.push({ sql, binds: (binds ?? {}) as Record<string, unknown> });
+        if (/FROM memory_meta/i.test(sql)) return { rows: [{ VALUE: "chunks" } as T] };
+        if (/FROM user_mining_models/i.test(sql)) return { rows: [{ N: 1 } as T] };
+        return { rows: [] as T[] };
+      },
+      async commit() {},
+      async close() {}
+    };
+    const client = new AdbClient({
+      config: loadAdbConfig({ ADB_BACKEND: "oracle", ADB_USER: "u", ADB_PASSWORD: "p", ADB_CONNECT_STRING: "c" }),
+      oracleModuleLoader: async (): Promise<OracleModuleLike> => ({
+        DB_TYPE_CLOB: CLOB,
+        createPool: async () => ({ getConnection: async () => conn, close: async () => {} })
+      })
+    });
+    const index = new OracleMemoryIndex(client);
+    const longContent = "Long assistant reply. ".repeat(4000);
+    await index.upsertItems([
+      {
+        id: "msg:1",
+        sourceKind: "session_message",
+        authorityTier: 1,
+        status: "active",
+        sourceGroupKey: "session:s1",
+        repoName: "system-relay-agent",
+        sessionId: "s1",
+        messageId: "m1",
+        filePath: null,
+        title: `Phiên làm việc · ${"é".repeat(600)}`,
+        content: longContent,
+        contentSha256: "sha",
+        metadata: { role: "assistant" },
+        createdAt: "2026-12-04T00:00:00.000Z",
+        updatedAt: "2026-12-04T00:00:00.000Z"
+      }
+    ]);
+
+    const merge = calls.find((c) => /MERGE INTO memory_items/.test(c.sql))!;
+    const placeholders = merge.sql.match(/:[A-Za-z]\w*/g) ?? [];
+    expect(new Set(placeholders).size).toBe(placeholders.length);
+    expect(merge.binds.content).toEqual({ val: expect.stringContaining("Long assistant reply."), type: CLOB });
+    expect(Buffer.byteLength(merge.binds.title as string, "utf8")).toBeLessThanOrEqual(512);
+
+    const chunk = calls.find((c) => /INSERT INTO memory_chunks/.test(c.sql))!;
+    expect(chunk.binds.content).toEqual({ val: longContent, type: CLOB });
+    expect(Buffer.byteLength(chunk.binds.embedInput as string, "utf8")).toBeLessThanOrEqual(4000);
   });
 });

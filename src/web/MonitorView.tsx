@@ -713,6 +713,13 @@ function AdbStatusCard() {
           ? "text-rose-300"
           : "text-zinc-400";
 
+  const noticeClass =
+    status.state === "ok"
+      ? "text-emerald-300"
+      : status.state === "off"
+        ? "text-zinc-400"
+        : "text-amber-300";
+
   return (
     <Card title="Oracle Autonomous AI DB & Second Brain">
       <div className="flex flex-col gap-3 text-xs">
@@ -726,7 +733,9 @@ function AdbStatusCard() {
             {status.degradedReason ? ` (${status.degradedReason})` : ""}
           </dd>
           <dt className="text-zinc-500">Embed model</dt>
-          <dd className="font-mono text-zinc-300">{status.embedModel ?? "Lexical / NONE"}</dd>
+          <dd className="font-mono text-zinc-300">
+            {status.embedModel ?? (status.backend === "off" ? "Lexical fallback (ADB off)" : "Lexical / NONE")}
+          </dd>
           <dt className="text-zinc-500">Quota stage</dt>
           <dd className="text-zinc-200">{QUOTA_STAGE_LABEL[status.quotaStage]}</dd>
           <dt className="text-zinc-500">Indexed items</dt>
@@ -735,6 +744,17 @@ function AdbStatusCard() {
             {status.counts.historyRows} history rows)
           </dd>
         </dl>
+
+        {status.backend === "off" && (
+          <p className="text-zinc-400">
+            Oracle ADB is off (<code className="text-zinc-300">ADB_BACKEND=off</code>). Local SQLite FTS5 fallback
+            search is active. Set <code className="text-zinc-300">ADB_BACKEND=oracle</code>,{" "}
+            <code className="text-zinc-300">ADB_USER</code>, <code className="text-zinc-300">ADB_PASSWORD</code>, and{" "}
+            <code className="text-zinc-300">ADB_CONNECT_STRING</code> in <code className="text-zinc-300">.env</code>{" "}
+            and mount the wallet in <code className="text-zinc-300">deploy/docker-compose.prod.yml</code> to enable
+            vector and graph memory.
+          </p>
+        )}
 
         {status.backend !== "off" && (
           <Meter
@@ -748,13 +768,13 @@ function AdbStatusCard() {
           />
         )}
 
-        {notice && <p role="status" className="text-emerald-300">{notice}</p>}
+        {notice && <p role="status" className={noticeClass}>{notice}</p>}
         {error && <p role="alert" className="text-rose-300">{error}</p>}
 
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            disabled={testing}
+            disabled={testing || status.backend === "off"}
             onClick={() => void handleTest()}
             className="min-h-9 rounded-lg border border-zinc-700 px-3 py-1.5 font-medium text-zinc-100 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
           >

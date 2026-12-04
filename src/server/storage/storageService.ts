@@ -76,7 +76,10 @@ export interface StorageService {
   stop(): void;
   /** Plan 20 drain: take no new jobs. An upload cut off by the restart is retried. */
   pause(): void;
-  enqueue(kind: StorageJobKind, options?: { target?: string | null; lane?: StorageJobLane }): StorageJobRecord | null;
+  enqueue(
+    kind: StorageJobKind,
+    options?: { target?: string | null; lane?: StorageJobLane; runNow?: boolean }
+  ): StorageJobRecord | null;
   /** "Back up now": queue the nightly set (without the restore test). Returns the database job. */
   backupNow(): StorageJobRecord | null;
   /**
@@ -247,7 +250,15 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
     if (isAdbJob ? !adbEnabled : !backupEnabled) {
       return null;
     }
-    const job = jobs.enqueue({ kind, target: enqueueOptions.target ?? null, lane: enqueueOptions.lane }, now());
+    const job = jobs.enqueue(
+      {
+        kind,
+        target: enqueueOptions.target ?? null,
+        lane: enqueueOptions.lane,
+        ...(enqueueOptions.runNow ? { runNow: true } : {})
+      },
+      now()
+    );
     void kick();
     return job;
   };

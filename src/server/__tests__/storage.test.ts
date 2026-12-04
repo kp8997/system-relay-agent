@@ -45,6 +45,23 @@ describe("storage job store", () => {
     expect(other.id).not.toBe(first.id);
   });
 
+  it("makes a queued job due now when the same job is requested manually (runNow)", () => {
+    // A failed reindex waiting hours on its retry delay ignored new "Reindex all" clicks.
+    const { storageJobs } = openDb();
+    const t0 = at("2026-12-04T08:00:00Z");
+    const job = storageJobs.enqueue({ kind: "adb_reindex_all", target: "all" }, t0);
+    storageJobs.claim("background", t0);
+    storageJobs.fail(job.id, "ORA-40284: model does not exist", at("2026-12-04T10:00:00Z"), t0);
+
+    const t1 = at("2026-12-04T09:00:00Z");
+    expect(storageJobs.enqueue({ kind: "adb_reindex_all", target: "all" }, t1).nextAttemptAt).toBe(
+      "2026-12-04T10:00:00.000Z"
+    );
+    const expedited = storageJobs.enqueue({ kind: "adb_reindex_all", target: "all", runNow: true }, t1);
+    expect(expedited).toMatchObject({ id: job.id, state: "queued", attempts: 1, nextAttemptAt: t1.toISOString() });
+    expect(storageJobs.claim("background", t1)?.id).toBe(job.id);
+  });
+
   it("claims due jobs per lane, oldest first, and skips jobs waiting for a retry", () => {
     const { storageJobs } = openDb();
     const now = at("2026-11-30T03:00:00Z");
