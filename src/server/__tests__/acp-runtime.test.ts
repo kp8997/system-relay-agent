@@ -10,7 +10,8 @@ import {
   resolveFakeAcpScriptPath,
   StdioAcpRuntime,
   TurnCancelledError,
-  pickAgentSessionReopenMethod
+  pickAgentSessionReopenMethod,
+  RELAY_AGENT_INSTRUCTIONS
 } from "../acpRuntime.js";
 import { extractAgyProviderMeta } from "../providers/index.js";
 
@@ -910,6 +911,60 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
     } finally {
       await runtime.close?.();
     }
+  });
+});
+
+describe("relay instructions", () => {
+  function runtimeEchoingSession(advertiseSystemPrompt: boolean): StdioAcpRuntime {
+    const caps = advertiseSystemPrompt ? { sessionCapabilities: { systemPrompt: { mode: { override: {} } } } } : {};
+    const script = [
+      "const readline = require('node:readline');",
+      "const rl = readline.createInterface({ input: process.stdin });",
+      "let newParams = null;",
+      "rl.on('line', (line) => {",
+      "  const msg = JSON.parse(line);",
+      "  if (msg.method === 'initialize') {",
+      `    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: ${JSON.stringify(caps)} } }) + '\\n');`,
+      "  } else if (msg.method === 'session/new') {",
+      "    newParams = msg.params;",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-sp' } }) + '\\n');",
+      "  } else if (msg.method === 'session/prompt') {",
+      "    const text = JSON.stringify({ systemPrompt: newParams.systemPrompt ?? null, prompt: msg.params.prompt[0].text });",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } }) + '\\n');",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');",
+      "  }",
+      "});"
+    ].join("\n");
+    return new StdioAcpRuntime({
+      buildProcessSpec: (input) => ({ command: process.execPath, args: ["-e", script], cwd: input.repoPath })
+    });
+  }
+
+  async function firstTurn(runtime: StdioAcpRuntime): Promise<{ systemPrompt: unknown; prompt: string }> {
+    const result = await runtime.runTurn({
+      sessionId: "sess-sp",
+      repoName: "demo",
+      repoPath: makeTempDir("relay-acp-sp-"),
+      prompt: "hello",
+      onDelta() {}
+    });
+    return JSON.parse(result.fullText) as { systemPrompt: unknown; prompt: string };
+  }
+
+  it("go in the system prompt when the agent supports one, not in the first message", async () => {
+    const seen = await firstTurn(runtimeEchoingSession(true));
+    expect(seen.systemPrompt).toEqual({
+      mode: "append",
+      content: [{ type: "text", text: RELAY_AGENT_INSTRUCTIONS }]
+    });
+    expect(RELAY_AGENT_INSTRUCTIONS).toContain("git worktree add .worktrees/<name>");
+    expect(seen.prompt).not.toContain("Relay app note");
+  });
+
+  it("fall back to a note in the first message otherwise", async () => {
+    const seen = await firstTurn(runtimeEchoingSession(false));
+    expect(seen.systemPrompt).toBeNull();
+    expect(seen.prompt).toContain(RELAY_AGENT_INSTRUCTIONS);
   });
 });
 

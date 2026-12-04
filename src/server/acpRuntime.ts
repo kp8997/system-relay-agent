@@ -359,11 +359,12 @@ export function extractSupportsImagePrompt(
 }
 
 /**
- * Sent once per ACP connection (first turn): teaches the agent to ask multiple-choice questions
- * in a fenced `relay-question` block, which the web client renders as a clickable question form.
+ * Relay instructions for the agent: ask multiple-choice questions in a fenced `relay-question`
+ * block (the web client renders a clickable form), and keep git worktrees out of `.claude/`.
+ * Appended to the system prompt when the agent supports it, so they hold for every turn and
+ * survive context compaction; otherwise sent once per ACP connection as a chat note.
  */
-export const RELAY_QUESTION_PROTOCOL_NOTE = [
-  "---",
+export const RELAY_AGENT_INSTRUCTIONS = [
   "Relay app note (applies to this whole conversation): when you need the user to choose between options before you continue, end your reply with exactly one fenced block so the app can show a clickable form, then stop and wait for the answer:",
   "```relay-question",
   '{"question":"Which identity should I use for the commit?","options":[{"label":"Short label","description":"One-line detail"}],"multiSelect":false,"allowFreeText":true}',
@@ -372,6 +373,18 @@ export const RELAY_QUESTION_PROTOCOL_NOTE = [
   "",
   `If you need a separate git worktree, create it under \`${AGENT_WORKTREES_DIR}/<name>\` at the repository root (the app keeps that folder git-ignored), for example \`git worktree add ${AGENT_WORKTREES_DIR}/<name> -b <branch> <base>\`. Never create worktrees under \`.claude/\` (and don't use a built-in worktree tool that puts them there): edits inside \`.claude/\` are refused.`
 ].join("\n");
+
+/** The relay instructions as a chat note, for agents that can't take them as a system prompt. */
+export const RELAY_QUESTION_PROTOCOL_NOTE = `---\n${RELAY_AGENT_INSTRUCTIONS}`;
+
+/**
+ * True when the agent takes a client `systemPrompt` on session/new, load and resume
+ * (`sessionCapabilities.systemPrompt`, advertised by claude-agent-acp).
+ */
+export function supportsClientSystemPrompt(agentCapabilities: Record<string, unknown>): boolean {
+  const sessionCaps = agentCapabilities.sessionCapabilities;
+  return isPlainRecord(sessionCaps) && isPlainRecord(sessionCaps.systemPrompt);
+}
 
 const SELF_APPROVING_MODE_IDS = new Set(["auto", "bypassPermissions", "dontAsk"]);
 
@@ -2185,11 +2198,24 @@ export class LiveAcpConnection {
         : {};
       this.authMethods = parseAuthMethods(initResult?.authMethods);
 
+      const systemPromptSupported = supportsClientSystemPrompt(this.agentCapabilities);
       const sessionParams = {
         ...(this.spec.sessionNewExtras ?? {}),
         cwd: this.spec.sessionCwd ?? this.spec.cwd ?? this.defaultRepoPath,
-        mcpServers: []
+        mcpServers: [],
+        ...(systemPromptSupported
+          ? {
+              systemPrompt: {
+                mode: "append",
+                content: [{ type: "text", text: RELAY_AGENT_INSTRUCTIONS }]
+              }
+            }
+          : {})
       };
+      if (systemPromptSupported) {
+        // Already in the system prompt: don't repeat it in the first message.
+        this.questionProtocolSent = true;
+      }
       const reopened = await this.reopenAgentSession(sessionParams);
       let newSessionResult: Record<string, unknown> | undefined;
       let acpSessionId: string;
