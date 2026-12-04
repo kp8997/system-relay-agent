@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRelayAppHandle } from "../app.js";
 import type { AgentRuntime, RunTurnInput } from "../acpRuntime.js";
@@ -657,5 +658,62 @@ describe("OracleMemoryIndex upsert binds", () => {
     const chunk = calls.find((c) => /INSERT INTO memory_chunks/.test(c.sql))!;
     expect(chunk.binds.content).toEqual({ val: longContent, type: CLOB });
     expect(Buffer.byteLength(chunk.binds.embedInput as string, "utf8")).toBeLessThanOrEqual(4000);
+  });
+});
+
+/**
+ * The bind names node-oracledb (thin) finds in `sql`, using the driver's own parser. Plain regex
+ * checks miss cases the driver treats as binds, like GRAPH_TABLE labels written as `(a:item)`.
+ */
+function driverBindNames(sql: string): string[] {
+  const driverRequire = createRequire(require.resolve("oracledb"));
+  const { Statement } = driverRequire("./lib/thin/statement.js") as {
+    Statement: new () => { _prepare(sql: string): void; bindInfoDict: Map<string, unknown> };
+  };
+  const statement = new Statement();
+  statement._prepare(sql);
+  return [...statement.bindInfoDict.keys()].sort();
+}
+
+describe("OracleMemoryIndex related items (GRAPH_TABLE)", () => {
+  it("passes exactly the binds the driver finds in each statement", async () => {
+    // NJS-098 "4 bind placeholders ... but 1 bind values": `MATCH (a:item)-[e:rel]->(b:item)`.
+    const mismatches: string[] = [];
+    const itemRow = {
+      ID: "brain:1",
+      SOURCE_KIND: "brain_note",
+      AUTHORITY_TIER: 3,
+      STATUS: "active",
+      SOURCE_GROUP_KEY: "brain:1",
+      TITLE: "Circuit Breaker Strategy",
+      CONTENT: "Trip after three timeouts.",
+      CONTENT_SHA256: "sha",
+      METADATA: "{}",
+      CREATED_AT: new Date("2026-12-04T00:00:00Z"),
+      UPDATED_AT: new Date("2026-12-04T00:00:00Z")
+    };
+    const conn: OracleConnectionLike = {
+      async execute<T>(sql: string, binds?: unknown) {
+        const expected = driverBindNames(sql);
+        const given = Object.keys((binds ?? {}) as object).map((k) => k.toUpperCase()).sort();
+        if (expected.join() !== given.join()) mismatches.push(`[${expected}] vs [${given}]: ${sql.slice(0, 80)}`);
+        if (/FROM memory_items\s+WHERE id = :id/.test(sql)) return { rows: [itemRow as T] };
+        return { rows: [] as T[] };
+      },
+      async commit() {},
+      async close() {}
+    };
+    const client = new AdbClient({
+      config: loadAdbConfig({ ADB_BACKEND: "oracle", ADB_USER: "u", ADB_PASSWORD: "p", ADB_CONNECT_STRING: "c" }),
+      oracleModuleLoader: async (): Promise<OracleModuleLike> => ({
+        createPool: async () => ({ getConnection: async () => conn, close: async () => {} })
+      })
+    });
+    const index = new OracleMemoryIndex(client);
+
+    const res = await index.getRelated("brain:1");
+    expect(res.state).toBe("ok");
+    expect(res.item?.id).toBe("brain:1");
+    expect(mismatches).toEqual([]);
   });
 });
