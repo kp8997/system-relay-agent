@@ -5,6 +5,7 @@ import type {
   StorageJobRecord,
   StorageStatusResponse
 } from "../../shared/storage.js";
+import type { AdbJobsStatus } from "../../shared/memory.js";
 import type { StorageJobStore } from "./jobStore.js";
 import { hashFile, putFileVerified, type ObjectMeta, type ObjectStore } from "./objectStore.js";
 
@@ -90,6 +91,8 @@ export interface StorageService {
   /** Run due jobs now instead of waiting for the next poll. Resolves when both lanes are idle. */
   kick(): Promise<void>;
   status(): StorageStatusResponse;
+  /** Brain (`adb_*`) jobs in the shared queue, for the ADB card. */
+  adbJobs(): AdbJobsStatus;
 }
 
 export function retryDelayMs(failedAttempts: number): number {
@@ -397,6 +400,16 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
     restoreSession,
     kick,
 
+    adbJobs() {
+      const counts = jobs.counts("adb");
+      return {
+        running: counts.running,
+        queued: counts.queued,
+        failed: counts.failed,
+        lastError: jobs.lastRetryError("adb")
+      };
+    },
+
     status() {
       const last = backupEnabled ? jobs.lastDone("backup_db") : null;
       const key = typeof last?.result?.key === "string" ? last.result.key : null;
@@ -418,8 +431,9 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
             ? { finishedAt: last.finishedAt, key, sizeBytes: size, setSizeBytes: Math.max(setSize, size) }
             : null,
         nextBackupAt: backupEnabled && nextBackupAt ? nextBackupAt.toISOString() : null,
-        counts: jobs.counts(),
-        failed: jobs.recentFailed(5).map((job) => ({
+        // Brain index jobs share this queue; they are shown on the ADB card (adbJobs), not here.
+        counts: jobs.counts("backup"),
+        failed: jobs.recentFailed(5, "backup").map((job) => ({
           id: job.id,
           kind: job.kind,
           target: job.target,
@@ -427,7 +441,7 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
           lastError: job.lastError,
           finishedAt: job.finishedAt
         })),
-        lastError: jobs.lastRetryError(),
+        lastError: jobs.lastRetryError("backup"),
         usage: backupEnabled && usage ? { ...usage, capBytes: maxBytes } : null
       };
     }

@@ -303,6 +303,9 @@ describe("ADB status card and Usage/Audit History tabs (Plan 32)", () => {
       const adbCard = await screen.findByRole("region", { name: "Oracle Autonomous AI DB & Second Brain" });
       expect(await within(adbCard).findByText("RELAY_EMBED_MODEL")).toBeInTheDocument();
       expect(within(adbCard).getByRole("meter", { name: "ADB 20 GiB free-tier budget" })).toBeInTheDocument();
+      // Brain index jobs are reported on this card, not on the Backups card.
+      expect(within(adbCard).getByText("Index jobs")).toBeInTheDocument();
+      expect(within(adbCard).getByText("Idle")).toBeInTheDocument();
 
       await user.click(within(adbCard).getByRole("button", { name: "Test connection" }));
       expect(await within(adbCard).findByText(/ADB connection check: ok/i)).toBeInTheDocument();

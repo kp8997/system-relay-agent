@@ -44,6 +44,15 @@ export interface EnqueueStorageJobInput {
   runNow?: boolean;
 }
 
+/** Backups and Brain indexing share the queue; each Monitor card shows only its own jobs. */
+export type StorageJobGroup = "backup" | "adb";
+
+const GROUP_FILTER: Record<"all" | StorageJobGroup, string> = {
+  all: "1 = 1",
+  backup: "substr(kind, 1, 4) <> 'adb_'",
+  adb: "substr(kind, 1, 4) = 'adb_'"
+};
+
 export interface StorageJobStore {
   /** Queue a job, or return the one already queued/running for the same kind and target. */
   enqueue(input: EnqueueStorageJobInput, now?: Date): StorageJobRecord;
@@ -64,11 +73,12 @@ export interface StorageJobStore {
   lastDone(kind: StorageJobKind): StorageJobRecord | null;
   /** The newest finished job for each (kind, target) of these kinds. */
   lastDoneEach(kinds: readonly StorageJobKind[]): StorageJobRecord[];
-  counts(): Record<StorageJobState, number>;
+  /** Job counts by state; `group` limits them to backup jobs or to Brain (`adb_*`) jobs. */
+  counts(group?: StorageJobGroup): Record<StorageJobState, number>;
   recent(limit: number): StorageJobRecord[];
-  recentFailed(limit: number): StorageJobRecord[];
-  /** The newest error of a job that is still retrying. */
-  lastRetryError(): string | null;
+  recentFailed(limit: number, group?: StorageJobGroup): StorageJobRecord[];
+  /** The newest error of a job waiting out a retry delay (not one that is running again). */
+  lastRetryError(group?: StorageJobGroup): string | null;
   /** Forget finished jobs older than the cutoff, keeping the newest done one of each kind. */
   pruneFinished(cutoff: Date): number;
 }
@@ -170,20 +180,27 @@ export function createStorageJobStore(db: Database.Database): StorageJobStore {
     SELECT * FROM storage_jobs WHERE kind = ? AND state = 'done'
     ORDER BY finished_at DESC LIMIT 1
   `);
-  const countsStmt = db.prepare("SELECT state, COUNT(*) AS n FROM storage_jobs GROUP BY state");
+  const groups = ["all", "backup", "adb"] as const;
+  const byGroup = <T>(build: (filter: string) => T) =>
+    Object.fromEntries(groups.map((g) => [g, build(GROUP_FILTER[g])])) as Record<(typeof groups)[number], T>;
+  const countsStmts = byGroup((f) =>
+    db.prepare(`SELECT state, COUNT(*) AS n FROM storage_jobs WHERE ${f} GROUP BY state`)
+  );
   const recentStmt = db.prepare(`
     SELECT * FROM storage_jobs
     ORDER BY COALESCE(finished_at, created_at) DESC, rowid DESC
     LIMIT ?
   `);
-  const recentFailedStmt = db.prepare(`
-    SELECT * FROM storage_jobs WHERE state = 'failed' ORDER BY finished_at DESC LIMIT ?
-  `);
-  const lastRetryErrorStmt = db.prepare(`
-    SELECT last_error FROM storage_jobs
-    WHERE state IN ('queued', 'running') AND last_error IS NOT NULL
-    ORDER BY next_attempt_at DESC LIMIT 1
-  `);
+  const recentFailedStmts = byGroup((f) =>
+    db.prepare(`SELECT * FROM storage_jobs WHERE state = 'failed' AND ${f} ORDER BY finished_at DESC LIMIT ?`)
+  );
+  const lastRetryErrorStmts = byGroup((f) =>
+    db.prepare(`
+      SELECT last_error FROM storage_jobs
+      WHERE state = 'queued' AND last_error IS NOT NULL AND ${f}
+      ORDER BY next_attempt_at DESC LIMIT 1
+    `)
+  );
   const pruneStmt = db.prepare(`
     DELETE FROM storage_jobs
     WHERE state IN ('done', 'failed') AND finished_at < @cutoff
@@ -277,9 +294,9 @@ export function createStorageJobStore(db: Database.Database): StorageJobStore {
       const row = lastDoneStmt.get(kind) as StorageJobRow | undefined;
       return row ? toRecord(row) : null;
     },
-    counts() {
+    counts(group) {
       const counts: Record<StorageJobState, number> = { queued: 0, running: 0, done: 0, failed: 0 };
-      for (const row of countsStmt.all() as Array<{ state: StorageJobState; n: number }>) {
+      for (const row of countsStmts[group ?? "all"].all() as Array<{ state: StorageJobState; n: number }>) {
         counts[row.state] = row.n;
       }
       return counts;
@@ -290,9 +307,10 @@ export function createStorageJobStore(db: Database.Database): StorageJobStore {
     },
     recent: (limit) =>
       (recentStmt.all(Math.min(100, Math.max(1, Math.trunc(limit)))) as StorageJobRow[]).map(toRecord),
-    recentFailed: (limit) => (recentFailedStmt.all(limit) as StorageJobRow[]).map(toRecord),
-    lastRetryError() {
-      const row = lastRetryErrorStmt.get() as { last_error: string } | undefined;
+    recentFailed: (limit, group) =>
+      (recentFailedStmts[group ?? "all"].all(limit) as StorageJobRow[]).map(toRecord),
+    lastRetryError(group) {
+      const row = lastRetryErrorStmts[group ?? "all"].get() as { last_error: string } | undefined;
       return row?.last_error ?? null;
     },
     pruneFinished: (cutoff) => pruneStmt.run({ cutoff: cutoff.toISOString() }).changes
