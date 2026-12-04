@@ -1,4 +1,4 @@
-import { type FormEvent, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { defaultChoiceLabel, groupModelChoices, selectValue, withoutAgentDefault } from "./modelLabels.js";
 import { pairTurnUsages } from "./turnUsagePairing.js";
 import {
@@ -49,6 +49,7 @@ import {
   deleteSession,
   discardSessionIfEmpty,
   extendSessionTurn,
+  fetchArtifacts,
   fetchBrainNotes,
   startVerification,
   fetchSessionFootprint,
@@ -118,6 +119,7 @@ import { TurnLivenessBar, type TurnLivenessState } from "./TurnLivenessBar.js";
 import { detectAssistantQuestion } from "./questionDetection.js";
 import { useAutoFollowScroll } from "./useAutoFollowScroll.js";
 import { WorkspaceScopePopover } from "./WorkspaceScopePopover.js";
+import { OutputFileChips } from "./OutputFileChips.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
 const SidebarSkillsSection = lazy(() =>
@@ -483,6 +485,23 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
   const [activeDiffPath, setActiveDiffPath] = useState<string | null>(null);
   const [explorerToast, setExplorerToast] = useState<string | null>(null);
   const [sessionArtifactCount, setSessionArtifactCount] = useState<number>(0);
+  /** Plan 34: the session's downloadable files, shown under the reply that made them. */
+  const [sessionOutputFiles, setSessionOutputFiles] = useState<ArtifactRecord[]>([]);
+  const outputFilesByMessageId = useMemo(() => {
+    const grouped = new Map<string, ArtifactRecord[]>();
+    for (const file of sessionOutputFiles) {
+      if (!file.messageId) {
+        continue;
+      }
+      const list = grouped.get(file.messageId) ?? [];
+      list.push(file);
+      grouped.set(file.messageId, list);
+    }
+    for (const list of grouped.values()) {
+      list.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    }
+    return grouped;
+  }, [sessionOutputFiles]);
   const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null);
   const [providerInspectorOpen, setProviderInspectorOpen] = useState<boolean>(false);
   const [providerInspectorTab, setProviderInspectorTab] = useState<ProviderInspectorTab>("overview");
@@ -1279,6 +1298,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
     setHasMoreMessages(false);
     setIsLoadingEarlier(false);
     setSessionArtifactCount(0);
+    setSessionOutputFiles([]);
     setTurnActivitiesByMessageId({});
     resetLiveActivity();
     setPendingApprovals([]);
@@ -1541,6 +1561,12 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
         if (!isHistoricalAlreadyLoaded) {
           setSessionArtifactCount((prev) => prev + 1);
         }
+        const savedArtifact = event.payload.artifact;
+        if (savedArtifact.kind === "output") {
+          setSessionOutputFiles((prev) =>
+            prev.some((item) => item.id === savedArtifact.id) ? prev : [...prev, savedArtifact]
+          );
+        }
       } else if (event.type === "usage_update") {
         if (!isHistoricalAlreadyLoaded) {
           setContextUsage(computeContextUsage(event.payload));
@@ -1693,6 +1719,20 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
         setMessages((prev) => mergeMessages(prev, detail.messages));
         setHasMoreMessages(Boolean(detail.hasMoreMessages));
         setSessionArtifactCount(detail.artifactCount ?? 0);
+        void fetchArtifacts({ sessionId, kind: "output", limit: 200, signal: controller.signal })
+          .then((res) => {
+            const loaded = Array.isArray(res?.artifacts) ? res.artifacts : [];
+            setSessionOutputFiles((prev) => {
+              const byId = new Map(prev.map((item) => [item.id, item]));
+              for (const item of loaded) {
+                byId.set(item.id, item);
+              }
+              return [...byId.values()];
+            });
+          })
+          .catch(() => {
+            // Download chips are a convenience; the Artifacts drawer still lists the files.
+          });
         if (detail.turnActivities) {
           setTurnActivitiesByMessageId((prev) => ({
             ...detail.turnActivities,
@@ -3884,9 +3924,11 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                         }
                       }
 
+                      const messageOutputFiles =
+                        msg.role === "assistant" ? outputFilesByMessageId.get(msg.id) : undefined;
                       return (
+                        <Fragment key={msg.id}>
                         <MessageTurnItem
-                          key={msg.id}
                           message={msg}
                           turnActivity={turnActivitiesByMessageId[msg.id]}
                           turnUsage={turnUsage}
@@ -3914,6 +3956,13 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                             msg.role === "assistant" ? handleSaveMessageToBrain : undefined
                           }
                         />
+                        {messageOutputFiles ? (
+                          <OutputFileChips
+                            files={messageOutputFiles}
+                            onOpenLibrary={() => setArtifactsOpen(true)}
+                          />
+                        ) : null}
+                        </Fragment>
                       );
                     });
                   })()
@@ -4832,6 +4881,9 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
             onArtifactDeleted={(deletedArtifact: ArtifactRecord) => {
               if (deletedArtifact.sessionId === activeSession.id) {
                 setSessionArtifactCount((prev) => Math.max(0, prev - 1));
+                setSessionOutputFiles((prev) =>
+                  prev.filter((item) => item.id !== deletedArtifact.id)
+                );
               }
             }}
           />

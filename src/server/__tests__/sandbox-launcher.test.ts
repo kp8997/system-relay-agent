@@ -625,14 +625,16 @@ describe("Docker Sandbox Launcher", () => {
       expect(recordedArgs).toContain(`${uploadsRoot}:/workspace/uploaded_documents:ro`);
       expect(recordedArgs).not.toContain("--approval-mode=plan");
       expect(recordedArgs).not.toContain("--include-directories");
-      expect(recordedArgs.slice(-7)).toEqual([
+      expect(recordedArgs.slice(-9)).toEqual([
         "relay-sandbox:ci",
         "agy",
         "acp",
         "--stdio",
         "--disable-telemetry",
         "--add-dir",
-        "/workspace/context/legacy"
+        "/workspace/context/legacy",
+        "--add-dir",
+        "/workspace/outputs"
       ]);
 
       // Host resolveRepoPath still gates turns if the host repo disappears

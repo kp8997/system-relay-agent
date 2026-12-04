@@ -101,6 +101,7 @@ import type {
   UpsertPullRequestRequest
 } from "../shared/chat.js";
 import {
+  ARTIFACT_KINDS,
   isTaskLocked,
   PUSH_NOTIFICATION_KINDS,
   RESTART_PAUSE_REASON_PREFIX,
@@ -110,6 +111,18 @@ import {
   type TurnInterruption
 } from "../shared/chat.js";
 import type { HealthResponse } from "../shared/health.js";
+import {
+  buildOutputArtifactCandidates,
+  contentDispositionHeader,
+  ensureSessionOutputsDir,
+  findChangedOutputs,
+  findChangedRepoDeliverables,
+  guessMimeType,
+  isInlineSafeMimeType,
+  removeSessionOutputsDir,
+  resolveOutputArtifactFile,
+  SessionOutputsError
+} from "./sessionOutputs.js";
 import type { BrainNoteStatus, MemoryItemStatus } from "../shared/memory.js";
 import {
   generateBrainNoteId,
@@ -707,6 +720,15 @@ function resolveSessionAttachmentsRoot(config: ServerConfig): string {
   return path.join(path.dirname(path.resolve(config.reposRoot)), "session_attachments");
 }
 
+/** Plan 34: per-session outputs folders live next to the attachments by default. */
+function resolveSessionOutputsRoot(config: ServerConfig): string {
+  const configured = config.sessionOutputsRoot?.trim();
+  if (configured) {
+    return configured;
+  }
+  return path.join(path.dirname(path.resolve(config.reposRoot)), "session_outputs");
+}
+
 function resolveActiveRuntime(
   config: ServerConfig,
   providedRuntime?: AgentRuntime,
@@ -736,6 +758,7 @@ function resolveActiveRuntime(
       extraNetworksFor: (sessionId) => repoServicesManagers.get(config)?.networksFor(sessionId) ?? [],
       reposRoot: config.reposRoot,
       sessionAttachmentsRoot: resolveSessionAttachmentsRoot(config),
+      sessionOutputsRoot: resolveSessionOutputsRoot(config),
       providerRegistry
     });
   }
@@ -996,6 +1019,7 @@ function createRelayAppWithResolvedRuntime(
     uploadedDocsRoot: config.sandbox?.uploadedDocsRoot ?? DEFAULT_UPLOADED_DOCS_ROOT
   };
   const attachmentStore = createSessionAttachmentStore(resolveSessionAttachmentsRoot(config));
+  const sessionOutputsRoot = resolveSessionOutputsRoot(config);
 
   // originals/ → tasks/ + notes/ (Phase 13). Idempotent; a no-op once originals/ is gone.
   try {
@@ -1039,6 +1063,7 @@ function createRelayAppWithResolvedRuntime(
     for (const staleId of db.listEmptySessionIdsCreatedBefore(cutoff)) {
       if (db.deleteSession(staleId)) {
         attachmentStore.deleteSessionDirectory(staleId);
+        removeSessionOutputsDir(sessionOutputsRoot, staleId);
       }
     }
   } catch {
@@ -3141,13 +3166,16 @@ function createRelayAppWithResolvedRuntime(
 
     let kind: ArtifactKind | undefined;
     if (rawKind !== undefined) {
-      if (rawKind !== "file" && rawKind !== "mermaid" && rawKind !== "plan") {
+      if (!(ARTIFACT_KINDS as readonly string[]).includes(rawKind)) {
         return c.json(
-          errorBody("bad_request", 'Query parameter \'kind\' must be "file", "mermaid", or "plan"'),
+          errorBody(
+            "bad_request",
+            `Query parameter 'kind' must be one of: ${ARTIFACT_KINDS.map((k) => `"${k}"`).join(", ")}`
+          ),
           400
         );
       }
-      kind = rawKind;
+      kind = rawKind as ArtifactKind;
     }
 
     let limit: number | undefined;
@@ -3161,6 +3189,78 @@ function createRelayAppWithResolvedRuntime(
     const artifacts = db.listArtifacts({ sessionId, query, kind, limit });
     const payload: ListArtifactsResponse = { artifacts };
     return c.json(payload);
+  });
+
+  /**
+   * Plan 34: download (or, for safe types, preview inline) the file behind an `output` artifact.
+   * Other artifact kinds download their captured text. Script-capable types (HTML, SVG…) are
+   * always sent as attachments, with a sandboxing CSP.
+   */
+  app.get("/api/artifacts/:id/download", async (c) => {
+    const artifact = db.getArtifact(c.req.param("id"));
+    if (!artifact) {
+      return c.json(errorBody("not_found", "Artifact not found"), 404);
+    }
+    const wantsInline = c.req.query("inline") === "1";
+    const safeHeaders = {
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'",
+      "Cache-Control": "private, no-store"
+    };
+
+    if (artifact.kind !== "output") {
+      const fileName =
+        artifact.filePath?.split("/").pop() ||
+        `${artifact.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "artifact"}.md`;
+      return new Response(artifact.content, {
+        status: 200,
+        headers: {
+          ...safeHeaders,
+          "Content-Type": "text/markdown; charset=utf-8",
+          "Content-Disposition": contentDispositionHeader("attachment", fileName)
+        }
+      });
+    }
+
+    let hostPath: string;
+    try {
+      let repoPath: string | null = null;
+      if (artifact.location === "repo" && artifact.repoName) {
+        try {
+          repoPath = resolveRepoPath(config.reposRoot, artifact.repoName);
+        } catch {
+          repoPath = null;
+        }
+      }
+      hostPath = resolveOutputArtifactFile(artifact, { outputsRoot: sessionOutputsRoot, repoPath });
+    } catch (error) {
+      if (error instanceof SessionOutputsError) {
+        return c.json(
+          errorBody(error.status === 410 ? "gone" : error.status === 404 ? "not_found" : "bad_request", error.message),
+          error.status
+        );
+      }
+      throw error;
+    }
+
+    const stat = await fs.promises.stat(hostPath);
+    const fileName = path.posix.basename(artifact.filePath ?? "download");
+    const mimeType = artifact.mimeType ?? guessMimeType(fileName);
+    const inline = wantsInline && isInlineSafeMimeType(mimeType);
+    const nodeStream = fs.createReadStream(hostPath);
+    const body = Readable.toWeb(nodeStream) as unknown as ReadableStream<Uint8Array>;
+    // Chrome's PDF viewer refuses to render under a `sandbox` CSP; PDFs can't script the page.
+    const { "Content-Security-Policy": sandboxCsp, ...baseHeaders } = safeHeaders;
+    return new Response(body, {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        ...(inline && mimeType === "application/pdf" ? {} : { "Content-Security-Policy": sandboxCsp }),
+        "Content-Type": inline ? mimeType : mimeType.startsWith("text/") ? `${mimeType}; charset=utf-8` : mimeType,
+        "Content-Length": String(stat.size),
+        "Content-Disposition": contentDispositionHeader(inline ? "inline" : "attachment", fileName)
+      }
+    });
   });
 
   app.delete("/api/artifacts/:id", (c) => {
@@ -3731,6 +3831,7 @@ function createRelayAppWithResolvedRuntime(
     const discarded = db.deleteSession(sessionId);
     if (discarded) {
       attachmentStore.deleteSessionDirectory(sessionId);
+      removeSessionOutputsDir(sessionOutputsRoot, sessionId);
     }
     return c.json({ discarded, id: sessionId }, 200);
   });
@@ -3760,6 +3861,7 @@ function createRelayAppWithResolvedRuntime(
     }
     storageService.enqueue("adb_unindex_session", { target: sessionId });
     attachmentStore.deleteSessionDirectory(sessionId);
+    removeSessionOutputsDir(sessionOutputsRoot, sessionId);
     if (agentSessionId) {
       forgetAgentSession(detail.session.providerId, agentSessionId);
     }
@@ -4928,10 +5030,17 @@ function createRelayAppWithResolvedRuntime(
       (primaryAttachment!.resource.kind === "file"
         ? path.dirname(primaryAttachment!.hostPath)
         : primaryAttachment!.hostPath);
+    let turnOutputsDir: string | undefined;
+    try {
+      turnOutputsDir = ensureSessionOutputsDir(sessionOutputsRoot, sessionId);
+    } catch (error) {
+      console.warn("Couldn't prepare the session outputs folder", error);
+    }
     const pathScope: SessionPathScope = {
       roots: workspaceRoots,
       repoName: detail.session.repoName,
-      attachedResources: detail.session.attachedResources
+      attachedResources: detail.session.attachedResources,
+      ...(turnOutputsDir ? { sessionOutputsDir: turnOutputsDir } : {})
     };
     // Auto (task) sessions: autonomy is read fresh, so changing it mid-run applies at once.
     const linkedTaskId = detail.session.origin === "auto" ? detail.session.taskId ?? null : null;
@@ -4966,6 +5075,7 @@ function createRelayAppWithResolvedRuntime(
 
     const done = (async () => {
       const turnWrittenPaths = new Set<string>();
+      const turnStartedAtMs = Date.now();
       // What the agent has written so far, kept as its reply if the turn is cut off.
       let streamedText = "";
       let hadOutput = false;
@@ -5461,6 +5571,35 @@ function createRelayAppWithResolvedRuntime(
           ...(recordedUsage ? { usage: recordedUsage } : {})
         });
         scheduleSessionIndex(sessionId);
+        // Plan 34: files the agent made for the user become downloadable `output` artifacts —
+        // anything new or changed in the session outputs folder (including from earlier,
+        // cut-off turns) plus deliverable types (PDFs, images, office docs…) it wrote to the repo.
+        // Runs after turn_done so the scan never delays the end of the turn.
+        void (async () => {
+          try {
+            const changedFiles = [
+              ...(turnOutputsDir ? findChangedOutputs(turnOutputsDir, 0) : []),
+              ...(resolvedRepoPath
+                ? await findChangedRepoDeliverables(resolvedRepoPath, turnStartedAtMs)
+                : [])
+            ];
+            for (const candidate of buildOutputArtifactCandidates(changedFiles)) {
+              if (db.hasSessionArtifactSource(sessionId, candidate.sourceHash)) {
+                continue;
+              }
+              const artifact = db.upsertArtifact({
+                sessionId,
+                messageId: assistantMessage.id,
+                repoName: detail.session.repoName,
+                ...candidate
+              });
+              safeAppendAndPublish(sessionId, "artifact_saved", { artifact });
+              storageService.enqueue("adb_index_artifact", { target: artifact.id });
+            }
+          } catch (error) {
+            console.warn("Couldn't capture the turn's output files", error);
+          }
+        })();
       } catch (error) {
         const err = error instanceof Error ? error : new Error(String(error));
         rejectSessionWaiters(sessionId, err);

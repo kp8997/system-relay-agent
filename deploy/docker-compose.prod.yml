@@ -114,6 +114,8 @@ services:
       UPLOADED_DOCS_ROOT: ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}/uploaded_documents
       # On the workspace volume: the default (./workspace inside the image) is wiped by every deploy.
       SESSION_ATTACHMENTS_ROOT: ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}/session_attachments
+      # Plan 34: files agents make for you (mounted rw at /workspace/outputs, downloadable).
+      SESSION_OUTPUTS_ROOT: ${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}/session_outputs
       # Plan 20: on deploy, running turns get this long to finish; the rest continue after the
       # restart. 0 = interrupt at once. Keep stop_grace_period above it.
       RELAY_DRAIN_TIMEOUT_MS: ${RELAY_DRAIN_TIMEOUT_MS:-30000}

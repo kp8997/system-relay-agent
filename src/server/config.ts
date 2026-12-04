@@ -40,6 +40,8 @@ export { DEFAULT_CONTEXT_ROOT, DEFAULT_UPLOADED_DOCS_ROOT, type SandboxConfig };
 export const DEFAULT_DOC_MAX_FILE_BYTES = 25 * 1024 * 1024;
 export const DEFAULT_DOC_MAX_TOTAL_BYTES = 500 * 1024 * 1024;
 export const DEFAULT_SESSION_ATTACHMENTS_ROOT = "./workspace/session_attachments";
+/** Plan 34: per-session folders for files the agent makes for the user (downloadable). */
+export const DEFAULT_SESSION_OUTPUTS_ROOT = "./workspace/session_outputs";
 
 export interface AgentStorageConfig {
   /** Delete an agent's saved session after this many idle days; 0 = keep forever. */
@@ -238,6 +240,8 @@ export interface ServerConfig {
   dbPath: string;
   reposRoot: string;
   sessionAttachmentsRoot?: string;
+  /** Plan 34: per-session outputs folders (mounted at /workspace/outputs). */
+  sessionOutputsRoot?: string;
   /** Plan 20: cleanup of the agents' saved sessions. Absent = defaults. */
   agentStorage?: AgentStorageConfig;
   /** Plan 21: backups and archives. Absent = off. */
@@ -469,6 +473,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): LoadedSe
     reposRoot: env.REPOS_ROOT?.trim() || "./workspace/repos",
     sessionAttachmentsRoot:
       env.SESSION_ATTACHMENTS_ROOT?.trim() || DEFAULT_SESSION_ATTACHMENTS_ROOT,
+    sessionOutputsRoot: env.SESSION_OUTPUTS_ROOT?.trim() || DEFAULT_SESSION_OUTPUTS_ROOT,
     agentStorage: {
       retentionDays: parseNonNegativeIntEnv(
         env.AGENT_SESSION_RETENTION_DAYS,

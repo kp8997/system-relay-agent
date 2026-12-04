@@ -327,7 +327,14 @@ describe("Modular AgentProviderAdapter & ProviderRegistry", () => {
       const loggedArgs = JSON.parse(fs.readFileSync(argsLogPath, "utf8")) as string[];
       expect(loggedArgs).toContain("MOCK_MODE=1");
       expect(loggedArgs).toContain("mock-auth-vol:/home/relay-agent/.mock:rw");
-      expect(loggedArgs.slice(-3)).toEqual(["mock-cli-sandbox:v2", "mock-acp", "--json"]);
+      // Plan 34: the session outputs folder is granted to the agent after its own args.
+      expect(loggedArgs.slice(-5)).toEqual([
+        "mock-cli-sandbox:v2",
+        "mock-acp",
+        "--json",
+        "--add-dir",
+        "/workspace/outputs"
+      ]);
     } finally {
       db.close();
     }

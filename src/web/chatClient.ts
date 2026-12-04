@@ -1345,6 +1345,48 @@ export async function fetchArtifacts(
   );
 }
 
+/**
+ * Plan 34: URL that downloads an artifact's file (or its captured text for non-file kinds).
+ * `inline` previews safe types (PDF, images, audio/video, plain text) in the browser instead.
+ */
+export function artifactDownloadUrl(artifactId: string, options: { inline?: boolean } = {}): string {
+  const base = `/api/artifacts/${encodeURIComponent(artifactId)}/download`;
+  return options.inline ? `${base}?inline=1` : base;
+}
+
+/** Human-readable byte size, e.g. "84.2 KB". */
+export function formatArtifactSize(bytes: number | undefined): string {
+  if (bytes === undefined) {
+    return "";
+  }
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+const INLINE_PREVIEW_MIME_TYPES = new Set([
+  "application/pdf",
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "audio/mpeg",
+  "audio/wav",
+  "video/mp4",
+  "video/webm",
+  "text/plain",
+  "text/csv"
+]);
+
+/** Whether the server will show this file inline (mirrors the server's safe-type list). */
+export function canPreviewArtifactInline(mimeType: string | undefined): boolean {
+  return mimeType !== undefined && INLINE_PREVIEW_MIME_TYPES.has(mimeType);
+}
+
 export async function deleteArtifact(artifactId: string): Promise<DeleteArtifactResponse> {
   return requestJson<DeleteArtifactResponse>(
     `/api/artifacts/${encodeURIComponent(artifactId)}`,
