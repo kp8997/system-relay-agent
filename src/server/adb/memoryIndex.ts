@@ -941,11 +941,12 @@ export class OracleMemoryIndex implements MemoryIndex {
       }
       const limit = Math.min(30, Math.max(1, options.limit ?? 12));
       const related = await this.client.withConnection(async (conn) => {
+        // Labels use `IS`: the thin driver parses `(a:item)` / `[e:rel]` as bind placeholders (NJS-098).
         const outRes = await conn.execute<{ DST_ID: string; REL_TYPE: MemoryEdgeType }>(
           `SELECT dst_id AS DST_ID, rel_type AS REL_TYPE
            FROM GRAPH_TABLE (
              relay_brain_graph
-             MATCH (a:item)-[e:rel]->(b:item)
+             MATCH (a IS item)-[e IS rel]->(b IS item)
              WHERE a.id = :id
              COLUMNS (b.id AS DST_ID, e.rel_type AS REL_TYPE)
            )`,
@@ -955,7 +956,7 @@ export class OracleMemoryIndex implements MemoryIndex {
           `SELECT src_id AS SRC_ID, rel_type AS REL_TYPE
            FROM GRAPH_TABLE (
              relay_brain_graph
-             MATCH (a:item)-[e:rel]->(b:item)
+             MATCH (a IS item)-[e IS rel]->(b IS item)
              WHERE b.id = :id
              COLUMNS (a.id AS SRC_ID, e.rel_type AS REL_TYPE)
            )`,
