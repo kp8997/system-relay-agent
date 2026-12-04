@@ -26,7 +26,10 @@ function readStoredTab(): AppTab {
 
 function AppTabs({ value, onChange }: { value: AppTab; onChange: (tab: AppTab) => void }) {
   return (
-    <nav aria-label="App sections" className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950/60 p-0.5">
+    <nav
+      aria-label="App sections"
+      className="flex shrink-0 items-center gap-0.5 rounded-lg border border-zinc-800 bg-zinc-950/60 p-0.5 sm:gap-1"
+    >
       {APP_TABS.map((tab) => {
         const selected = tab.id === value;
         return (
@@ -35,7 +38,7 @@ function AppTabs({ value, onChange }: { value: AppTab; onChange: (tab: AppTab) =
             type="button"
             aria-current={selected ? "page" : undefined}
             onClick={() => onChange(tab.id)}
-            className={`min-h-9 rounded-md px-3 text-xs font-medium focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-7 ${
+            className={`min-h-8 whitespace-nowrap rounded-md px-2 text-xs font-medium focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-7 sm:px-3 ${
               selected ? "bg-zinc-800 text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
             }`}
           >
@@ -162,20 +165,25 @@ export function App() {
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-[#141416] text-zinc-100">
       <header className="sticky top-0 z-20 shrink-0 border-b border-zinc-800/80 bg-[#141416]/95 px-2.5 pt-[max(0.375rem,env(safe-area-inset-top))] pb-1.5 backdrop-blur-md sm:px-5 sm:pt-[max(0.625rem,env(safe-area-inset-top))] sm:pb-2.5">
-        <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-1.5 sm:gap-2">
+        <div
+          data-testid="app-header-bar"
+          className="mx-auto flex w-full max-w-7xl flex-nowrap items-center justify-between gap-1.5 sm:gap-2"
+        >
           <div className="flex min-w-0 items-center gap-1.5 sm:gap-2.5">
-            <h1 className="truncate text-xs font-semibold tracking-tight text-zinc-100 sm:text-sm">
+            <h1 className="min-w-0 truncate text-xs font-semibold tracking-tight text-zinc-100 sm:text-sm">
               System Relay Agent
             </h1>
             {state.kind === "connected" && streamIndicator.status === "reconnecting" ? (
               <span
                 role="status"
                 title="Relay server is reachable, but the live session stream dropped and is reconnecting"
-                className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-950/40 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 tabular-nums"
+                className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-950/40 px-2 py-0.5 text-[11px] font-medium text-amber-200 tabular-nums sm:px-2.5"
               >
-                <span className="h-1.5 w-1.5 rounded-full bg-amber-400 motion-safe:animate-pulse" />
-                Relay OK · Stream reconnecting
-                {streamIndicator.afterEventId ? ` (#${streamIndicator.afterEventId})` : "…"}
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400 motion-safe:animate-pulse" />
+                <span className="truncate">
+                  Relay OK · Stream reconnecting
+                  {streamIndicator.afterEventId ? ` (#${streamIndicator.afterEventId})` : "…"}
+                </span>
               </span>
             ) : (
               <span
@@ -186,7 +194,7 @@ export function App() {
                       : "Relay server connected"
                     : undefined
                 }
-                className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badge.className}`}
+                className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium sm:px-2.5 ${badge.className}`}
               >
                 {badge.label}
               </span>
@@ -196,19 +204,19 @@ export function App() {
           {state.kind === "connected" && <AppTabs value={tab} onChange={selectTab} />}
 
           {state.kind === "connected" && (
-            <div className="flex shrink-0 items-center gap-2 text-xs text-zinc-400">
+            <div className="flex shrink-0 items-center gap-1.5 text-xs text-zinc-400 sm:gap-2">
               {/* The "Connected" badge already implies database === "connected"; no second label. */}
-              <span className="hidden rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-300 sm:inline">
+              <span className="hidden rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-300 md:inline">
                 {state.data.runtimeMode}
               </span>
-              <span className="hidden max-w-36 truncate font-mono text-[11px] text-zinc-400 sm:inline sm:max-w-44">
+              <span className="hidden max-w-36 truncate font-mono text-[11px] text-zinc-400 md:inline lg:max-w-44">
                 {state.data.user}
               </span>
               <IconButton
                 label="Refresh"
                 tooltip="Refresh relay health"
+                size="sm"
                 onClick={() => void loadHealth()}
-                className="min-h-8 min-w-8"
               >
                 <RefreshCwIcon />
               </IconButton>
