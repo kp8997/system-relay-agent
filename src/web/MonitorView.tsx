@@ -174,14 +174,14 @@ function ContainersCard({ data }: { data: ServerMetricsResponse }) {
       ) : containers.items.length === 0 ? (
         <p className="text-xs text-zinc-500">No containers are running.</p>
       ) : (
-        <div className="-mx-1 overflow-x-auto">
-          <table className="w-full min-w-[28rem] border-collapse text-left text-xs">
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-xs">
             <thead className="text-zinc-500">
               <tr>
-                <th scope="col" className="px-1 pb-2 font-medium">Container</th>
-                <th scope="col" className="px-1 pb-2 text-right font-medium">CPU</th>
-                <th scope="col" className="px-1 pb-2 text-right font-medium">Memory</th>
-                <th scope="col" className="px-1 pb-2 font-medium">Status</th>
+                <th scope="col" className="w-full pb-2 pr-3 font-medium sm:pr-4">Container</th>
+                <th scope="col" className="w-px whitespace-nowrap pb-2 pr-3 text-right font-medium sm:pr-4">CPU</th>
+                <th scope="col" className="w-px whitespace-nowrap pb-2 text-right font-medium sm:pr-4">Memory</th>
+                <th scope="col" className="hidden w-px whitespace-nowrap pb-2 font-medium sm:table-cell">Status</th>
               </tr>
             </thead>
             <tbody className="font-mono tabular-nums text-zinc-200">
@@ -190,18 +190,25 @@ function ContainersCard({ data }: { data: ServerMetricsResponse }) {
                 const limit = item.memoryLimitBytes ?? hostMemory;
                 return (
                   <tr key={item.id} className="border-t border-zinc-800/80">
-                    <td className="max-w-[14rem] truncate px-1 py-1.5" title={item.image}>
-                      {item.name}
+                    <td className="w-full max-w-0 py-2 pr-3 align-top sm:py-1.5 sm:pr-4 sm:align-middle" title={item.image}>
+                      <div className="truncate">{item.name}</div>
+                      <div className="mt-0.5 truncate font-sans text-[11px] text-zinc-400 sm:hidden">
+                        {item.status}
+                      </div>
                     </td>
-                    <td className="px-1 py-1.5 text-right">
+                    <td className="w-px whitespace-nowrap py-2 pr-3 text-right align-top sm:py-1.5 sm:pr-4 sm:align-middle">
                       {item.cpuPercent === null ? "—" : `${item.cpuPercent.toFixed(1)}%`}
                     </td>
-                    <td className="px-1 py-1.5 text-right">
+                    <td className="w-px whitespace-nowrap py-2 text-right align-top sm:py-1.5 sm:pr-4 sm:align-middle">
                       {item.memoryUsedBytes === null
                         ? "—"
                         : `${formatBytes(item.memoryUsedBytes)}${limit ? ` · ${percentOf(item.memoryUsedBytes, limit).toFixed(0)}%` : ""}`}
                     </td>
-                    <td className="truncate px-1 py-1.5 font-sans text-zinc-400">{item.status}</td>
+                    <td className="hidden w-px whitespace-nowrap py-1.5 font-sans text-zinc-400 sm:table-cell sm:align-middle">
+                      <span className="block max-w-[14rem] truncate" title={item.status}>
+                        {item.status}
+                      </span>
+                    </td>
                   </tr>
                 );
               })}
@@ -903,29 +910,29 @@ function UsageHistoryTab() {
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 text-[11px] text-zinc-500">
-                  <th className="py-1.5 pr-3">Day (UTC)</th>
-                  <th className="py-1.5 pr-3">Provider</th>
-                  <th className="py-1.5 pr-3">Model</th>
-                  <th className="py-1.5 pr-3 text-right">Turns</th>
-                  <th className="py-1.5 pr-3 text-right">In</th>
-                  <th className="py-1.5 pr-3 text-right">Out</th>
-                  <th className="py-1.5 text-right">Total</th>
+                  <th className="whitespace-nowrap py-1.5 pr-3">Day (UTC)</th>
+                  <th className="whitespace-nowrap py-1.5 pr-3">Provider</th>
+                  <th className="whitespace-nowrap py-1.5 pr-3">Model</th>
+                  <th className="whitespace-nowrap py-1.5 pr-3 text-right">Turns</th>
+                  <th className="whitespace-nowrap py-1.5 pr-3 text-right">In</th>
+                  <th className="whitespace-nowrap py-1.5 pr-3 text-right">Out</th>
+                  <th className="whitespace-nowrap py-1.5 text-right">Total</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/60 font-mono tabular-nums">
                 {usage.rows.map((row) => (
                   <tr key={`${row.dayUtc}:${row.providerId}:${row.modelId ?? ""}`}>
-                    <td className="py-1.5 pr-3 text-zinc-300">{row.dayUtc}</td>
-                    <td className="py-1.5 pr-3 text-zinc-200">{row.providerId}</td>
-                    <td className="py-1.5 pr-3 text-zinc-400">{row.modelId ?? "default"}</td>
-                    <td className="py-1.5 pr-3 text-right text-zinc-300">{row.turns}</td>
-                    <td className="py-1.5 pr-3 text-right text-zinc-400">
+                    <td className="whitespace-nowrap py-1.5 pr-3 text-zinc-300">{row.dayUtc}</td>
+                    <td className="whitespace-nowrap py-1.5 pr-3 text-zinc-200">{row.providerId}</td>
+                    <td className="whitespace-nowrap py-1.5 pr-3 text-zinc-400">{row.modelId ?? "default"}</td>
+                    <td className="whitespace-nowrap py-1.5 pr-3 text-right text-zinc-300">{row.turns}</td>
+                    <td className="whitespace-nowrap py-1.5 pr-3 text-right text-zinc-400">
                       {row.inputTokens.toLocaleString()}
                     </td>
-                    <td className="py-1.5 pr-3 text-right text-zinc-400">
+                    <td className="whitespace-nowrap py-1.5 pr-3 text-right text-zinc-400">
                       {row.outputTokens.toLocaleString()}
                     </td>
-                    <td className="py-1.5 text-right text-zinc-100">
+                    <td className="whitespace-nowrap py-1.5 text-right text-zinc-100">
                       {row.totalTokens.toLocaleString()}
                     </td>
                   </tr>
