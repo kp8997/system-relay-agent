@@ -38,7 +38,7 @@ Always tear down any server you started when done (for example in a \`try / fina
 
 ## 3. Capture media into \`.relay/verify-output/\`
 
-Playwright and headless Chromium are pre-installed globally (\`NODE_PATH=/usr/local/lib/node_modules\`, \`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright\`). Write a small runner script in \`/tmp/\` or run Node inline via \`createRequire\`:
+Playwright and headless Chromium are pre-installed globally (\`NODE_PATH=/usr/local/lib/node_modules\`, \`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright\`). Save the runner script inside \`.relay/verify-output/\` (for example \`.relay/verify-output/rec.mjs\`; only media and \`manifest.json\` are collected, and the folder is removed afterwards) or run Node inline via \`createRequire\`. Don't write scripts to \`/tmp/\` with the file tools: the relay's permission layer only allows file writes inside the active repo and \`/workspace/outputs/\`.
 
 \`\`\`mjs
 import fs from "node:fs";
@@ -87,7 +87,7 @@ Also write \`.relay/verify-output/manifest.json\` describing the checks you ran 
 
 - **Automatic:** When your turn ends, the relay automatically collects \`.relay/verify-output/\`, uploads media to Google Drive, posts the report, and removes \`.relay/verify-output/\`.
 - **Optional immediate publish:** Run \`relay-ctl verify publish [--video]\` if you want the Drive links returned mid-turn.
-- Never commit \`.relay/verify-output/\` or throwaway \`/tmp/\` scripts to git.
+- Never commit \`.relay/verify-output/\` to git (it is git-excluded).
 `;
 
 export const RELAY_DIAGNOSTICS_SKILL = `---
