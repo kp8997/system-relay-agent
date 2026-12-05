@@ -36,6 +36,7 @@ export interface MediaLightboxProps {
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 8;
 const ZOOM_STEP = 0.25;
+const SWIPE_MIN_PX = 60;
 
 function clampZoom(next: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(next.toFixed(2))));
@@ -171,6 +172,12 @@ export function MediaLightbox({
   } | null>(null);
   const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
   const lastTouchZoomAtRef = useRef(0);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const onPrevRef = useRef(onPrev);
+  onPrevRef.current = onPrev;
+  const onNextRef = useRef(onNext);
+  onNextRef.current = onNext;
 
   const resetView = useCallback(() => {
     setZoom(1);
@@ -304,6 +311,27 @@ export function MediaLightbox({
       }
       dragRef.current = null;
       setIsPanning(false);
+
+      // Horizontal swipe on touch/pen steps through the gallery when not zoomed in.
+      if (
+        allowDoubleTap &&
+        (event.pointerType === "touch" || event.pointerType === "pen") &&
+        zoomRef.current <= 1.05 &&
+        Number.isFinite(event.clientX) &&
+        Number.isFinite(event.clientY)
+      ) {
+        const dx = event.clientX - drag.startX;
+        const dy = event.clientY - drag.startY;
+        if (Math.abs(dx) >= SWIPE_MIN_PX && Math.abs(dx) > Math.abs(dy) * 1.5) {
+          const step = dx > 0 ? onPrevRef.current : onNextRef.current;
+          if (step) {
+            step();
+          }
+          setPan({ x: 0, y: 0 });
+          lastTapRef.current = null;
+          return;
+        }
+      }
       try {
         if (event.currentTarget.hasPointerCapture?.(pointerId)) {
           event.currentTarget.releasePointerCapture(pointerId);
@@ -491,7 +519,7 @@ export function MediaLightbox({
                   event.stopPropagation();
                   handler?.();
                 }}
-                className={`fixed top-1/2 z-30 flex h-11 w-11 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-zinc-700/80 bg-zinc-900/95 text-zinc-200 shadow-xl backdrop-blur-md transition hover:bg-zinc-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-30 ${
+                className={`fixed bottom-[calc(1.25rem+env(safe-area-inset-bottom))] z-30 flex h-11 w-11 cursor-pointer sm:bottom-auto sm:top-1/2 sm:-translate-y-1/2 items-center justify-center rounded-full border border-zinc-700/80 bg-zinc-900/95 text-zinc-200 shadow-xl backdrop-blur-md transition hover:bg-zinc-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-30 ${
                   dir === "prev"
                     ? "left-[max(0.5rem,env(safe-area-inset-left))] sm:left-5"
                     : "right-[max(0.5rem,env(safe-area-inset-right))] sm:right-5"
