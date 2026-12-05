@@ -55,6 +55,35 @@ describe("autonomy rules", () => {
     expect(autoApproves(chat("auto"), { tier: 1, accessMode: "write", noteProposal: {} })).toBe(false);
   });
 
+  it("Auto runs read-only gh commands but still asks for anything that changes GitHub", () => {
+    for (const command of [
+      "gh pr view 162 --json state",
+      "gh pr checks 164 --watch --interval 20",
+      "gh pr list --state open",
+      "gh pr diff 12",
+      "gh run list --workflow deploy.yml --limit 3",
+      "gh run view 123 --log-failed 2>&1 | tail -5",
+      "sleep 25; gh run watch 123 --exit-status",
+      "gh issue view 7",
+      "gh workflow list"
+    ]) {
+      expect(isAlwaysAskCommand(command), command).toBe(false);
+      expect(autoApproves(chat("auto"), run(command)), command).toBe(true);
+    }
+    for (const command of [
+      "gh pr merge 164 --squash",
+      "gh pr checks 1 && gh pr merge 1",
+      "gh pr view 1; gh workflow run deploy.yml",
+      "gh run rerun 123 --failed",
+      "gh api -X DELETE repos/x/y",
+      "gh pr view $(gh pr merge 1)",
+      "gh pr create --fill"
+    ]) {
+      expect(isAlwaysAskCommand(command), command).toBe(true);
+      expect(autoApproves(chat("auto"), run(command)), command).toBe(false);
+    }
+  });
+
   it("Auto installs what the repo declares, but asks before adding anything new", () => {
     for (const command of [
       "pnpm install",

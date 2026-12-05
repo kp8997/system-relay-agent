@@ -8,7 +8,8 @@ import type { SessionAutonomy, TaskAutonomy } from "../shared/chat.js";
  *   - `ask`: never (today's behavior).
  *   - `auto`: edits, ordinary commands, installing the repo's declared dependencies and
  *     `git commit` run without asking. Anything that deletes, rewrites history, runs as root,
- *     leaves this machine, or adds a dependency the repo doesn't declare still asks.
+ *     leaves this machine, or adds a dependency the repo doesn't declare still asks. Read-only
+ *     `gh` calls (pr/issue/run view, list, checks, watch) run without asking.
  *   - `full`: everything.
  * Requests the guard already denies never reach this point, and note proposals always ask
  * (the user reviews the diff).
@@ -33,8 +34,25 @@ const ALWAYS_ASK_COMMAND_PATTERNS: readonly RegExp[] = [
   /\bcurl\b[^;&|]*\s(-X\s*(POST|PUT|PATCH|DELETE)|--data|-d\s|-F\s|--upload-file|-T\s)/i
 ];
 
+/**
+ * A lone `gh` invocation that only reads (view/list/checks/diff/status/watch). These never change
+ * GitHub state, so Auto runs them; `create`, `merge`, `rerun`, `api`, ... keep asking. A segment
+ * with command substitution is never treated as read-only.
+ */
+const READ_ONLY_GH_SEGMENT =
+  /^\s*gh\s+(?:(?:pr|issue|release|repo)\s+(?:view|list|status|checks|diff)|run\s+(?:view|list|watch)|workflow\s+(?:view|list))(?:\s|$)/i;
+
+function isReadOnlyGhSegment(segment: string): boolean {
+  return READ_ONLY_GH_SEGMENT.test(segment) && !/\$\(|`/.test(segment);
+}
+
 export function isAlwaysAskCommand(command: string): boolean {
-  return ALWAYS_ASK_COMMAND_PATTERNS.some((pattern) => pattern.test(command));
+  // Drop read-only `gh` segments first so `gh pr checks && gh pr merge` still asks (for the merge).
+  const remaining = command
+    .split(/(&&|\|\||;|\||\n)/)
+    .filter((part, index) => index % 2 === 1 || !isReadOnlyGhSegment(part))
+    .join("");
+  return ALWAYS_ASK_COMMAND_PATTERNS.some((pattern) => pattern.test(remaining));
 }
 
 const isFlag = (token: string) => token.startsWith("-");
