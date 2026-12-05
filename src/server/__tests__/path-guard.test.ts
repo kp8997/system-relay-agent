@@ -360,6 +360,52 @@ describe("Layer 2 canonical realpath Path Guard", () => {
 
 // Plan 26 follow-up: the guard refused any command containing "../", including a test file's
 // `import("../providers/x.js")` written through a heredoc. It now resolves where paths lead.
+describe("verification captures under .relay/verify-output/", () => {
+  function setup() {
+    const { roots } = createWorkspaceFixtures();
+    const repo = path.join(roots.reposRoot, "app-a");
+    fs.mkdirSync(path.join(repo, ".relay"), { recursive: true });
+    const scope: SessionPathScope = { roots, repoName: "app-a", attachedResources: [] };
+    return { repo: fs.realpathSync(repo), scope };
+  }
+
+  it("allows writing captures, the manifest and runner scripts", () => {
+    const { repo, scope } = setup();
+    expect(
+      assertPathWithinScope("/workspace/repos/app-a/.relay/verify-output/rec.mjs", "write", scope)
+    ).toBe(path.join(repo, ".relay", "verify-output", "rec.mjs"));
+    expect(assertPathWithinScope(".relay/verify-output/manifest.json", "write", scope)).toBe(
+      path.join(repo, ".relay", "verify-output", "manifest.json")
+    );
+
+    const writeScript = classifyPermissionRequest(
+      { toolCall: { kind: "edit", title: "Write", rawInput: { file_path: "/workspace/repos/app-a/.relay/verify-output/rec.mjs" } } },
+      scope
+    );
+    expect(writeScript.action).toBe("prompt");
+
+    const mkdir = classifyPermissionRequest(
+      { toolCall: { kind: "execute", rawInput: { command: "mkdir -p /workspace/repos/app-a/.relay/verify-output && node /workspace/repos/app-a/.relay/verify-output/rec.mjs" } } },
+      scope
+    );
+    expect(mkdir.action).toBe("prompt");
+  });
+
+  it("keeps the rest of .relay/ and nested hidden paths blocked", () => {
+    const { scope } = setup();
+    for (const target of [
+      ".relay",
+      ".relay/services.json",
+      ".relay/sandbox.Dockerfile",
+      ".relay/verify-outputx/a.png",
+      ".relay/verify-output/.env",
+      ".relay/verify-output/x/.git/config"
+    ]) {
+      expect(() => assertPathWithinScope(target, "write", scope)).toThrow(PathGuardError);
+    }
+  });
+});
+
 describe("agent worktrees under .worktrees/", () => {
   function setup() {
     const { roots } = createWorkspaceFixtures();

@@ -17,6 +17,8 @@ describe("relay-question protocol note", () => {
     // PDF tooling is preinstalled, so agents don't go looking in other repos for it.
     expect(withNote).toContain("/ms-playwright");
     expect(withNote).toContain("pdftoppm -png");
+    // Instant refusals are explained, so agents move files instead of blaming the user.
+    expect(withNote).toContain("`.relay/verify-output/`");
 
     expect(formatPromptWithContext({ prompt: "Commit and push", repoName: "intro-hub" })).toBe(
       "Commit and push"

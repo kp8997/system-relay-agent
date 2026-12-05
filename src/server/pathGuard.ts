@@ -55,7 +55,10 @@ export interface PermissionClassification {
 interface AllowedTarget {
   kind: "directory" | "file";
   realPath: string;
-  /** The active repo: its agent worktrees folder (`.worktrees/<name>/...`) is allowed despite the dot. */
+  /**
+   * The active repo: its agent worktrees folder (`.worktrees/<name>/...`) and verification captures
+   * folder (`.relay/verify-output/...`) are allowed despite the dot.
+   */
   allowAgentWorktrees?: boolean;
   /** The session outputs folder: its scratch folder (`.scratch/...`) is allowed despite the dot. */
   allowOutputsScratch?: boolean;
@@ -179,6 +182,16 @@ function isAgentWorktreePath(relative: string): boolean {
   return isUnderTopLevelDir(relative, AGENT_WORKTREES_DIR);
 }
 
+/**
+ * `.relay/verify-output` or a path under it with no other hidden segment: where the verify skill
+ * saves screenshots, video, `manifest.json` and its runner scripts. The rest of `.relay/`
+ * (services.json, the repo's sandbox Dockerfile) stays blocked.
+ */
+function isVerifyOutputPath(relative: string): boolean {
+  const [first, second, ...rest] = relative.split(path.sep);
+  return first === ".relay" && second === "verify-output" && !hasHiddenRelativeSegment(rest.join(path.sep));
+}
+
 /** `dir`, or a path under it with no other hidden segment. */
 function isUnderTopLevelDir(relative: string, dir: string): boolean {
   const [first, ...rest] = relative.split(path.sep);
@@ -193,7 +206,7 @@ function isSameOrWithin(allowed: AllowedTarget, candidateRealPath: string): bool
   if (allowed.kind === "file") {
     return relative === "";
   }
-  if (allowed.allowAgentWorktrees && isAgentWorktreePath(relative)) {
+  if (allowed.allowAgentWorktrees && (isAgentWorktreePath(relative) || isVerifyOutputPath(relative))) {
     return true;
   }
   if (allowed.allowOutputsScratch && isUnderTopLevelDir(relative, OUTPUTS_SCRATCH_DIR)) {
@@ -425,7 +438,7 @@ export function assertPathWithinScope(
       const inside = !relative.startsWith("..") && !path.isAbsolute(relative);
       throw new PathGuardError(
         inside
-          ? `Writes to hidden paths are not permitted (except ${AGENT_WORKTREES_DIR}/<name>/): "${rawPath}"`
+          ? `Writes to hidden paths are not permitted (except ${AGENT_WORKTREES_DIR}/<name>/ and .relay/verify-output/): "${rawPath}"`
           : `Write path escapes active repository "${scope.repoName}": "${rawPath}"`
       );
     }
