@@ -61,6 +61,9 @@ import type {
   RevertNoteRequest,
   SaveNoteRequest,
   SaveRepoFileRequest,
+  QueueMessageResponse,
+  QueuedMessage,
+  RemoveQueuedMessageResponse,
   SendMessageRequest,
   SendMessageResponse,
   SessionEvent,
@@ -490,6 +493,8 @@ interface PendingQuestionWaiter {
 }
 
 const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
+/** Plan 35: most messages that can wait behind a running turn. */
+const MAX_QUEUED_MESSAGES = 20;
 const MAX_SESSION_TITLE_LENGTH = 120;
 const STALE_EMPTY_SESSION_MS = 10 * 60_000;
 
@@ -5674,6 +5679,16 @@ function createRelayAppWithResolvedRuntime(
           }
         }
       }
+      // Plan 35: a finished turn hands over to the next queued message. A cancelled or failed
+      // turn holds the queue (the user decides: "Send now" or delete) so one failure can't
+      // cascade through everything waiting.
+      if (turnOutcome.kind === "completed") {
+        try {
+          drainQueue(sessionId);
+        } catch (error) {
+          console.warn("Couldn't start the next queued message", error);
+        }
+      }
     })();
 
     activeTurns.set(sessionId, { abortController, done });
@@ -6181,6 +6196,128 @@ function createRelayAppWithResolvedRuntime(
       userMessage
     };
     return c.json(payload, 202);
+  });
+
+  // ---- Plan 35: message queue --------------------------------------------------------------
+  const publishQueue = (sessionId: string): QueuedMessage[] => {
+    const queue = db.listQueuedMessages(sessionId);
+    safeAppendAndPublish(sessionId, "queue_updated", { queue });
+    return queue;
+  };
+
+  /**
+   * Starts the oldest queued message as a normal turn. No-op while a turn runs, a restart is
+   * pending, or nothing is queued. Returns whether a turn was started.
+   */
+  const drainQueue = (sessionId: string, onlyQueuedId?: string): boolean => {
+    if (draining || !activeRuntime || activeTurns.has(sessionId) || db.hasPendingTurn(sessionId)) {
+      return false;
+    }
+    const next = onlyQueuedId
+      ? db.listQueuedMessages(sessionId).find((item) => item.id === onlyQueuedId)
+      : db.listQueuedMessages(sessionId)[0];
+    if (!next) {
+      return false;
+    }
+    const message = db.promoteQueuedMessage(sessionId, next.id);
+    if (!message) {
+      return false;
+    }
+    const storedRows = message.attachments?.length ? db.listMessageAttachments(sessionId, message.id) : [];
+    if (storedRows.length > 0) {
+      backUpAttachments(sessionId, storedRows);
+    }
+    safeAppendAndPublish(sessionId, "user_message", { message });
+    publishQueue(sessionId);
+    startTurnForSavedMessage(sessionId, message.id);
+    return true;
+  };
+
+  app.post("/api/sessions/:id/queue", async (c) => {
+    const sessionId = c.req.param("id");
+    const stillArchived = await ensureRestored(sessionId);
+    if (stillArchived) {
+      return c.json(errorBody("conflict", `This session is archived: ${stillArchived.error}`), 409);
+    }
+    if (!db.getSession(sessionId)) {
+      return c.json(errorBody("not_found", "Session not found"), 404);
+    }
+    const body = await c.req.json<Partial<SendMessageRequest>>().catch(() => null);
+    if (!body || typeof body.content !== "string") {
+      return c.json(errorBody("bad_request", "Message content is required"), 400);
+    }
+    const rawIds = body.attachmentIds ?? [];
+    if (!Array.isArray(rawIds) || rawIds.some((id) => typeof id !== "string" || id.trim().length === 0)) {
+      return c.json(errorBody("bad_request", "attachmentIds must be an array of non-empty strings"), 400);
+    }
+    const attachmentIds = Array.from(new Set(rawIds.map((id) => id.trim())));
+    if (attachmentIds.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+      return c.json(
+        errorBody("bad_request", `At most ${MAX_ATTACHMENTS_PER_MESSAGE} image attachments may be sent per message`),
+        400
+      );
+    }
+    if (body.content.trim().length === 0 && attachmentIds.length === 0) {
+      return c.json(errorBody("bad_request", "Message content is required"), 400);
+    }
+    if (db.listQueuedMessages(sessionId).length >= MAX_QUEUED_MESSAGES) {
+      return c.json(errorBody("conflict", `At most ${MAX_QUEUED_MESSAGES} messages can wait in the queue`), 409);
+    }
+    let queuedMessage: QueuedMessage;
+    try {
+      queuedMessage = db.addQueuedMessage({ sessionId, content: body.content, attachmentIds });
+    } catch (error) {
+      return c.json(
+        errorBody("bad_request", error instanceof Error ? error.message : "Couldn't queue the message"),
+        400
+      );
+    }
+    const queue = publishQueue(sessionId);
+    // The turn may have ended between the client's check and this request: don't strand it.
+    if (!activeTurns.has(sessionId)) {
+      drainQueue(sessionId);
+    }
+    const payload: QueueMessageResponse = { queuedMessage, queue };
+    return c.json(payload, 202);
+  });
+
+  app.delete("/api/sessions/:id/queue/:queuedId", (c) => {
+    const sessionId = c.req.param("id");
+    const removed = db.removeQueuedMessage(sessionId, c.req.param("queuedId"));
+    if (!removed) {
+      return c.json(errorBody("not_found", "Queued message not found (it may have just started)"), 404);
+    }
+    // discard=1 deletes its images too; without it they return to the composer with the text.
+    if (c.req.query("discard") === "1") {
+      for (const attachment of removed.attachments) {
+        const outcome = db.deletePendingAttachment(sessionId, attachment.id);
+        if (
+          outcome.outcome === "deleted" &&
+          db.countStoredNameReferences(sessionId, outcome.attachment.storedName) === 0
+        ) {
+          attachmentStore.deleteAttachmentFile(sessionId, outcome.attachment.storedName);
+        }
+      }
+    }
+    const queue = publishQueue(sessionId);
+    const payload: RemoveQueuedMessageResponse = { removed, queue };
+    return c.json(payload, 200);
+  });
+
+  // "Send now": starts a held queued message (e.g. after the turn before it was cancelled).
+  app.post("/api/sessions/:id/queue/:queuedId/send", (c) => {
+    const sessionId = c.req.param("id");
+    const queuedId = c.req.param("queuedId");
+    if (activeTurns.has(sessionId)) {
+      return c.json(errorBody("conflict", "A turn is already active for this session"), 409);
+    }
+    if (!db.listQueuedMessages(sessionId).some((item) => item.id === queuedId)) {
+      return c.json(errorBody("not_found", "Queued message not found"), 404);
+    }
+    if (!drainQueue(sessionId, queuedId)) {
+      return c.json(errorBody("conflict", "The queued message can't start right now"), 409);
+    }
+    return c.json({ started: true }, 202);
   });
 
   app.post("/api/sessions/:id/messages/:messageId/retry", async (c) => {

@@ -19,6 +19,7 @@ import {
   type NotificationRecord,
   type ProviderCapabilitiesResponse,
   type ProviderSummary,
+  type QueuedMessage,
   type QuestionRecord,
   type ReasoningEffort,
   type RepoSummary,
@@ -68,7 +69,10 @@ import {
   markNotificationRead,
   pullRepoFastForward,
   resolveSessionApproval,
+  queueSessionMessage,
+  removeQueuedMessage,
   retrySessionMessage,
+  sendQueuedMessageNow,
   revertAllGitFiles,
   revertSessionMessage,
   sendSessionMessage,
@@ -106,6 +110,7 @@ import { optimizeImageForUpload } from "./imageOptimizer.js";
 import { PermissionCard, QuestionCard } from "./InteractiveCards.js";
 import { isAssistantErrorReply, LiveTurnView, MessageTurnItem } from "./MessageTurnItem.js";
 import type { WorkspaceEditorTarget } from "./WorkspaceEditorView.js";
+import { QueuedMessageList } from "./QueuedMessages.js";
 import type { ProviderInspectorTab } from "./ProviderInspector.js";
 import { isSameResource } from "./ResourceChips.js";
 import { formatFullTimestamp, formatRelativeTimeShort } from "./relativeTime.js";
@@ -558,6 +563,8 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
   const [relayNotice, setRelayNotice] = useState<string | null>(null);
   const [isCreatingSession, setIsCreatingSession] = useState<boolean>(false);
   const [isSending, setIsSending] = useState<boolean>(false);
+  const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
+  const [queueBusyId, setQueueBusyId] = useState<string | null>(null);
   const [isCancelling, setIsCancelling] = useState<boolean>(false);
   const [isRetryingOrReverting, setIsRetryingOrReverting] = useState<boolean>(false);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
@@ -1206,6 +1213,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
 
   useEffect(() => {
     if (!activeSessionId) {
+      setQueuedMessages([]);
       setMessages([]);
       setHasMoreMessages(false);
       setIsLoadingEarlier(false);
@@ -1294,6 +1302,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
     };
 
     lastEventIdRef.current = 0;
+    setQueuedMessages([]);
     setMessages([]);
     setHasMoreMessages(false);
     setIsLoadingEarlier(false);
@@ -1370,6 +1379,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
         } else if (
           current.thoughtSegmentStartedAt !== undefined &&
           event.type !== "usage_update" &&
+          event.type !== "queue_updated" &&
           event.type !== "turn_liveness"
         ) {
           updateLiveActivity((prev) => {
@@ -1650,6 +1660,10 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
         setPendingQuestions([]);
         setIsSending(false);
         setIsCancelling(false);
+      } else if (event.type === "queue_updated") {
+        if (!isHistoricalAlreadyLoaded) {
+          setQueuedMessages(event.payload.queue);
+        }
       } else if (event.type === "session_reverted") {
         const removedSet = new Set(event.payload.removedMessageIds);
         // Plan 26: a retried cut-off reply stays on screen above the new attempt, with its steps
@@ -1718,6 +1732,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
         }
         setMessages((prev) => mergeMessages(prev, detail.messages));
         setHasMoreMessages(Boolean(detail.hasMoreMessages));
+        setQueuedMessages(detail.queuedMessages ?? []);
         setSessionArtifactCount(detail.artifactCount ?? 0);
         void fetchArtifacts({ sessionId, kind: "output", limit: 200, signal: controller.signal })
           .then((res) => {
@@ -2310,9 +2325,131 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
     void sendPromptTextRef.current(queued.instruction, false);
   }, [activeSessionId, hasPendingFollowUp, isSending]);
 
+  /** Plan 35: a message typed while the agent works waits in the queue and starts afterwards. */
+  const queuePromptText = async () => {
+    const content = promptInput.trim();
+    const attachmentIdsToSend = readyAttachmentIds;
+    if (!activeSessionId || hasUploadingImages || (!content && attachmentIdsToSend.length === 0)) {
+      return;
+    }
+    const targetSessionId = activeSessionId;
+    const rawContent = promptInput;
+    const previousDraftImages = draftImages;
+    setPromptInput("");
+    setDraftImages([]);
+    writeSessionDraft(targetSessionId, "");
+    pinToBottom();
+    try {
+      const result = await queueSessionMessage(
+        targetSessionId,
+        content,
+        attachmentIdsToSend.length > 0 ? attachmentIdsToSend : undefined
+      );
+      for (const item of previousDraftImages) {
+        revokeDraftBlobUrl(item.previewUrl);
+      }
+      if (activeSessionIdRef.current === targetSessionId) {
+        setQueuedMessages(result.queue);
+      }
+    } catch (error) {
+      if (activeSessionIdRef.current !== targetSessionId) {
+        return;
+      }
+      setPromptInput(rawContent);
+      setDraftImages(previousDraftImages);
+      writeSessionDraft(targetSessionId, rawContent);
+      const message = error instanceof Error ? error.message : "Failed to queue message";
+      setTurnError((current) => current ?? message);
+    }
+  };
+
+  const submitComposer = () => {
+    if (isSending) {
+      void queuePromptText();
+    } else {
+      void sendPromptText(promptInput, true);
+    }
+  };
+
   const handleSubmitPrompt = async (event: FormEvent) => {
     event.preventDefault();
-    await sendPromptText(promptInput, true);
+    submitComposer();
+  };
+
+  /** Moves a queued message back into the composer (text and images) so it can be edited. */
+  const handleEditQueued = async (item: QueuedMessage) => {
+    if (!activeSessionId) {
+      return;
+    }
+    const targetSessionId = activeSessionId;
+    setQueueBusyId(item.id);
+    try {
+      const result = await removeQueuedMessage(targetSessionId, item.id);
+      if (activeSessionIdRef.current !== targetSessionId) {
+        return;
+      }
+      setQueuedMessages(result.queue);
+      setPromptInput((prev) =>
+        prev.trim() ? `${result.removed.content}\n\n${prev}` : result.removed.content
+      );
+      setDraftImages((prev) =>
+        [
+          ...prev,
+          ...result.removed.attachments.map(
+            (att): DraftImageUpload => ({
+              localId: `pending-${att.id}`,
+              filename: att.filename,
+              previewUrl: att.url,
+              originalBytes: att.sizeBytes,
+              optimizedBytes: att.sizeBytes,
+              wasOptimized: false,
+              status: "ready",
+              attachment: att
+            })
+          )
+        ].slice(0, CLIENT_MAX_IMAGES_PER_MESSAGE)
+      );
+    } catch (error) {
+      setTurnError(
+        error instanceof Error ? error.message : "That queued message already started"
+      );
+    } finally {
+      setQueueBusyId(null);
+    }
+  };
+
+  const handleDeleteQueued = async (item: QueuedMessage) => {
+    if (!activeSessionId) {
+      return;
+    }
+    const targetSessionId = activeSessionId;
+    setQueueBusyId(item.id);
+    try {
+      const result = await removeQueuedMessage(targetSessionId, item.id, { discard: true });
+      if (activeSessionIdRef.current === targetSessionId) {
+        setQueuedMessages(result.queue);
+      }
+    } catch (error) {
+      setTurnError(
+        error instanceof Error ? error.message : "That queued message already started"
+      );
+    } finally {
+      setQueueBusyId(null);
+    }
+  };
+
+  const handleSendQueuedNow = async (item: QueuedMessage) => {
+    if (!activeSessionId) {
+      return;
+    }
+    setQueueBusyId(item.id);
+    try {
+      await sendQueuedMessageNow(activeSessionId, item.id);
+    } catch (error) {
+      setTurnError(error instanceof Error ? error.message : "Couldn't start the queued message");
+    } finally {
+      setQueueBusyId(null);
+    }
   };
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
@@ -3976,6 +4113,15 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                   repoName={activeSession.repoName}
                   onOpenExplorerFile={handleOpenExplorerFile}
                 />
+
+                <QueuedMessageList
+                  items={queuedMessages}
+                  isTurnRunning={isSending}
+                  busyId={queueBusyId}
+                  onEdit={(item) => void handleEditQueued(item)}
+                  onDelete={(item) => void handleDeleteQueued(item)}
+                  onSendNow={(item) => void handleSendQueuedNow(item)}
+                />
               </div>
             </div>
 
@@ -4457,16 +4603,18 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                       if (e.metaKey || e.ctrlKey || !isTouchOnlyDevice()) {
                         e.preventDefault();
                         if (
-                          !isSending &&
                           !hasUploadingImages &&
                           (promptInput.trim().length > 0 || readyAttachmentIds.length > 0)
                         ) {
-                          void sendPromptText(promptInput, true);
+                          submitComposer();
                         }
                       }
                     }}
-                    placeholder={`Ask about ${activeSession.repoName ?? "this workspace"}…`}
-                    disabled={isSending}
+                    placeholder={
+                      isSending
+                        ? "Queue a follow-up — it starts when the agent finishes…"
+                        : `Ask about ${activeSession.repoName ?? "this workspace"}…`
+                    }
                     className="w-full resize-none bg-transparent text-base leading-relaxed text-zinc-100 placeholder:text-zinc-400 outline-none focus:outline-none focus-visible:outline-none disabled:opacity-60 sm:text-sm"
                   />
 
@@ -4503,9 +4651,8 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                         label="Attach image"
                         tooltip={`Attach image (up to ${CLIENT_MAX_IMAGES_PER_MESSAGE} · PNG, JPEG, WebP, HEIC, AVIF, GIF · up to 4 MB stored)`}
                         disabled={
-                          isSending ||
                           draftImages.filter((entry) => entry.status !== "error").length >=
-                            CLIENT_MAX_IMAGES_PER_MESSAGE
+                          CLIENT_MAX_IMAGES_PER_MESSAGE
                         }
                         onClick={() => imageInputRef.current?.click()}
                       >
@@ -4705,13 +4852,12 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                       <button
                         type="submit"
                         disabled={
-                          isSending ||
                           hasUploadingImages ||
                           (promptInput.trim().length === 0 && readyAttachmentIds.length === 0)
                         }
                         className="min-h-11 rounded-lg bg-zinc-100 px-4 py-1 text-xs font-semibold text-zinc-950 transition hover:bg-white focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:px-3.5"
                       >
-                        {isSending ? "Running…" : "Send"}
+                        {isSending ? "Queue" : "Send"}
                       </button>
                     </div>
                   </div>

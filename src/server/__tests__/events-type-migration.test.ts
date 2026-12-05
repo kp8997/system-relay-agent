@@ -62,4 +62,35 @@ describe("events type migration (plan 26)", () => {
     expect(check.prepare("SELECT name FROM sqlite_master WHERE name = 'idx_events_session_id'").get()).toBeTruthy();
     check.close();
   });
+
+  it("adds queue_updated (plan 35) to a database that predates it", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-events-mig-q-"));
+    dirs.push(dir);
+    const file = path.join(dir, "relay.db");
+    const db1 = createDatabase(file);
+    const session = db1.createSession({ repoName: "alpha" });
+    const first = db1.appendEvent({ sessionId: session.id, type: "assistant_delta", payload: { delta: "ok" } });
+    db1.close();
+    const raw = new Database(file);
+    const sql = (raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'events'").get() as { sql: string }).sql;
+    raw.pragma("foreign_keys = OFF");
+    raw.exec(`
+      CREATE TABLE events_old (${sql.slice(sql.indexOf("(") + 1, sql.lastIndexOf(")")).replace(",\n      'queue_updated'", "")});
+      INSERT INTO events_old SELECT * FROM events;
+      DROP TABLE events;
+      ALTER TABLE events_old RENAME TO events;
+    `);
+    expect((raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'events'").get() as { sql: string }).sql).not.toContain(
+      "queue_updated"
+    );
+    raw.close();
+
+    const db2 = createDatabase(file);
+    try {
+      const queued = db2.appendEvent({ sessionId: session.id, type: "queue_updated", payload: { queue: [] } });
+      expect(queued.id).toBeGreaterThan(first.id);
+    } finally {
+      db2.close();
+    }
+  });
 });

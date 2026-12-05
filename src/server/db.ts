@@ -28,6 +28,7 @@ import {
   type ListNotificationsResponse,
   type MessageAttachmentMimeType,
   type MessageAttachmentRecord,
+  type QueuedMessage,
   type NotificationKind,
   type NotificationRecord,
   type NotificationStatus,
@@ -427,6 +428,12 @@ export interface RelayDatabase {
   sumTurnUsageSince(providerId: string, sinceIso: string): { totalTokens: number; turns: number };
   setRelaySetting(key: string, value: string): void;
   addMessage(input: AddMessageInput): ChatMessage;
+  addQueuedMessage(input: { sessionId: string; content: string; attachmentIds: string[] }): QueuedMessage;
+  listQueuedMessages(sessionId: string): QueuedMessage[];
+  /** Drops a queued message and returns it (its attachments stay unbound). */
+  removeQueuedMessage(sessionId: string, queuedId: string): QueuedMessage | null;
+  /** Turns a queued message into a real user message, in one transaction. */
+  promoteQueuedMessage(sessionId: string, queuedId: string): ChatMessage | null;
   createPendingAttachment(input: CreatePendingAttachmentInput): MessageAttachmentRecord;
   getAttachment(sessionId: string, attachmentId: string): StoredMessageAttachment | null;
   listPendingAttachments(sessionId: string): MessageAttachmentRecord[];
@@ -673,6 +680,14 @@ const SESSIONS_TABLE_SQL = `
   auto_brief INTEGER NOT NULL DEFAULT 0
 `;
 
+interface QueuedMessageRow {
+  id: string;
+  session_id: string;
+  content: string;
+  attachment_ids_json: string;
+  created_at: string;
+}
+
 const EVENTS_TABLE_SQL = `
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -694,6 +709,7 @@ const EVENTS_TABLE_SQL = `
       'session_info_update',
       'artifact_saved',
       'session_reverted',
+      'queue_updated',
       'turn_done',
       'turn_error',
       'turn_cancelled',
@@ -998,6 +1014,17 @@ const AUXILIARY_TABLES_SQL = `
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   );
+
+  -- Plan 35: messages sent while a turn runs. They start one by one once it finishes.
+  -- Their image attachments stay unbound (message_id NULL) until the message starts.
+  CREATE TABLE IF NOT EXISTS queued_messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    attachment_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_queued_messages_session ON queued_messages(session_id, created_at);
 
   -- Plan 20: work to pick up after a relay restart. 'resume' = a turn the shutdown interrupted;
   -- 'message' = a message sent while the relay was draining.
@@ -2055,7 +2082,10 @@ const CURRENT_SCHEMA_VERSION = "11";
  * columns such as `agent_session_id`.
  */
 function ensureEventsTableTypes(db: Database.Database): void {
-  if (!tableExists(db, "events") || eventsTableAllows(db, "agent_session_opened")) {
+  if (
+    !tableExists(db, "events") ||
+    (eventsTableAllows(db, "agent_session_opened") && eventsTableAllows(db, "queue_updated"))
+  ) {
     return;
   }
   db.pragma("foreign_keys = OFF");
@@ -2828,6 +2858,51 @@ export function createDatabase(dbPath: string): RelayDatabase {
     WHERE session_id = ? AND message_id = ?
     ORDER BY created_at ASC, rowid ASC
   `);
+  const insertQueuedStmt = db.prepare(`
+    INSERT INTO queued_messages (id, session_id, content, attachment_ids_json, created_at)
+    VALUES (?, ?, ?, ?, ?)
+  `);
+  const listQueuedStmt = db.prepare(`
+    SELECT id, session_id, content, attachment_ids_json, created_at
+    FROM queued_messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC
+  `);
+  const getQueuedStmt = db.prepare(`
+    SELECT id, session_id, content, attachment_ids_json, created_at
+    FROM queued_messages WHERE id = ? AND session_id = ?
+  `);
+  const deleteQueuedStmt = db.prepare(`DELETE FROM queued_messages WHERE id = ? AND session_id = ?`);
+  const hydrateQueued = (row: QueuedMessageRow): QueuedMessage => {
+    let ids: string[] = [];
+    try {
+      const parsed: unknown = JSON.parse(row.attachment_ids_json);
+      ids = Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : [];
+    } catch {
+      ids = [];
+    }
+    const attachments: MessageAttachmentRecord[] = [];
+    for (const id of ids) {
+      const att = getAttachmentStmt.get(id, row.session_id) as MessageAttachmentRow | undefined;
+      if (att) {
+        attachments.push(mapAttachmentRow(att).record);
+      }
+    }
+    return {
+      id: row.id,
+      sessionId: row.session_id,
+      content: row.content,
+      attachments,
+      createdAt: row.created_at
+    };
+  };
+  const queuedAttachmentIds = (sessionId: string): Set<string> => {
+    const ids = new Set<string>();
+    for (const row of listQueuedStmt.all(sessionId) as QueuedMessageRow[]) {
+      for (const att of hydrateQueued(row).attachments) {
+        ids.add(att.id);
+      }
+    }
+    return ids;
+  };
   const listPendingAttachmentsStmt = db.prepare(`
     SELECT id, session_id, message_id, filename, stored_name, mime_type, size_bytes, sha256, created_at
     FROM message_attachments
@@ -3851,9 +3926,13 @@ export function createDatabase(dbPath: string): RelayDatabase {
         mapQuestionRow
       );
       const usageSummary = buildSessionUsageSummary(sessionId);
+      const queuedIds = queuedAttachmentIds(sessionId);
       const pendingAttachments = (
         listPendingAttachmentsStmt.all(sessionId) as MessageAttachmentRow[]
-      ).map((attRow) => mapAttachmentRow(attRow).record);
+      )
+        .map((attRow) => mapAttachmentRow(attRow).record)
+        .filter((record) => !queuedIds.has(record.id));
+      const queuedMessages = (listQueuedStmt.all(sessionId) as QueuedMessageRow[]).map(hydrateQueued);
 
       return {
         session: mapSessionRow(row),
@@ -3870,6 +3949,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
         ...(beforeMessageId || !activeTurnText ? {} : { activeTurnText }),
         lastTurnError,
         pendingAttachments,
+        queuedMessages,
         ...(isPaginated ? { hasMoreMessages, totalMessageCount } : {})
       };
     },
@@ -4256,6 +4336,55 @@ export function createDatabase(dbPath: string): RelayDatabase {
     addMessage(input: AddMessageInput): ChatMessage {
       return addMessageTx(input);
     },
+    addQueuedMessage(input) {
+      const ids = Array.from(new Set(input.attachmentIds));
+      if (ids.length > MAX_IMAGES_PER_MESSAGE) {
+        throw new Error(
+          `A single message cannot include more than ${MAX_IMAGES_PER_MESSAGE} image attachments`
+        );
+      }
+      const alreadyQueued = queuedAttachmentIds(input.sessionId);
+      for (const id of ids) {
+        const att = getAttachmentStmt.get(id, input.sessionId) as MessageAttachmentRow | undefined;
+        if (!att) {
+          throw new Error(`Attachment "${id}" was not found for this session`);
+        }
+        if (att.message_id !== null || alreadyQueued.has(id)) {
+          throw new Error(`Attachment "${id}" is already attached to a message`);
+        }
+      }
+      const id = randomUUID();
+      insertQueuedStmt.run(id, input.sessionId, input.content, JSON.stringify(ids), new Date().toISOString());
+      return hydrateQueued(getQueuedStmt.get(id, input.sessionId) as QueuedMessageRow);
+    },
+    listQueuedMessages(sessionId) {
+      return (listQueuedStmt.all(sessionId) as QueuedMessageRow[]).map(hydrateQueued);
+    },
+    removeQueuedMessage(sessionId, queuedId) {
+      const row = getQueuedStmt.get(queuedId, sessionId) as QueuedMessageRow | undefined;
+      if (!row) {
+        return null;
+      }
+      const item = hydrateQueued(row);
+      deleteQueuedStmt.run(queuedId, sessionId);
+      return item;
+    },
+    promoteQueuedMessage(sessionId, queuedId) {
+      return db.transaction((): ChatMessage | null => {
+        const row = getQueuedStmt.get(queuedId, sessionId) as QueuedMessageRow | undefined;
+        if (!row) {
+          return null;
+        }
+        const item = hydrateQueued(row);
+        deleteQueuedStmt.run(queuedId, sessionId);
+        return addMessageTx({
+          sessionId,
+          role: "user",
+          content: item.content,
+          ...(item.attachments.length > 0 ? { attachmentIds: item.attachments.map((a) => a.id) } : {})
+        });
+      })();
+    },
     createPendingAttachment(input: CreatePendingAttachmentInput): MessageAttachmentRecord {
       const id = input.id ?? randomUUID();
       const createdAt = input.createdAt ?? new Date().toISOString();
@@ -4280,7 +4409,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     listPendingAttachments(sessionId: string): MessageAttachmentRecord[] {
       const rows = listPendingAttachmentsStmt.all(sessionId) as MessageAttachmentRow[];
-      return rows.map((row) => mapAttachmentRow(row).record);
+      const queuedIds = queuedAttachmentIds(sessionId);
+      return rows.map((row) => mapAttachmentRow(row).record).filter((r) => !queuedIds.has(r.id));
     },
     findAttachmentBySha256(sessionId: string, sha256: string): StoredMessageAttachment | null {
       const row = findAttachmentBySha256Stmt.get(sessionId, sha256) as
