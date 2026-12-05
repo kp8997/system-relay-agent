@@ -10,6 +10,7 @@ import { IconButton } from "./IconButton.js";
 import { BrainIcon, RotateCcwIcon, Undo2Icon } from "./icons.js";
 import { ThoughtBlock } from "./InteractiveCards.js";
 import { MarkdownContent } from "./MarkdownContent.js";
+import { useImageGallery } from "./sessionImageGallery.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
 
 const INTERRUPTION_NOTES: Record<TurnInterruption, string> = {
@@ -100,12 +101,10 @@ export const MessageTurnItem = memo(function MessageTurnItem({
   onRevert,
   onSaveToBrain
 }: MessageTurnItemProps) {
-  const [lightboxAttachment, setLightboxAttachment] = useState<MessageAttachmentRecord | null>(
-    null
-  );
+  const gallery = useImageGallery();
   const [confirmingRevert, setConfirmingRevert] = useState(false);
 
-  const handleDownloadAttachment = useCallback((attachment: MessageAttachmentRecord) => {
+  const handleDownloadAttachment = useCallback((attachment: Pick<MessageAttachmentRecord, "url" | "filename">) => {
     const link = document.createElement("a");
     link.href = attachment.url;
     link.download = attachment.filename;
@@ -141,7 +140,11 @@ export const MessageTurnItem = memo(function MessageTurnItem({
                     key={att.id}
                     type="button"
                     aria-label={`Inspect image ${att.filename}`}
-                    onClick={() => setLightboxAttachment(att)}
+                    data-gallery-src={att.url}
+                    data-gallery-alt={att.filename}
+                    onClick={(event) =>
+                      gallery.open({ src: att.url, alt: att.filename }, event.currentTarget)
+                    }
                     className="group relative overflow-hidden rounded-xl border border-zinc-700/80 bg-zinc-950 transition hover:border-sky-400/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 cursor-zoom-in"
                   >
                     <img
@@ -230,20 +233,21 @@ export const MessageTurnItem = memo(function MessageTurnItem({
             </div>
           )}
         </div>
-        {lightboxAttachment && (
+        {gallery.current && (
           <Suspense fallback={null}>
             <LazyMediaLightbox
               open
-              onClose={() => setLightboxAttachment(null)}
-              title={lightboxAttachment.filename}
-              ariaLabel={`Image preview: ${lightboxAttachment.filename}`}
-              media={{
-                kind: "image",
-                src: lightboxAttachment.url,
-                alt: lightboxAttachment.filename
-              }}
-              onDownload={() => handleDownloadAttachment(lightboxAttachment)}
+              onClose={gallery.close}
+              title={gallery.current.alt}
+              ariaLabel={`Image preview: ${gallery.current.alt}`}
+              media={{ kind: "image", src: gallery.current.src, alt: gallery.current.alt }}
+              onDownload={() =>
+                handleDownloadAttachment({ url: gallery.current!.src, filename: gallery.current!.alt })
+              }
               downloadLabel="Download image"
+              onPrev={gallery.prev}
+              onNext={gallery.next}
+              position={gallery.position}
             />
           </Suspense>
         )}

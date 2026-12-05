@@ -3859,7 +3859,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
               onScroll={handleScroll}
               className="mx-auto min-h-0 w-full max-w-3xl flex-1 overflow-y-auto pr-1"
             >
-              <div ref={contentRef} className="flex min-h-full flex-col gap-4">
+              <div ref={contentRef} data-session-images className="flex min-h-full flex-col gap-4">
                 {hasMoreMessages && (
                   <div className="flex justify-center">
                     <button
