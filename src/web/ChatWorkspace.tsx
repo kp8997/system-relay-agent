@@ -3823,6 +3823,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
               >
                 <WorkspaceEditorView
                   repoName={activeSession.repoName}
+                  attachedResources={activeSession.attachedResources}
                   isTurnActive={isSending}
                   refreshToken={gitRefreshToken}
                   target={editorTarget}

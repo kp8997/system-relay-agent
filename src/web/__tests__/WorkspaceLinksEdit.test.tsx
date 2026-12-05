@@ -269,3 +269,23 @@ describe("ExplorerPanel explicit Edit toggle & Save flow (#40)", () => {
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
   });
 });
+
+import { attachedResourceFallbacks as __fallbacks } from "../workspaceLinks.js";
+import { describe as __d, expect as __e, it as __i } from "vitest";
+
+__d("attachedResourceFallbacks", () => {
+  __i("maps a relative path into attached context directories only", () => {
+    __e(
+      __fallbacks(
+        [
+          { zone: "context", path: "employment hero/employment-hero", kind: "directory" },
+          { zone: "repos", path: "x" },
+          { zone: "context", path: "one.md", kind: "file" }
+        ],
+        "app/models/concerns/approvable.rb"
+      )
+    ).toEqual([
+      { zone: "context", path: "employment hero/employment-hero/app/models/concerns/approvable.rb" }
+    ]);
+  });
+});
