@@ -1,6 +1,7 @@
 import { createContext, isValidElement, lazy, type ReactNode, Suspense, useContext, useMemo, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { useImageGallery, type GalleryImage } from "./sessionImageGallery.js";
 import { parseRelayQuestionJson, RELAY_QUESTION_LANGUAGE } from "./questionDetection.js";
 import {
   type ExplorerFileTarget,
@@ -49,7 +50,7 @@ interface LightboxVideoTarget {
   filename: string;
 }
 
-const ImageLightboxContext = createContext<((target: LightboxImageTarget) => void) | null>(null);
+const ImageLightboxContext = createContext<((target: LightboxImageTarget, trigger: Element) => void) | null>(null);
 const VideoLightboxContext = createContext<((target: LightboxVideoTarget) => void) | null>(null);
 
 function downloadImage(src: string, filename: string) {
@@ -143,7 +144,9 @@ function MarkdownImageRenderer({ src, alt }: { src?: string; alt?: string }) {
     <button
       type="button"
       aria-label={cleanAlt ? `Inspect image ${cleanAlt}` : "Inspect image"}
-      onClick={() => onOpenImage?.({ src, alt: cleanAlt })}
+      data-gallery-src={src}
+      data-gallery-alt={cleanAlt}
+      onClick={(event) => onOpenImage?.({ src, alt: cleanAlt }, event.currentTarget)}
       className="group my-2 block max-w-full cursor-zoom-in overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 p-0 text-left transition hover:border-sky-400/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
     >
       <img
@@ -506,7 +509,8 @@ export function MarkdownContent({
   activeRepoName = null,
   onOpenExplorerFile
 }: MarkdownContentProps) {
-  const [lightboxImage, setLightboxImage] = useState<LightboxImageTarget | null>(null);
+  const gallery = useImageGallery();
+  const lightboxImage: GalleryImage | null = gallery.current;
   const [lightboxVideo, setLightboxVideo] = useState<LightboxVideoTarget | null>(null);
   const prepared = useMemo(() => prepareMathContent(content), [content]);
   const explorerLinkCtx = useMemo(
@@ -527,7 +531,7 @@ export function MarkdownContent({
   return (
     <StreamingMarkdownContext.Provider value={isStreaming}>
       <ExplorerLinkContext.Provider value={explorerLinkCtx}>
-        <ImageLightboxContext.Provider value={setLightboxImage}>
+        <ImageLightboxContext.Provider value={gallery.open}>
           <VideoLightboxContext.Provider value={setLightboxVideo}>
             <div className="min-w-0 break-words">
               {prepared.hasMath ? (
@@ -546,7 +550,10 @@ export function MarkdownContent({
               <Suspense fallback={null}>
                 <LazyMediaLightbox
                   open
-                  onClose={() => setLightboxImage(null)}
+                  onClose={gallery.close}
+                  onPrev={gallery.prev}
+                  onNext={gallery.next}
+                  position={gallery.position}
                   title={lightboxImage.alt || "Image preview"}
                   ariaLabel={
                     lightboxImage.alt ? `Image preview: ${lightboxImage.alt}` : "Image preview"

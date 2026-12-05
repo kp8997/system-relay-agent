@@ -9,7 +9,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { IconButton } from "./IconButton.js";
-import { CheckIcon, CopyIcon, DownloadIcon, XIcon, ZoomInIcon, ZoomOutIcon } from "./icons.js";
+import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, DownloadIcon, XIcon, ZoomInIcon, ZoomOutIcon } from "./icons.js";
 import { isEditableTarget, useEscapeLayer } from "./keyboardLayers.js";
 
 export type MediaLightboxMedia =
@@ -26,6 +26,11 @@ export interface MediaLightboxProps {
   copied?: boolean;
   onDownload?: () => void;
   downloadLabel?: string;
+  /** Step to the previous/next image of the session; omit when at the edge. */
+  onPrev?: () => void;
+  onNext?: () => void;
+  /** Shown as "2 / 5" when the lightbox is part of a multi-image gallery. */
+  position?: { index: number; total: number } | null;
 }
 
 const MIN_ZOOM = 0.25;
@@ -146,7 +151,10 @@ export function MediaLightbox({
   onCopy,
   copied = false,
   onDownload,
-  downloadLabel = "Download"
+  downloadLabel = "Download",
+  onPrev,
+  onNext,
+  position = null
 }: MediaLightboxProps) {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -227,11 +235,17 @@ export function MediaLightbox({
       } else if (event.key === "0") {
         event.preventDefault();
         resetView();
+      } else if (event.key === "ArrowLeft" && onPrev) {
+        event.preventDefault();
+        onPrev();
+      } else if (event.key === "ArrowRight" && onNext) {
+        event.preventDefault();
+        onNext();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, zoomIn, zoomOut, resetView]);
+  }, [open, zoomIn, zoomOut, resetView, onPrev, onNext]);
 
   const handlePointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -374,6 +388,7 @@ export function MediaLightbox({
         onClick={(event) => event.stopPropagation()}
       >
         <div className="pointer-events-auto max-w-[65%] truncate rounded-full border border-zinc-700/80 bg-zinc-900/90 px-3.5 py-1.5 font-mono text-xs text-zinc-200 shadow-lg backdrop-blur">
+          {position ? `${position.index + 1}/${position.total} · ` : ""}
           {title} ({percent}%)
         </div>
 
@@ -460,6 +475,34 @@ export function MediaLightbox({
           </div>
         </div>
       </div>
+
+      {position && (
+        <>
+          {(["prev", "next"] as const).map((dir) => {
+            const handler = dir === "prev" ? onPrev : onNext;
+            return (
+              <button
+                key={dir}
+                type="button"
+                aria-label={dir === "prev" ? "Previous image" : "Next image"}
+                title={dir === "prev" ? "Previous (←)" : "Next (→)"}
+                disabled={!handler}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  handler?.();
+                }}
+                className={`fixed top-1/2 z-30 flex h-11 w-11 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-zinc-700/80 bg-zinc-900/95 text-zinc-200 shadow-xl backdrop-blur-md transition hover:bg-zinc-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-30 ${
+                  dir === "prev"
+                    ? "left-[max(0.5rem,env(safe-area-inset-left))] sm:left-5"
+                    : "right-[max(0.5rem,env(safe-area-inset-right))] sm:right-5"
+                }`}
+              >
+                {dir === "prev" ? <ChevronLeftIcon className="h-5 w-5" /> : <ChevronRightIcon className="h-5 w-5" />}
+              </button>
+            );
+          })}
+        </>
+      )}
 
       {/* Floating bottom zoom pill */}
       <div
