@@ -257,3 +257,29 @@ export function parseInlineFileToken(
     ...(lineEnd !== undefined ? { lineEnd } : {})
   };
 }
+
+/**
+ * Chat links often use repo-relative paths (`app/models/foo.rb`) that belong to an attached
+ * read-only directory rather than the active repo. Returns candidate fetches to try, in order.
+ */
+export function attachedResourceFallbacks(
+  resources: readonly { zone: ResourceZone; path: string; kind?: string }[],
+  relPath: string
+): { zone: ResourceZone; path: string }[] {
+  const rel = relPath.replace(/^\/+/, "");
+  if (!rel) {
+    return [];
+  }
+  const out: { zone: ResourceZone; path: string }[] = [];
+  for (const res of resources) {
+    if (res.zone === "repos" || res.kind === "file") {
+      continue;
+    }
+    const base = res.path.replace(/\/+$/g, "");
+    const path = base ? `${base}/${rel}` : rel;
+    if (!out.some((c) => c.zone === res.zone && c.path === path)) {
+      out.push({ zone: res.zone, path });
+    }
+  }
+  return out;
+}

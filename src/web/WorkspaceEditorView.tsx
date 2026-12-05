@@ -17,7 +17,7 @@ import { type DiffLayoutMode, GitDiffBody } from "./gitDiffUtils.js";
 import { IconButton } from "./IconButton.js";
 import { TerminalIcon, XIcon } from "./icons.js";
 import { MarkdownContent } from "./MarkdownContent.js";
-import type { ExplorerFileTarget } from "./workspaceLinks.js";
+import { attachedResourceFallbacks, type ExplorerFileTarget } from "./workspaceLinks.js";
 
 const CodeMirrorViewer = lazy(() =>
   import("./CodeMirrorViewer.js").then((mod) => ({ default: mod.CodeMirrorViewer }))
@@ -40,6 +40,7 @@ export interface WorkspaceEditorTarget {
 
 export interface WorkspaceEditorViewProps {
   repoName: string | null;
+  attachedResources?: AttachedResource[];
   isTurnActive?: boolean;
   refreshToken?: number;
   target: WorkspaceEditorTarget | null;
@@ -94,6 +95,7 @@ function formatBytes(bytes: number): string {
  */
 export function WorkspaceEditorView({
   repoName,
+  attachedResources = [],
   isTurnActive = false,
   refreshToken = 0,
   target,
@@ -145,7 +147,21 @@ export function WorkspaceEditorView({
                   : req.path
               );
         } catch (fileErr) {
-          if (requestedMode === "diff" && isPrimaryRepo) {
+          // Relative chat links may point into an attached read-only directory.
+          let resolved: ExplorerFileResponse | null = null;
+          if (requestedMode !== "diff" && (isPrimaryRepo || req.zone === "context")) {
+            for (const cand of attachedResourceFallbacks(attachedResources, req.path)) {
+              try {
+                resolved = await fetchResourceFile(cand.zone, cand.path);
+                break;
+              } catch {
+                // try next candidate
+              }
+            }
+          }
+          if (resolved) {
+            file = resolved;
+          } else if (requestedMode === "diff" && isPrimaryRepo) {
             file = {
               zone: "repos",
               repoName,
@@ -206,7 +222,7 @@ export function WorkspaceEditorView({
         setLoadingFile(false);
       }
     },
-    [repoName, onFileNotFound]
+    [repoName, attachedResources, onFileNotFound]
   );
 
   // Reset open tabs when switching session repositories
