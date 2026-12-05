@@ -741,6 +741,7 @@ export type SessionEventType =
   | "session_info_update"
   | "artifact_saved"
   | "session_reverted"
+  | "queue_updated"
   | "turn_done"
   | "turn_error"
   | "turn_cancelled"
@@ -804,6 +805,8 @@ export interface SessionEventPayloadMap {
     reason: "revert" | "retry";
     retryingMessageId?: string;
   };
+  /** The session's whole message queue after any change (add, remove, start). */
+  queue_updated: { queue: QueuedMessage[] };
   turn_done: { message: ChatMessage; usage?: TurnUsageRecord };
   /** `message`: what the agent had written before the error, when it wrote anything. */
   turn_error: { error: string; message?: ChatMessage };
@@ -925,6 +928,8 @@ export interface GetSessionResponse {
   activeTurnText?: string;
   lastTurnError?: string | null;
   pendingAttachments?: MessageAttachmentRecord[];
+  /** Messages sent while a turn was running; they start one by one when it finishes. */
+  queuedMessages?: QueuedMessage[];
   hasMoreMessages?: boolean;
   totalMessageCount?: number;
   /**
@@ -946,6 +951,26 @@ export interface RevertMessageResponse {
   removedMessageIds: string[];
   restoredContent: string;
   restoredAttachments: MessageAttachmentRecord[];
+}
+
+/** A message waiting for the running turn to finish (shown in the chat as "Queued"). */
+export interface QueuedMessage {
+  id: string;
+  sessionId: string;
+  content: string;
+  attachments: MessageAttachmentRecord[];
+  createdAt: string;
+}
+
+export interface QueueMessageResponse {
+  queuedMessage: QueuedMessage;
+  queue: QueuedMessage[];
+}
+
+/** Removing a queued message hands it back so the client can restore it into the composer. */
+export interface RemoveQueuedMessageResponse {
+  removed: QueuedMessage;
+  queue: QueuedMessage[];
 }
 
 export interface SendMessageRequest {

@@ -93,6 +93,8 @@ import type {
   SaveNoteResponse,
   SaveRepoFileRequest,
   SaveRepoFileResponse,
+  QueueMessageResponse,
+  RemoveQueuedMessageResponse,
   SendMessageResponse,
   SessionEvent,
   SessionRecord,
@@ -879,6 +881,44 @@ export async function sendSessionMessage(
       body: JSON.stringify(payload)
     },
     "Failed to send message"
+  );
+}
+
+/** Queues a message behind the running turn; it starts by itself when the turn finishes. */
+export async function queueSessionMessage(
+  sessionId: string,
+  content: string,
+  attachmentIds?: string[]
+): Promise<QueueMessageResponse> {
+  const payload =
+    attachmentIds && attachmentIds.length > 0 ? { content, attachmentIds } : { content };
+  return await requestJson<QueueMessageResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/queue`,
+    { method: "POST", body: JSON.stringify(payload) },
+    "Failed to queue message"
+  );
+}
+
+/** `discard` also deletes the message's images; otherwise they come back as composer drafts. */
+export async function removeQueuedMessage(
+  sessionId: string,
+  queuedId: string,
+  options: { discard?: boolean } = {}
+): Promise<RemoveQueuedMessageResponse> {
+  return await requestJson<RemoveQueuedMessageResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(queuedId)}${
+      options.discard ? "?discard=1" : ""
+    }`,
+    { method: "DELETE" },
+    "Failed to remove queued message"
+  );
+}
+
+export async function sendQueuedMessageNow(sessionId: string, queuedId: string): Promise<void> {
+  await requestJson<{ started: boolean }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(queuedId)}/send`,
+    { method: "POST" },
+    "Failed to start queued message"
   );
 }
 
