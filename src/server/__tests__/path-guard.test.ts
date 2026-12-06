@@ -461,9 +461,14 @@ describe("agent worktrees under .worktrees/", () => {
     );
   });
 
-  it("does not open .worktrees in attached folders", () => {
+  it("keeps .worktrees in attached folders read-only and its secrets unreadable", () => {
     const { scope } = setup();
-    expect(() => assertPathWithinScope("/workspace/context/team-a/.worktrees/x", "read", scope)).toThrow(
+    // Reading a non-secret hidden folder in a read-only mount is fine (plan: secrets list).
+    expect(() => assertPathWithinScope("/workspace/context/team-a/.worktrees/x", "read", scope)).not.toThrow();
+    expect(() => assertPathWithinScope("/workspace/context/team-a/.worktrees/x/a.ts", "write", scope)).toThrow(
+      PathGuardError
+    );
+    expect(() => assertPathWithinScope("/workspace/context/team-a/.worktrees/x/.git", "read", scope)).toThrow(
       PathGuardError
     );
   });
@@ -641,3 +646,141 @@ describe("relay-ctl Path Guard classification (plan 28)", () => {
   });
 });
 
+
+describe("reading hidden paths: allowed unless they hold secrets or agent config", () => {
+  function setup() {
+    const { roots } = createWorkspaceFixtures();
+    const repo = path.join(roots.reposRoot, "app-a");
+    for (const dir of [".github/workflows", ".relay", ".gemini", ".claude", ".cursor", ".agents", ".vscode", ".aider.tags.cache.v3"]) {
+      fs.mkdirSync(path.join(repo, dir), { recursive: true });
+    }
+    const scope: SessionPathScope = {
+      roots,
+      repoName: "app-a",
+      attachedResources: [{ zone: "context", path: "team-a", kind: "directory" }]
+    };
+    return { scope };
+  }
+  const readTool = (file: string) => ({ toolCall: { kind: "read", title: "Read", rawInput: { file_path: file } } });
+
+  it("lets agents read config files that aren't secret", () => {
+    const { scope } = setup();
+    for (const file of [
+      ".github/workflows/ci.yml",
+      ".gitignore",
+      ".gitattributes",
+      ".env.example",
+      ".env.sample",
+      ".nvmrc",
+      ".relay/services.json",
+      ".vscode/settings.json",
+      ".worktrees/feat/.github/workflows/ci.yml"
+    ]) {
+      expect(classifyPermissionRequest(readTool(`/workspace/repos/app-a/${file}`), scope).action, file).toBe("allow");
+    }
+  });
+
+  it("refuses secrets, git internals and coding agents' config (agy, Claude, Cursor, MCP)", () => {
+    const { scope } = setup();
+    for (const file of [
+      ".env",
+      ".env.local",
+      ".env.production",
+      ".envrc",
+      ".dev.vars",
+      ".git/config",
+      ".git-credentials",
+      ".npmrc",
+      ".yarnrc.yml",
+      ".netrc",
+      ".ssh/id_ed25519",
+      ".aws/credentials",
+      ".docker/config.json",
+      ".config/gcloud/credentials.db",
+      ".gemini/settings.json",
+      ".gemini/antigravity/mcp_config.json",
+      ".agy/config.json",
+      ".claude/settings.local.json",
+      ".cursor/mcp.json",
+      ".agents/skills/x.md",
+      ".codex/config.toml",
+      ".mcp.json",
+      ".vscode/mcp.json",
+      ".aider.tags.cache.v3/cache.db",
+      ".worktrees/feat/.env",
+      ".worktrees/feat/.git"
+    ]) {
+      expect(classifyPermissionRequest(readTool(`/workspace/repos/app-a/${file}`), scope).action, file).toBe("auto_deny");
+    }
+    // Same list in attached context.
+    expect(classifyPermissionRequest(readTool("/workspace/context/team-a/.env.local"), scope).action).toBe("auto_deny");
+  });
+
+  it("matches names case-insensitively", () => {
+    const { scope } = setup();
+    expect(classifyPermissionRequest(readTool("/workspace/repos/app-a/.ENV"), scope).action).toBe("auto_deny");
+    expect(classifyPermissionRequest(readTool("/workspace/repos/app-a/.Gemini/settings.json"), scope).action).toBe("auto_deny");
+  });
+
+  it("still refuses writes to any hidden path in the repo", () => {
+    const { scope } = setup();
+    for (const file of [".github/workflows/ci.yml", ".gitignore", ".relay/services.json"]) {
+      expect(() => assertPathWithinScope(`/workspace/repos/app-a/${file}`, "write", scope), file).toThrow(PathGuardError);
+    }
+  });
+});
+
+describe("shell commands on read-only mounts", () => {
+  function setup() {
+    const { roots } = createWorkspaceFixtures();
+    fs.mkdirSync(path.join(roots.contextRoot, "team-b"), { recursive: true });
+    const scope: SessionPathScope = {
+      roots,
+      repoName: "app-a",
+      attachedResources: [
+        { zone: "context", path: "team-a", kind: "directory" },
+        { zone: "repos", path: "app-b", kind: "directory" }
+      ]
+    };
+    return { scope };
+  }
+  const bash = (command: string) => ({ toolCall: { kind: "execute", title: "Bash", rawInput: { command } } });
+
+  it("lets ls, grep and cat read attached context and attached repos", () => {
+    const { scope } = setup();
+    for (const command of [
+      "ls /workspace/context/team-a",
+      "grep -rn guide /workspace/context/team-a/patterns",
+      "cat /workspace/repos/app-b/secret.txt",
+      "cd /workspace/repos/app-a && diff src/a.ts /workspace/context/team-a/patterns/guide.md"
+    ]) {
+      expect(classifyPermissionRequest(bash(command), scope).action, command).toBe("prompt");
+    }
+  });
+
+  it("still refuses what the session can't read", () => {
+    const { scope } = setup();
+    for (const command of [
+      "ls /workspace/context/team-b",
+      "cat /workspace/context/team-a/.env.local",
+      "ls /workspace/context",
+      "ls /workspace/repos"
+    ]) {
+      expect(classifyPermissionRequest(bash(command), scope).action, command).toBe("auto_deny");
+    }
+  });
+
+  it("keeps hidden paths in the active repo (mounted read-write) refused for shell commands", () => {
+    const { scope } = setup();
+    expect(classifyPermissionRequest(bash("cat /workspace/repos/app-a/.github/workflows/ci.yml"), scope).action).toBe(
+      "auto_deny"
+    );
+    expect(classifyPermissionRequest(bash("rm -rf /workspace/repos/app-a/.git/hooks"), scope).action).toBe("auto_deny");
+  });
+
+  it("does not let the file tools write into a read-only mount", () => {
+    const { scope } = setup();
+    const write = { toolCall: { kind: "edit", title: "Write", rawInput: { file_path: "/workspace/context/team-a/x.md" } } };
+    expect(classifyPermissionRequest(write, scope).action).toBe("auto_deny");
+  });
+});
