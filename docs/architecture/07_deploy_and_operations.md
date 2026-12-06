@@ -123,7 +123,9 @@ file, the relay treats it as untrusted:
 - Each new content hash needs your approval. The build runs in the background with no build
   context (`docker build -`, 20-minute limit). The session keeps the last ready image until then.
 - The tag includes the base image id, so a deploy that rebuilds the sandbox rebuilds repo images
-  on the next session, with no new prompt.
+  on the next session, with no new prompt. Once the new image is ready, the relay asks Docker for
+  that repo's other `system-relay-repo-…` tags and removes them (an image a container still uses
+  is skipped until a later cleanup).
 - The same run flags (read-only root, no capabilities, internal network, limits) apply.
 
 ## Where in the code
@@ -131,7 +133,7 @@ file, the relay treats it as untrusted:
 - Workflows: `.github/workflows/ci.yml`, `.github/workflows/deploy.yml`, `.github/workflows/sandbox-image.yml`
 - Images: `docker/relay.Dockerfile`, `docker/proxy.Dockerfile`, `docker/sandbox.Dockerfile`
 - Host and deploy: `deploy/bootstrap-host.sh`, `deploy/deploy-compose.sh`, `deploy/docker-compose.prod.yml`,
-  `deploy/.env.production.example`, `deploy/README.md` (setup steps; some details are older than the scripts)
+  `deploy/.env.production.example`, `deploy/README.md` (setup steps)
 - Signals and drain timeout: `src/server/index.ts`; `drain`, `resumePendingTurns`, `recoverCrashedTurns`
   and `/api/health`, `/api/server-metrics` in `src/server/app.ts`; tasks in `src/server/taskRunner.ts`
 - Monitor: `src/server/serverMetrics.ts`, `src/web/MonitorView.tsx`; benchmark: `src/server/benchmark.ts`,

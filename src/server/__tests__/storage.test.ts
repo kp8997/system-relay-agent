@@ -403,6 +403,39 @@ describe("database every few hours (plan 26)", () => {
   });
 });
 
+describe("weekly restore test", () => {
+  // Fire the nightly timer once at 03:00 in `timeZone`, starting an hour before it.
+  async function nightlyRestoreTestQueued(startIso: string, timeZone: string): Promise<boolean> {
+    vi.useFakeTimers({ toFake: ["setInterval", "setTimeout", "clearInterval", "clearTimeout", "Date"] });
+    vi.setSystemTime(new Date(startIso));
+    try {
+      const db = openDb();
+      const service = createStorageService({
+        backend: "fs",
+        store: createFsObjectStore(tempDir()),
+        jobs: db.storageJobs,
+        backupHour: 3,
+        backupTimeZone: timeZone,
+        handlers: {}
+      });
+      service.start();
+      service.pause();
+      await vi.advanceTimersByTimeAsync(2 * 3_600_000);
+      service.stop();
+      return db.storageJobs.recent(100).some((job) => job.kind === "restore_test");
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it("decides 'Sunday' on the backup time zone's clock, not the server's", async () => {
+    // Sunday 03:00 in Kiritimati (UTC+14) is Saturday 13:00 UTC.
+    expect(await nightlyRestoreTestQueued("2026-12-05T12:00:00Z", "Pacific/Kiritimati")).toBe(true);
+    // Monday 03:00 in Singapore (UTC+8) is Sunday 19:00 UTC.
+    expect(await nightlyRestoreTestQueued("2026-12-06T18:00:00Z", "Asia/Singapore")).toBe(false);
+  });
+});
+
 describe("storage helpers", () => {
   it("schedules the next run at the backup hour, tomorrow once it has passed", () => {
     const from = new Date(2026, 10, 30, 2, 59);

@@ -10,7 +10,8 @@ import type {
 import {
   extractBrainEdges,
   isBrainNotePath,
-  parseBrainNote
+  parseBrainNote,
+  parseSessionRef
 } from "../brainNotes.js";
 import type { RelayDatabase } from "../db.js";
 import { stripHtmlComments } from "../prdTasks.js";
@@ -234,6 +235,15 @@ export async function indexDocumentIntoMemory(
       relType: c.relType,
       createdAt: doc.updatedAt
     }));
+
+    // Edges are only stored when both ends exist, and session messages are indexed later
+    // (debounced after the turn), so index the source session now if its message is missing.
+    for (const ref of parsed.frontmatter.derivedFrom) {
+      const sessionRef = parseSessionRef(ref);
+      if (sessionRef?.messageId && !(await ctx.memoryIndex.getItem(`msg:${sessionRef.messageId}`))) {
+        await indexSessionIntoMemory(ctx, sessionRef.sessionId);
+      }
+    }
 
     // Keep superseded targets updated too if referenced
     for (const oldRef of parsed.frontmatter.supersedes) {

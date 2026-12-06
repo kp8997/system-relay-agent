@@ -220,6 +220,12 @@ export interface BrainEdgeCandidate {
   relType: MemoryEdgeType;
 }
 
+/** Splits a `session:<sessionId>[#<messageId>]` derived_from ref. */
+export function parseSessionRef(ref: string): { sessionId: string; messageId: string | null } | null {
+  const match = /^session:([^#]+)(?:#(.+))?$/.exec(ref.trim());
+  return match ? { sessionId: match[1]!, messageId: match[2] ?? null } : null;
+}
+
 /**
  * Extracts normalized relationship edges from Brain frontmatter and inline `[[wikilinks]]`.
  * Note IDs are resolved by the caller/MemoryIndex when targets match file paths or slugs.
@@ -241,7 +247,9 @@ export function extractBrainEdges(
 
   for (const ref of frontmatter.derivedFrom) {
     if (ref.startsWith("session:")) {
-      push(`session:${ref.slice("session:".length)}`, "DERIVED_FROM");
+      // Sessions are indexed per message (`msg:<id>`); a bare `session:<id>` has no item.
+      const messageId = parseSessionRef(ref)?.messageId;
+      push(messageId ? `msg:${messageId}` : ref, "DERIVED_FROM");
     } else if (ref.startsWith("document:")) {
       push(`doc:${ref.slice("document:".length)}`, "DERIVED_FROM");
     } else if (ref.startsWith("artifact:")) {

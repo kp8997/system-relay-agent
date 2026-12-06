@@ -81,7 +81,8 @@ describe("repo image service", () => {
         if (failBuild) throw new Error("apt-get: 404");
         images.set(tag, `sha256:${tag}`);
       }),
-      remove: vi.fn(async (ref: string) => void images.delete(ref))
+      remove: vi.fn(async (ref: string) => void images.delete(ref)),
+      listTags: vi.fn(async (repository: string) => [...images.keys()].filter((ref) => ref.startsWith(`${repository}:`)))
     };
     let approval: RepoImageApproval | null = null;
     const requestApproval = vi.fn((): "asked" | "denied" => "asked");
@@ -155,6 +156,26 @@ describe("repo image service", () => {
     expect(requestApproval).not.toHaveBeenCalled();
   });
 
+  it("after a restart, removes this repo's images for an older base but no other image", async () => {
+    const { service, docker, images, approve } = setup();
+    approve(GOOD);
+    // Built by an earlier relay process, against the previous base image.
+    const stale = repoImageTag("alpha", contentHash(GOOD), "sha256:base0");
+    const otherRepo = repoImageTag("beta", contentHash(GOOD), "sha256:base0");
+    for (const ref of [stale, otherRepo, "system-relay-repo-alpha:hand-made", "ubuntu:24.04"]) {
+      images.set(ref, `sha256:${ref}`);
+    }
+    await service.prepare({ repoName: "alpha", sessionId: "s6" });
+    await service.idle();
+    const current = service.imageFor("alpha")!;
+    expect(current).not.toBe(stale);
+    expect(docker.remove).toHaveBeenCalledWith(stale);
+    expect(docker.remove).not.toHaveBeenCalledWith(current);
+    expect([...images.keys()].sort()).toEqual(
+      [BASE, current, otherRepo, "system-relay-repo-alpha:hand-made", "ubuntu:24.04"].sort()
+    );
+  });
+
   it("an invalid Dockerfile is never offered for approval or built", async () => {
     const { service, docker, requestApproval } = setup(`FROM ${BASE}\nCOPY . /x\n`);
     await service.prepare({ repoName: "alpha", sessionId: "s1" });
@@ -208,7 +229,8 @@ describe("repo images in the relay (plan 23 C)", () => {
     const docker: DockerImageOps = {
       imageId: async (ref) => images.get(ref) ?? null,
       build: vi.fn(async (tag: string) => void images.set(tag, "sha256:built")),
-      remove: async () => {}
+      remove: async () => {},
+      listTags: async () => []
     };
     const db = createDatabase(":memory:");
     const app = createRelayApp({

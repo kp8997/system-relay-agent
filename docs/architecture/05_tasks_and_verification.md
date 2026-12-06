@@ -48,7 +48,9 @@ stateDiagram-v2
 - **Locked while active.** A task that is queued, running, blocked, retrying, waiting or done can't be
   edited (`409`). Duplicate it to change it.
 - **Relay restart.** On boot, a task left `running` or `blocked` is resumed in its **same session**
-  with a "the relay restarted, continue" prompt, not started over.
+  with a "the relay restarted, continue" prompt, not started over. Resumes obey the same limits:
+  a task without a free slot, or whose repo is busy, waits at the front of the queue and still
+  resumes in its own session.
 
 ## What the agent is told
 

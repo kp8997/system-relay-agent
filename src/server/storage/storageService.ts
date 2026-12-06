@@ -143,6 +143,11 @@ export function nextRunAt(from: Date, hour: number, timeZone?: string | null): D
   throw new Error(`Could not schedule ${hour}:00 in ${timeZone}`);
 }
 
+/** The day of the week (0 = Sunday) at `at`: in `timeZone` when given, else in server time. */
+export function dayOfWeek(at: Date, timeZone?: string | null): number {
+  return timeZone ? new Date(at.getTime() + zoneOffsetMs(at, timeZone)).getUTCDay() : at.getDay();
+}
+
 function errorMessage(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
   return text.length > 500 ? `${text.slice(0, 499)}…` : text;
@@ -283,7 +288,7 @@ export function createStorageService(options: StorageServiceOptions): StorageSer
       for (const sessionId of options.archiveCandidates?.() ?? []) {
         enqueue("archive_session", { target: sessionId });
       }
-      if (now().getDay() === 0) {
+      if (dayOfWeek(now(), options.backupTimeZone) === 0) {
         enqueue("restore_test");
       }
     }

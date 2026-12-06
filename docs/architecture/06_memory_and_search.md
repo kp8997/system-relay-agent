@@ -54,7 +54,7 @@ flowchart LR
 | **Document library** | Files in `uploaded_documents/tasks/` (Markdown PRDs only) and `uploaded_documents/notes/` (`.md`, `.txt`, `.json`, `.yaml`, `.csv`, `.pdf`, `.docx`, images). Upload checks size, the library quota, magic bytes and path escapes. Text is extracted into the `documents` row and `documents_fts`. An image's caption becomes its searchable text. |
 | **Living notes** | `notes/` is its own git repo. Every save (`saveLivingNote`) writes the file, commits it, and upserts the `documents` row, so notes have history, diffs and revert. |
 | **Note images** | Stored once under `notes/_images/<sha256[:16]>.<ext>` and listed in an `images:` front-matter block. `_images/` is excluded from the notes git repo. Images are not indexed. |
-| **Second Brain notes** | Notes under `notes/brain/*.md` with front matter: `id`, `title`, `kind` (`til`, `decision`, `pattern`, `postmortem`, `reference`), `status` (`active` or `superseded`), `repos`, `tags`, `derived_from`, `supersedes`, `links`. `[[wikilinks]]` in the body become graph edges. |
+| **Second Brain notes** | Notes under `notes/brain/*.md` with front matter: `id`, `title`, `kind` (`til`, `decision`, `pattern`, `postmortem`, `reference`), `status` (`active` or `superseded`), `repos`, `tags`, `derived_from`, `supersedes`, `links`. `[[wikilinks]]` in the body become graph edges. A `derived_from` of `session:<id>#<messageId>` links to that message (agent proposals point at the session's latest message). |
 | **SQLite FTS5** | `documents_fts` and `artifacts_fts` in `relay.db`, ranked with `bm25`. Always on. Session messages are not in FTS; without ADB, sessions match on title only. |
 | **Oracle ADB memory** | `memory_items` holds one row per message, document, task, Brain note, artifact or verification. Each has an embedding in `memory_chunks` (one chunk per item, made in the database with `VECTOR_EMBEDDING`). `memory_edges` plus the `relay_brain_graph` property graph hold `DERIVED_FROM`, `LINKS_TO` and `SUPERSEDES` links. |
 | **ADB history** | Separate tables (`usage_turns`, `audit_approvals`, `audit_git_actions`, `audit_broker_actions`, `usage_daily`) get a copy of SQLite's usage and audit rows every 5 minutes. Not used for search. |
@@ -68,8 +68,8 @@ per source (one session, one document), and folds near-duplicates (lexical simil
 higher-authority hit as "also in" links. Scopes narrow the kinds: `brain`, `docs`, `sessions`,
 `history`, `all`.
 
-When ADB is off, or the PWA's search gets an error from ADB, the relay answers from SQLite instead
-(`searchLocalFallback`) and labels the response `fallback: "sqlite_fts"`.
+When ADB is off, or a search (from the PWA or `relay-ctl`) gets an error from ADB, the relay answers
+from SQLite instead (`searchLocalFallback`) and labels the response `fallback: "sqlite_fts"`.
 
 Every text is passed through the secret redactor before it goes to ADB. If redaction throws, that item
 is not written. Indexing pauses above 18 GB used and history export stops at 19 GB. At 16 GB the
@@ -96,7 +96,7 @@ sequenceDiagram
   alt ADB on
     M->>DB: vector search on memory_chunks
     M->>M: authority boost, 2 per source, fold duplicates
-  else ADB off
+  else ADB off or failing
     M->>DB: documents_fts, artifacts_fts, session titles
   end
   Note over B,M: keep this repo's items and global Brain notes<br/>(no repo: this session's items and global notes)
@@ -112,15 +112,15 @@ built-in `relay-memory` skill tells agents when to use them.
 
 With ADB on, "this repo" means items whose repo is the session's repo (or listed in a Brain note's
 `repos`). Library documents have no repo, so a repo session's search does not return them; the
-SQLite fallback does. If ADB is on but failing, the agent gets an empty, `degraded` result rather
-than the SQLite fallback the PWA gets.
+SQLite fallback does. If ADB is on but failing, the agent gets the same SQLite fallback as the PWA,
+still labelled `degraded`.
 
 ## What needs your approval
 
 | Write | How it is gated |
 | --- | --- |
 | `relay-ctl memory propose` (new Brain note) | Always a tier 2 approval card titled "Save agent-proposed Brain note". Autonomy settings and session grants never skip it. It times out after 2 minutes. The card warns when a similar note (≥ 0.85) already exists. On approval the note is redacted, saved to `notes/brain/`, committed and indexed. |
-| Agent edits a file in `uploaded_documents/notes/` | The mount is read-only, so the edit arrives as a permission request. You see a diff; on approval the relay writes and commits it. `Auto` session autonomy and `auto_edits` task autonomy still ask; only `full` skips the card. |
+| Agent edits a file in `uploaded_documents/notes/` | The mount is read-only, so the edit arrives as a permission request. You see a diff; on approval the relay writes, commits and indexes it. `Auto` session autonomy and `auto_edits` task autonomy still ask; only `full` skips the card. |
 | Search or read in other repos (`--all`) | `admin_read` approval. |
 
 ## The first-message brief

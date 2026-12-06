@@ -4690,13 +4690,17 @@ function createRelayAppWithResolvedRuntime(
           memory: {
             enabled: memoryIndex.enabled,
             async search(params) {
-              if (!memoryIndex.enabled) {
+              const localSearch = (
+                state: "off" | "degraded" | "stopped",
+                degradedReason?: string
+              ) => {
                 const local = searchLocalFallback(db, {
                   query: params.query,
                   scope: params.scope,
                   repoName: params.allRepos ? null : params.repoName,
                   limit: params.limit,
-                  state: adbClient.state === "ok" ? "off" : adbClient.state
+                  state,
+                  ...(degradedReason ? { degradedReason } : {})
                 });
                 if (!params.allRepos && params.repoName === null) {
                   local.hits = local.hits.filter(
@@ -4704,6 +4708,9 @@ function createRelayAppWithResolvedRuntime(
                   );
                 }
                 return local;
+              };
+              if (!memoryIndex.enabled) {
+                return localSearch(adbClient.state === "ok" ? "off" : adbClient.state);
               }
               const res = await memoryIndex.search({
                 query: params.query,
@@ -4714,6 +4721,10 @@ function createRelayAppWithResolvedRuntime(
                 includeArchived: false,
                 limit: params.limit
               });
+              if (res.state !== "ok") {
+                // Same as the PWA's /api/memory/search: answer from SQLite, keep the ADB state.
+                return localSearch(res.state, res.degradedReason);
+              }
               if (!params.allRepos && params.repoName === null && res.state === "ok") {
                 const filtered = [];
                 for (const hit of res.hits) {
@@ -4822,9 +4833,13 @@ function createRelayAppWithResolvedRuntime(
                   : input.repoName
                     ? [input.repoName]
                     : [];
-              const safeDerived = Array.from(
-                new Set([`session:${input.sessionId}`, ...input.derivedFrom])
-              );
+              // Point at the session's latest message (`session:<id>#<messageId>`, as the PWA's
+              // "Save to Brain" does) so the DERIVED_FROM edge has a `msg:` item to land on.
+              const latestMessageId = db.getSession(input.sessionId, { limit: 1 })?.messages.at(-1)?.id;
+              const sessionRef = latestMessageId
+                ? `session:${input.sessionId}#${latestMessageId}`
+                : `session:${input.sessionId}`;
+              const safeDerived = Array.from(new Set([sessionRef, ...input.derivedFrom]));
               const fm = {
                 id,
                 title: adbRedactor.redactValue(input.title),
@@ -5559,13 +5574,14 @@ function createRelayAppWithResolvedRuntime(
                 recordWrittenPaths(classification.resolvedPaths);
               }
               if (notePreview) {
-                await saveLivingNote({
+                const saved = await saveLivingNote({
                   db,
                   uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
                   notePath: notePreview.noteRelPath,
                   content: notePreview.proposedContent,
                   commitMessage: `AI-approved note update: ${notePreview.noteRelPath}`
                 });
+                storageService.enqueue("adb_index_document", { target: saved.document.id });
               }
             }
 
