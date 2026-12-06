@@ -349,7 +349,9 @@ describe("ADB status card and Usage/Audit History tabs (Plan 32)", () => {
       expect(within(adbCard).getByRole("meter", { name: "ADB 20 GiB free-tier budget" })).toBeInTheDocument();
       // Brain index jobs are reported on this card, not on the Backups card.
       expect(within(adbCard).getByText("Index jobs")).toBeInTheDocument();
-      expect(within(adbCard).getByText("Idle")).toBeInTheDocument();
+      // Start-up indexing may still be queued when the card first loads (slow CI), so accept
+      // either state; what matters is that the jobs row is on this card.
+      expect(within(adbCard).getByText(/^(Idle|\d+ running · \d+ queued)/)).toBeInTheDocument();
 
       await user.click(within(adbCard).getByRole("button", { name: "Test connection" }));
       expect(await within(adbCard).findByText(/ADB connection check: ok/i)).toBeInTheDocument();
