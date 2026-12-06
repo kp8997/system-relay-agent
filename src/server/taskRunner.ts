@@ -56,7 +56,10 @@ export interface TaskRunner {
   tick(): void;
   stop(taskId: string): Promise<TaskRecord | null>;
   runAgain(taskId: string): TaskRecord | null;
-  /** Tasks left running by a previous relay process go back to the queue. */
+  /**
+   * Tasks left running by a previous relay process go back to the queue and continue in their own
+   * session when the limits allow (ahead of other queued tasks).
+   */
   recoverAfterRestart(): void;
   isRunning(taskId: string): boolean;
   /** Wait for every running task (tests and shutdown). */
@@ -154,6 +157,8 @@ export const RESUME_PROMPT =
   "The relay restarted while you were working on this task. Continue from where you stopped, " +
   "and end with the RESULT line as instructed.";
 
+const RESTART_ERROR = "The relay restarted";
+
 export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
   const maxConcurrent = Math.max(1, deps.maxConcurrent ?? DEFAULT_TASK_MAX_CONCURRENT);
   const retryDelays = deps.retryDelaysMs ?? [60_000, 5 * 60_000];
@@ -161,6 +166,8 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
   const now = deps.now ?? (() => Date.now());
   const running = new Map<string, { sessionId: string | null; repo: string | null; done: Promise<void> }>();
   const stopping = new Set<string>();
+  /** Tasks a restart interrupted, waiting for a slot to continue in their own session. */
+  const resumeSessions = new Map<string, string>();
 
   const setState = (taskId: string, patch: Parameters<RelayDatabase["updateTaskState"]>[1]) => {
     const updated = deps.db.updateTaskState(taskId, patch);
@@ -229,6 +236,7 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
   };
 
   const start = (task: TaskRecord, resumeSessionId: string | null = null) => {
+    resumeSessions.delete(task.id);
     const attempt = task.attempts + 1;
     setState(task.id, { state: "running", attempts: attempt, lastError: null });
     const run = deps.db.startTaskRun({ taskId: task.id, sessionId: null, attempt });
@@ -326,7 +334,12 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
       const queued = deps.db
         .listTasks()
         .filter((task) => task.state === "queued" && !running.has(task.id))
-        .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+        // Tasks a restart interrupted go first: they were already running.
+        .sort(
+          (a, b) =>
+            Number(resumeSessions.has(b.id)) - Number(resumeSessions.has(a.id)) ||
+            a.updatedAt.localeCompare(b.updatedAt)
+        );
       for (const task of queued) {
         if (running.size >= maxConcurrent) {
           break;
@@ -337,7 +350,7 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
         if (task.repo) {
           busyRepos.add(task.repo);
         }
-        start(task);
+        start(task, resumeSessions.get(task.id) ?? null);
       }
     },
 
@@ -346,6 +359,7 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
       if (!entry) {
         const task = deps.db.getTask(taskId);
         if (task && (task.state === "queued" || task.state === "retrying" || task.state === "waiting_quota")) {
+          resumeSessions.delete(taskId);
           return setState(taskId, { state: "cancelled", nextAttemptAt: null });
         }
         return task;
@@ -371,17 +385,20 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
 
     recoverAfterRestart() {
       for (const task of deps.db.listTasks()) {
-        if ((task.state === "running" || task.state === "blocked") && !running.has(task.id)) {
-          // Close the interrupted run, then continue in the same session (not from scratch).
+        if (running.has(task.id)) {
+          continue;
+        }
+        if (task.state === "running" || task.state === "blocked") {
+          // Close the interrupted run and queue the task to continue in the same session (not from
+          // scratch) once the concurrency and one-per-repository limits allow it.
           const lastRun = deps.db.listTaskRuns(task.id)[0];
           if (lastRun && lastRun.state === "running") {
-            deps.db.finishTaskRun(lastRun.id, { state: "cancelled", error: "The relay restarted" });
+            deps.db.finishTaskRun(lastRun.id, { state: "cancelled", error: RESTART_ERROR });
+          }
+          if (lastRun?.sessionId) {
+            resumeSessions.set(task.id, lastRun.sessionId);
           }
           setState(task.id, { state: "queued", attempts: Math.max(0, task.attempts - 1) });
-          const fresh = deps.db.getTask(task.id);
-          if (fresh && running.size < maxConcurrent) {
-            start(fresh, lastRun?.sessionId ?? null);
-          }
         }
       }
       runner.releaseDueTasks();
@@ -432,6 +449,17 @@ export function createTaskRunner(deps: TaskRunnerDeps): TaskRunner {
       }
     }
   };
+  // Queued tasks an earlier restart interrupted, and the relay restarted again before they got a
+  // slot, still continue in their own session.
+  for (const task of deps.db.listTasks()) {
+    if (task.state !== "queued") {
+      continue;
+    }
+    const lastRun = deps.db.listTaskRuns(task.id)[0];
+    if (lastRun?.state === "cancelled" && lastRun.error === RESTART_ERROR && lastRun.sessionId) {
+      resumeSessions.set(task.id, lastRun.sessionId);
+    }
+  }
   runner.releaseDueTasks();
   return runner;
 }

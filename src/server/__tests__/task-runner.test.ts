@@ -539,6 +539,118 @@ describe("retries, usage-limit waits and restart recovery", () => {
       db.close();
     }
   });
+
+  /** Tasks left running by the previous process, each with a run in its own session. */
+  function interruptedTasks(db: RelayDatabase, specs: Array<[name: string, repo: string]>) {
+    return specs.map(([name, repo]) => {
+      const task = addTask(db, name, repo);
+      db.updateTaskState(task.id, { state: "running", attempts: 1 });
+      db.startTaskRun({ taskId: task.id, sessionId: `s-old-${name}`, attempt: 1 });
+      return task;
+    });
+  }
+
+  function resumableTurns() {
+    const resumed: string[] = [];
+    const pending = new Map<string, (outcome: TurnOutcome) => void>();
+    const deps = {
+      readBody: () => "x",
+      startTaskTurn: async (task: TaskRecord): Promise<{ sessionId: string; outcome: Promise<TurnOutcome> }> => {
+        throw new Error(`${task.title} should resume, not start fresh`);
+      },
+      async resumeTaskTurn(sessionId: string) {
+        resumed.push(sessionId);
+        const outcome = new Promise<TurnOutcome>((resolve) => pending.set(sessionId, resolve));
+        return { sessionId, outcome };
+      },
+      stopSession: async () => {},
+      schedulerIntervalMs: 3_600_000
+    };
+    return { resumed, pending, deps };
+  }
+
+  it("resumes interrupted tasks beyond the run slots in their own sessions once a slot frees", async () => {
+    const db = createDatabase(":memory:");
+    try {
+      const [a, b, c] = interruptedTasks(db, [["a", "alpha"], ["b", "beta"], ["c", "gamma"]]);
+      const turns = resumableTurns();
+      const runner = createTaskRunner({ db, ...turns.deps, maxConcurrent: 2 });
+      runner.recoverAfterRestart();
+      await flush();
+      expect(turns.resumed).toHaveLength(2);
+      expect([a, b, c].filter((task) => db.getTask(task!.id)!.state === "queued")).toHaveLength(1);
+
+      turns.pending.get(turns.resumed[0]!)!({ kind: "done", text: "RESULT: done — ok" });
+      await flush();
+      await flush();
+      expect([...turns.resumed].sort()).toEqual(["s-old-a", "s-old-b", "s-old-c"]);
+
+      turns.pending.get(turns.resumed[1]!)!({ kind: "done", text: "RESULT: done — ok" });
+      turns.pending.get(turns.resumed[2]!)!({ kind: "done", text: "RESULT: done — ok" });
+      await runner.idle();
+      for (const task of [a, b, c]) {
+        expect(db.getTask(task!.id)).toMatchObject({ state: "done", attempts: 1 });
+      }
+      runner.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("resumes one interrupted task per repository at a time, the other later in its own session", async () => {
+    const db = createDatabase(":memory:");
+    try {
+      const [first, second] = interruptedTasks(db, [["first", "alpha"], ["second", "alpha"]]);
+      const turns = resumableTurns();
+      const runner = createTaskRunner({ db, ...turns.deps, maxConcurrent: 2 });
+      runner.recoverAfterRestart();
+      await flush();
+      expect(turns.resumed).toHaveLength(1);
+      expect([first, second].filter((task) => db.getTask(task!.id)!.state === "queued")).toHaveLength(1);
+
+      turns.pending.get(turns.resumed[0]!)!({ kind: "done", text: "RESULT: done — ok" });
+      await flush();
+      await flush();
+      expect([...turns.resumed].sort()).toEqual(["s-old-first", "s-old-second"]);
+      turns.pending.get(turns.resumed[1]!)!({ kind: "done", text: "RESULT: done — ok" });
+      await runner.idle();
+      expect(db.getTask(first!.id)!.state).toBe("done");
+      expect(db.getTask(second!.id)!.state).toBe("done");
+      runner.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("still resumes a task in its own session when a second restart comes before it got a slot", async () => {
+    const db = createDatabase(":memory:");
+    try {
+      interruptedTasks(db, [["a", "alpha"], ["b", "beta"]]);
+      const before = resumableTurns();
+      const first = createTaskRunner({ db, ...before.deps, maxConcurrent: 1 });
+      first.recoverAfterRestart();
+      await flush();
+      expect(before.resumed).toHaveLength(1);
+      // The relay restarts again: one is interrupted again, the other is still waiting in the queue.
+      first.beginDrain();
+      before.pending.get(before.resumed[0]!)!({ kind: "cancelled" });
+      await first.idle();
+      first.dispose();
+
+      const after = resumableTurns();
+      const second = createTaskRunner({ db, ...after.deps, maxConcurrent: 2 });
+      second.recoverAfterRestart();
+      await flush();
+      expect([...after.resumed].sort()).toEqual(["s-old-a", "s-old-b"]);
+      for (const resolve of after.pending.values()) {
+        resolve({ kind: "done", text: "RESULT: done — ok" });
+      }
+      await second.idle();
+      second.dispose();
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("tasks verify before they're done", () => {
