@@ -444,6 +444,15 @@ describe("DocumentLibrary (reworked UI)", () => {
     expect(within(dialog).getByText("Brain · decision")).toBeInTheDocument();
     expect(within(dialog).queryByText("Regular Note")).not.toBeInTheDocument();
 
+    // Notes is the other half: regular notes only, Brain notes stay in their own tab.
+    await user.click(within(dialog).getByRole("button", { name: "Notes" }));
+    expect(await within(dialog).findByText("Regular Note")).toBeInTheDocument();
+    expect(within(dialog).queryByText("Oracle Architecture")).not.toBeInTheDocument();
+
+    // All still shows both.
+    await user.click(within(dialog).getByRole("button", { name: "All" }));
+    expect(await within(dialog).findByText("Oracle Architecture")).toBeInTheDocument();
+
     // Switch back to All and click Distill to Brain on Regular Note
     await user.click(within(dialog).getByRole("button", { name: "All" }));
     await user.click(await within(dialog).findByRole("button", { name: "Actions for Regular Note" }));
