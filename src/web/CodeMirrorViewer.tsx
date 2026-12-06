@@ -1,7 +1,14 @@
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { HighlightStyle, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
 import { Compartment, EditorState, RangeSetBuilder, type Extension } from "@codemirror/state";
-import { Decoration, type DecorationSet, EditorView, keymap, lineNumbers } from "@codemirror/view";
+import {
+  Decoration,
+  type DecorationSet,
+  EditorView,
+  keymap,
+  lineNumbers,
+  placeholder as placeholderExtension
+} from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import { useEffect, useRef } from "react";
 
@@ -12,6 +19,23 @@ export interface CodeMirrorViewerProps {
   highlightLines?: { start: number; end?: number } | null;
   onChange?: (nextValue: string) => void;
   onSaveShortcut?: () => void;
+  /** Accessible name for the editing surface. */
+  ariaLabel?: string;
+  placeholder?: string;
+  /** Soft-wrap long lines (prose editing). Off by default, as for code. */
+  lineWrapping?: boolean;
+  /** Line-number gutter. On by default, as for code. */
+  showLineNumbers?: boolean;
+  /** Extra classes for the host element (sizing, border). */
+  className?: string;
+  /** Receives the live view so a parent can insert text at the cursor. */
+  editorRef?: { current: EditorView | null };
+  /** Called with image files pasted or dropped onto the editor; the browser default is skipped. */
+  onImageFiles?: (files: File[]) => void;
+}
+
+function imageFilesOf(list: FileList | null | undefined): File[] {
+  return Array.from(list ?? []).filter((file) => file.type.startsWith("image/"));
 }
 
 export async function loadLanguageExtension(language: string): Promise<Extension> {
@@ -183,7 +207,14 @@ export function CodeMirrorViewer({
   editable = false,
   highlightLines = null,
   onChange,
-  onSaveShortcut
+  onSaveShortcut,
+  ariaLabel,
+  placeholder,
+  lineWrapping = false,
+  showLineNumbers = true,
+  className = "",
+  editorRef,
+  onImageFiles
 }: CodeMirrorViewerProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -198,6 +229,8 @@ export function CodeMirrorViewer({
   const prevEditableRef = useRef(editable);
   onChangeRef.current = onChange;
   onSaveRef.current = onSaveShortcut;
+  const onImageFilesRef = useRef(onImageFiles);
+  onImageFilesRef.current = onImageFiles;
 
   useEffect(() => {
     const host = hostRef.current;
@@ -209,13 +242,54 @@ export function CodeMirrorViewer({
     const state = EditorState.create({
       doc: value,
       extensions: [
-        lineNumbers(),
+        ...(showLineNumbers ? [lineNumbers()] : []),
+        ...(lineWrapping ? [EditorView.lineWrapping] : []),
+        ...(placeholder ? [placeholderExtension(placeholder)] : []),
+        EditorView.contentAttributes.of({
+          ...(ariaLabel ? { "aria-label": ariaLabel } : {}),
+          "aria-multiline": "true"
+        }),
+        EditorView.domEventHandlers({
+          paste(event) {
+            const files = imageFilesOf(event.clipboardData?.files);
+            if (files.length === 0 || !onImageFilesRef.current) {
+              return false;
+            }
+            event.preventDefault();
+            onImageFilesRef.current(files);
+            return true;
+          },
+          dragover(event) {
+            if (
+              onImageFilesRef.current &&
+              Array.from(event.dataTransfer?.items ?? []).some((item) =>
+                item.type.startsWith("image/")
+              )
+            ) {
+              event.preventDefault();
+              return true;
+            }
+            return false;
+          },
+          drop(event) {
+            const files = imageFilesOf(event.dataTransfer?.files);
+            if (files.length === 0 || !onImageFilesRef.current) {
+              return false;
+            }
+            event.preventDefault();
+            onImageFilesRef.current(files);
+            return true;
+          }
+        }),
         history(),
         relayHighContrastDarkTheme,
         syntaxHighlighting(relayDarkPlusHighlightStyle),
         keymap.of([
           ...defaultKeymap,
           ...historyKeymap,
+          // Tab indents inside the editor instead of moving focus out. Ctrl-m (Alt-Shift-m on
+          // macOS, from defaultKeymap) toggles tab-focus mode for keyboard users who need to leave.
+          indentWithTab,
           {
             key: "Mod-s",
             run: () => {
@@ -245,10 +319,16 @@ export function CodeMirrorViewer({
       parent: host
     });
     viewRef.current = view;
+    if (editorRef) {
+      editorRef.current = view;
+    }
 
     return () => {
       view.destroy();
       viewRef.current = null;
+      if (editorRef) {
+        editorRef.current = null;
+      }
     };
     // Initial creation only; subsequent prop updates go through transactions/compartments.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -335,7 +415,7 @@ export function CodeMirrorViewer({
       data-testid="codemirror-viewer"
       data-editable={editable ? "true" : "false"}
       data-language={language}
-      className="h-full min-h-0 w-full overflow-hidden rounded-lg border border-zinc-800/90"
+      className={`h-full min-h-0 w-full overflow-hidden rounded-lg border border-zinc-800/90 ${className}`}
     />
   );
 }
