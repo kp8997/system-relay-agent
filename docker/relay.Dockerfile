@@ -14,6 +14,9 @@ COPY tsconfig.json tsconfig.server.json vite.config.ts index.html ./
 COPY public ./public
 COPY src ./src
 COPY scripts ./scripts
+# The Guide tab bundles these at build time (src/web/systemGuide.ts).
+COPY docs/architecture ./docs/architecture
+COPY ai_plan ./ai_plan
 
 # No `pnpm prune --prod`: in the image it appears to have dropped oci-common's opossum dependency
 # ("Cannot find module 'opossum'"), which broke backups. The full install is the layout that loads.
