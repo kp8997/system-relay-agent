@@ -62,6 +62,78 @@ interface AllowedTarget {
   allowAgentWorktrees?: boolean;
   /** The session outputs folder: its scratch folder (`.scratch/...`) is allowed despite the dot. */
   allowOutputsScratch?: boolean;
+  /**
+   * Reads: hidden paths are allowed unless a segment names secrets or agent config
+   * (`isSecretPathSegment`), so `.github/`, `.gitignore`, `.env.example` and `.relay/` are readable
+   * while `.env`, `.git/` and `.gemini/` are not.
+   */
+  allowNonSecretHidden?: boolean;
+}
+
+/** Hidden names that hold credentials, or agent/MCP config that often embeds API keys. */
+const SECRET_PATH_SEGMENTS = new Set([
+  // git internals (config can hold tokens; hooks run on the host)
+  ".git",
+  ".git-credentials",
+  // environment files and other secret stores
+  ".env",
+  ".envrc",
+  ".dev.vars",
+  ".secret",
+  ".secrets",
+  ".vault-token",
+  // package-manager and tool credentials
+  ".npmrc",
+  ".yarnrc",
+  ".yarnrc.yml",
+  ".pypirc",
+  ".netrc",
+  ".pgpass",
+  ".htpasswd",
+  ".boto",
+  ".s3cfg",
+  // credential and cloud folders
+  ".ssh",
+  ".aws",
+  ".azure",
+  ".gnupg",
+  ".kube",
+  ".docker",
+  ".config",
+  ".terraform",
+  // coding agents' config (agy keeps its settings, MCP servers and keys under .gemini/)
+  ".claude",
+  ".gemini",
+  ".agy",
+  ".antigravity",
+  ".agents",
+  ".cursor",
+  ".codex",
+  ".windsurf",
+  ".codeium",
+  ".continue",
+  ".copilot",
+  ".mcp.json",
+  "mcp.json"
+]);
+
+/** `.env.*` files that are templates, not secrets. */
+const ENV_TEMPLATE_SUFFIXES = new Set(["example", "sample", "template", "dist", "defaults"]);
+
+/** True when a path segment names secrets or agent config, so it must never be read. */
+export function isSecretPathSegment(segment: string): boolean {
+  const name = segment.toLowerCase();
+  if (SECRET_PATH_SEGMENTS.has(name) || name.startsWith(".aider")) {
+    return true;
+  }
+  if (name.startsWith(".env.")) {
+    return !ENV_TEMPLATE_SUFFIXES.has(name.slice(".env.".length));
+  }
+  return false;
+}
+
+function hasSecretRelativeSegment(relative: string): boolean {
+  return relative.split(path.sep).some((segment) => isSecretPathSegment(segment));
 }
 
 /**
@@ -211,6 +283,9 @@ function isSameOrWithin(allowed: AllowedTarget, candidateRealPath: string): bool
   }
   if (allowed.allowOutputsScratch && isUnderTopLevelDir(relative, OUTPUTS_SCRATCH_DIR)) {
     return true;
+  }
+  if (allowed.allowNonSecretHidden) {
+    return !hasSecretRelativeSegment(relative);
   }
   return !hasHiddenRelativeSegment(relative);
 }
@@ -450,7 +525,7 @@ export function assertPathWithinScope(
     allowedTargets.push({
       kind: "directory",
       realPath: resolveActiveRepoRealPath(scope),
-      allowAgentWorktrees: true
+      allowNonSecretHidden: true
     });
   }
   for (const resource of scope.attachedResources) {
@@ -458,7 +533,8 @@ export function assertPathWithinScope(
       const resolved = resolveAttachedResource(scope.roots, resource);
       allowedTargets.push({
         kind: resolved.resource.kind ?? "directory",
-        realPath: resolved.hostPath
+        realPath: resolved.hostPath,
+        allowNonSecretHidden: true
       });
     } catch (error) {
       if (!(error instanceof ResourcePathError)) {
@@ -474,6 +550,29 @@ export function assertPathWithinScope(
   }
 
   throw new PathGuardError(`Read path is outside session workspace scope: "${rawPath}"`);
+}
+
+/**
+ * True when a path lies outside the active repo and the session outputs folder, the only folders
+ * the sandbox mounts read-write; everything else under /workspace is mounted read-only.
+ */
+function isInReadOnlyMount(rawPath: string, scope: SessionPathScope): boolean {
+  let real: string;
+  try {
+    real = resolveDeepestRealPath(mapWorkspacePathToHost(rawPath, scope));
+  } catch {
+    return false;
+  }
+  if (isWithinSessionOutputs(scope, real)) {
+    return false;
+  }
+  if (scope.repoName !== null) {
+    const relative = path.relative(resolveActiveRepoRealPath(scope), real);
+    if (!relative.startsWith("..") && !path.isAbsolute(relative)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function collectLocationStrings(value: unknown, dest: Set<string>): void {
@@ -1096,7 +1195,17 @@ export function classifyPermissionRequest(
       assertCommandParentPathsWithinScope(command, accessMode, scope);
     }
     for (const rawTarget of primaryPaths) {
-      resolvedPaths.push(assertPathWithinScope(rawTarget, accessMode, scope));
+      try {
+        resolvedPaths.push(assertPathWithinScope(rawTarget, accessMode, scope));
+      } catch (error) {
+        // A shell command counts as a write, but attached context, uploads and other attached
+        // repos are mounted read-only in the sandbox: a write there fails anyway, so let the
+        // command through when the path is in the session's read scope (`ls`, `grep`, `cat`).
+        if (!(isShellTool && accessMode === "write" && isInReadOnlyMount(rawTarget, scope))) {
+          throw error;
+        }
+        resolvedPaths.push(assertPathWithinScope(rawTarget, "read", scope));
+      }
     }
     for (const sourceTarget of readOnlySourcePaths) {
       resolvedPaths.push(assertPathWithinScope(sourceTarget, "read", scope));
