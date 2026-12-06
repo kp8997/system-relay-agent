@@ -20,6 +20,7 @@ import type { AdbClient } from "./client.js";
 import { ADB_INDEX_MODE_META_KEY } from "./ddl.js";
 import { truncateUtf8 } from "./historyStore.js";
 import { applyAuthorityAndDiversity, lexicalCosineSimilarity } from "./dedup.js";
+import { buildOracleTextQuery, fuseHybridScores } from "./hybridSearch.js";
 
 /**
  * Plan 32: `MemoryIndex` port (`NoopMemoryIndex`, `MemoryMemoryIndex`, `OracleMemoryIndex`).
@@ -863,10 +864,64 @@ export class OracleMemoryIndex implements MemoryIndex {
              FETCH FIRST :lim ROWS ONLY`,
             binds
           );
-          rawHits = (vecRes.rows ?? []).map((r) => ({
-            id: r.ITEM_ID,
-            score: Number(r.SCORE ?? 0)
-          }));
+          const vectorScores = new Map(
+            (vecRes.rows ?? []).map((r) => [r.ITEM_ID, Number(r.SCORE ?? 0)] as const)
+          );
+
+          // Keyword leg (Oracle Text): exact terms an embedding ranks poorly. Best effort: on any
+          // Oracle Text error, search stays vector-only rather than failing.
+          const keywordScores = new Map<string, number>();
+          const textQuery = buildOracleTextQuery(trimmed);
+          if (textQuery) {
+            try {
+              const kwBinds: Record<string, unknown> = { textQuery, lim: 30 };
+              allowedKinds.forEach((k, i) => {
+                kwBinds[`k${i}`] = k;
+              });
+              const kwRes = await conn.execute<{ ITEM_ID: string; SCORE: number }>(
+                `SELECT id AS ITEM_ID, SCORE(1) AS SCORE
+                 FROM memory_items
+                 WHERE CONTAINS(content, :textQuery, 1) > 0
+                   AND source_kind IN (${kindPlaceholders})
+                 ORDER BY SCORE(1) DESC
+                 FETCH FIRST :lim ROWS ONLY`,
+                kwBinds
+              );
+              for (const row of kwRes.rows ?? []) {
+                keywordScores.set(row.ITEM_ID, Number(row.SCORE ?? 0));
+              }
+            } catch (error) {
+              console.warn(
+                "[adb] keyword search skipped:",
+                error instanceof Error ? error.message : String(error)
+              );
+            }
+          }
+
+          // Keyword-only hits still need a vector score for the fused ranking.
+          const missing = [...keywordScores.keys()].filter((id) => !vectorScores.has(id));
+          if (missing.length > 0) {
+            const missBinds: Record<string, unknown> = { qText: binds.qText };
+            const missPlaceholders = missing.map((id, i) => {
+              missBinds[`m${i}`] = id;
+              return `:m${i}`;
+            });
+            const missRes = await conn
+              .execute<{ ITEM_ID: string; SCORE: number }>(
+                `SELECT mc.item_id AS ITEM_ID,
+                        MAX(1 - VECTOR_DISTANCE(mc.embedding, VECTOR_EMBEDDING(${safeModel} USING :qText AS data), COSINE)) AS SCORE
+                 FROM memory_chunks mc
+                 WHERE mc.item_id IN (${missPlaceholders.join(", ")})
+                 GROUP BY mc.item_id`,
+                missBinds
+              )
+              .catch(() => null);
+            for (const row of missRes?.rows ?? []) {
+              vectorScores.set(row.ITEM_ID, Number(row.SCORE ?? 0));
+            }
+          }
+
+          rawHits = fuseHybridScores(vectorScores, keywordScores).slice(0, 30);
         }
 
         if (rawHits.length === 0) {
