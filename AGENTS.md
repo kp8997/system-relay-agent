@@ -4,6 +4,10 @@
 
 Store all plans, architecture specs, and decision records under `ai_plan/` as the single source of truth using zero-padded sequential filenames: `ai_plan/<NN>_<name>.md` (for example, `ai_plan/01_system_relay_agent_architecture.md`).
 
+## Architecture guide
+
+`docs/architecture/<NN>_<name>.md` describes the system as it is now and is shown in the app's Guide tab. Plans in `ai_plan/` record how it got there and are not updated afterwards. When a change adds, removes or reshapes a container, network, mount, table, route group, agent provider or security boundary, update the matching page and its Mermaid diagrams in the same PR. When you add a plan, also add it to `docs/architecture/decisions.json` (date added, area, short title) so it appears on the Guide's decision timeline. `src/web/__tests__/GuideDocs.test.ts` fails if a diagram doesn't parse, a page links to a doc that doesn't exist, or a plan is missing from `decisions.json`.
+
 ## Agent skills
 
 ### Issue tracker
