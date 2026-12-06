@@ -21,7 +21,29 @@ import { ensureGitExcluded } from "./gitExclude.js";
  * Drive so Drive credentials never enter any sandbox.
  */
 
+/** Legacy, shared location: the repo root. Sessions on the same checkout would share it. */
 export const VERIFY_OUTPUT_REL = ".relay/verify-output";
+/** Where captures go now: the session's own outputs folder (not in git, same path from a worktree). */
+export const SESSION_VERIFY_DIR_NAME = ".verify";
+export const CONTAINER_VERIFY_DIR = "/workspace/outputs/.verify";
+
+/**
+ * A verification output folder: `baseHost/rel`, which must stay inside `baseHost`. Either the
+ * session's outputs folder (`.verify`) or, for agents with an older skill, the repo root
+ * (`.relay/verify-output`).
+ */
+export interface VerifyOutputLocation {
+  baseHost: string;
+  rel: string;
+}
+
+export function sessionVerifyOutput(sessionOutputsDir: string): VerifyOutputLocation {
+  return { baseHost: sessionOutputsDir, rel: SESSION_VERIFY_DIR_NAME };
+}
+
+export function repoVerifyOutput(repoHostPath: string): VerifyOutputLocation {
+  return { baseHost: repoHostPath, rel: VERIFY_OUTPUT_REL };
+}
 const MAX_SCREENSHOT_BYTES = 20 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
 const MEDIA_EXT_RE = /\.(png|jpe?g|webp|webm|mp4)$/i;
@@ -37,6 +59,8 @@ export interface CollectVerificationInput {
   taskId?: string | null;
   existingJobId?: string | null;
   requireMedia?: boolean;
+  /** Where the captures are; default the repo root's `.relay/verify-output`. */
+  output?: VerifyOutputLocation;
   gitHead?: (repoHostPath: string) => Promise<string | null>;
   /** Days to keep local media (Drive is the long-term copy). Default 14. */
   retentionDays?: number;
@@ -68,8 +92,8 @@ function isInsideRoot(realRoot: string, candidateRealPath: string): boolean {
   return candidateRealPath === realRoot || candidateRealPath.startsWith(`${realRoot}${path.sep}`);
 }
 
-function safeRealOutputDir(repoHostPath: string): { outHost: string; realOutHost: string } | null {
-  const outHost = path.join(path.resolve(repoHostPath), VERIFY_OUTPUT_REL);
+function safeRealOutputDir(location: VerifyOutputLocation): { outHost: string; realOutHost: string } | null {
+  const outHost = path.join(path.resolve(location.baseHost), location.rel);
   if (!fs.existsSync(outHost)) {
     return null;
   }
@@ -79,8 +103,8 @@ function safeRealOutputDir(repoHostPath: string): { outHost: string; realOutHost
       return null;
     }
     const realOutHost = fs.realpathSync(outHost);
-    const realRepo = fs.realpathSync(path.resolve(repoHostPath));
-    if (!isInsideRoot(realRepo, realOutHost)) {
+    const realBase = fs.realpathSync(path.resolve(location.baseHost));
+    if (realOutHost === realBase || !isInsideRoot(realBase, realOutHost)) {
       return null;
     }
     return { outHost, realOutHost };
@@ -119,9 +143,9 @@ function collectSafeFilesInDir(dir: string, realOutHost: string): Array<{ relPat
   return collected;
 }
 
-/** True when `.relay/verify-output/` contains a manifest or at least one non-empty media capture. */
-export function hasVerificationOutput(repoHostPath: string): boolean {
-  const resolved = safeRealOutputDir(repoHostPath);
+/** True when the output folder contains a manifest or at least one non-empty media capture. */
+export function hasVerificationOutput(location: VerifyOutputLocation): boolean {
+  const resolved = safeRealOutputDir(location);
   if (!resolved) {
     return false;
   }
@@ -196,6 +220,8 @@ interface ManifestMediaEntry {
 }
 
 interface VerifyManifest {
+  /** The commit that was tested, e.g. from a worktree (`git rev-parse HEAD` there). */
+  commitSha?: unknown;
   passed?: unknown;
   summary?: unknown;
   error?: unknown;
@@ -245,7 +271,8 @@ function uniqueMediaFilename(rawName: string, usedNames: Set<string>): string {
 /** Collects verification captures & optional `manifest.json` from `.relay/verify-output/`. */
 export async function collectVerificationOutput(input: CollectVerificationInput): Promise<VerificationJobRecord> {
   const repoHostPath = path.join(path.resolve(input.reposRoot), input.repoName);
-  const outHost = path.join(repoHostPath, VERIFY_OUTPUT_REL);
+  const output = input.output ?? repoVerifyOutput(repoHostPath);
+  const outHost = path.join(path.resolve(output.baseHost), output.rel);
   const startedAt = new Date().toISOString();
 
   const existing = input.existingJobId ? input.db.getVerificationJob(input.existingJobId) : null;
@@ -264,10 +291,10 @@ export async function collectVerificationOutput(input: CollectVerificationInput)
 
   try {
     excludeVerifyOutput(repoHostPath);
-    const commitSha = await (input.gitHead ?? defaultGitHead)(repoHostPath);
+    let commitSha = await (input.gitHead ?? defaultGitHead)(repoHostPath);
     input.db.updateVerificationJob(job.id, { commitSha });
 
-    const safeOut = safeRealOutputDir(repoHostPath);
+    const safeOut = safeRealOutputDir(output);
     const discoveredFiles = safeOut ? collectSafeFilesInDir(safeOut.outHost, safeOut.realOutHost) : [];
 
     let manifest: VerifyManifest | null = null;
@@ -284,6 +311,13 @@ export async function collectVerificationOutput(input: CollectVerificationInput)
       } catch (error) {
         manifestError = `Invalid verification manifest.json: ${error instanceof Error ? error.message : String(error)}`;
       }
+    }
+
+    // Work done in a worktree: the repo root's HEAD isn't what was tested.
+    const manifestCommit = typeof manifest?.commitSha === "string" ? manifest.commitSha.trim() : "";
+    if (/^[0-9a-f]{7,40}$/i.test(manifestCommit)) {
+      commitSha = manifestCommit.toLowerCase();
+      input.db.updateVerificationJob(job.id, { commitSha });
     }
 
     const steps = normalizeSteps(manifest?.steps);
@@ -532,8 +566,8 @@ export function buildTaskVerificationInstructions(kind: VerificationKind): strin
     `- Verification is enabled (\`${kind}\`). Before your final \`RESULT:\` line, verify your changes inside this sandbox using the \`verify-feature\` skill:`,
     "  1. Run the project's typecheck and tests.",
     "  2. Boot the app/UI with realistic local data (e.g. a temp SQLite DB or `.relay/services.json` sidecars + seed script, `page.route()` API mocks, or both).",
-    `  3. Run headless Playwright (installed globally at \`${process.env.NODE_PATH || "/usr/local/lib/node_modules"}\`, browsers at \`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright\`) against your running server. ${captureRequirement} into \`.relay/verify-output/\`, along with \`.relay/verify-output/manifest.json\` listing \`passed\`, \`steps\`, and \`media\`.`,
-    "  4. Stop any background server you started and do NOT commit `.relay/verify-output/` (it is git-excluded; the relay automatically collects it and uploads to Google Drive when your turn finishes, or you can run `relay-ctl verify publish`)."
+    `  3. Run headless Playwright (installed globally at \`${process.env.NODE_PATH || "/usr/local/lib/node_modules"}\`, browsers at \`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright\`) against your running server. ${captureRequirement} into \`${CONTAINER_VERIFY_DIR}/\` (this session's own folder; use that full path even when you work in a worktree), along with \`${CONTAINER_VERIFY_DIR}/manifest.json\` listing \`passed\`, \`steps\`, \`media\` and \`commitSha\` (\`git rev-parse HEAD\` in the folder you tested).`,
+    "  4. Stop any background server you started. The relay collects the folder and uploads it to Google Drive when your turn finishes, or run `relay-ctl verify publish`."
   ].join("\n");
 }
 
@@ -545,18 +579,18 @@ export function buildVerificationTurnPrompt(kind: VerificationKind): string {
     "",
     "1. Run the repository's typecheck and relevant tests.",
     "2. Start the app/UI with realistic local data (temp DB / `.relay/services.json` + seed, `page.route()` mocks, or both).",
-    `3. Use Playwright in this sandbox to capture ${modeLabel} into \`${VERIFY_OUTPUT_REL}/\` and write \`${VERIFY_OUTPUT_REL}/manifest.json\` (\`{ passed, summary, steps, media }\`).`,
-    "4. Stop any server you launched. Do not commit `.relay/verify-output/` — the relay will collect it and upload to Google Drive as soon as this turn completes."
+    `3. Use Playwright in this sandbox to capture ${modeLabel} into \`${CONTAINER_VERIFY_DIR}/\` (this session's own folder; use the full path even from a worktree) and write \`${CONTAINER_VERIFY_DIR}/manifest.json\` (\`{ passed, summary, steps, media, commitSha }\`).`,
+    "4. Stop any server you launched. The relay collects the folder and uploads it to Google Drive as soon as this turn completes."
   ].join("\n");
 }
 
-/** One-shot automatic follow-up prompt when an auto-task finished without writing `.relay/verify-output/`. */
+/** One-shot automatic follow-up prompt when an auto-task finished without saving verification output. */
 export function buildVerificationNudgePrompt(kind: VerificationKind): string {
   const target = kind === "video" ? "screenshots (.png) and a screen recording (.webm)" : "screenshots (.png)";
   return [
-    `Verification (${kind}) is required for this task, but nothing was saved in \`${VERIFY_OUTPUT_REL}/\`.`,
+    `Verification (${kind}) is required for this task, but nothing was saved in \`${CONTAINER_VERIFY_DIR}/\`.`,
     "",
-    `Please run the verification now in this sandbox: boot the app with seeded/mocked local data, run Playwright to save ${target} and \`${VERIFY_OUTPUT_REL}/manifest.json\`, stop any server you started, and reply briefly.`
+    `Please run the verification now in this sandbox: boot the app with seeded/mocked local data, run Playwright to save ${target} and \`${CONTAINER_VERIFY_DIR}/manifest.json\` (use that full path, even from a worktree), stop any server you started, and reply briefly.`
   ].join("\n");
 }
 

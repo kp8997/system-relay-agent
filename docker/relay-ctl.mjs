@@ -21,7 +21,7 @@ Commands:
   verifications [--all] [--session ID] [--task ID] [--state S] [--limit N]
                                           List verification jobs
   verification <id>                       Show verification steps, errors, and media
-  verify publish [--video]                Publish .relay/verify-output/ and upload to Drive
+  verify publish [--video]                Publish /workspace/outputs/.verify/ and upload to Drive
   verify run [--video]                    Alias for verify publish
   sessions [--all] [--limit N]            List sessions
   session <id> [--limit N]                Show recent messages and approvals

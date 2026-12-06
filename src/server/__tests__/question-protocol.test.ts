@@ -18,7 +18,8 @@ describe("relay-question protocol note", () => {
     expect(withNote).toContain("/ms-playwright");
     expect(withNote).toContain("pdftoppm -png");
     // Instant refusals are explained, so agents move files instead of blaming the user.
-    expect(withNote).toContain("`.relay/verify-output/`");
+    expect(withNote).toContain("`.verify/`");
+    expect(withNote).toContain("`.gemini/`");
 
     expect(formatPromptWithContext({ prompt: "Commit and push", repoName: "intro-hub" })).toBe(
       "Commit and push"

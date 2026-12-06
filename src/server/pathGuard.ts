@@ -60,7 +60,7 @@ interface AllowedTarget {
    * folder (`.relay/verify-output/...`) are allowed despite the dot.
    */
   allowAgentWorktrees?: boolean;
-  /** The session outputs folder: its scratch folder (`.scratch/...`) is allowed despite the dot. */
+  /** The session outputs folder: `.scratch/...` and `.verify/...` are allowed despite the dot. */
   allowOutputsScratch?: boolean;
   /**
    * Reads: hidden paths are allowed unless a segment names secrets or agent config
@@ -141,6 +141,8 @@ function hasSecretRelativeSegment(relative: string): boolean {
  * PNG previews of a PDF's pages. The artifact library skips dot-folders, so nothing here is listed.
  */
 export const OUTPUTS_SCRATCH_DIR = ".scratch";
+/** The session's verification captures (`/workspace/outputs/.verify/`), collected after each turn. */
+export const OUTPUTS_VERIFY_DIR = ".verify";
 
 const CONTAINER_ZONE_PREFIXES: ReadonlyArray<{
   prefix: string;
@@ -281,7 +283,10 @@ function isSameOrWithin(allowed: AllowedTarget, candidateRealPath: string): bool
   if (allowed.allowAgentWorktrees && (isAgentWorktreePath(relative) || isVerifyOutputPath(relative))) {
     return true;
   }
-  if (allowed.allowOutputsScratch && isUnderTopLevelDir(relative, OUTPUTS_SCRATCH_DIR)) {
+  if (
+    allowed.allowOutputsScratch &&
+    (isUnderTopLevelDir(relative, OUTPUTS_SCRATCH_DIR) || isUnderTopLevelDir(relative, OUTPUTS_VERIFY_DIR))
+  ) {
     return true;
   }
   if (allowed.allowNonSecretHidden) {
