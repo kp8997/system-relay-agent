@@ -80,7 +80,7 @@ describe("Second Brain Markdown notes (Plan 32 PR C)", () => {
     };
     const edges = extractBrainEdges(parsed.frontmatter, parsed.wikilinks, resolver);
     expect(edges).toEqual([
-      { dstId: "session:sess-1#msg-9", relType: "DERIVED_FROM" },
+      { dstId: "msg:msg-9", relType: "DERIVED_FROM" },
       { dstId: "doc:doc-2", relType: "DERIVED_FROM" },
       { dstId: "brain:doc-old-1", relType: "SUPERSEDES" },
       { dstId: "brain:doc-rate", relType: "LINKS_TO" },
