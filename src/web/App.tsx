@@ -1,23 +1,16 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChatWorkspace, type SessionStreamIndicator } from "./ChatWorkspace";
 import { fetchHealth, type HealthState } from "./healthClient";
 import { IconButton } from "./IconButton";
 import { RefreshCwIcon } from "./icons";
 import { MonitorView } from "./MonitorView";
 
-// The guide bundles the architecture docs, so it only downloads when the tab is opened.
-const LazyGuideView = lazy(async () => {
-  const mod = await import("./GuideView");
-  return { default: mod.GuideView };
-});
-
 /** Top-level areas of the app. "agent" is everything chat/task related; more can join later. */
-export type AppTab = "agent" | "monitor" | "guide";
+export type AppTab = "agent" | "monitor";
 
 const APP_TABS: ReadonlyArray<{ id: AppTab; label: string }> = [
   { id: "agent", label: "Agent" },
-  { id: "monitor", label: "Monitor" },
-  { id: "guide", label: "Guide" }
+  { id: "monitor", label: "Monitor" }
 ];
 
 const APP_TAB_STORAGE_KEY = "relay.appTab";
@@ -269,7 +262,7 @@ export function App() {
 
         {state.kind === "connected" && (
           <>
-            {/* The agent workspace stays mounted on other tabs so live streams and drafts survive. */}
+            {/* The agent workspace stays mounted while Monitor is open so live streams and drafts survive. */}
             <div
               hidden={tab !== "agent"}
               className={tab === "agent" ? "flex min-h-0 flex-1 flex-col" : undefined}
@@ -277,13 +270,6 @@ export function App() {
               <ChatWorkspace onStreamStatusChange={setStreamIndicator} />
             </div>
             {tab === "monitor" && <MonitorView />}
-            {tab === "guide" && (
-              <Suspense
-                fallback={<p className="mx-auto mt-6 text-sm text-zinc-400">Loading guide…</p>}
-              >
-                <LazyGuideView />
-              </Suspense>
-            )}
           </>
         )}
       </main>
