@@ -15,6 +15,7 @@ import {
   testAdbConnection,
   triggerMemoryReindex
 } from "./chatClient.js";
+import { BenchmarkCard } from "./BenchmarkCard.js";
 
 /**
  * Monitor tab: the host's CPU, memory, disks and per-container usage, like a glance at htop.
@@ -1119,6 +1120,7 @@ export function MonitorView() {
               <ContainersCard data={state.data} />
             </>
           )}
+          <BenchmarkCard />
           <AdbStatusCard />
           <BackupsCard />
           <GoogleDriveCard />

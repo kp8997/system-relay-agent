@@ -103,6 +103,7 @@ sequenceDiagram
 | Tool | What it gives | Who can use it |
 | --- | --- | --- |
 | **Monitor tab** | Host CPU, memory, swap, load and uptime from `/proc`; disk use for workspace, relay data and `/`; CPU and memory per container from the Docker API. | You, in the PWA. It polls `GET /api/server-metrics` every 5 s while visible. The server reuses a snapshot for 2 s. |
+| **Monitor benchmark** | On demand: SQLite commit and read speed, document search, disk write speed on the data volume and workspace, `git status` on the largest repo, and sandbox start time. Each run is compared with the previous one, with a trend of the last 10. No model calls. | You, in the PWA (Monitor → System → Benchmark). `POST /api/benchmarks` starts a run (one at a time); the last 50 runs are kept in `benchmark_runs`. |
 | `GET /api/health` | `ok` or `degraded` from a database check (`503` when degraded). | The deploy script, and anything on the tailnet. |
 | `relay-ctl logs [target]` | Last lines of `app`, `proxy`, the newest `verify` container or the newest `storage` helper. Up to 1000 lines and 128 KB. Other containers, including Tailscale and other sessions' sandboxes, are refused. | An agent, after you grant `admin_read` (or the repo is in `RELAY_BROKER_ADMIN_REPOS`). |
 | `relay-ctl monitor`, `backups`, `providers` | The Monitor snapshot, backup jobs, provider status and quota. | Same `admin_read` grant. |
@@ -133,7 +134,8 @@ file, the relay treats it as untrusted:
   `deploy/.env.production.example`, `deploy/README.md` (setup steps; some details are older than the scripts)
 - Signals and drain timeout: `src/server/index.ts`; `drain`, `resumePendingTurns`, `recoverCrashedTurns`
   and `/api/health`, `/api/server-metrics` in `src/server/app.ts`; tasks in `src/server/taskRunner.ts`
-- Monitor: `src/server/serverMetrics.ts`, `src/web/MonitorView.tsx`
+- Monitor: `src/server/serverMetrics.ts`, `src/web/MonitorView.tsx`; benchmark: `src/server/benchmark.ts`,
+  `src/web/BenchmarkCard.tsx`
 - Diagnostics: `src/server/relayBroker.ts`, `src/server/dockerLogs.ts`, client `docker/relay-ctl.mjs`
 - Repo images: `src/server/repoImage.ts`
 

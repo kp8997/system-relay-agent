@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
+import type { BenchmarkRun } from "../shared/benchmark.js";
 import {
   DEFAULT_PROVIDER_ID,
   MAX_IMAGES_PER_MESSAGE,
@@ -429,6 +430,11 @@ export interface RelayDatabase {
   setRelaySetting(key: string, value: string): void;
   addMessage(input: AddMessageInput): ChatMessage;
   addQueuedMessage(input: { sessionId: string; content: string; attachmentIds: string[] }): QueuedMessage;
+  /** Plan 36: saves a finished benchmark run and keeps only the newest 50. */
+  saveBenchmarkRun(run: BenchmarkRun): void;
+  /** Newest first. */
+  listBenchmarkRuns(limit: number): BenchmarkRun[];
+  getBenchmarkRun(id: string): BenchmarkRun | null;
   listQueuedMessages(sessionId: string): QueuedMessage[];
   /** Drops a queued message and returns it (its attachments stay unbound). */
   removeQueuedMessage(sessionId: string, queuedId: string): QueuedMessage | null;
@@ -652,6 +658,9 @@ interface DocumentSearchRow extends DocumentWithTaskRow {
   snippet: string | null;
   rank: number | null;
 }
+
+/** Plan 36: how many finished benchmark runs are kept. */
+const MAX_BENCHMARK_RUNS = 50;
 
 const SESSIONS_TABLE_SQL = `
   id TEXT PRIMARY KEY,
@@ -1025,6 +1034,14 @@ const AUXILIARY_TABLES_SQL = `
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_queued_messages_session ON queued_messages(session_id, created_at);
+
+  -- Plan 36: finished Monitor benchmark runs (the run in progress lives in memory). Last 50 kept.
+  CREATE TABLE IF NOT EXISTS benchmark_runs (
+    id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    run_json TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_benchmark_runs_started ON benchmark_runs(started_at);
 
   -- Plan 20: work to pick up after a relay restart. 'resume' = a turn the shutdown interrupted;
   -- 'message' = a message sent while the relay was draining.
@@ -2871,6 +2888,19 @@ export function createDatabase(dbPath: string): RelayDatabase {
     FROM queued_messages WHERE id = ? AND session_id = ?
   `);
   const deleteQueuedStmt = db.prepare(`DELETE FROM queued_messages WHERE id = ? AND session_id = ?`);
+  const upsertBenchmarkStmt = db.prepare(`
+    INSERT INTO benchmark_runs (id, started_at, run_json) VALUES (?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET started_at = excluded.started_at, run_json = excluded.run_json
+  `);
+  const pruneBenchmarksStmt = db.prepare(`
+    DELETE FROM benchmark_runs WHERE id NOT IN (
+      SELECT id FROM benchmark_runs ORDER BY started_at DESC, rowid DESC LIMIT ?
+    )
+  `);
+  const listBenchmarksStmt = db.prepare(
+    `SELECT run_json FROM benchmark_runs ORDER BY started_at DESC, rowid DESC LIMIT ?`
+  );
+  const getBenchmarkStmt = db.prepare(`SELECT run_json FROM benchmark_runs WHERE id = ?`);
   const hydrateQueued = (row: QueuedMessageRow): QueuedMessage => {
     let ids: string[] = [];
     try {
@@ -4335,6 +4365,20 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     addMessage(input: AddMessageInput): ChatMessage {
       return addMessageTx(input);
+    },
+    saveBenchmarkRun(run) {
+      db.transaction(() => {
+        upsertBenchmarkStmt.run(run.id, run.startedAt, JSON.stringify(run));
+        pruneBenchmarksStmt.run(MAX_BENCHMARK_RUNS);
+      })();
+    },
+    listBenchmarkRuns(limit) {
+      const rows = listBenchmarksStmt.all(Math.max(1, Math.min(limit, MAX_BENCHMARK_RUNS))) as { run_json: string }[];
+      return rows.map((row) => JSON.parse(row.run_json) as BenchmarkRun);
+    },
+    getBenchmarkRun(id) {
+      const row = getBenchmarkStmt.get(id) as { run_json: string } | undefined;
+      return row ? (JSON.parse(row.run_json) as BenchmarkRun) : null;
     },
     addQueuedMessage(input) {
       const ids = Array.from(new Set(input.attachmentIds));
