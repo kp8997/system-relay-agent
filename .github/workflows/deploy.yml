@@ -50,6 +50,9 @@ jobs:
   deploy:
     needs: verify
     runs-on: ubuntu-latest
+    # The server's SSH key lives in the `production` environment, which only `master` may use:
+    # a workflow pushed on any other branch can't read it.
+    environment: production
     permissions:
       contents: read
     steps:
@@ -63,7 +66,7 @@ jobs:
         run: |
           for name in SERVER_IP SSH_PRIVATE_KEY; do
             if [ -z "${!name}" ]; then
-              echo "Missing required repository secret: ${name}" >&2
+              echo "Missing required secret in the production environment: ${name}" >&2
               exit 1
             fi
           done
