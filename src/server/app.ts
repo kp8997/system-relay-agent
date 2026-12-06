@@ -1458,6 +1458,11 @@ function createRelayAppWithResolvedRuntime(
         const removed = await removeOrphanedHelpers(dockerBackups.dockerBin);
         if (removed > 0) console.log(`[storage] removed ${removed} backup helper(s) left by a crash`);
       }
+      // An in-memory database (tests, local dev) has no earlier run whose leftovers it owns, and
+      // its work folder is shared with every other in-memory relay on the machine: sweeping it
+      // would delete another instance's half-built archive, which then fails and waits a minute
+      // to retry.
+      if (config.dbPath === ":memory:") return;
       const stale =
         (await removeStaleWorkDirs(storageWorkDir)) + (await removeStaleWorkDirs(os.tmpdir()));
       if (stale > 0) console.log(`[storage] removed ${stale} unfinished backup folder(s)`);

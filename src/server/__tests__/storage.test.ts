@@ -537,6 +537,32 @@ describe("storage API", () => {
     expect(status.usage?.bytes).toBeGreaterThan(0);
   });
 
+  it("leaves other relays' backup folders alone when its database is in memory", async () => {
+    // Parallel test workers share os.tmpdir()/relay-backup-work. A start-up sweep there deleted
+    // another instance's half-built archive; that backup failed and waited a minute to retry.
+    const shared = path.join(os.tmpdir(), "relay-backup-work");
+    fs.mkdirSync(shared, { recursive: true });
+    const inProgress = fs.mkdtempSync(path.join(shared, "relay-backup-"));
+    try {
+      const db = openDb();
+      const app = createRelayApp({
+        config: { ...baseConfig, storage: { ...loadStorageConfig({}), backend: "fs" } },
+        db,
+        objectStore: createFsObjectStore(tempDir())
+      });
+      await vi.waitFor(
+        async () => {
+          const status = (await (await app.request("/api/storage/status", { headers: auth })).json()) as StorageStatusResponse;
+          expect(status.lastBackup).not.toBeNull();
+        },
+        { timeout: 10_000 }
+      );
+      expect(fs.existsSync(inProgress)).toBe(true);
+    } finally {
+      fs.rmSync(inProgress, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   it("reports the last backup as the whole set, not just the database", async () => {
     // Plan 26: the Monitor said "4.1 MiB" for a backup that put about 27 MiB in the bucket.
     const db = openDb();
