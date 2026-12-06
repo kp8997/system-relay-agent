@@ -4583,7 +4583,13 @@ function createRelayAppWithResolvedRuntime(
     } catch {
       // No outputs folder for this session; fall through to the repo root.
     }
-    const legacy = repoVerifyOutput(resolveRepoPath(config.reposRoot, repoName));
+    let legacy: VerifyOutputLocation;
+    try {
+      legacy = repoVerifyOutput(resolveRepoPath(config.reposRoot, repoName));
+    } catch {
+      // The repository (or the repos root) is gone: nothing to collect there.
+      return null;
+    }
     if (
       hasVerificationOutput(legacy) &&
       countOtherActiveSessionsOnRepo(activeTurns, sessionId, repoName) === 0
