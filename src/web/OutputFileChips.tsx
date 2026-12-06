@@ -1,4 +1,6 @@
+import { useState } from "react";
 import type { ArtifactRecord } from "../shared/chat.js";
+import { ArtifactImageLightbox, isLightboxImage } from "./ArtifactImageLightbox.js";
 import { artifactDownloadUrl, canPreviewArtifactInline, formatArtifactSize } from "./chatClient.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
 
@@ -9,9 +11,12 @@ export interface OutputFileChipsProps {
 
 /**
  * Plan 34: files the agent made during a turn, shown under its reply with one-tap download
- * (and an inline preview link for PDFs, images and other safe types).
+ * Images open in the in-app lightbox (stepping through this reply's images); PDFs and other safe
+ * types open inline in a new tab.
  */
 export function OutputFileChips({ files, onOpenLibrary }: OutputFileChipsProps) {
+  const [openImage, setOpenImage] = useState<number | null>(null);
+  const images = files.filter((file) => isLightboxImage(file.mimeType));
   if (files.length === 0) {
     return null;
   }
@@ -38,13 +43,23 @@ export function OutputFileChips({ files, onOpenLibrary }: OutputFileChipsProps) 
         {files.map((file) => {
           const name = file.filePath?.split("/").pop() ?? file.title;
           const previewable = canPreviewArtifactInline(file.mimeType);
+          const imageIndex = images.indexOf(file);
           return (
             <li
               key={file.id}
               className="flex min-w-0 max-w-full items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/80 py-1.5 pr-1.5 pl-2.5"
             >
               <FileTypeIcon filename={name} />
-              {previewable ? (
+              {imageIndex >= 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setOpenImage(imageIndex)}
+                  title={`View ${name}`}
+                  className="min-w-0 cursor-zoom-in truncate text-left text-xs font-medium text-zinc-100 hover:underline focus-visible:ring-2 focus-visible:ring-sky-400"
+                >
+                  {name}
+                </button>
+              ) : previewable ? (
                 <a
                   href={artifactDownloadUrl(file.id, { inline: true })}
                   target="_blank"
@@ -74,6 +89,7 @@ export function OutputFileChips({ files, onOpenLibrary }: OutputFileChipsProps) 
           );
         })}
       </ul>
+      <ArtifactImageLightbox images={images} index={openImage} onIndexChange={setOpenImage} />
     </div>
   );
 }
