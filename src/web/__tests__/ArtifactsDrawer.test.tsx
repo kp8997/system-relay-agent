@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ArtifactRecord } from "../../shared/chat.js";
 import { ArtifactsDrawer } from "../ArtifactsDrawer.js";
@@ -147,5 +147,73 @@ describe("ArtifactsDrawer", () => {
         expect.objectContaining({ id: "art-doc" })
       );
     });
+  });
+});
+
+describe("ArtifactsDrawer output images", () => {
+  const output = (id: string, filePath: string, mimeType: string): ArtifactRecord =>
+    ({
+      id,
+      sessionId: "sess-1",
+      sessionTitle: "Guide",
+      messageId: "msg-1",
+      repoName: null,
+      kind: "output",
+      title: filePath,
+      filePath,
+      content: "",
+      sourceHash: `hash-${id}`,
+      createdAt: "2026-12-06T08:00:00.000Z",
+      mimeType,
+      sizeBytes: 1234,
+      location: "outputs"
+    }) as ArtifactRecord;
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("opens images in the in-app lightbox instead of a new tab, and closing it keeps the drawer open", async () => {
+    const artifacts = [output("img-1", "guide-timeline.png", "image/png"), output("pdf-1", "cv.pdf", "application/pdf")];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ artifacts }), { status: 200, headers: { "Content-Type": "application/json" } }))
+    );
+    const onClose = vi.fn();
+    render(<ArtifactsDrawer open sessionId="sess-1" onClose={onClose} onJumpToMessage={vi.fn()} />);
+
+    fireEvent.click((await screen.findAllByText("guide-timeline.png"))[0]!);
+    // "Open" is a button now, not a link out of the PWA.
+    const open = await screen.findByRole("button", { name: "Open" });
+    expect(screen.queryByRole("link", { name: "Open" })).toBeNull();
+    fireEvent.click(open);
+
+    const lightbox = await screen.findByRole("dialog", { name: "Image preview: guide-timeline.png" });
+    expect(lightbox.querySelector("img")?.getAttribute("src")).toContain("img-1");
+    fireEvent.click(within(lightbox).getByRole("button", { name: /close/i }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /Image preview/ })).toBeNull());
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Tapping the preview image opens it too.
+    fireEvent.click(screen.getByRole("button", { name: "Open guide-timeline.png full screen" }));
+    expect(await screen.findByRole("dialog", { name: "Image preview: guide-timeline.png" })).toBeTruthy();
+  });
+
+  it("keeps opening PDFs in a new tab", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ artifacts: [output("pdf-1", "cv.pdf", "application/pdf")] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" }
+          })
+      )
+    );
+    render(<ArtifactsDrawer open sessionId="sess-1" onClose={vi.fn()} onJumpToMessage={vi.fn()} />);
+    fireEvent.click((await screen.findAllByText("cv.pdf"))[0]!);
+    const link = await screen.findByRole("link", { name: "Open" });
+    expect(link.getAttribute("target")).toBe("_blank");
   });
 });
