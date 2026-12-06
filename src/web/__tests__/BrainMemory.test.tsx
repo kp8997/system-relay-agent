@@ -7,7 +7,7 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRelayApp } from "../../server/app.js";
-import { loadAdbConfig, type ServerConfig } from "../../server/config.js";
+import { loadAdbConfig, loadSandboxConfig, type ServerConfig } from "../../server/config.js";
 import { createDatabase } from "../../server/db.js";
 import type { ServerMetricsResponse } from "../../shared/serverMetrics.js";
 import { App } from "../App.js";
@@ -47,24 +47,32 @@ function wireApp(adbBackend: "off" | "memory") {
   fs.mkdirSync(uploadedDocsRoot, { recursive: true });
   fs.mkdirSync(attachRoot, { recursive: true });
 
+  const contextRoot = path.join(root, "context");
+  fs.mkdirSync(contextRoot, { recursive: true });
+
   const db = createDatabase(":memory:");
+  // Brain notes are committed to a git repo under uploadedDocsRoot. It must be this test's own
+  // folder: the default (./workspace/uploaded_documents) is shared by parallel test files, which
+  // then collide on its .git/index.lock and fail to save a note.
+  const config: ServerConfig = {
+    host: "127.0.0.1",
+    port: 8787,
+    dbPath: ":memory:",
+    reposRoot,
+    sessionAttachmentsRoot: attachRoot,
+    sessionOutputsRoot: path.join(root, "outputs"),
+    auth: {
+      allowedTailscaleUser: "owner@example.com",
+      isProduction: false,
+      devAuthBypass: false,
+      devAuthUser: "dev@local"
+    },
+    runtimeMode: "fake-acp",
+    sandbox: { ...loadSandboxConfig({}), contextRoot, uploadedDocsRoot },
+    adb: loadAdbConfig({ ADB_BACKEND: adbBackend })
+  };
   const app = createRelayApp({
-    config: {
-      host: "127.0.0.1",
-      port: 8787,
-      dbPath: ":memory:",
-      reposRoot,
-      uploadedDocsRoot,
-      sessionAttachmentsRoot: attachRoot,
-      auth: {
-        allowedTailscaleUser: "owner@example.com",
-        isProduction: false,
-        devAuthBypass: false,
-        devAuthUser: "dev@local"
-      },
-      runtimeMode: "fake-acp",
-      adb: loadAdbConfig({ ADB_BACKEND: adbBackend })
-    } as ServerConfig,
+    config,
     db,
     serverMetrics: { snapshot: async () => metricsStub }
   });
