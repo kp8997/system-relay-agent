@@ -1856,6 +1856,36 @@ function createRelayAppWithResolvedRuntime(
     return false;
   };
 
+  /**
+   * Repo-relative paths this session edited through agent edit tool calls. Sessions on the same
+   * repo share one working tree; this keeps each session's review bar to its own edits.
+   */
+  const sessionEditedPaths = (sessionId: string, repoName: string): string[] => {
+    const marker = `/${repoName}/`;
+    const found = new Set<string>();
+    for (const event of db.listEventsAfter(sessionId, 0)) {
+      if (event.type !== "tool_call") {
+        continue;
+      }
+      const payload = event.payload as { kind?: string; path?: string };
+      if (payload.kind !== "edit" || typeof payload.path !== "string" || !payload.path) {
+        continue;
+      }
+      let raw = payload.path.replace(/^file:\/\//, "");
+      const at = raw.indexOf(marker);
+      if (at >= 0) {
+        raw = raw.slice(at + marker.length);
+      } else if (raw.startsWith("/")) {
+        continue;
+      }
+      raw = raw.replace(/^\.\//, "");
+      if (raw && !raw.startsWith("..")) {
+        found.add(raw);
+      }
+    }
+    return [...found];
+  };
+
   const respondGitError = (c: Context, error: unknown) => {
     if (error instanceof GitInspectorError) {
       return c.json(errorBody(error.code, error.message), error.status);
@@ -1932,6 +1962,7 @@ function createRelayAppWithResolvedRuntime(
 
   app.get("/api/repos/:name/git/status", async (c) => {
     const repoName = c.req.param("name");
+    const sessionId = c.req.query("sessionId")?.trim() || undefined;
     try {
       const status = await getGitStatus(config.reposRoot, repoName);
       const lastFetchedAt = getRepoLastFetchedAt(config.reposRoot, repoName);
@@ -1939,7 +1970,8 @@ function createRelayAppWithResolvedRuntime(
         ...status,
         ...(lastFetchedAt ? { lastFetchedAt } : {}),
         // Any session on this repo mid-turn blocks stage/revert/commit; the UI mirrors that.
-        repoBusy: hasActiveTurnForRepo(repoName)
+        repoBusy: hasActiveTurnForRepo(repoName),
+        ...(sessionId ? { sessionPaths: sessionEditedPaths(sessionId, repoName) } : {})
       });
     } catch (error) {
       return respondGitError(c, error);

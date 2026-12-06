@@ -291,6 +291,36 @@ describe("Host Git Inspector service and API routes", () => {
     }
   });
 
+  it("scopes sessionPaths to the files each session edited on a shared repo", async () => {
+    const reposRoot = makeTempDir("relay-git-session-paths-");
+    initGitRepo(path.join(reposRoot, "alpha"), { "a.ts": "a\n", "b.ts": "b\n" });
+    const db = createDatabase(":memory:");
+    const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+    try {
+      const one = db.createSession({ repoName: "alpha", title: "one" });
+      const two = db.createSession({ repoName: "alpha", title: "two" });
+      const edit = (sessionId: string, file: string) =>
+        db.appendEvent({
+          sessionId,
+          type: "tool_call",
+          payload: { callId: file, title: "Edit", status: "completed", kind: "edit", path: file }
+        });
+      edit(one.id, `${reposRoot}/alpha/a.ts`);
+      edit(two.id, "b.ts");
+
+      const paths = async (id: string) => {
+        const res = await app.request(`/api/repos/alpha/git/status?sessionId=${id}`, {
+          headers: AUTH_HEADERS
+        });
+        return ((await res.json()) as GitRepoStatusResponse).sessionPaths;
+      };
+      expect(await paths(one.id)).toEqual(["a.ts"]);
+      expect(await paths(two.id)).toEqual(["b.ts"]);
+    } finally {
+      db.close();
+    }
+  });
+
   it("returns numstat line counts in getGitStatus and supports stage / revert-all HTTP endpoints cleanly", async () => {
     const reposRoot = makeTempDir("relay-git-stage-revert-");
     const repoDir = path.join(reposRoot, "alpha");
