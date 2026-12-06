@@ -19,6 +19,7 @@ import {
   collectVerificationOutput,
   formatVerificationMessage,
   hasVerificationOutput,
+  repoVerifyOutput,
   pruneVerificationMedia,
   VERIFY_OUTPUT_REL
 } from "../verification.js";
@@ -62,6 +63,7 @@ function setupApp(options: {
     port: 8787,
     dbPath: ":memory:",
     reposRoot,
+    sessionOutputsRoot: path.join(base, "outputs"),
     auth: {
       allowedTailscaleUser: "owner@example.com",
       isProduction: false,
@@ -96,7 +98,10 @@ function setupApp(options: {
     driveRetryDelaysMs: [0, 0],
     verificationGitHead: options.gitHead ?? (async () => "abcdef1234567890")
   });
-  return { app, db, base, reposRoot };
+  const outputsRoot = path.join(base, "outputs");
+  /** Host path of a session's own verification folder (`/workspace/outputs/.verify` inside). */
+  const sessionVerifyDir = (sessionId: string) => path.join(outputsRoot, sessionId, ".verify");
+  return { app, db, base, reposRoot, sessionVerifyDir };
 }
 
 async function waitForJob(db: ReturnType<typeof createDatabase>, sessionId: string): Promise<VerificationJobRecord> {
@@ -155,7 +160,7 @@ describe("Sandbox #1 verification collector", () => {
     const db = createDatabase(":memory:");
     try {
       const session = db.createSession({ repoName: "intro-hub", title: "Collector" });
-      expect(hasVerificationOutput(repoPath)).toBe(true);
+      expect(hasVerificationOutput(repoVerifyOutput(repoPath))).toBe(true);
 
       const job = await collectVerificationOutput({
         db,
@@ -224,6 +229,91 @@ describe("Sandbox #1 verification collector", () => {
       expect(report.content).toContain(`![desktop.png](${job.media[0]!.url})`);
       expect(report.content).toContain(`▶ [Screen recording: walkthrough.webm](${job.media[1]!.url})`);
     } finally {
+      db.close();
+    }
+  });
+
+  it("collects captures from the session's own folder, and takes the commit from the manifest", async () => {
+    let verifyDir = "";
+    const { app, db, reposRoot, sessionVerifyDir } = setupApp({
+      runtime: makeScriptedRuntime((input) => {
+        verifyDir = sessionVerifyDir(input.sessionId);
+        fs.mkdirSync(verifyDir, { recursive: true });
+        fs.writeFileSync(path.join(verifyDir, "desktop.png"), PNG);
+        fs.writeFileSync(
+          path.join(verifyDir, "manifest.json"),
+          JSON.stringify({ passed: true, commitSha: "1234567ABCDEF", media: [{ file: "desktop.png", kind: "screenshot" }] })
+        );
+        return "Verified in a worktree.";
+      })
+    });
+    try {
+      const session = db.createSession({ repoName: "intro-hub", title: "Own folder" });
+      const res = await app.request(`/api/sessions/${session.id}/verify`, {
+        method: "POST",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ kind: "screenshots" })
+      });
+      expect(res.status).toBe(202);
+      const job = await waitForJob(db, session.id);
+      expect(job).toMatchObject({ state: "passed", commitSha: "1234567abcdef" });
+      expect(job.media.map((m) => m.filename)).toEqual(["desktop.png"]);
+      expect(fs.existsSync(verifyDir)).toBe(false);
+      expect(fs.existsSync(path.join(reposRoot, "intro-hub", VERIFY_OUTPUT_REL))).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("doesn't take the shared repo-root folder while another session is working in the repo", async () => {
+    let releaseOther!: () => void;
+    const otherHeld = new Promise<void>((resolve) => {
+      releaseOther = resolve;
+    });
+    let otherSessionId = "";
+    const { app, db, reposRoot } = setupApp({
+      runtime: makeScriptedRuntime(async (input) => {
+        if (input.sessionId === otherSessionId) {
+          // Session B, mid-capture with an older skill: writes to the shared repo root.
+          const outDir = path.join(input.repoPath, VERIFY_OUTPUT_REL);
+          fs.mkdirSync(outDir, { recursive: true });
+          fs.writeFileSync(path.join(outDir, "b-desktop.png"), PNG);
+          await otherHeld;
+        }
+        return "Done";
+      })
+    });
+    try {
+      const a = db.createSession({ repoName: "intro-hub", title: "A" });
+      const b = db.createSession({ repoName: "intro-hub", title: "B" });
+      otherSessionId = b.id;
+      const send = (sessionId: string) =>
+        app.request(`/api/sessions/${sessionId}/messages`, {
+          method: "POST",
+          headers: JSON_AUTH,
+          body: JSON.stringify({ content: "work" })
+        });
+      expect((await send(b.id)).status).toBe(202);
+      const sharedDir = path.join(reposRoot, "intro-hub", VERIFY_OUTPUT_REL);
+      for (let i = 0; i < 100 && !fs.existsSync(path.join(sharedDir, "b-desktop.png")); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+
+      // A finishes a turn while B is still capturing: A must not collect (and delete) B's files.
+      expect((await send(a.id)).status).toBe(202);
+      for (let i = 0; i < 100 && !db.listEventsAfter(a.id).some((e) => e.type === "turn_done"); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(db.listVerificationJobs({ sessionId: a.id })).toEqual([]);
+      expect(fs.existsSync(path.join(sharedDir, "b-desktop.png"))).toBe(true);
+
+      // Once B is alone and finishes, it collects its own captures.
+      releaseOther();
+      const job = await waitForJob(db, b.id);
+      expect(job.media.map((m) => m.filename)).toEqual(["b-desktop.png"]);
+    } finally {
+      releaseOther();
       db.close();
     }
   });
@@ -613,7 +703,7 @@ describe("task verification end to end", () => {
       // Task prompt asked for verification; 1 nudge ran; Drive failure did NOT fail the task.
       expect(prompts).toHaveLength(2);
       expect(prompts[0]).toContain("Verification is enabled (`screenshots`)");
-      expect(prompts[1]).toContain(".relay/verify-output/");
+      expect(prompts[1]).toContain("/workspace/outputs/.verify/");
       expect(db.getTask(task.id)!.state).toBe("done");
 
       const detail = (await (await app.request(`/api/tasks/${task.id}`, { headers: AUTH })).json()) as {

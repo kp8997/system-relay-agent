@@ -124,7 +124,8 @@ import {
   isInlineSafeMimeType,
   removeSessionOutputsDir,
   resolveOutputArtifactFile,
-  SessionOutputsError
+  SessionOutputsError,
+  sessionOutputsDirFor
 } from "./sessionOutputs.js";
 import type { BrainNoteStatus, MemoryItemStatus } from "../shared/memory.js";
 import {
@@ -332,11 +333,15 @@ import {
   buildVerificationNudgePrompt,
   buildVerificationTurnPrompt,
   collectVerificationOutput,
+  CONTAINER_VERIFY_DIR,
   excludeVerifyOutput,
   formatVerificationMessage,
   hasVerificationOutput,
   pruneVerificationMedia,
-  uploadVerificationJobToDrive
+  repoVerifyOutput,
+  sessionVerifyOutput,
+  uploadVerificationJobToDrive,
+  type VerifyOutputLocation
 } from "./verification.js";
 import { AdbClient } from "./adb/client.js";
 import { lexicalCosineSimilarity } from "./adb/dedup.js";
@@ -4563,6 +4568,31 @@ function createRelayAppWithResolvedRuntime(
     safeAppendAndPublish(sessionId, "turn_done", { message });
   };
 
+  /**
+   * Where this session's verification captures are: its own outputs folder first. The repo root's
+   * `.relay/verify-output/` (older skill copies) is shared by every session on that checkout, so
+   * it is only taken when no other session is working in the repo; otherwise one session would
+   * collect, and then delete, another's captures.
+   */
+  const findVerificationOutput = (sessionId: string, repoName: string): VerifyOutputLocation | null => {
+    try {
+      const own = sessionVerifyOutput(sessionOutputsDirFor(sessionOutputsRoot, sessionId));
+      if (hasVerificationOutput(own)) {
+        return own;
+      }
+    } catch {
+      // No outputs folder for this session; fall through to the repo root.
+    }
+    const legacy = repoVerifyOutput(resolveRepoPath(config.reposRoot, repoName));
+    if (
+      hasVerificationOutput(legacy) &&
+      countOtherActiveSessionsOnRepo(activeTurns, sessionId, repoName) === 0
+    ) {
+      return legacy;
+    }
+    return null;
+  };
+
   const collectAndPublishVerification = async (input: {
     sessionId: string;
     repoName: string;
@@ -4572,7 +4602,12 @@ function createRelayAppWithResolvedRuntime(
     requireMedia?: boolean;
     postToSession?: boolean;
   }): Promise<{ job: VerificationJobRecord; driveNote: string }> => {
+    // Nothing found: collect the session's own (empty) folder, never the shared repo root.
+    const output =
+      findVerificationOutput(input.sessionId, input.repoName) ??
+      sessionVerifyOutput(sessionOutputsDirFor(sessionOutputsRoot, input.sessionId));
     const collected = await collectVerificationOutput({
+      output,
       db,
       reposRoot: config.reposRoot,
       mediaRoot: verificationMediaRoot,
@@ -4604,12 +4639,11 @@ function createRelayAppWithResolvedRuntime(
     kind: VerificationKind;
     taskId: string | null;
   }): Promise<VerificationJobRecord> => {
-    const repoHostPath = resolveRepoPath(config.reposRoot, input.repoName);
-    if (!hasVerificationOutput(repoHostPath)) {
+    if (!findVerificationOutput(input.sessionId, input.repoName)) {
       throw new BrokerRequestError(
         400,
         "bad_request",
-        "No verification media found in .relay/verify-output/. Save screenshots or video there before publishing."
+        `No verification media found in ${CONTAINER_VERIFY_DIR}/. Save screenshots or video there before publishing.`
       );
     }
     const pending = pendingManualVerificationBySession.get(input.sessionId);
@@ -5781,7 +5815,7 @@ function createRelayAppWithResolvedRuntime(
                 existingJobId: pending.jobId,
                 requireMedia: true
               }).catch((err: unknown) => console.warn("[verify] post-turn verification failed:", err));
-            } else if (hasVerificationOutput(resolvedRepoPath)) {
+            } else if (findVerificationOutput(sessionId, detail.session.repoName)) {
               await collectAndPublishVerification({
                 sessionId,
                 repoName: detail.session.repoName,
@@ -5977,7 +6011,7 @@ function createRelayAppWithResolvedRuntime(
     },
     verifyTask: async (task, sessionId) => {
       const repoName = task.repo ?? "";
-      const repoHostPath = resolveRepoPath(config.reposRoot, repoName);
+      resolveRepoPath(config.reposRoot, repoName);
       const kind: VerificationKind = task.verify === "video" ? "video" : "screenshots";
 
       const consumePublished = () => {
@@ -6003,14 +6037,14 @@ function createRelayAppWithResolvedRuntime(
         return alreadyPublished;
       }
 
-      if (!hasVerificationOutput(repoHostPath) && activeRuntime) {
+      if (!findVerificationOutput(sessionId, repoName) && activeRuntime) {
         try {
           const nudge = await runPromptInSession(sessionId, buildVerificationNudgePrompt(kind));
           const nudgeOutcome = await nudge.outcome;
           if (nudgeOutcome.kind === "cancelled") {
             return { state: "error", reason: "Verification was cancelled." };
           }
-          if (nudgeOutcome.kind === "error" && !hasVerificationOutput(repoHostPath)) {
+          if (nudgeOutcome.kind === "error" && !findVerificationOutput(sessionId, repoName)) {
             const failedJob = db.createVerificationJob({
               sessionId,
               taskId: task.id,
@@ -6830,9 +6864,7 @@ function createRelayAppWithResolvedRuntime(
     }
     const body = await c.req.json<StartVerificationRequest>().catch(() => ({}) as StartVerificationRequest);
     const kind: VerificationKind = body.kind === "video" ? "video" : "screenshots";
-    const repoHostPath = resolveRepoPath(config.reposRoot, detail.session.repoName);
-
-    if (hasVerificationOutput(repoHostPath)) {
+    if (findVerificationOutput(detail.session.id, detail.session.repoName)) {
       const job = db.createVerificationJob({
         sessionId: detail.session.id,
         repoName: detail.session.repoName,

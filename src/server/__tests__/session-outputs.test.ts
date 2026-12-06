@@ -348,7 +348,7 @@ describe("Plan 34: Path Guard outputs zone", () => {
     expect(noOutputs.action).toBe("auto_deny");
   });
 
-  it("allows the .scratch folder in outputs but no other hidden path", () => {
+  it("allows the .scratch and .verify folders in outputs but no other hidden path", () => {
     const { roots, outputsDir } = fixtures();
     const scope: SessionPathScope = {
       roots,
@@ -364,7 +364,26 @@ describe("Plan 34: Path Guard outputs zone", () => {
     expect(assertPathWithinScope("/workspace/outputs/.scratch/cv-1.png", "read", scope)).toBe(
       path.join(outputsReal, ".scratch", "cv-1.png")
     );
+    // Verification captures: the session's own folder, reachable from a worktree too.
+    expect(assertPathWithinScope("/workspace/outputs/.verify/1-desktop.png", "write", scope)).toBe(
+      path.join(outputsReal, ".verify", "1-desktop.png")
+    );
+    const recordFromWorktree = classifyPermissionRequest(
+      {
+        toolCall: {
+          kind: "execute",
+          title: "Bash",
+          rawInput: {
+            command:
+              "cd /workspace/repos/app-a/.worktrees/feat && mkdir -p /workspace/outputs/.verify && node /workspace/outputs/.verify/rec.mjs"
+          }
+        }
+      },
+      scope
+    );
+    expect(recordFromWorktree.action).toBe("prompt");
     for (const target of [
+      "/workspace/outputs/.verify/.env",
       "/workspace/outputs/.scratch/.env",
       "/workspace/outputs/.scratch/x/.git/config",
       "/workspace/outputs/.other/x.png",

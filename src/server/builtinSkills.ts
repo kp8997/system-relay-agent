@@ -8,19 +8,19 @@ import path from "node:path";
 
 const MARKER = "relay-managed: true";
 
-export const VERIFY_FEATURE_SKILL_VERSION = 2;
+export const VERIFY_FEATURE_SKILL_VERSION = 3;
 export const RELAY_DIAGNOSTICS_SKILL_VERSION = 3;
 
 export const VERIFY_FEATURE_SKILL = `---
 name: verify-feature
-description: Use after finishing a user-facing change or verification-gated task to run checks, boot the app with realistic local data, capture Playwright screenshots/video into .relay/verify-output/, and publish to Google Drive.
+description: Use after finishing a user-facing change or verification-gated task to run checks, boot the app with realistic local data, capture Playwright screenshots/video into /workspace/outputs/.verify/, and publish to Google Drive.
 relay-managed: true
 relay-version: ${VERIFY_FEATURE_SKILL_VERSION}
 ---
 
 # Verify a finished feature (Sandbox #1)
 
-Verification runs **directly inside this sandbox** where Playwright, headless Chromium, your repo's custom Dockerfile, \`/toolbox\`, \`/pnpm-store\`, and \`.relay/services.json\` sidecars are already available. The relay collects everything you save in \`.relay/verify-output/\` and uploads it to Google Drive automatically.
+Verification runs **directly inside this sandbox** where Playwright, headless Chromium, your repo's custom Dockerfile, \`/toolbox\`, \`/pnpm-store\`, and \`.relay/services.json\` sidecars are already available. The relay collects everything you save in \`/workspace/outputs/.verify/\` (this session's own folder) and uploads it to Google Drive automatically.
 
 ## 1. Run checks first
 
@@ -36,9 +36,9 @@ Choose whichever strategy fits the repo so the UI renders populated, real states
 
 Always tear down any server you started when done (for example in a \`try / finally\`).
 
-## 3. Capture media into \`.relay/verify-output/\`
+## 3. Capture media into \`/workspace/outputs/.verify/\`
 
-Playwright and headless Chromium are pre-installed globally (\`NODE_PATH=/usr/local/lib/node_modules\`, \`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright\`). Save the runner script inside \`.relay/verify-output/\` (for example \`.relay/verify-output/rec.mjs\`; only media and \`manifest.json\` are collected, and the folder is removed afterwards) or run Node inline via \`createRequire\`. Don't write scripts to \`/tmp/\` with the file tools: the relay's permission layer only allows file writes inside the active repo and \`/workspace/outputs/\`.
+Playwright and headless Chromium are pre-installed globally (\`NODE_PATH=/usr/local/lib/node_modules\`, \`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright\`). Always use the full path \`/workspace/outputs/.verify/\`, also when you work in a worktree: it belongs to this session only, so another session on the same repository can't collect or delete your captures. Save the runner script there too (for example \`/workspace/outputs/.verify/rec.mjs\`; only media and \`manifest.json\` are collected, and the folder is removed afterwards) or run Node inline via \`createRequire\`. Don't write scripts to \`/tmp/\` with the file tools: the relay's permission layer only allows file writes inside the active repo and \`/workspace/outputs/\`.
 
 \`\`\`mjs
 import fs from "node:fs";
@@ -47,30 +47,32 @@ import { createRequire } from "node:module";
 const requireGlobal = createRequire("/usr/local/lib/node_modules/_.js");
 const { chromium } = requireGlobal("playwright");
 
-fs.mkdirSync(".relay/verify-output", { recursive: true });
+const OUT = "/workspace/outputs/.verify";
+fs.mkdirSync(OUT, { recursive: true });
 const browser = await chromium.launch();
 try {
   // Desktop + phone screenshots:
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   await page.goto("http://127.0.0.1:4173/");
-  await page.screenshot({ path: ".relay/verify-output/1-desktop.png", fullPage: true });
+  await page.screenshot({ path: \`\${OUT}/1-desktop.png\`, fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.screenshot({ path: ".relay/verify-output/2-mobile.png", fullPage: true });
+  await page.screenshot({ path: \`\${OUT}/2-mobile.png\`, fullPage: true });
   await page.close();
 
   // Optional 720p video (only when video verification was requested):
-  // const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, recordVideo: { dir: ".relay/verify-output", size: { width: 1280, height: 720 } } });
+  // const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, recordVideo: { dir: OUT, size: { width: 1280, height: 720 } } });
   // ... interact, then await ctx.close();
 } finally {
   await browser.close();
 }
 \`\`\`
 
-Also write \`.relay/verify-output/manifest.json\` describing the checks you ran and the captures:
+Also write \`/workspace/outputs/.verify/manifest.json\` describing the checks you ran and the captures. Set \`commitSha\` to \`git rev-parse HEAD\` in the folder you tested (your worktree, if you used one):
 
 \`\`\`json
 {
   "passed": true,
+  "commitSha": "<git rev-parse HEAD>",
   "summary": "Verified feature on desktop and mobile",
   "steps": [
     { "name": "Typecheck", "status": "passed", "durationMs": 1200, "detail": "" },
@@ -85,9 +87,9 @@ Also write \`.relay/verify-output/manifest.json\` describing the checks you ran 
 
 ## 4. Publish (automatic or explicit)
 
-- **Automatic:** When your turn ends, the relay automatically collects \`.relay/verify-output/\`, uploads media to Google Drive, posts the report, and removes \`.relay/verify-output/\`.
+- **Automatic:** When your turn ends, the relay automatically collects \`/workspace/outputs/.verify/\`, uploads media to Google Drive, posts the report, and removes the folder.
 - **Optional immediate publish:** Run \`relay-ctl verify publish [--video]\` if you want the Drive links returned mid-turn.
-- Never commit \`.relay/verify-output/\` to git (it is git-excluded).
+- Don't use the old \`.relay/verify-output/\` folder in the repository: every session on the repository shares it.
 `;
 
 export const RELAY_DIAGNOSTICS_SKILL = `---
@@ -109,7 +111,7 @@ relay-ctl verifications [--all]  # verification jobs for the active repo
 relay-ctl verification <id>      # step outputs, crash errors, and media metadata
 relay-ctl sessions [--all]       # recent sessions for the active repo
 relay-ctl session <id>           # recent messages and approval decisions
-relay-ctl verify publish [--video] # collect .relay/verify-output/ and upload to Google Drive
+relay-ctl verify publish [--video] # collect /workspace/outputs/.verify/ and upload to Google Drive
 relay-ctl task run <id>          # re-run a task in the active repo
 relay-ctl task stop <id>         # stop a running task in the active repo
 relay-ctl logs [app|proxy|verify|storage] [--tail N] [--since 15m]

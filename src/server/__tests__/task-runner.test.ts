@@ -84,10 +84,10 @@ describe("task result parsing and prompt", () => {
 
   it("includes Sandbox #1 verification guidance only when verify !== none", () => {
     const base = { ...FIELDS, id: "t", path: "tasks/x.md", autoRun: true, state: "queued" as const, attempts: 0, nextAttemptAt: null, lastError: null, createdAt: "", updatedAt: "" };
-    expect(buildTaskPrompt({ ...base, verify: "none" }, "## Goal\nShip.")).not.toContain(".relay/verify-output/");
+    expect(buildTaskPrompt({ ...base, verify: "none" }, "## Goal\nShip.")).not.toContain("/workspace/outputs/.verify/");
     const videoPrompt = buildTaskPrompt({ ...base, verify: "video" }, "## Goal\nShip.");
     expect(videoPrompt).toContain("Verification is enabled (`video`)");
-    expect(videoPrompt).toContain(".relay/verify-output/");
+    expect(videoPrompt).toContain("/workspace/outputs/.verify/");
     expect(videoPrompt).toContain("screen recording");
   });
 
