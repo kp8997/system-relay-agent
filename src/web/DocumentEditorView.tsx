@@ -1,3 +1,4 @@
+import type { EditorView } from "@codemirror/view";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   isTaskLocked,
@@ -69,6 +70,11 @@ import { MarkdownContent } from "./MarkdownContent.js";
 import { defaultChoiceLabel, groupModelChoices, selectValue, withoutAgentDefault } from "./modelLabels.js";
 import { formatRelativeTimeShort } from "./relativeTime.js";
 import { TaskStateChip } from "./TasksPanel.js";
+
+const LazyCodeMirrorViewer = lazy(async () => {
+  const mod = await import("./CodeMirrorViewer.js");
+  return { default: mod.CodeMirrorViewer };
+});
 
 const LazyMediaLightbox = lazy(async () => {
   const mod = await import("./MediaLightbox.js");
@@ -319,7 +325,7 @@ export function DocumentEditorView({
 
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editorViewRef = useRef<EditorView | null>(null);
 
   const isLocked = isEditTask && isTaskLocked(taskState);
   const isExistingNote = isEditNote;
@@ -592,26 +598,23 @@ export function DocumentEditorView({
       return;
     }
     const snippet = `![${image.name}](${image.url})`;
-    const el = textareaRef.current;
-    if (!el || tab !== "write") {
+    const view = editorViewRef.current;
+    if (!view || tab !== "write") {
       setBody((prev) => (prev.trim().length > 0 ? `${prev.replace(/\n*$/, "\n\n")}${snippet}` : snippet));
       return;
     }
-    const start = el.selectionStart ?? body.length;
-    const end = el.selectionEnd ?? start;
-    const before = body.slice(0, start);
-    const after = body.slice(end);
+    const { from, to } = view.state.selection.main;
+    const before = view.state.doc.sliceString(0, from);
+    const after = view.state.doc.sliceString(to);
     const prefix = before.length > 0 && !before.endsWith("\n") ? "\n" : "";
     const suffix = after.length > 0 && !after.startsWith("\n") ? "\n" : "";
     const inserted = `${prefix}${snippet}${suffix}`;
-    setBody(`${before}${inserted}${after}`);
-    const nextCursor = start + inserted.length;
-    requestAnimationFrame(() => {
-      if (textareaRef.current) {
-        textareaRef.current.focus();
-        textareaRef.current.setSelectionRange(nextCursor, nextCursor);
-      }
+    // The editor's change listener feeds the new text back into `body`.
+    view.dispatch({
+      changes: { from, to, insert: inserted },
+      selection: { anchor: from + inserted.length }
     });
+    view.focus();
   };
 
   const handleSubmit = async () => {
@@ -1758,44 +1761,37 @@ export function DocumentEditorView({
 
           {/* Markdown Editor or Rendered Preview */}
           {tab === "write" && !isLocked ? (
-            <textarea
-              ref={textareaRef}
-              aria-label="Markdown editor"
-              rows={12}
-              value={body}
-              placeholder={
-                isTaskMode
-                  ? "Describe the goal, requirements, and acceptance criteria in Markdown… (paste or drop images here)"
-                  : "Write Markdown notes, backlog ideas, or specs… (paste or drop images here)"
+            // Same CodeMirror editor as the workspace file editor: Tab indents (Ctrl-m toggles tab-focus),
+            // Enter continues Markdown lists, Cmd/Ctrl-S saves.
+            <Suspense
+              fallback={
+                <textarea
+                  aria-label="Markdown editor"
+                  value={body}
+                  onChange={(e) => setBody(e.target.value)}
+                  className="min-h-56 flex-1 rounded-xl border border-zinc-700 bg-[#0c0c0e] p-3 font-mono text-base text-zinc-100 sm:text-xs"
+                />
               }
-              onPaste={(e) => {
-                const files = Array.from(e.clipboardData.files).filter((file) =>
-                  file.type.startsWith("image/")
-                );
-                if (files.length > 0) {
-                  e.preventDefault();
-                  void addImages(files);
+            >
+              <LazyCodeMirrorViewer
+                value={body}
+                language="markdown"
+                editable
+                ariaLabel="Markdown editor"
+                placeholder={
+                  isTaskMode
+                    ? "Describe the goal, requirements, and acceptance criteria in Markdown… (paste or drop images here)"
+                    : "Write Markdown notes, backlog ideas, or specs… (paste or drop images here)"
                 }
-              }}
-              onDragOver={(e) => {
-                if (
-                  Array.from(e.dataTransfer.items).some((item) => item.type.startsWith("image/"))
-                ) {
-                  e.preventDefault();
-                }
-              }}
-              onDrop={(e) => {
-                const files = Array.from(e.dataTransfer.files).filter((file) =>
-                  file.type.startsWith("image/")
-                );
-                if (files.length > 0) {
-                  e.preventDefault();
-                  void addImages(files);
-                }
-              }}
-              onChange={(e) => setBody(e.target.value)}
-              className="min-h-56 flex-1 resize-y rounded-xl border border-zinc-700 bg-[#0c0c0e] p-3 font-mono text-base leading-relaxed text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none sm:text-xs"
-            />
+                lineWrapping
+                showLineNumbers={false}
+                editorRef={editorViewRef}
+                onChange={setBody}
+                onImageFiles={(files) => void addImages(files)}
+                onSaveShortcut={() => void handleSubmit()}
+                className="min-h-56 flex-1 !rounded-xl !border-zinc-700 focus-within:!border-sky-500 [&_.cm-editor]:!text-base sm:[&_.cm-editor]:!text-xs [&_.cm-content]:px-3"
+              />
+            </Suspense>
           ) : tab === "write" && isLocked ? (
             <pre className="min-h-48 flex-1 overflow-y-auto whitespace-pre-wrap break-words rounded-xl border border-zinc-800 bg-[#0c0c0e] p-3 font-mono text-xs leading-relaxed text-zinc-200">
               {body || "(empty)"}

@@ -8,6 +8,8 @@ import { DocumentLibrary } from "../DocumentLibrary.js";
 import { DrawerSheet } from "../DrawerSheet.js";
 import { ProviderInspector } from "../ProviderInspector.js";
 
+vi.mock("../CodeMirrorViewer.js", () => import("./codeMirrorTextareaMock.js"));
+
 const originalInnerWidth = window.innerWidth;
 
 function setViewportWidth(width: number) {

@@ -16,6 +16,8 @@ import type { ProviderCapabilitiesResponse } from "../../shared/chat.js";
 import { App } from "../App";
 import { resetCursorStoreForTests } from "../cursorStore";
 
+vi.mock("../CodeMirrorViewer.js", () => import("./codeMirrorTextareaMock.js"));
+
 const tempDirs: string[] = [];
 const originalIndexedDb = globalThis.indexedDB;
 

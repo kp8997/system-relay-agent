@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DocumentSearchItem, ProviderSummary, TaskRecord } from "../../shared/chat.js";
 import { DocumentLibrary } from "../DocumentLibrary.js";
 
+vi.mock("../CodeMirrorViewer.js", () => import("./codeMirrorTextareaMock.js"));
+
 const now = "2026-12-03T06:50:00.000Z";
 
 const providers: ProviderSummary[] = [
@@ -245,7 +247,8 @@ describe("DocumentLibrary (reworked UI)", () => {
     const autoRunBox = within(dialog).getByRole("checkbox", { name: "Run automatically" });
     expect(autoRunBox).toBeChecked();
 
-    await user.type(editor, "## Goal\nBuild webhook receiver");
+    // The lazy editor replaces its loading fallback, so look it up again.
+    await user.type(within(dialog).getByLabelText("Markdown editor"), "## Goal\nBuild webhook receiver");
     await user.click(within(dialog).getByRole("button", { name: "Create & Run" }));
 
     await waitFor(() => {

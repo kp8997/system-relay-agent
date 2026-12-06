@@ -40,6 +40,11 @@ const ExplorerLinkContext = createContext<ExplorerLinkContextValue>({
   activeRepoName: null
 });
 
+/** Returns a click handler when `href` points at a page the host can open itself, else null. */
+export type ResolveDocLink = (href: string) => (() => void) | null;
+
+const DocLinkContext = createContext<ResolveDocLink | null>(null);
+
 interface LightboxImageTarget {
   src: string;
   alt: string;
@@ -228,6 +233,19 @@ const markdownComponents: Components = {
 function AnchorRenderer({ href, children }: { href?: string; children: ReactNode }) {
   const { activeRepoName, onOpenExplorerFile } = useContext(ExplorerLinkContext);
   const onOpenVideo = useContext(VideoLightboxContext);
+  const resolveDocLink = useContext(DocLinkContext);
+  const openDoc = href && resolveDocLink ? resolveDocLink(href) : null;
+  if (openDoc) {
+    return (
+      <button
+        type="button"
+        onClick={openDoc}
+        className="cursor-pointer text-left text-sky-400 underline decoration-sky-400/50 underline-offset-2 transition hover:text-sky-300"
+      >
+        {children}
+      </button>
+    );
+  }
   if (href && onOpenExplorerFile) {
     const target = parseWorkspaceFileHref(href, activeRepoName);
     if (target) {
@@ -496,6 +514,8 @@ export interface MarkdownContentProps {
   isStreaming?: boolean;
   activeRepoName?: string | null;
   onOpenExplorerFile?: (target: ExplorerFileTarget) => void;
+  /** Lets relative links (e.g. between Guide pages) open inside the host instead of being dropped. */
+  resolveDocLink?: ResolveDocLink;
 }
 
 /**
@@ -507,7 +527,8 @@ export function MarkdownContent({
   content,
   isStreaming = false,
   activeRepoName = null,
-  onOpenExplorerFile
+  onOpenExplorerFile,
+  resolveDocLink
 }: MarkdownContentProps) {
   const gallery = useImageGallery();
   const lightboxImage: GalleryImage | null = gallery.current;
@@ -530,55 +551,57 @@ export function MarkdownContent({
 
   return (
     <StreamingMarkdownContext.Provider value={isStreaming}>
-      <ExplorerLinkContext.Provider value={explorerLinkCtx}>
-        <ImageLightboxContext.Provider value={gallery.open}>
-          <VideoLightboxContext.Provider value={setLightboxVideo}>
-            <div className="min-w-0 break-words">
-              {prepared.hasMath ? (
-                <Suspense fallback={plainMarkdown}>
-                  <LazyMathMarkdown
-                    content={prepared.text}
-                    components={markdownComponents}
-                    urlTransform={transformMarkdownUrl}
+      <DocLinkContext.Provider value={resolveDocLink ?? null}>
+        <ExplorerLinkContext.Provider value={explorerLinkCtx}>
+          <ImageLightboxContext.Provider value={gallery.open}>
+            <VideoLightboxContext.Provider value={setLightboxVideo}>
+              <div className="min-w-0 break-words">
+                {prepared.hasMath ? (
+                  <Suspense fallback={plainMarkdown}>
+                    <LazyMathMarkdown
+                      content={prepared.text}
+                      components={markdownComponents}
+                      urlTransform={transformMarkdownUrl}
+                    />
+                  </Suspense>
+                ) : (
+                  plainMarkdown
+                )}
+              </div>
+              {lightboxImage && (
+                <Suspense fallback={null}>
+                  <LazyMediaLightbox
+                    open
+                    onClose={gallery.close}
+                    onPrev={gallery.prev}
+                    onNext={gallery.next}
+                    position={gallery.position}
+                    title={lightboxImage.alt || "Image preview"}
+                    ariaLabel={
+                      lightboxImage.alt ? `Image preview: ${lightboxImage.alt}` : "Image preview"
+                    }
+                    media={{ kind: "image", src: lightboxImage.src, alt: lightboxImage.alt }}
+                    onDownload={() => downloadImage(lightboxImage.src, lightboxImage.alt || "image.png")}
+                    downloadLabel="Download image"
                   />
                 </Suspense>
-              ) : (
-                plainMarkdown
               )}
-            </div>
-            {lightboxImage && (
-              <Suspense fallback={null}>
-                <LazyMediaLightbox
-                  open
-                  onClose={gallery.close}
-                  onPrev={gallery.prev}
-                  onNext={gallery.next}
-                  position={gallery.position}
-                  title={lightboxImage.alt || "Image preview"}
-                  ariaLabel={
-                    lightboxImage.alt ? `Image preview: ${lightboxImage.alt}` : "Image preview"
-                  }
-                  media={{ kind: "image", src: lightboxImage.src, alt: lightboxImage.alt }}
-                  onDownload={() => downloadImage(lightboxImage.src, lightboxImage.alt || "image.png")}
-                  downloadLabel="Download image"
-                />
-              </Suspense>
-            )}
-            {lightboxVideo && (
-              <Suspense fallback={null}>
-                <LazyVerificationMediaLightbox
-                  open
-                  onClose={() => setLightboxVideo(null)}
-                  title={lightboxVideo.filename}
-                  media={{ kind: "video", src: lightboxVideo.src, filename: lightboxVideo.filename }}
-                  onDownload={() => downloadImage(lightboxVideo.src, lightboxVideo.filename)}
-                  downloadLabel="Download video"
-                />
-              </Suspense>
-            )}
-          </VideoLightboxContext.Provider>
-        </ImageLightboxContext.Provider>
-      </ExplorerLinkContext.Provider>
+              {lightboxVideo && (
+                <Suspense fallback={null}>
+                  <LazyVerificationMediaLightbox
+                    open
+                    onClose={() => setLightboxVideo(null)}
+                    title={lightboxVideo.filename}
+                    media={{ kind: "video", src: lightboxVideo.src, filename: lightboxVideo.filename }}
+                    onDownload={() => downloadImage(lightboxVideo.src, lightboxVideo.filename)}
+                    downloadLabel="Download video"
+                  />
+                </Suspense>
+              )}
+            </VideoLightboxContext.Provider>
+          </ImageLightboxContext.Provider>
+        </ExplorerLinkContext.Provider>
+      </DocLinkContext.Provider>
     </StreamingMarkdownContext.Provider>
   );
 }
