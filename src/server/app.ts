@@ -264,6 +264,7 @@ import {
 import { createRepoTerminalManager, type TerminalSpawner } from "./repoTerminal.js";
 import { discoverRepos, RepoPathError, resolveRepoPath } from "./repos.js";
 import { excludeAgentWorktrees } from "./gitExclude.js";
+import { countOtherActiveSessionsOnRepo, sharedCheckoutNote } from "./sharedCheckout.js";
 import {
   getGitFileDiff,
   getGitStatus,
@@ -482,6 +483,8 @@ const CRASH_RESUME_WINDOW_MS = 60 * 60_000;
 interface ActiveTurnState {
   abortController: AbortController;
   done: Promise<void>;
+  /** The repository this turn works in (sessions on the same repo share its checkout). */
+  repoName: string | null;
 }
 
 interface PendingApprovalWaiter {
@@ -5264,6 +5267,13 @@ function createRelayAppWithResolvedRuntime(
             effectivePromptText = `[Relevant Second Brain notes — inspect any full note with \`relay-ctl memory get <id>\`]\n${lines.join("\n")}\n\n${runtimePromptText}`;
           }
         }
+        // Another session running in the same checkout: steer this agent into its own worktree.
+        const checkoutNote = sharedCheckoutNote(
+          countOtherActiveSessionsOnRepo(activeTurns, sessionId, detail.session.repoName)
+        );
+        if (checkoutNote) {
+          effectivePromptText = `${checkoutNote}\n\n${effectivePromptText}`;
+        }
         const { fullText, usage } = await activeRuntime.runTurn({
           sessionId,
           providerId: detail.session.providerId,
@@ -5790,7 +5800,7 @@ function createRelayAppWithResolvedRuntime(
       }
     })();
 
-    activeTurns.set(sessionId, { abortController, done });
+    activeTurns.set(sessionId, { abortController, done, repoName: detail.session.repoName });
   };
 
   // ---- Task runner: PRD tasks run in auto sessions with no browser attached --------------
