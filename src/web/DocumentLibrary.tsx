@@ -51,6 +51,11 @@ export interface DocumentLibraryProps {
 
 type LibraryFilter = "all" | "notes" | "brain" | "tasks" | "archived";
 
+/** Brain notes are stored under notes/brain/ and shown in the Brain tab, not Notes. */
+function isBrainDocument(doc: { isBrainNote?: boolean; relativePath: string }): boolean {
+  return Boolean(doc.isBrainNote || doc.relativePath.startsWith("notes/brain/"));
+}
+
 const ACTIVE_TASK_STATES: readonly TaskState[] = [
   "queued",
   "running",
@@ -246,7 +251,10 @@ export function DocumentLibrary({
   const visibleDocuments = useMemo(() => {
     let list = documents;
     if (filter === "brain") {
-      list = list.filter((doc) => Boolean(doc.isBrainNote || doc.relativePath.startsWith("notes/brain/")));
+      list = list.filter(isBrainDocument);
+    } else if (filter === "notes") {
+      // Brain notes live in the notes folder too, but they have their own tab.
+      list = list.filter((doc) => !isBrainDocument(doc));
     } else if (filter === "tasks" && taskStateFilter !== "all") {
       list = list.filter((doc) => doc.task?.state === taskStateFilter);
     }
@@ -869,7 +877,7 @@ export function DocumentLibrary({
                               <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-violet-500/30 bg-violet-500/15 text-violet-200">
                                 <ZapIcon className="h-3.5 w-3.5" />
                               </span>
-                            ) : doc.isBrainNote || doc.relativePath.startsWith("notes/brain/") ? (
+                            ) : isBrainDocument(doc) ? (
                               <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-sky-500/35 bg-sky-500/15 text-sky-300">
                                 <BrainIcon className="h-3.5 w-3.5" />
                               </span>
@@ -897,7 +905,7 @@ export function DocumentLibrary({
                           <div className="flex shrink-0 items-center gap-1">
                             {task ? (
                               <TaskStateChip state={task.state} />
-                            ) : doc.isBrainNote || doc.relativePath.startsWith("notes/brain/") ? (
+                            ) : isBrainDocument(doc) ? (
                               <>
                                 <span className="inline-flex shrink-0 items-center rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-200">
                                   Brain{doc.brainKind ? ` · ${doc.brainKind}` : ""}
