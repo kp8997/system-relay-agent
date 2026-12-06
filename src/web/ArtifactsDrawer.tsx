@@ -1,4 +1,4 @@
-import { lazy, type ReactNode, Suspense, useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import type { ArtifactKind, ArtifactRecord } from "../shared/chat.js";
 import {
   artifactDownloadUrl,
@@ -13,25 +13,7 @@ import { XIcon } from "./icons.js";
 import { useEscapeLayer } from "./keyboardLayers.js";
 import { MarkdownContent } from "./MarkdownContent.js";
 import type { ExplorerFileTarget } from "./workspaceLinks.js";
-
-const LazyMediaLightbox = lazy(async () => {
-  const mod = await import("./MediaLightbox.js");
-  return { default: mod.MediaLightbox };
-});
-
-/** Images open in the in-app lightbox; leaving the PWA for a raw image page in Safari is worse. */
-export function isLightboxImage(mimeType: string | undefined): boolean {
-  return Boolean(mimeType?.startsWith("image/")) && mimeType !== "image/svg+xml";
-}
-
-function triggerDownload(url: string, filename: string): void {
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-}
+import { ArtifactImageLightbox, isLightboxImage } from "./ArtifactImageLightbox.js";
 
 export interface ArtifactsDrawerProps {
   open: boolean;
@@ -517,25 +499,14 @@ export function ArtifactsDrawer({
         </div>
       </div>
       {/* A sibling, not a child: clicks in the lightbox must not reach the drawer's close-on-backdrop. */}
-      {lightboxArtifact && (
-          <Suspense fallback={null}>
-            <LazyMediaLightbox
-              open
-              onClose={() => setLightboxArtifact(null)}
-              title={buildDownloadFilename(lightboxArtifact)}
-              ariaLabel={`Image preview: ${buildDownloadFilename(lightboxArtifact)}`}
-              media={{
-                kind: "image",
-                src: artifactDownloadUrl(lightboxArtifact.id, { inline: true }),
-                alt: buildDownloadFilename(lightboxArtifact)
-              }}
-              onDownload={() =>
-                triggerDownload(artifactDownloadUrl(lightboxArtifact.id), buildDownloadFilename(lightboxArtifact))
-              }
-              downloadLabel="Download image"
-            />
-          </Suspense>
-      )}
+      <ArtifactImageLightbox
+        images={lightboxArtifact ? [lightboxArtifact] : []}
+        index={lightboxArtifact ? 0 : null}
+        onIndexChange={(next) => {
+          if (next === null) setLightboxArtifact(null);
+        }}
+        downloadName={buildDownloadFilename}
+      />
     </>
   );
 }
