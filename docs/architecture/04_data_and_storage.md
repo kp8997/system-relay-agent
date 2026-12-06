@@ -138,6 +138,7 @@ erDiagram
 | `approvals`, `questions` | Permission requests and agent questions, pending until you answer. |
 | `queued_messages`, `pending_turns` | Messages waiting for the current turn, and turns to resume after a restart. |
 | `turn_usage` | Tokens, context size, stop reason and duration per turn. |
+| `benchmark_runs` | Finished Monitor benchmark runs as JSON, newest 50 kept. |
 | `message_attachments`, `artifacts` | Index of attached files (bytes are on disk) and saved plans, diagrams and output files. |
 | `documents`, `tasks`, `task_runs` | Document library index (zones `tasks`, `notes`, `originals`) and the task queue. |
 | `storage_jobs`, `conversation_backups` | Backup job outbox, and what each conversation looked like when last uploaded. |

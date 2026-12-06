@@ -161,6 +161,8 @@ import {
   type DiskTarget,
   type ServerMetricsCollector
 } from "./serverMetrics.js";
+import { createBenchmarkRunner, createDefaultProbes, type BenchmarkRunner } from "./benchmark.js";
+import type { BenchmarkListResponse, BenchmarkStartResponse } from "../shared/benchmark.js";
 import { createFsObjectStore, type ObjectStore } from "./storage/objectStore.js";
 import { createOciObjectStore } from "./storage/ociObjectStore.js";
 import { createStorageService, DEFAULT_STORAGE_MAX_BYTES } from "./storage/storageService.js";
@@ -422,6 +424,8 @@ export interface RelayAppDependencies {
   driveRetryDelaysMs?: readonly number[];
   /** Host/container metrics for the Monitor tab (tests inject a fake). */
   serverMetrics?: ServerMetricsCollector;
+  /** Plan 36: Monitor benchmark runner (tests inject one with fake probes). */
+  benchmarkRunner?: BenchmarkRunner;
   /** Runs agent-volume file work (plan 20); defaults to a helper container in docker-acp mode. */
   agentStorageRunner?: AgentStorageRunner | null;
   /** Plan 21: backup/archive store override (tests); null = storage off. */
@@ -869,6 +873,7 @@ function createRelayAppWithResolvedRuntime(
     driveFetch,
     driveRetryDelaysMs,
     serverMetrics: providedServerMetrics,
+    benchmarkRunner: providedBenchmarkRunner,
     agentStorageRunner: providedAgentStorageRunner,
     objectStore: providedObjectStore,
     backupPacker: providedBackupPacker,
@@ -931,6 +936,8 @@ function createRelayAppWithResolvedRuntime(
     }
   });
   const activeTurns = new Map<string, ActiveTurnState>();
+  /** Plan 36: labels benchmark runs, since each deploy restarts the relay. */
+  const relayStartedAt = new Date().toISOString();
   // Plan 20: while draining for a restart, no new turn starts; interrupted ones resume after.
   let draining = false;
   const interruptedForRestart = new Set<string>();
@@ -1099,6 +1106,50 @@ function createRelayAppWithResolvedRuntime(
   app.get("/api/server-metrics", async (c) => {
     c.header("Cache-Control", "no-store");
     return c.json(await serverMetrics.snapshot());
+  });
+
+  // ---- Plan 36: Monitor benchmark ----------------------------------------------------------
+  const benchmarkRunner =
+    providedBenchmarkRunner ??
+    createBenchmarkRunner({
+      store: db,
+      probes: createDefaultProbes({
+        dataDir: config.dbPath === ":memory:" ? os.tmpdir() : path.dirname(path.resolve(config.dbPath)),
+        workspaceDir: path.dirname(path.resolve(config.reposRoot)),
+        reposRoot: config.reposRoot,
+        searchDocuments: (query) => db.searchDocuments(query, { limit: 20 }),
+        docker:
+          config.runtimeMode === "docker-acp"
+            ? { bin: sandboxForCredentials.dockerBin, image: sandboxForCredentials.image }
+            : null
+      }),
+      isContended: () => activeTurns.size > 0,
+      relayStartedAt,
+      buildSha: process.env.RELAY_BUILD_SHA?.trim() || null
+    });
+
+  app.get("/api/benchmarks", (c) => {
+    c.header("Cache-Control", "no-store");
+    const limit = Number.parseInt(c.req.query("limit") ?? "20", 10);
+    const finished = benchmarkRunner.list(Number.isFinite(limit) ? limit : 20);
+    const current = benchmarkRunner.current();
+    const body: BenchmarkListResponse = { runs: current ? [current, ...finished] : finished };
+    return c.json(body);
+  });
+
+  app.get("/api/benchmarks/:id", (c) => {
+    c.header("Cache-Control", "no-store");
+    const run = benchmarkRunner.get(c.req.param("id"));
+    return run ? c.json(run) : c.json(errorBody("not_found", "Benchmark run not found"), 404);
+  });
+
+  app.post("/api/benchmarks", (c) => {
+    const run = benchmarkRunner.start();
+    if (!run) {
+      return c.json(errorBody("conflict", "A benchmark is already running"), 409);
+    }
+    const body: BenchmarkStartResponse = { run };
+    return c.json(body, 202);
   });
 
   // ---- Plan 32: Oracle Autonomous AI DB client, memory index & history store -----------

@@ -16,48 +16,60 @@ Two separate additions:
 
 ### What it measures
 
-The suite has a fixed list of probes. Each one runs a few times and records p50, p95 and errors.
-None of them call a model, so a run costs no tokens.
+The suite has a fixed list of probes, run one after another. Each takes a few samples and records
+the median (p50), p95 and any error. None of them call a model, so a run costs no tokens; a run
+takes a few seconds plus the sandbox starts.
 
 | Probe | What it times | Why |
 | --- | --- | --- |
-| `sqlite.write` / `sqlite.read` | N inserts and selects in a scratch table, inside one transaction and outside one | The event log and SSE replay depend on SQLite speed |
-| `fts.search` | One fixed query against the document/brain FTS index | RAG and the document search |
-| `disk.workspace` / `disk.data` | Write then read 64 MB in a temp file on the workspace bind mount and on the data volume, then delete it | Slow disk shows up in git operations and backups |
-| `git.status` | `git status --porcelain` on the largest repo in `/workspace/repos` | Speed of the file-changes bar and the Git Inspector |
-| `sandbox.coldStart` | `docker run --rm <sandbox image> true` | Overhead added to the first turn of every session |
-| `acp.handshake` | Start the agent CLI in a sandbox, wait for the ACP `initialize` response, then stop it (no prompt) | Time before a turn can begin |
-| `proxy.egress` | A request from a sandbox through `relay-proxy` to an allowlisted host | Network path the agent's API traffic takes |
+| `sqlite.commit` | 50 single-row inserts, each its own transaction, in a scratch WAL database next to `relay.db` | Every event the relay appends is one such commit |
+| `sqlite.read` | 30 indexed 200-row pages from 5000 rows in the same scratch database | The query shape of an SSE replay |
+| `fts.search` | 10 fixed queries against the real document search | Document library and memory search |
+| `disk.data` / `disk.workspace` | Write 64 MB with fsync to a hidden scratch file on the data volume and on the workspace, 3 times (MB/s) | Slow disk shows up in git, backups and SQLite |
+| `git.status` | `git status --porcelain` ×3 on the repo with the biggest git index | Speed of the file-changes bar and the Git Inspector |
+| `sandbox.coldStart` | `docker run --rm --network=none --entrypoint true <sandbox image>` ×3 | A floor for the first turn of a session |
 
-`sandbox.coldStart`, `acp.handshake` and `proxy.egress` are skipped with a reason when the Docker
-socket is missing, like the Monitor's Services card does in dev and fake-acp.
+`sandbox.coldStart` is skipped outside `docker-acp` mode, and `git.status` when there are no repos.
+The scratch database means the relay's own `relay.db` is never written to.
+
+Left out for now, because each needs a lot of extra wiring for a first version:
+
+- `acp.handshake`: starting an agent needs its credentials and a session-shaped launch.
+- `proxy.egress`: the proxy refuses requests without a signed per-session identity.
 
 ### Server
 
-- `src/server/benchmark.ts`: `createBenchmarkRunner({ db, docker, paths, config })`. Each probe is
-  `{ id, label, run(): Promise<number> }`, so a probe can be tested on its own with fakes.
-- Only one run at a time. `POST` while a run is active returns `409`.
-- If agent turns are running, the run still starts but is flagged `contended: true` and the UI
-  says so. Results measured under load aren't comparable with the others.
-- Probes clean up after themselves (temp files, scratch table, containers started with `--rm`)
-  even when a probe fails. A probe that times out is recorded as an error and the suite moves on.
-- Table `benchmark_runs(id, started_at, finished_at, git_sha, contended, results_json)`. Keep the
-  last 50 runs.
+- `src/server/benchmark.ts`: `createBenchmarkRunner({ store, probes, isContended, relayStartedAt,
+  buildSha })`. A probe is `{ id, label, unit, better, timeoutMs?, run() }`, where `run` returns
+  its samples or `{ skipped: reason }`, so each probe is tested on its own.
+- Only one run at a time; `POST` while one is running returns `409`. The run in progress lives in
+  memory and is saved when it ends.
+- If agent turns run at any point during the run, it is flagged `contended: true` and the UI says
+  the numbers were measured under load.
+- Each probe has a time limit (60 s; 120 s for sandboxes). A probe that fails or times out is
+  recorded as an error and the suite moves on. Probes delete their scratch files even on failure.
+  SQLite samples yield to the event loop between samples so live streams keep flowing.
+- Table `benchmark_runs(id, started_at, run_json)`; the newest 50 runs are kept.
+- Runs are labelled with the relay's start time, since every deploy restarts the relay, and with
+  `RELAY_BUILD_SHA` when set. Deploys ship a `git archive` with no `.git`, so passing the commit
+  in is a follow-up for the deploy workflow.
 - Routes, behind the usual auth:
-  - `POST /api/benchmarks` → `{ runId }`, starts the run in the background
-  - `GET /api/benchmarks/:id` → progress and results; the UI polls it while the run is going
-  - `GET /api/benchmarks?limit=20` → history
+  - `POST /api/benchmarks` → `202 { run }`, runs in the background
+  - `GET /api/benchmarks/:id` → progress (`currentProbe`, `probeCount`) and results
+  - `GET /api/benchmarks?limit=20` → newest first, the running one included
 - Contract: `src/shared/benchmark.ts`.
 
 ### Client
 
-- `BenchmarkCard` in `MonitorView.tsx`:
-  - The *Run benchmark* button and a progress line showing which probe is running.
-  - A table of probes with p50, p95, the change from the previous run (green when faster, red
-    when more than 20% slower) and a small sparkline of the last 10 runs.
-  - Each run is labelled with the git SHA it ran on, so a change in the numbers can be matched to
-    a deploy.
-- No chart library. The sparklines are inline SVG.
+- `BenchmarkCard.tsx`, under the Services card in Monitor → System:
+  - *Run benchmark*, and "Running 3 of 7 · Disk write (workspace)" while it runs (polls every 1 s).
+  - A table of probes: median, p95, the change from the previous run where the probe produced a
+    number, and a sparkline of the last 10 medians. The change always reads as better/worse
+    whatever the unit (▲ better, ▼ slower in amber, red past 20%, "≈ same" under 5%), so colour is
+    never the only signal.
+  - Skipped and failed probes show their reason.
+  - On a phone the p95 and sparkline columns are hidden.
+- No chart library. The sparklines are inline SVG with the values in their accessible name.
 
 ### Later (not in this plan)
 
@@ -65,6 +77,7 @@ socket is missing, like the Monitor's Services card does in dev and fake-acp.
   time, computed from the timestamps in `events`. This needs a check of which event types mark
   the first token.
 - An opt-in "real prompt" probe that sends a short prompt to each agent. It costs tokens.
+- `acp.handshake` and `proxy.egress` (above), and `RELAY_BUILD_SHA` from the deploy workflow.
 
 ## Part 2 — Guide tab (learn the architecture)
 
