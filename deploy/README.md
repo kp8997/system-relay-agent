@@ -4,9 +4,9 @@ System Relay Agent runs as a self-contained Docker Compose stack (**zero host No
 
 ## Stack Overview
 - **`tailscale`** (`tailscale/tailscale:stable`) — Joins your private Tailnet as `relay-agent` (or `TS_HOSTNAME`), serves HTTPS `:443` via [tailscale-serve.json](./tailscale-serve.json), and forwards authenticated requests with `Tailscale-User-Login` to `127.0.0.1:8787`.
-- **`relay`** (`../docker/relay.Dockerfile`) — Shares the Tailscale container's loopback (`network_mode: service:tailscale`), serves both the React PWA and `/api/*`, persists SQLite in the `system-relay-data` volume, and launches ephemeral `system-relay-sandbox` turns.
-- **`relay-proxy`** (`../docker/proxy.Dockerfile`) — Google-only outbound allowlist proxy bridging `system-relay-internal` (`internal: true`) to `system-relay-egress`.
-- **`system-relay-sandbox`** (`../docker/sandbox.Dockerfile`) — Ephemeral `--rm` container running `agy acp` trapped inside `/workspace`.
+- **`relay`** (`../docker/relay.Dockerfile`) — Shares the Tailscale container's loopback (`network_mode: service:tailscale`), serves both the React PWA and `/api/*`, persists SQLite in the `system-relay-data` volume, and starts agent sandboxes through the Docker socket.
+- **`relay-proxy`** (`../docker/proxy.Dockerfile`) — Outbound allowlist proxy bridging `system-relay-internal` (`internal: true`) to `system-relay-egress`: hosts for the enabled agents (`PROXY_PROVIDERS`), developer hosts (npm, PyPI, GitHub, docs, ...; `PROXY_DEVELOPER_HOSTS=off` drops them) and `EXTRA_ALLOWED_PROXY_HOSTS`. For any other host it asks the relay, which asks you in the app.
+- **`system-relay-sandbox`** (`../docker/sandbox.Dockerfile`) — One `--rm` container per chat session running the session's agent (Antigravity `agy acp` or Claude Code `claude-agent-acp`), confined to `/workspace` mounts. It stays warm for 10 minutes after the last turn. See [docs/architecture/01_overview.md](../docs/architecture/01_overview.md).
 
 ---
 
@@ -23,7 +23,7 @@ In **GitHub → Settings → Secrets and variables → Actions**, add:
 ## Step 2: Push / Sync Release via GitHub Actions
 Merging PR #7 into `master` triggers **Deploy to Cloud Server**, which verifies the build on the runner, packs the private repository commit with `git archive`, and streams it over SSH into `~/system-relay-agent-deploy` (strictly separate from `/srv/agent-workspace/repos/system-relay-agent`, preserving `.env`). Because the Actions runner checks out the repository itself, **zero GitHub PATs or deploy keys** need to be stored on the server.
 
-> Note: On a brand-new server before `.env` exists, the first workflow run still syncs all release files into `~/system-relay-agent-deploy` cleanly and `deploy-compose.sh` exits instructing you to run Step 3.
+> Note: On a brand-new server before `.env` exists, the first workflow run still syncs all release files into `~/system-relay-agent-deploy` cleanly, then `deploy-compose.sh` prints `Missing .env. Run: ... bash deploy/bootstrap-host.sh` and exits 1, so that workflow run fails. Do Step 3, then re-run the workflow.
 
 ## Step 3: One-Time Host Bootstrap & `.env` Setup
 1. SSH into your Ubuntu server (`ubuntu@<SERVER_IP>`) and run:
@@ -74,13 +74,13 @@ docker run --rm -it \
 2. Confirm existing Nginx sites (`gomoku`, `english-app`, `wogi-ruby`) continue working untouched.
 3. With Tailscale **ON**, open **`https://relay-agent.<your-tailnet>.ts.net`** on iPad or iPhone:
    - Status shows **Connected**, `database: connected`, `runtimeMode: docker-acp`.
-   - Select a repo, create a session, and stream a real Gemini Pro response.
+   - Select a repo, create a session with Antigravity or Claude Code, and get a streamed reply.
    - Turning Tailscale **OFF** makes the endpoint completely unreachable.
 
 ## Step 6: Backups to OCI Object Storage (plan 21)
 
-The relay can copy its database to a private Object Storage bucket every night (03:00 server
-time). It signs in as the VM itself (instance principal), so no keys are stored on the server.
+The relay can copy its database to a private Object Storage bucket every night (`STORAGE_BACKUP_HOUR`, default 03:00, in
+`STORAGE_BACKUP_TIMEZONE`, default `Asia/Singapore` in the production compose file). It signs in as the VM itself (instance principal), so no keys are stored on the server.
 Nothing runs in a new container: the worker is part of the relay.
 
 One-time setup in the OCI console:

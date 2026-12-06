@@ -194,7 +194,7 @@ deploy loses nothing. Jobs retry with backoff up to 8 attempts, then send a push
   files out.
 - **Attachments.** Each image is uploaded when its message is sent; the nightly sweep catches misses.
 - **Prune** keeps 7 daily, 4 weekly and 6 monthly dates under `backups/`, one copy per part per day.
-  It never touches `attachments/`, `conversations/` or `archive/`. A `restore_test` on Sundays
+  It never touches `attachments/`, `conversations/` or `archive/`. A `restore_test` on Sundays (in that zone)
   restores the latest database and runs `integrity_check`.
 - **Archive.** A session idle for 30 days (not pinned, no turn running) is packed to
   `archive/sessions/<id>.tar.gz`: its `events` rows and agent files. After a verified upload, one

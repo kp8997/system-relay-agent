@@ -91,6 +91,8 @@ export interface DockerImageOps {
   /** `docker build -t <tag> -` with the Dockerfile on stdin (no build context). */
   build(tag: string, dockerfile: string): Promise<void>;
   remove(ref: string): Promise<void>;
+  /** Every `repository:tag` ref docker has for this exact repository name. */
+  listTags(repository: string): Promise<string[]>;
 }
 
 export type RepoImageState = "building" | "ready" | "failed" | "invalid" | "awaiting_approval" | "denied";
@@ -153,6 +155,21 @@ export function createRepoImageService(deps: RepoImageServiceDeps): RepoImageSer
     }
   }
 
+  /**
+   * Remove this repo's other image tags (older content or base), found via docker so images built
+   * by an earlier relay process go too. Only refs shaped like `repoImageTag` output for the same
+   * repository; `docker image rm` (no -f) refuses images a container still uses, which is ignored.
+   */
+  async function removeStale(current: string): Promise<void> {
+    const repository = current.slice(0, current.lastIndexOf(":"));
+    const refs = await deps.docker.listTags(repository).catch(() => [] as string[]);
+    for (const ref of refs) {
+      if (ref !== current && /^[^:]+:[0-9a-f]{16}$/.test(ref) && ref.startsWith(`${repository}:`)) {
+        await deps.docker.remove(ref).catch(() => {});
+      }
+    }
+  }
+
   /** Make sure the approved content is built for the current base; start a build if not. */
   async function ensureBuilt(repoName: string, approval: RepoImageApproval): Promise<void> {
     const baseId = await deps.docker.imageId(deps.baseImage);
@@ -167,6 +184,9 @@ export function createRepoImageService(deps: RepoImageServiceDeps): RepoImageSer
     if (await deps.docker.imageId(tag)) {
       ready.set(repoName, tag);
       setStatus(repoName, "ready", { image: tag });
+      if (!building.has(repoName)) {
+        await removeStale(tag); // never race an in-flight build for this repo
+      }
       return;
     }
     if (building.has(repoName)) {
@@ -176,12 +196,9 @@ export function createRepoImageService(deps: RepoImageServiceDeps): RepoImageSer
     const job = deps.docker
       .build(tag, approval.dockerfile)
       .then(async () => {
-        const previous = ready.get(repoName);
         ready.set(repoName, tag);
         setStatus(repoName, "ready", { image: tag });
-        if (previous && previous !== tag) {
-          await deps.docker.remove(previous).catch(() => {});
-        }
+        await removeStale(tag);
       })
       .catch((error: unknown) => {
         const reason = error instanceof Error ? error.message : String(error);
@@ -270,6 +287,13 @@ export function createDockerImageOps(dockerBin = "docker", buildTimeoutMs = 20 *
     },
     async remove(ref) {
       await run(["image", "rm", ref]);
+    },
+    async listTags(repository) {
+      const result = await run(["image", "ls", "--format", "{{.Repository}}:{{.Tag}}", repository]);
+      if (result.code !== 0) {
+        return [];
+      }
+      return result.stdout.split("\n").map((line) => line.trim()).filter((ref) => ref.startsWith(`${repository}:`));
     }
   };
 }
