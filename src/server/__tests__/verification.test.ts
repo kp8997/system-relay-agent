@@ -318,6 +318,33 @@ describe("Sandbox #1 verification collector", () => {
     }
   });
 
+  it("finishes a turn quietly when the repository disappeared during it", async () => {
+    // CI: tests delete their temp folders while a turn ends; looking for captures in the repo
+    // root threw RepoPathError ("reposRoot is unavailable") as an unhandled rejection.
+    const { app, db, reposRoot } = setupApp({
+      runtime: makeScriptedRuntime(() => {
+        fs.rmSync(reposRoot, { recursive: true, force: true });
+        return "Done";
+      })
+    });
+    try {
+      const session = db.createSession({ repoName: "intro-hub", title: "Gone" });
+      const res = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: JSON_AUTH,
+        body: JSON.stringify({ content: "work" })
+      });
+      expect(res.status).toBe(202);
+      for (let i = 0; i < 100 && !db.listEventsAfter(session.id).some((e) => e.type === "turn_done"); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(db.listVerificationJobs({ sessionId: session.id })).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
   it("returns 409 from POST /api/sessions/:id/verify when a turn is already active", async () => {
     let releaseTurn!: () => void;
     const gate = new Promise<void>((resolve) => {
