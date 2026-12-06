@@ -430,10 +430,12 @@ export async function importExternalSkill(
 
 export async function fetchGitStatus(
   repoName: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  sessionId?: string | null
 ): Promise<GitRepoStatusResponse> {
+  const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : "";
   return requestJson<GitRepoStatusResponse>(
-    `/api/repos/${encodeURIComponent(repoName)}/git/status`,
+    `/api/repos/${encodeURIComponent(repoName)}/git/status${query}`,
     { signal },
     "Failed to load Git status"
   );

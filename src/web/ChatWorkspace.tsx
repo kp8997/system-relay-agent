@@ -73,7 +73,7 @@ import {
   removeQueuedMessage,
   retrySessionMessage,
   sendQueuedMessageNow,
-  revertAllGitFiles,
+  revertGitFile,
   revertSessionMessage,
   sendSessionMessage,
   stageGitFiles,
@@ -516,6 +516,9 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [gitRefreshToken, setGitRefreshToken] = useState<number>(0);
   const [repoSyncStatus, setRepoSyncStatus] = useState<GitRepoStatusResponse | null>(null);
+  // Paths this session edited. Sessions on one repo share a working tree, so the review bar
+  // only lists these; null until loaded (the bar stays hidden rather than show others' edits).
+  const [sessionEditedPaths, setSessionEditedPaths] = useState<string[] | null>(null);
   const [isSyncingRepo, setIsSyncingRepo] = useState<boolean>(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [isUpdatingSession, setIsUpdatingSession] = useState<boolean>(false);
@@ -2526,6 +2529,33 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
   }, [activeRepoName, gitRefreshToken]);
 
   useEffect(() => {
+    setSessionEditedPaths(null);
+  }, [activeSessionId, activeRepoName]);
+
+  const reviewStatusKey = repoSyncStatus?.files
+    .map((file) => `${file.path}:${file.indexStatus}${file.workTreeStatus}`)
+    .join("|");
+  useEffect(() => {
+    if (!activeRepoName || !activeSessionId || repoSyncStatus?.repoName !== activeRepoName) {
+      return;
+    }
+    let cancelled = false;
+    void fetchGitStatus(activeRepoName, undefined, activeSessionId)
+      .then((res) => {
+        if (!cancelled) {
+          setSessionEditedPaths(res.sessionPaths ?? []);
+        }
+      })
+      .catch(() => {
+        // Keep the previous list on transient errors.
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeRepoName, activeSessionId, reviewStatusKey, isSending]);
+
+  useEffect(() => {
     if (!activeRepoName) {
       return;
     }
@@ -4154,9 +4184,11 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                 ) {
                   return null;
                 }
-                const reviewFiles = repoSyncStatus.files.filter(
-                  (file) => file.unstaged || file.untracked
+                const ownPaths = new Set(sessionEditedPaths ?? []);
+                const ownFiles = repoSyncStatus.files.filter(
+                  (file) => ownPaths.has(file.path) || (file.oldPath ? ownPaths.has(file.oldPath) : false)
                 );
+                const reviewFiles = ownFiles.filter((file) => file.unstaged || file.untracked);
                 if (reviewFiles.length === 0) {
                   return null;
                 }
@@ -4174,7 +4206,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                   <Suspense fallback={null}>
                     <ChangedFilesSummaryBar
                       repoName={activeRepoName}
-                      files={repoSyncStatus.files}
+                      files={ownFiles}
                       disabled={isSending || Boolean(repoSyncStatus.repoBusy)}
                       disabledReason={
                         !isSending && repoSyncStatus.repoBusy
@@ -4193,13 +4225,22 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                         setMainView("editor");
                       }}
                       onAcceptAll={async () => {
-                        const res = await stageGitFiles(activeRepoName);
+                        const res = await stageGitFiles(
+                          activeRepoName,
+                          reviewFiles.map((file) => file.path)
+                        );
                         setRepoSyncStatus(res.status);
                         setGitRefreshToken((prev) => prev + 1);
                       }}
                       onRejectAll={async () => {
-                        const res = await revertAllGitFiles(activeRepoName);
-                        setRepoSyncStatus(res.status);
+                        // Only this session's files: other sessions share the working tree.
+                        let lastStatus: GitRepoStatusResponse | null = null;
+                        for (const file of reviewFiles) {
+                          lastStatus = (await revertGitFile(activeRepoName, file.path)).status;
+                        }
+                        if (lastStatus) {
+                          setRepoSyncStatus(lastStatus);
+                        }
                         setGitRefreshToken((prev) => prev + 1);
                       }}
                       onDismiss={

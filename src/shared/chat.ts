@@ -1060,6 +1060,8 @@ export interface GitRepoStatusResponse {
   lastFetchedAt?: string | null;
   /** True while any session on this repo has a running turn (stage/revert/commit are refused). */
   repoBusy?: boolean;
+  /** With `?sessionId=`: repo-relative paths that session edited. Other sessions' edits aren't theirs to review. */
+  sessionPaths?: string[];
 }
 
 export interface GitFetchRequest {
