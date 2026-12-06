@@ -117,6 +117,10 @@ describe("Plan 32 Second Brain UI & Monitor History integration", () => {
       const noteView = await screen.findByTestId("brain-note-view", {}, { timeout: 15_000 });
       expect(within(noteView).getByRole("heading", { name: "Postgres WAL Tuning" })).toBeInTheDocument();
       expect(within(noteView).getByTestId("brain-related-memory")).toBeInTheDocument();
+      const openNotePath = () =>
+        /(\S+\.md) · Updated/.exec(screen.getByTestId("brain-note-view").textContent ?? "")?.[1] ?? null;
+      await vi.waitFor(() => expect(openNotePath()).not.toBeNull(), { timeout: 15_000 });
+      const firstNotePath = openNotePath();
 
       // Open Quick Capture again with near-identical content -> duplicate warning triggers
       await user.click(screen.getByRole("button", { name: "Note" }));
@@ -129,13 +133,31 @@ describe("Plan 32 Second Brain UI & Monitor History integration", () => {
       expect(dupWarn).toHaveTextContent(/Similar note already exists/i);
       await user.click(within(dupWarn).getByRole("button", { name: "Link as related" }));
 
+      // "Link as related" saves a new note (a git commit) and then opens it. Wait for that, or a
+      // slow save can navigate away from the note after the supersede below has opened it.
+      await vi.waitFor(
+        () => {
+          expect(screen.queryByLabelText("Brain note title")).not.toBeInTheDocument();
+          expect(openNotePath()).not.toBeNull();
+          expect(openNotePath()).not.toBe(firstNotePath);
+        },
+        { timeout: 15_000 }
+      );
+
       // Supersede from BrainNoteView
       const updatedView = await screen.findByTestId("brain-note-view", {}, { timeout: 15_000 });
       await user.click(within(updatedView).getByRole("button", { name: "Supersede" }));
       await user.click(within(updatedView).getByRole("button", { name: "Publish Superseding Note" }));
-      expect(
-        await screen.findByRole("heading", { name: /Postgres WAL Tuning \(Updated\)/i }, { timeout: 15_000 })
-      ).toBeInTheDocument();
+      // This step has failed on CI with no way to tell why (the DOM dump is truncated). On failure,
+      // report what the note view shows instead: an error message, or which note is open.
+      const updatedHeading = await screen
+        .findByRole("heading", { name: /Postgres WAL Tuning \(Updated\)/i }, { timeout: 15_000 })
+        .catch(() => {
+          const view = screen.queryByTestId("brain-note-view");
+          const text = (view?.textContent ?? "(no note view)").replace(/\s+/g, " ").slice(0, 1500);
+          throw new Error(`Superseding note never opened. Note view shows: ${text}`);
+        });
+      expect(updatedHeading).toBeInTheDocument();
     } finally {
       db.close();
     }
