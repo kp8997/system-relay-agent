@@ -127,7 +127,7 @@ sequenceDiagram
 | Secret | Where it lives | Sandbox sees it? |
 | --- | --- | --- |
 | `GITHUB_PAT` | relay; `githubBroker.ts` uses it for push, PRs, clone as a one-off `http.extraheader` | no |
-| `SANDBOX_GH_TOKEN` (optional, should be narrowly scoped) | relay, forwarded as `GH_TOKEN` | yes, if set |
+| `SANDBOX_GH_TOKEN` (optional; fine-grained, no Administration or Secrets permission) | relay, forwarded as `GH_TOKEN` | yes, if set |
 | `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` | relay env | Claude sandboxes only, by name (`-e NAME`), never in argv |
 | `AGY_OAUTH_TOKEN_B64` | seeded once into the `system-relay-gemini-oauth` volume | the token file in `~/.gemini` |
 | Drive, VAPID, ADB, OCI, egress and broker secrets | relay only | no |
