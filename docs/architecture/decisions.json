@@ -45,6 +45,7 @@
     { "number": "34", "added": "2026-12-04", "area": "workspace", "title": "Session output files and downloads" },
     { "number": "35", "added": "2026-12-05", "area": "chat", "title": "Message queue while the agent works" },
     { "number": "36", "added": "2026-12-06", "area": "operations", "title": "Monitor benchmark and Guide tab" },
-    { "number": "37", "added": "2026-12-08", "area": "chat", "title": "Full-screen prompt editor" }
+    { "number": "37", "added": "2026-12-08", "area": "chat", "title": "Full-screen prompt editor" },
+    { "number": "38", "added": "2026-12-08", "area": "chat", "title": "Wide view and split view for long sessions" }
   ]
 }

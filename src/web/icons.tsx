@@ -551,3 +551,33 @@ export function DatabaseIcon(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function ExpandWideIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M2.5 8h11" />
+      <path d="M5 5.5 2.5 8 5 10.5" />
+      <path d="M11 5.5 13.5 8 11 10.5" />
+    </BaseIcon>
+  );
+}
+
+export function ShrinkWideIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M2.5 8h3.5" />
+      <path d="M10 8h3.5" />
+      <path d="M4 5.5 6.5 8 4 10.5" />
+      <path d="M12 5.5 9.5 8 12 10.5" />
+    </BaseIcon>
+  );
+}
+
+export function ColumnsIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="2" y="3" width="12" height="10" rx="1.5" />
+      <path d="M8 3v10" />
+    </BaseIcon>
+  );
+}

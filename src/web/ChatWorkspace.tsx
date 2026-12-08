@@ -89,6 +89,9 @@ import { IconButton } from "./IconButton.js";
 import { ExpandedPromptEditor } from "./ExpandedPromptEditor.js";
 import {
   BellIcon,
+  ColumnsIcon,
+  ExpandWideIcon,
+  ShrinkWideIcon,
   ChevronDownIcon,
   ChevronUpIcon,
   ImageIcon,
@@ -202,6 +205,29 @@ const REASONING_EFFORT_OPTIONS: readonly ReasoningEffort[] = [
 ];
 
 /** Phones and tablets with no mouse or trackpad: Enter there should insert a newline. */
+const WIDE_MODE_KEY = "relay:chatWide";
+const SPLIT_VIEW_KEY = "relay:chatSplit";
+
+function readLayoutFlag(key: string): boolean {
+  try {
+    return window.localStorage?.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeLayoutFlag(key: string, on: boolean): void {
+  try {
+    if (on) {
+      window.localStorage?.setItem(key, "1");
+    } else {
+      window.localStorage?.removeItem(key);
+    }
+  } catch {
+    // Layout preference is best effort.
+  }
+}
+
 function isTouchOnlyDevice(): boolean {
   return (
     typeof window.matchMedia === "function" &&
@@ -512,6 +538,25 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
   const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null);
   const [providerInspectorOpen, setProviderInspectorOpen] = useState<boolean>(false);
   const [providerInspectorTab, setProviderInspectorTab] = useState<ProviderInspectorTab>("overview");
+  const [wideMode, setWideMode] = useState<boolean>(() => readLayoutFlag(WIDE_MODE_KEY));
+  const [splitView, setSplitView] = useState<boolean>(
+    () => readLayoutFlag(WIDE_MODE_KEY) && readLayoutFlag(SPLIT_VIEW_KEY)
+  );
+  const splitScrollRef = useRef<HTMLDivElement | null>(null);
+  const toggleWideMode = () => {
+    const next = !wideMode;
+    setWideMode(next);
+    writeLayoutFlag(WIDE_MODE_KEY, next);
+    if (!next && splitView) {
+      setSplitView(false);
+      writeLayoutFlag(SPLIT_VIEW_KEY, false);
+    }
+  };
+  const toggleSplitView = () => {
+    const next = !splitView;
+    setSplitView(next);
+    writeLayoutFlag(SPLIT_VIEW_KEY, next);
+  };
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window === "undefined" ? true : window.innerWidth >= 1024
   );
@@ -3338,6 +3383,91 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
   const pinnedSessions = filteredSessions.filter((s) => Boolean(s.pinnedAt));
   const unpinnedSessions = filteredSessions.filter((s) => !s.pinnedAt);
 
+  const renderMessageTurns = () => {
+        const usageByMessageId = pairTurnUsages(messages, turnUsages);
+        let latestUserMessageId: string | null = null;
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+          const candidate = messages[i]!;
+          if (candidate.role === "user") {
+            latestUserMessageId = candidate.id;
+            break;
+          }
+        }
+
+        return messages.map((msg, idx) => {
+          const turnUsage = usageByMessageId.get(msg.id) ?? null;
+          const isLatestUserTurn = msg.role === "user" && msg.id === latestUserMessageId;
+          const isLatestAssistantTurn =
+            msg.role === "assistant" && idx === messages.length - 1;
+          const nextMessage = messages[idx + 1];
+          const hasFollowingAssistantReply =
+            msg.role === "user" && nextMessage?.role === "assistant";
+          const pairedAssistantUsage =
+            hasFollowingAssistantReply && nextMessage
+              ? (usageByMessageId.get(nextMessage.id) ?? null)
+              : null;
+          const hasErrorAssistantReply = Boolean(
+            hasFollowingAssistantReply &&
+              nextMessage &&
+              isAssistantErrorReply(nextMessage, pairedAssistantUsage)
+          );
+          const laterMessageCount =
+            msg.role === "user" && !isLatestUserTurn
+              ? Math.max(0, messages.length - 1 - idx)
+              : 0;
+          let pairedUserMessageId: string | null = null;
+          if (msg.role === "assistant") {
+            for (let j = idx - 1; j >= 0; j -= 1) {
+              if (messages[j]!.role === "user") {
+                pairedUserMessageId = messages[j]!.id;
+                break;
+              }
+            }
+          }
+
+          const messageOutputFiles =
+            msg.role === "assistant" ? outputFilesByMessageId.get(msg.id) : undefined;
+          return (
+            <Fragment key={msg.id}>
+            <MessageTurnItem
+              message={msg}
+              turnActivity={turnActivitiesByMessageId[msg.id]}
+              turnUsage={turnUsage}
+              repoName={activeSession?.repoName ?? null}
+              copied={copiedMessageId === msg.id}
+              onCopy={handleCopyMessage}
+              onOpenExplorerFile={handleOpenExplorerFile}
+              isLatestUserTurn={isLatestUserTurn}
+              isLatestAssistantTurn={isLatestAssistantTurn}
+              hasTurnError={Boolean(turnError)}
+              hasErrorAssistantReply={hasErrorAssistantReply}
+              hasFollowingAssistantReply={hasFollowingAssistantReply}
+              laterMessageCount={laterMessageCount}
+              isSending={isSending}
+              isRetrying={isRetryingOrReverting}
+              isReverting={isRetryingOrReverting}
+              pairedUserMessageId={pairedUserMessageId}
+              onRetry={(targetUserMessageId) =>
+                void handleRetryMessage(targetUserMessageId)
+              }
+              onRevert={(targetUserMessageId) =>
+                void handleRevertMessage(targetUserMessageId)
+              }
+              onSaveToBrain={
+                msg.role === "assistant" ? handleSaveMessageToBrain : undefined
+              }
+            />
+            {messageOutputFiles ? (
+              <OutputFileChips
+                files={messageOutputFiles}
+                onOpenLibrary={() => setArtifactsOpen(true)}
+              />
+            ) : null}
+            </Fragment>
+          );
+        });
+  };
+
   return (
     <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/60 lg:flex-row">
       {sidebarOpen && (
@@ -3899,6 +4029,35 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
               ) : null}
             </button>
 
+            {activeSession && mainView === "chat" && (
+              <>
+                {wideMode && (
+                  <IconButton
+                    label={splitView ? "Close split view" : "Split view"}
+                    tooltip={
+                      splitView
+                        ? "Close split view"
+                        : "Split view: read earlier messages beside the latest"
+                    }
+                    active={splitView}
+                    aria-pressed={splitView}
+                    onClick={toggleSplitView}
+                  >
+                    <ColumnsIcon />
+                  </IconButton>
+                )}
+                <IconButton
+                  label={wideMode ? "Exit wide view" : "Wide view"}
+                  tooltip={wideMode ? "Exit wide view" : "Wide view: use the full width"}
+                  active={wideMode}
+                  aria-pressed={wideMode}
+                  onClick={toggleWideMode}
+                >
+                  {wideMode ? <ShrinkWideIcon /> : <ExpandWideIcon />}
+                </IconButton>
+              </>
+            )}
+
             <IconButton
               label="New conversation"
               tooltip="New conversation (⌘⇧O / Ctrl+Shift+O)"
@@ -4026,9 +4185,16 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
               }
             >
             <div
+              data-testid="chat-panes"
+              className={`mx-auto flex min-h-0 w-full flex-1 gap-3 ${
+                splitView ? "max-w-none flex-col md:flex-row" : wideMode ? "max-w-6xl" : "max-w-3xl"
+              }`}
+            >
+            <div
               ref={scrollContainerRef}
+              data-testid="chat-primary-pane"
               onScroll={handleScroll}
-              className="mx-auto min-h-0 w-full max-w-3xl flex-1 overflow-y-auto pr-1"
+              className="min-h-0 min-w-0 flex-1 overflow-y-auto pr-1"
             >
               <div ref={contentRef} data-session-images className="flex min-h-full flex-col gap-4">
                 {hasMoreMessages && (
@@ -4053,90 +4219,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                     Send a prompt to start this session.
                   </div>
                 ) : (
-                  (() => {
-                    const usageByMessageId = pairTurnUsages(messages, turnUsages);
-                    let latestUserMessageId: string | null = null;
-                    for (let i = messages.length - 1; i >= 0; i -= 1) {
-                      const candidate = messages[i]!;
-                      if (candidate.role === "user") {
-                        latestUserMessageId = candidate.id;
-                        break;
-                      }
-                    }
-
-                    return messages.map((msg, idx) => {
-                      const turnUsage = usageByMessageId.get(msg.id) ?? null;
-                      const isLatestUserTurn = msg.role === "user" && msg.id === latestUserMessageId;
-                      const isLatestAssistantTurn =
-                        msg.role === "assistant" && idx === messages.length - 1;
-                      const nextMessage = messages[idx + 1];
-                      const hasFollowingAssistantReply =
-                        msg.role === "user" && nextMessage?.role === "assistant";
-                      const pairedAssistantUsage =
-                        hasFollowingAssistantReply && nextMessage
-                          ? (usageByMessageId.get(nextMessage.id) ?? null)
-                          : null;
-                      const hasErrorAssistantReply = Boolean(
-                        hasFollowingAssistantReply &&
-                          nextMessage &&
-                          isAssistantErrorReply(nextMessage, pairedAssistantUsage)
-                      );
-                      const laterMessageCount =
-                        msg.role === "user" && !isLatestUserTurn
-                          ? Math.max(0, messages.length - 1 - idx)
-                          : 0;
-                      let pairedUserMessageId: string | null = null;
-                      if (msg.role === "assistant") {
-                        for (let j = idx - 1; j >= 0; j -= 1) {
-                          if (messages[j]!.role === "user") {
-                            pairedUserMessageId = messages[j]!.id;
-                            break;
-                          }
-                        }
-                      }
-
-                      const messageOutputFiles =
-                        msg.role === "assistant" ? outputFilesByMessageId.get(msg.id) : undefined;
-                      return (
-                        <Fragment key={msg.id}>
-                        <MessageTurnItem
-                          message={msg}
-                          turnActivity={turnActivitiesByMessageId[msg.id]}
-                          turnUsage={turnUsage}
-                          repoName={activeSession.repoName}
-                          copied={copiedMessageId === msg.id}
-                          onCopy={handleCopyMessage}
-                          onOpenExplorerFile={handleOpenExplorerFile}
-                          isLatestUserTurn={isLatestUserTurn}
-                          isLatestAssistantTurn={isLatestAssistantTurn}
-                          hasTurnError={Boolean(turnError)}
-                          hasErrorAssistantReply={hasErrorAssistantReply}
-                          hasFollowingAssistantReply={hasFollowingAssistantReply}
-                          laterMessageCount={laterMessageCount}
-                          isSending={isSending}
-                          isRetrying={isRetryingOrReverting}
-                          isReverting={isRetryingOrReverting}
-                          pairedUserMessageId={pairedUserMessageId}
-                          onRetry={(targetUserMessageId) =>
-                            void handleRetryMessage(targetUserMessageId)
-                          }
-                          onRevert={(targetUserMessageId) =>
-                            void handleRevertMessage(targetUserMessageId)
-                          }
-                          onSaveToBrain={
-                            msg.role === "assistant" ? handleSaveMessageToBrain : undefined
-                          }
-                        />
-                        {messageOutputFiles ? (
-                          <OutputFileChips
-                            files={messageOutputFiles}
-                            onOpenLibrary={() => setArtifactsOpen(true)}
-                          />
-                        ) : null}
-                        </Fragment>
-                      );
-                    });
-                  })()
+                  renderMessageTurns()
                 )}
 
                 <LiveTurnView
@@ -4158,8 +4241,55 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
               </div>
             </div>
 
+            {splitView && wideMode && (
+              <section
+                aria-label="Split view"
+                data-testid="chat-split-pane"
+                className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/40"
+              >
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-800 px-3 py-1.5">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Reference view
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => splitScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" })}
+                      className="min-h-7 rounded-md border border-zinc-800 px-2 text-[11px] text-zinc-300 hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400"
+                    >
+                      ↑ Top
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        splitScrollRef.current?.scrollTo({
+                          top: splitScrollRef.current.scrollHeight,
+                          behavior: "smooth"
+                        })
+                      }
+                      className="min-h-7 rounded-md border border-zinc-800 px-2 text-[11px] text-zinc-300 hover:border-zinc-700 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400"
+                    >
+                      ↓ Bottom
+                    </button>
+                  </div>
+                </div>
+                <div ref={splitScrollRef} className="min-h-0 flex-1 overflow-y-auto p-3">
+                  <div data-session-images className="flex min-h-full flex-col gap-4">
+                    {messages.length === 0 ? (
+                      <div className="my-auto py-12 text-center text-sm text-zinc-400">
+                        No messages yet.
+                      </div>
+                    ) : (
+                      renderMessageTurns()
+                    )}
+                  </div>
+                </div>
+              </section>
+            )}
+            </div>
+
             {showJumpToLatest && (
-              <div className="pointer-events-none mx-auto flex w-full max-w-3xl justify-end gap-1.5 sm:gap-2">
+              <div className={`pointer-events-none mx-auto flex w-full justify-end gap-1.5 sm:gap-2 ${wideMode ? (splitView ? "max-w-none" : "max-w-6xl") : "max-w-3xl"}`}>
                 <button
                   type="button"
                   aria-label="Jump to previous message"
@@ -4179,7 +4309,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
               </div>
             )}
 
-            <div className="mx-auto flex w-full max-w-3xl shrink-0 flex-col gap-2 pb-[max(0.25rem,env(safe-area-inset-bottom))] sm:gap-2.5">
+            <div className={`mx-auto flex w-full shrink-0 flex-col gap-2 pb-[max(0.25rem,env(safe-area-inset-bottom))] sm:gap-2.5 ${wideMode ? (splitView ? "max-w-none" : "max-w-6xl") : "max-w-3xl"}`}>
               {(() => {
                 if (
                   !activeRepoName ||

@@ -1,0 +1,115 @@
+// @vitest-environment jsdom
+
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ChatWorkspace } from "../ChatWorkspace.js";
+import { getCursorStore, resetCursorStoreForTests } from "../cursorStore.js";
+
+const SESSION = {
+  id: "sess-w-1",
+  repoName: "alpha",
+  attachedResources: [],
+  providerId: "agy",
+  acpConfig: {},
+  mode: "execute",
+  model: null,
+  effort: null,
+  title: "Wide Session",
+  createdAt: "2026-11-27T10:00:00Z",
+  updatedAt: "2026-11-27T10:00:00Z"
+};
+
+function mockApi() {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : (input as Request).url;
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+    if (url === "/api/repos") return json({ repos: [{ name: "alpha" }] });
+    if (url === "/api/providers") {
+      return json({
+        defaultProviderId: "agy",
+        providers: [
+          {
+            id: "agy",
+            displayName: "Antigravity",
+            transport: "acp",
+            isDefault: true,
+            supportsSettings: false,
+            supportsSlashCommands: true
+          }
+        ]
+      });
+    }
+    if (url === "/api/skills" || url.startsWith("/api/notifications")) {
+      if (url === "/api/notifications/stream") {
+        return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      return json({ skills: [], notifications: [], unreadCount: 0, pendingApprovalCount: 0 });
+    }
+    if (url === "/api/sessions") return json({ sessions: [SESSION] });
+    if (url.startsWith("/api/sessions/sess-w-1?limit=")) {
+      return json({
+        session: SESSION,
+        messages: [
+          { id: "m1", sessionId: SESSION.id, role: "user", content: "First question", createdAt: "2026-11-27T10:00:00Z" },
+          { id: "m2", sessionId: SESSION.id, role: "assistant", content: "First answer", createdAt: "2026-11-27T10:00:05Z" }
+        ],
+        latestEventId: 2,
+        activeTurn: false,
+        pendingApprovals: [],
+        pendingQuestions: [],
+        lastTurnError: null,
+        pendingAttachments: []
+      });
+    }
+    if (url.includes("/events")) {
+      return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    if (url.includes("/capabilities")) return json({ providerId: "agy", supportsImagePrompt: true });
+    return json({});
+  });
+}
+
+describe("Wide view and split view", () => {
+  afterEach(() => {
+    cleanup();
+    resetCursorStoreForTests();
+    vi.restoreAllMocks();
+    window.localStorage?.clear();
+  });
+
+  it("widens the chat, offers split view only when wide, and remembers the choice", async () => {
+    mockApi();
+    await getCursorStore().setActiveSessionId("sess-w-1");
+    render(<ChatWorkspace />);
+
+    await waitFor(() => expect(screen.getAllByText("First answer").length).toBe(1));
+    expect(screen.queryByRole("button", { name: "Split view" })).toBeNull();
+    expect(screen.getByTestId("chat-panes").className).toContain("max-w-3xl");
+
+    fireEvent.click(screen.getByRole("button", { name: "Wide view" }));
+    expect(screen.getByTestId("chat-panes").className).toContain("max-w-6xl");
+    expect(window.localStorage.getItem("relay:chatWide")).toBe("1");
+
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+    expect(screen.getByTestId("chat-split-pane")).toBeTruthy();
+    // Same session rendered in both panes.
+    expect(screen.getAllByText("First answer").length).toBe(2);
+    expect(screen.getByTestId("chat-panes").className).toContain("md:flex-row");
+
+    // Leaving wide mode also closes the split.
+    fireEvent.click(screen.getByRole("button", { name: "Exit wide view" }));
+    expect(screen.queryByTestId("chat-split-pane")).toBeNull();
+    expect(window.localStorage.getItem("relay:chatSplit")).toBeNull();
+    expect(screen.getAllByText("First answer").length).toBe(1);
+  });
+
+  it("restores wide + split from the saved preference", async () => {
+    window.localStorage.setItem("relay:chatWide", "1");
+    window.localStorage.setItem("relay:chatSplit", "1");
+    mockApi();
+    await getCursorStore().setActiveSessionId("sess-w-1");
+    render(<ChatWorkspace />);
+    await waitFor(() => expect(screen.getByTestId("chat-split-pane")).toBeTruthy());
+    expect(screen.getByRole("button", { name: "Close split view" })).toBeTruthy();
+  });
+});
