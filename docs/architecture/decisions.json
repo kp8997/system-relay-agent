@@ -50,6 +50,7 @@
     { "number": "39", "added": "2026-12-08", "area": "chat", "title": "Read mode: immersive full-width chat" },
     { "number": "40", "added": "2026-12-08", "area": "chat", "title": "Read mode: auto-hiding toolbars" },
     { "number": "41", "added": "2026-12-08", "area": "chat", "title": "Read mode: exit on iPad and touch screens" },
-    { "number": "42", "added": "2026-12-08", "area": "chat", "title": "Read mode: content only on phones" }
+    { "number": "42", "added": "2026-12-08", "area": "chat", "title": "Read mode: content only on phones" },
+    { "number": "43", "added": "2026-12-09", "area": "chat", "title": "Jump buttons without layout shift (smooth iPad scrolling)" }
   ]
 }
