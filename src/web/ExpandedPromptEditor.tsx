@@ -13,15 +13,31 @@ interface ExpandedPromptEditorProps {
   onClose: () => void;
 }
 
-/** Height of the area not covered by the on-screen keyboard (falls back to the window height). */
-function useVisibleHeight(): number | null {
-  const [height, setHeight] = useState<number | null>(() =>
-    typeof window !== "undefined" ? (window.visualViewport?.height ?? null) : null
-  );
+interface VisibleArea {
+  top: number;
+  height: number;
+}
+
+function readVisibleArea(): VisibleArea | null {
+  const vv = typeof window !== "undefined" ? window.visualViewport : null;
+  return vv ? { top: vv.offsetTop, height: vv.height } : null;
+}
+
+/**
+ * The part of the page not covered by the on-screen keyboard. iOS Safari scrolls the layout
+ * viewport up when the keyboard opens (visualViewport.offsetTop > 0), so a `position: fixed`
+ * overlay pinned to top 0 slides off-screen; following offsetTop keeps it over what is visible.
+ */
+function useVisibleArea(): VisibleArea | null {
+  const [area, setArea] = useState<VisibleArea | null>(readVisibleArea);
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
-    const update = () => setHeight(vv.height);
+    const update = () =>
+      setArea((prev) => {
+        const next = { top: vv.offsetTop, height: vv.height };
+        return prev && prev.top === next.top && prev.height === next.height ? prev : next;
+      });
     update();
     vv.addEventListener("resize", update);
     vv.addEventListener("scroll", update);
@@ -30,7 +46,7 @@ function useVisibleHeight(): number | null {
       vv.removeEventListener("scroll", update);
     };
   }, []);
-  return height;
+  return area;
 }
 
 /**
@@ -47,7 +63,7 @@ export function ExpandedPromptEditor({
   onClose
 }: ExpandedPromptEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const visibleHeight = useVisibleHeight();
+  const visibleArea = useVisibleArea();
   useEscapeLayer(true, onClose, 110);
 
   useEffect(() => {
@@ -62,7 +78,7 @@ export function ExpandedPromptEditor({
       role="dialog"
       aria-modal="true"
       aria-label="Edit prompt"
-      style={visibleHeight ? { height: visibleHeight } : undefined}
+      style={visibleArea ? { top: visibleArea.top, height: visibleArea.height } : undefined}
       className="fixed inset-x-0 top-0 z-[80] flex h-dvh flex-col bg-zinc-950 pt-[env(safe-area-inset-top)]"
     >
       <div className="flex items-center justify-between gap-2 border-b border-zinc-800 px-3 py-2">
