@@ -90,6 +90,8 @@ describe("ExpandedPromptEditor", () => {
       );
       expect(document.documentElement.style.overflow).toBe("hidden");
       expect(document.body.style.overflow).toBe("hidden");
+      // iOS Safari ignores overflow:hidden for touch scrolling, so the body is frozen too.
+      expect(document.body.style.position).toBe("fixed");
       expect(root.hasAttribute("inert")).toBe(true);
 
       // Dragging anywhere outside a scrollable textarea must not pan the page.
@@ -106,9 +108,33 @@ describe("ExpandedPromptEditor", () => {
       unmount();
       expect(document.documentElement.style.overflow).toBe("");
       expect(document.body.style.overflow).toBe("");
+      expect(document.body.style.position).toBe("");
       expect(root.hasAttribute("inert")).toBe(false);
     } finally {
       root.remove();
     }
+  });
+
+  it("focuses without letting Safari scroll the page", () => {
+    const focus = vi.spyOn(HTMLTextAreaElement.prototype, "focus");
+    try {
+      setup();
+      expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it("keeps a scrollable textarea a pixel off its ends so iOS can't chain the drag to the page", () => {
+    setup();
+    const textarea = screen.getByLabelText("Prompt (full screen)") as HTMLTextAreaElement;
+    Object.defineProperty(textarea, "scrollHeight", { configurable: true, value: 1000 });
+    Object.defineProperty(textarea, "clientHeight", { configurable: true, value: 400 });
+    textarea.scrollTop = 0;
+    fireEvent.touchStart(textarea, { touches: [{ clientY: 200 }] });
+    expect(textarea.scrollTop).toBe(1);
+    textarea.scrollTop = 600;
+    fireEvent.touchStart(textarea, { touches: [{ clientY: 200 }] });
+    expect(textarea.scrollTop).toBe(599);
   });
 });
