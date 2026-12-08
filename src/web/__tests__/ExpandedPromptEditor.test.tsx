@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ExpandedPromptEditor } from "../ExpandedPromptEditor.js";
 
@@ -44,5 +44,28 @@ describe("ExpandedPromptEditor", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     fireEvent.keyDown(screen.getByLabelText("Prompt (full screen)"), { key: "Enter", ctrlKey: true });
     expect(props.onSend).not.toHaveBeenCalled();
+  });
+
+  it("follows the visible area when the iOS keyboard scrolls the page", () => {
+    const vv = Object.assign(new EventTarget(), { offsetTop: 0, height: 844 });
+    const original = Object.getOwnPropertyDescriptor(window, "visualViewport");
+    Object.defineProperty(window, "visualViewport", { configurable: true, value: vv });
+    try {
+      setup();
+      const dialog = screen.getByRole("dialog", { name: "Edit prompt" });
+      expect(dialog.style.top).toBe("0px");
+      expect(dialog.style.height).toBe("844px");
+      // Keyboard opens: Safari shrinks the visible area and scrolls the layout viewport under it.
+      act(() => {
+        vv.offsetTop = 310;
+        vv.height = 470;
+        vv.dispatchEvent(new Event("scroll"));
+      });
+      expect(dialog.style.top).toBe("310px");
+      expect(dialog.style.height).toBe("470px");
+    } finally {
+      if (original) Object.defineProperty(window, "visualViewport", original);
+      else delete (window as { visualViewport?: unknown }).visualViewport;
+    }
   });
 });
