@@ -89,14 +89,15 @@ describe("useAutoHideChrome", () => {
     fireEvent.blur(document.body);
   });
 
-  it("touch: scrolling up reveals, scrolling down or tapping outside hides", () => {
+  it("touch: scrolling up never reveals; scrolling down or tapping outside hides", () => {
     vi.useFakeTimers();
     function WithPane() {
-      const { revealed } = useAutoHideChrome(true);
+      const { revealed, toggle } = useAutoHideChrome(true);
       return (
         <div>
           <div data-chrome-overlay data-testid="bar" />
           <div data-testid="pane" />
+          <button type="button" data-chrome-handle data-testid="handle" onClick={toggle} />
           <span data-testid="s">{revealed ? "shown" : "hidden"}</span>
         </div>
       );
@@ -124,12 +125,22 @@ describe("useAutoHideChrome", () => {
     scrollTo(1000); // baseline
     scrollTo(1020); // under threshold
     expect(screen.getByTestId("s").textContent).toBe("hidden");
-    scrollTo(900); // up 100px
-    expect(screen.getByTestId("s").textContent).toBe("shown");
-    scrollTo(1000); // down 100px
+    scrollTo(900); // up 100px: reading back must not bring the bars over the content
+    expect(screen.getByTestId("s").textContent).toBe("hidden");
+    scrollTo(400); // far up
     expect(screen.getByTestId("s").textContent).toBe("hidden");
 
-    scrollTo(800);
+    // The handle brings them back; scrolling down puts them away again.
+    act(() => {
+      fireEvent.click(screen.getByTestId("handle"));
+    });
+    expect(screen.getByTestId("s").textContent).toBe("shown");
+    scrollTo(500); // down 100px
+    expect(screen.getByTestId("s").textContent).toBe("hidden");
+
+    act(() => {
+      fireEvent.click(screen.getByTestId("handle"));
+    });
     expect(screen.getByTestId("s").textContent).toBe("shown");
     // A tap inside the bars keeps them; a tap outside hides them.
     touchDown(screen.getByTestId("bar"));

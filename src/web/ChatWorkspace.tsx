@@ -2528,6 +2528,31 @@ export function ChatWorkspace({
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
   /** Read mode: wide chat with the sidebar rail and app header tucked away. */
   const readMode = wideMode && Boolean(activeSession) && mainView === "chat";
+  // Read mode keeps the composer to one line until it's used, so the chat gets the screen.
+  const [composerActive, setComposerActive] = useState<boolean>(false);
+  const composerFormRef = useRef<HTMLFormElement | null>(null);
+  const composerCompact =
+    readMode &&
+    !composerActive &&
+    !isSending &&
+    !promptExpanded &&
+    promptInput.trim().length === 0 &&
+    draftImages.length === 0;
+  useEffect(() => {
+    if (!composerActive) {
+      return;
+    }
+    // Collapse on a tap elsewhere, not on blur: iOS blurs before a tap on Attach or Send lands.
+    const onDown = (event: PointerEvent) => {
+      const form = composerFormRef.current;
+      if (form && event.target instanceof Node && form.contains(event.target)) {
+        return;
+      }
+      setComposerActive(false);
+    };
+    document.addEventListener("pointerdown", onDown, true);
+    return () => document.removeEventListener("pointerdown", onDown, true);
+  }, [composerActive]);
   const readModeRef = useRef(false);
   useEffect(() => {
     if (readMode && !readModeRef.current) {
@@ -4623,7 +4648,12 @@ export function ChatWorkspace({
                 </div>
               )}
 
-              <form onSubmit={(e) => void handleSubmitPrompt(e)} className="flex flex-col gap-2">
+              <form
+                ref={composerFormRef}
+                data-compact={composerCompact ? "true" : undefined}
+                onSubmit={(e) => void handleSubmitPrompt(e)}
+                className="flex flex-col gap-2"
+              >
                 {isSlashMenuVisible && filteredCommands.length > 0 && (
                   <div
                     role="listbox"
@@ -4787,7 +4817,8 @@ export function ChatWorkspace({
                   <textarea
                     ref={promptTextareaRef}
                     id="prompt-input"
-                    rows={2}
+                    rows={composerCompact ? 1 : 2}
+                    onFocus={() => setComposerActive(true)}
                     value={promptInput}
                     onPaste={(e) => {
                       const pastedFiles: File[] = [];
@@ -4915,7 +4946,9 @@ export function ChatWorkspace({
                     />
                   )}
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-2">
+                  <div
+                    className={`${composerCompact ? "hidden" : "flex"} flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-2`}
+                  >
                     <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                       <button
                         type="button"
