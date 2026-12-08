@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useAutoHideChrome } from "./useAutoHideChrome";
 import { ChatWorkspace, type SessionStreamIndicator } from "./ChatWorkspace";
 import { fetchHealth, type HealthState } from "./healthClient";
 import { IconButton } from "./IconButton";
@@ -138,12 +139,14 @@ export function App() {
   });
   const [tab, setTab] = useState<AppTab>(readStoredTab);
   const [readMode, setReadMode] = useState(false);
-  const [headerPeek, setHeaderPeek] = useState(false);
+  // Pinned keeps the toolbars in the layout (Chrome's "always show toolbar"); otherwise they auto-hide.
+  const [toolbarPinned, setToolbarPinned] = useState(false);
   const handleReadModeChange = useCallback((next: boolean) => {
     setReadMode(next);
-    setHeaderPeek(false);
+    setToolbarPinned(false);
   }, []);
-  const handleToggleAppHeader = useCallback(() => setHeaderPeek((prev) => !prev), []);
+  const handleTogglePinned = useCallback(() => setToolbarPinned((prev) => !prev), []);
+  const headerRef = useRef<HTMLElement | null>(null);
   const selectTab = useCallback((next: AppTab) => {
     setTab(next);
     try {
@@ -177,11 +180,33 @@ export function App() {
   const badge = STATUS_BADGE[state.kind];
   // Read mode (from the chat) tucks the header away; the chat offers a button to bring it back.
   const readModeActive = tab === "agent" && readMode;
-  const headerHidden = readModeActive && !headerPeek;
+  const autoHide = readModeActive && !toolbarPinned;
+  const { revealed: chromeRevealed, toggle: toggleChrome } = useAutoHideChrome(autoHide);
+  const headerHeight = chromeRevealed && autoHide ? (headerRef.current?.offsetHeight ?? 0) : 0;
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-[#141416] text-zinc-100">
-      <header hidden={headerHidden} className="sticky top-0 z-20 shrink-0 border-b border-zinc-800/80 bg-[#141416]/95 px-2.5 pt-[max(0.375rem,env(safe-area-inset-top))] pb-1.5 backdrop-blur-md sm:px-5 sm:pt-[max(0.625rem,env(safe-area-inset-top))] sm:pb-2.5">
+      {autoHide && !chromeRevealed && (
+        <button
+          type="button"
+          aria-label="Show toolbar"
+          title="Show toolbar (or move the pointer to the top edge)"
+          onClick={toggleChrome}
+          className="fixed top-0 left-1/2 z-[60] h-3.5 w-16 -translate-x-1/2 rounded-b-lg bg-zinc-700/70 opacity-60 transition hover:bg-zinc-500 hover:opacity-100 focus-visible:ring-2 focus-visible:ring-sky-400"
+        />
+      )}
+      <header
+        ref={headerRef}
+        data-chrome-overlay={autoHide ? "" : undefined}
+        aria-hidden={autoHide && !chromeRevealed ? true : undefined}
+        className={`${
+          autoHide
+            ? `fixed inset-x-0 top-0 z-50 shadow-xl transition-[transform,visibility] duration-200 ${
+                chromeRevealed ? "visible translate-y-0" : "invisible -translate-y-full"
+              }`
+            : "sticky top-0 z-20"
+        } shrink-0 border-b border-zinc-800/80 bg-[#141416]/95 px-2.5 pt-[max(0.375rem,env(safe-area-inset-top))] pb-1.5 backdrop-blur-md sm:px-5 sm:pt-[max(0.625rem,env(safe-area-inset-top))] sm:pb-2.5`}
+      >
         <div
           data-testid="app-header-bar"
           className="mx-auto flex w-full max-w-7xl flex-nowrap items-center justify-between gap-1.5 sm:gap-2"
@@ -291,8 +316,11 @@ export function App() {
               <ChatWorkspace
                 onStreamStatusChange={setStreamIndicator}
                 onReadModeChange={handleReadModeChange}
-                appHeaderHidden={headerHidden}
-                onToggleAppHeader={handleToggleAppHeader}
+                toolbarPinned={toolbarPinned}
+                onToggleToolbarPinned={handleTogglePinned}
+                chromeAutoHide={autoHide}
+                chromeRevealed={chromeRevealed}
+                chromeOffset={headerHeight}
               />
             </div>
             {tab === "monitor" && <MonitorView />}
