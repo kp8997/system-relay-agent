@@ -4397,28 +4397,33 @@ export function ChatWorkspace({
             )}
             </div>
 
-            {showJumpToLatest && (
-              <div className={`pointer-events-none mx-auto flex w-full justify-end gap-1.5 sm:gap-2 ${wideMode ? (splitView ? "max-w-none" : "max-w-[100rem]") : "max-w-3xl"}`}>
-                <button
-                  type="button"
-                  aria-label="Jump to previous message"
-                  onClick={jumpToPreviousUserMessage}
-                  className="pointer-events-auto min-h-7 rounded-full border border-zinc-700 bg-[#1a1a1f]/95 px-2.5 py-0.5 text-[11px] font-medium text-zinc-200 shadow-lg transition hover:border-zinc-500 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-9 sm:px-3 sm:py-1 sm:text-xs"
-                >
-                  ↑ Previous message
-                </button>
-                <button
-                  type="button"
-                  aria-label="Jump to latest"
-                  onClick={jumpToLatest}
-                  className="pointer-events-auto min-h-7 rounded-full border border-zinc-700 bg-[#1a1a1f]/95 px-2.5 py-0.5 text-[11px] font-medium text-zinc-200 shadow-lg transition hover:border-zinc-500 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-9 sm:px-3 sm:py-1 sm:text-xs"
-                >
-                  ↓ Latest
-                </button>
-              </div>
-            )}
 
-            <div className={`mx-auto flex w-full shrink-0 flex-col gap-2 pb-[max(0.25rem,env(safe-area-inset-bottom))] sm:gap-2.5 ${wideMode ? (splitView ? "max-w-none" : "max-w-[100rem]") : "max-w-3xl"}`}>
+            <div className={`relative mx-auto flex w-full shrink-0 flex-col gap-2 pb-[max(0.25rem,env(safe-area-inset-bottom))] sm:gap-2.5 ${wideMode ? (splitView ? "max-w-none" : "max-w-[100rem]") : "max-w-3xl"}`}>
+              {/* Floats above the composer: showing it must not resize the scroll pane mid-gesture (iOS stops the scroll). Read mode has room and skips it. */}
+              {showJumpToLatest && !readMode && (
+                <div
+                  data-testid="jump-buttons"
+                  className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex justify-end gap-1.5 sm:gap-2"
+                >
+                  <button
+                    type="button"
+                    aria-label="Jump to previous message"
+                    onClick={jumpToPreviousUserMessage}
+                    className="pointer-events-auto min-h-7 rounded-full border border-zinc-700 bg-[#1a1a1f]/95 px-2.5 py-0.5 text-[11px] font-medium text-zinc-200 shadow-lg transition hover:border-zinc-500 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-9 sm:px-3 sm:py-1 sm:text-xs"
+                  >
+                    ↑ Previous message
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Jump to latest"
+                    onClick={jumpToLatest}
+                    className="pointer-events-auto min-h-7 rounded-full border border-zinc-700 bg-[#1a1a1f]/95 px-2.5 py-0.5 text-[11px] font-medium text-zinc-200 shadow-lg transition hover:border-zinc-500 hover:text-white focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-9 sm:px-3 sm:py-1 sm:text-xs"
+                  >
+                    ↓ Latest
+                  </button>
+                </div>
+              )}
+
               {(() => {
                 if (
                   !activeRepoName ||

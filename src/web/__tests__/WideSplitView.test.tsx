@@ -174,6 +174,37 @@ describe("Wide view and split view", () => {
     expect(form.getAttribute("data-compact")).toBeNull();
   });
 
+  it("jump buttons float over the composer in normal mode and are left out in read mode", async () => {
+    mockApi();
+    await getCursorStore().setActiveSessionId("sess-w-1");
+    render(<ChatWorkspace />);
+    await waitFor(() => expect(screen.getAllByText("First answer").length).toBe(1));
+
+    const pane = screen.getByTestId("chat-primary-pane");
+    const scrollUp = () => {
+      Object.defineProperty(pane, "scrollHeight", { value: 5000, configurable: true });
+      Object.defineProperty(pane, "clientHeight", { value: 800, configurable: true });
+      pane.scrollTop = 1000;
+      fireEvent.scroll(pane);
+    };
+
+    // The first frames after load are the hook's own scroll-to-bottom; keep scrolling until it lets go.
+    await waitFor(() => {
+      scrollUp();
+      expect(screen.getByTestId("jump-buttons")).toBeTruthy();
+    });
+    const row = screen.getByTestId("jump-buttons");
+    // Positioned out of flow, so showing it cannot resize the scroll pane.
+    expect(row.className).toContain("absolute");
+    expect(row.className).toContain("bottom-full");
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Read mode" }));
+    scrollUp();
+    expect(screen.queryByTestId("jump-buttons")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+  });
+
   it("restores wide + split from the saved preference", async () => {
     window.localStorage.setItem("relay:chatWide", "1");
     window.localStorage.setItem("relay:chatSplit", "1");
