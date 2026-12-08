@@ -5,6 +5,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ChatWorkspace } from "../ChatWorkspace.js";
 import { getCursorStore, resetCursorStoreForTests } from "../cursorStore.js";
 
+// jsdom has no PointerEvent; without it fireEvent.pointer* drops clientX/clientY and pointerId.
+if (typeof window !== "undefined" && !("PointerEvent" in window)) {
+  class PointerEventStub extends MouseEvent {
+    pointerId: number;
+    pointerType: string;
+    constructor(type: string, init: PointerEventInit = {}) {
+      super(type, init);
+      this.pointerId = init.pointerId ?? 0;
+      this.pointerType = init.pointerType ?? "mouse";
+    }
+  }
+  (window as unknown as { PointerEvent: typeof PointerEventStub }).PointerEvent = PointerEventStub;
+}
+
 const SESSION = {
   id: "sess-w-1",
   repoName: "alpha",
@@ -162,15 +176,33 @@ describe("Wide view and split view", () => {
     fireEvent.focus(prompt);
     expect(prompt.rows).toBe(2);
     expect(screen.getByRole("button", { name: "Send" }).closest("div.hidden")).toBeNull();
-    fireEvent.pointerDown(screen.getByRole("button", { name: "+ Attach" }));
+    const tapOn = (el: Element, from = { x: 50, y: 50 }, to = from) => {
+      fireEvent.pointerDown(el, { pointerId: 1, clientX: from.x, clientY: from.y });
+      fireEvent.pointerUp(el, { pointerId: 1, clientX: to.x, clientY: to.y });
+    };
+    tapOn(screen.getByRole("button", { name: "+ Attach" }));
     expect(form.getAttribute("data-compact")).toBeNull();
 
-    // A tap elsewhere with nothing typed folds it back to one line...
-    fireEvent.pointerDown(screen.getByTestId("chat-panes"));
+    const panes = screen.getByTestId("chat-panes");
+    // A swipe on the chat must not fold it: that would resize the pane mid-scroll and iOS stops the scroll.
+    tapOn(panes, { x: 50, y: 100 }, { x: 50, y: 400 });
+    expect(form.getAttribute("data-compact")).toBeNull();
+    // Nor when the browser takes the touch over for scrolling.
+    fireEvent.pointerDown(panes, { pointerId: 2, clientX: 50, clientY: 50 });
+    fireEvent.pointerCancel(panes, { pointerId: 2 });
+    fireEvent.pointerUp(panes, { pointerId: 2, clientX: 50, clientY: 50 });
+    expect(form.getAttribute("data-compact")).toBeNull();
+
+    // A tap elsewhere with nothing typed folds it back to one line and lets go of the prompt...
+    prompt.focus();
+    expect(document.activeElement).toBe(prompt);
+    tapOn(panes);
     expect(form.getAttribute("data-compact")).toBe("true");
+    expect(document.activeElement).not.toBe(prompt);
     // ...but a draft keeps it open.
+    fireEvent.focus(prompt);
     fireEvent.change(prompt, { target: { value: "draft" } });
-    fireEvent.pointerDown(screen.getByTestId("chat-panes"));
+    tapOn(panes);
     expect(form.getAttribute("data-compact")).toBeNull();
   });
 

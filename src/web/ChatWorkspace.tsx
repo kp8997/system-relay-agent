@@ -207,6 +207,8 @@ const REASONING_EFFORT_OPTIONS: readonly ReasoningEffort[] = [
 ];
 
 /** Phones and tablets with no mouse or trackpad: Enter there should insert a newline. */
+/** A pointer that moves further than this between down and up was a scroll, not a tap. */
+const TAP_SLOP_PX = 10;
 const WIDE_MODE_KEY = "relay:chatWide";
 const SPLIT_VIEW_KEY = "relay:chatSplit";
 
@@ -2543,15 +2545,47 @@ export function ChatWorkspace({
       return;
     }
     // Collapse on a tap elsewhere, not on blur: iOS blurs before a tap on Attach or Send lands.
-    const onDown = (event: PointerEvent) => {
+    // Only a real tap (finger lifted without moving) counts. Collapsing on pointerdown resized the
+    // chat pane as a swipe started, and iOS ends a touch scroll when its scroller resizes.
+    let down: { id: number; x: number; y: number } | null = null;
+    const insideComposer = (target: EventTarget | null) => {
       const form = composerFormRef.current;
-      if (form && event.target instanceof Node && form.contains(event.target)) {
+      return Boolean(form && target instanceof Node && form.contains(target));
+    };
+    const onDown = (event: PointerEvent) => {
+      down = insideComposer(event.target)
+        ? null
+        : { id: event.pointerId, x: event.clientX, y: event.clientY };
+    };
+    const onCancel = () => {
+      // The browser took the gesture over for scrolling: not a tap.
+      down = null;
+    };
+    const onUp = (event: PointerEvent) => {
+      const start = down;
+      down = null;
+      if (!start || start.id !== event.pointerId || insideComposer(event.target)) {
         return;
+      }
+      // Written as !(<=) so an unknown distance (NaN) never counts as a tap.
+      if (!(Math.hypot(event.clientX - start.x, event.clientY - start.y) <= TAP_SLOP_PX)) {
+        return;
+      }
+      // Let go of the prompt too, so the iPad keyboard closes and the chat takes touches again.
+      const prompt = promptTextareaRef.current;
+      if (prompt && document.activeElement === prompt) {
+        prompt.blur();
       }
       setComposerActive(false);
     };
     document.addEventListener("pointerdown", onDown, true);
-    return () => document.removeEventListener("pointerdown", onDown, true);
+    document.addEventListener("pointercancel", onCancel, true);
+    document.addEventListener("pointerup", onUp, true);
+    return () => {
+      document.removeEventListener("pointerdown", onDown, true);
+      document.removeEventListener("pointercancel", onCancel, true);
+      document.removeEventListener("pointerup", onUp, true);
+    };
   }, [composerActive]);
   const readModeRef = useRef(false);
   useEffect(() => {
