@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ExpandedPromptEditor } from "../ExpandedPromptEditor.js";
 
@@ -46,26 +46,69 @@ describe("ExpandedPromptEditor", () => {
     expect(props.onSend).not.toHaveBeenCalled();
   });
 
-  it("follows the visible area when the iOS keyboard scrolls the page", () => {
+  it("pins the panel to the visible area when the iOS keyboard scrolls the page", async () => {
     const vv = Object.assign(new EventTarget(), { offsetTop: 0, height: 844 });
     const original = Object.getOwnPropertyDescriptor(window, "visualViewport");
     Object.defineProperty(window, "visualViewport", { configurable: true, value: vv });
     try {
       setup();
       const dialog = screen.getByRole("dialog", { name: "Edit prompt" });
-      expect(dialog.style.top).toBe("0px");
+      expect(dialog.style.transform).toBe("translate3d(0, 0px, 0)");
       expect(dialog.style.height).toBe("844px");
       // Keyboard opens: Safari shrinks the visible area and scrolls the layout viewport under it.
-      act(() => {
-        vv.offsetTop = 310;
-        vv.height = 470;
-        vv.dispatchEvent(new Event("scroll"));
-      });
-      expect(dialog.style.top).toBe("310px");
+      vv.offsetTop = 310;
+      vv.height = 470;
+      vv.dispatchEvent(new Event("scroll"));
+      await waitFor(() => expect(dialog.style.transform).toBe("translate3d(0, 310px, 0)"));
       expect(dialog.style.height).toBe("470px");
     } finally {
       if (original) Object.defineProperty(window, "visualViewport", original);
       else delete (window as { visualViewport?: unknown }).visualViewport;
+    }
+  });
+
+  it("locks the page behind while open and restores it on close", () => {
+    const root = document.createElement("div");
+    root.id = "root";
+    const composer = document.createElement("textarea");
+    root.appendChild(composer);
+    document.body.appendChild(root);
+    try {
+      let inertWhenClosing: boolean | null = null;
+      const { unmount } = render(
+        <ExpandedPromptEditor
+          value=""
+          placeholder=""
+          sendLabel="Send"
+          canSend
+          onChange={vi.fn()}
+          onSend={vi.fn()}
+          onClose={() => {
+            inertWhenClosing = root.hasAttribute("inert");
+          }}
+        />
+      );
+      expect(document.documentElement.style.overflow).toBe("hidden");
+      expect(document.body.style.overflow).toBe("hidden");
+      expect(root.hasAttribute("inert")).toBe(true);
+
+      // Dragging anywhere outside a scrollable textarea must not pan the page.
+      const header = screen.getByRole("button", { name: "Done" });
+      fireEvent.touchStart(header, { touches: [{ clientY: 100 }] });
+      const move = createEvent.touchMove(header, { touches: [{ clientY: 160 }], cancelable: true });
+      fireEvent(header, move);
+      expect(move.defaultPrevented).toBe(true);
+
+      // Done lifts inert before the parent moves focus back to the composer.
+      fireEvent.click(header);
+      expect(inertWhenClosing).toBe(false);
+
+      unmount();
+      expect(document.documentElement.style.overflow).toBe("");
+      expect(document.body.style.overflow).toBe("");
+      expect(root.hasAttribute("inert")).toBe(false);
+    } finally {
+      root.remove();
     }
   });
 });
