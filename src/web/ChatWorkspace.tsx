@@ -467,16 +467,23 @@ export interface ChatWorkspaceProps {
   onStreamStatusChange?: (indicator: SessionStreamIndicator) => void;
   /** Called when read mode starts or ends so the app shell can hide its own chrome. */
   onReadModeChange?: (readMode: boolean) => void;
-  /** Whether the app header is currently hidden by read mode, and a way to bring it back. */
-  appHeaderHidden?: boolean;
-  onToggleAppHeader?: () => void;
+  /** Read mode toolbars: pinned in the layout, or auto-hidden and revealed from the top edge. */
+  toolbarPinned?: boolean;
+  onToggleToolbarPinned?: () => void;
+  chromeAutoHide?: boolean;
+  chromeRevealed?: boolean;
+  /** Height of the revealed app header, so the chat header slides in beneath it. */
+  chromeOffset?: number;
 }
 
 export function ChatWorkspace({
   onStreamStatusChange,
   onReadModeChange,
-  appHeaderHidden = false,
-  onToggleAppHeader
+  toolbarPinned = false,
+  onToggleToolbarPinned,
+  chromeAutoHide = false,
+  chromeRevealed = false,
+  chromeOffset = 0
 }: ChatWorkspaceProps = {}) {
   const [repos, setRepos] = useState<RepoSummary[]>([]);
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
@@ -3844,8 +3851,20 @@ export function ChatWorkspace({
         )}
       </div>
 
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <div className="flex items-start justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/80 px-3 py-2 sm:px-3.5 sm:py-2.5">
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div
+          data-testid="chat-header"
+          data-chrome-overlay={readMode && chromeAutoHide ? "" : undefined}
+          aria-hidden={readMode && chromeAutoHide && !chromeRevealed ? true : undefined}
+          style={readMode && chromeAutoHide ? { top: chromeOffset } : undefined}
+          className={`flex items-start justify-between gap-2 border-b border-zinc-800/80 px-3 py-2 sm:px-3.5 sm:py-2.5 ${
+            readMode && chromeAutoHide
+              ? `absolute inset-x-0 z-40 bg-zinc-950 shadow-xl transition-[transform,visibility,top] duration-200 ${
+                  chromeRevealed ? "visible translate-y-0" : "invisible -translate-y-full"
+                }`
+              : "bg-zinc-950/80"
+          }`}
+        >
           <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <IconButton
@@ -4064,13 +4083,17 @@ export function ChatWorkspace({
 
             {activeSession && mainView === "chat" && (
               <>
-                {readMode && onToggleAppHeader && (
+                {readMode && onToggleToolbarPinned && (
                   <IconButton
-                    label={appHeaderHidden ? "Show app header" : "Hide app header"}
-                    tooltip={appHeaderHidden ? "Show app header" : "Hide app header"}
-                    active={!appHeaderHidden}
-                    aria-pressed={!appHeaderHidden}
-                    onClick={onToggleAppHeader}
+                    label={toolbarPinned ? "Auto-hide toolbar" : "Pin toolbar"}
+                    tooltip={
+                      toolbarPinned
+                        ? "Auto-hide toolbar: reveal it from the top edge"
+                        : "Pin toolbar: keep the header always visible"
+                    }
+                    active={toolbarPinned}
+                    aria-pressed={toolbarPinned}
+                    onClick={onToggleToolbarPinned}
                   >
                     <PanelTopIcon />
                   </IconButton>

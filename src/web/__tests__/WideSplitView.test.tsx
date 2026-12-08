@@ -107,16 +107,16 @@ describe("Wide view and split view", () => {
     mockApi();
     await getCursorStore().setActiveSessionId("sess-w-1");
     const onReadModeChange = vi.fn();
-    const onToggleAppHeader = vi.fn();
+    const onToggleToolbarPinned = vi.fn();
     render(
       <ChatWorkspace
         onReadModeChange={onReadModeChange}
-        onToggleAppHeader={onToggleAppHeader}
-        appHeaderHidden
+        onToggleToolbarPinned={onToggleToolbarPinned}
+        toolbarPinned={false}
       />
     );
     await waitFor(() => expect(screen.getAllByText("First answer").length).toBe(1));
-    expect(screen.queryByRole("button", { name: "Show app header" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Pin toolbar" })).toBeNull();
     expect(screen.getByTestId("chat-workspace").getAttribute("data-read-mode")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Read mode" }));
@@ -124,8 +124,8 @@ describe("Wide view and split view", () => {
     expect(screen.getByTestId("chat-workspace").getAttribute("data-read-mode")).toBe("true");
     expect(screen.queryByLabelText("Workspace sidebar")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Show app header" }));
-    expect(onToggleAppHeader).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Pin toolbar" }));
+    expect(onToggleToolbarPinned).toHaveBeenCalledTimes(1);
 
     // The sidebar can be brought back with its own toggle.
     fireEvent.click(screen.getByRole("button", { name: "Toggle sidebar" }));
