@@ -14,6 +14,8 @@ interface ExpandedPromptEditorProps {
 }
 
 const BACKDROP_COLOR = "#09090b"; // zinc-950
+/** iOS starts its long-press text gestures (select, move caret) after roughly this long. */
+const LONG_PRESS_MS = 350;
 
 /**
  * Pins `panel` over the part of the screen the keyboard doesn't cover. iOS Safari scrolls the
@@ -84,10 +86,19 @@ function useLockBackground(textareaRef: React.RefObject<HTMLTextAreaElement | nu
     };
 
     let lastY = 0;
+    let startedAt = 0;
+    let moved = false;
+    // Drags iOS uses for editing text (moving selection handles, long-press to select or move the
+    // caret) are touch drags on the textarea too, and must never be cancelled.
+    let editingGesture = false;
     const onTouchStart = (e: TouchEvent) => {
       lastY = e.touches[0]?.clientY ?? 0;
+      startedAt = e.timeStamp;
+      moved = false;
       const ta = textareaRef.current;
-      if (!ta || !(e.target instanceof Node) || !ta.contains(e.target)) return;
+      const inTextarea = !!ta && e.target instanceof Node && ta.contains(e.target);
+      editingGesture = inTextarea && ta.selectionStart !== ta.selectionEnd;
+      if (!ta || !inTextarea) return;
       // At either end iOS chains the drag (and its momentum) to the page; one pixel in, it can't.
       const max = ta.scrollHeight - ta.clientHeight;
       if (max <= 1) return;
@@ -100,6 +111,10 @@ function useLockBackground(textareaRef: React.RefObject<HTMLTextAreaElement | nu
       lastY = y;
       const ta = textareaRef.current;
       if (ta && e.target instanceof Node && ta.contains(e.target)) {
+        // A finger held still before moving is a long press: iOS is selecting or placing the caret.
+        if (!moved && e.timeStamp - startedAt >= LONG_PRESS_MS) editingGesture = true;
+        moved = true;
+        if (editingGesture) return;
         const canScrollUp = ta.scrollTop > 0;
         const canScrollDown = ta.scrollTop < ta.scrollHeight - ta.clientHeight;
         if ((dy > 0 && canScrollUp) || (dy < 0 && canScrollDown)) return;
