@@ -137,6 +137,13 @@ export function App() {
     afterEventId: null
   });
   const [tab, setTab] = useState<AppTab>(readStoredTab);
+  const [readMode, setReadMode] = useState(false);
+  const [headerPeek, setHeaderPeek] = useState(false);
+  const handleReadModeChange = useCallback((next: boolean) => {
+    setReadMode(next);
+    setHeaderPeek(false);
+  }, []);
+  const handleToggleAppHeader = useCallback(() => setHeaderPeek((prev) => !prev), []);
   const selectTab = useCallback((next: AppTab) => {
     setTab(next);
     try {
@@ -168,10 +175,13 @@ export function App() {
   }, [loadHealth]);
 
   const badge = STATUS_BADGE[state.kind];
+  // Read mode (from the chat) tucks the header away; the chat offers a button to bring it back.
+  const readModeActive = tab === "agent" && readMode;
+  const headerHidden = readModeActive && !headerPeek;
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-[#141416] text-zinc-100">
-      <header className="sticky top-0 z-20 shrink-0 border-b border-zinc-800/80 bg-[#141416]/95 px-2.5 pt-[max(0.375rem,env(safe-area-inset-top))] pb-1.5 backdrop-blur-md sm:px-5 sm:pt-[max(0.625rem,env(safe-area-inset-top))] sm:pb-2.5">
+      <header hidden={headerHidden} className="sticky top-0 z-20 shrink-0 border-b border-zinc-800/80 bg-[#141416]/95 px-2.5 pt-[max(0.375rem,env(safe-area-inset-top))] pb-1.5 backdrop-blur-md sm:px-5 sm:pt-[max(0.625rem,env(safe-area-inset-top))] sm:pb-2.5">
         <div
           data-testid="app-header-bar"
           className="mx-auto flex w-full max-w-7xl flex-nowrap items-center justify-between gap-1.5 sm:gap-2"
@@ -232,7 +242,11 @@ export function App() {
         </div>
       </header>
 
-      <main className="mx-auto flex min-h-0 w-full max-w-7xl flex-1 flex-col overflow-y-auto px-2 py-2 sm:px-4 sm:py-3">
+      <main
+        className={`mx-auto flex min-h-0 w-full flex-1 flex-col overflow-y-auto ${
+          readModeActive ? "max-w-none p-0" : "max-w-7xl px-2 py-2 sm:px-4 sm:py-3"
+        }`}
+      >
         {state.kind === "loading" && (
           <section className="mx-auto mt-6 w-full max-w-xl rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-300">
             Checking Relay server and SQLite status…
@@ -274,7 +288,12 @@ export function App() {
               hidden={tab !== "agent"}
               className={tab === "agent" ? "flex min-h-0 flex-1 flex-col" : undefined}
             >
-              <ChatWorkspace onStreamStatusChange={setStreamIndicator} />
+              <ChatWorkspace
+                onStreamStatusChange={setStreamIndicator}
+                onReadModeChange={handleReadModeChange}
+                appHeaderHidden={headerHidden}
+                onToggleAppHeader={handleToggleAppHeader}
+              />
             </div>
             {tab === "monitor" && <MonitorView />}
             {tab === "guide" && (

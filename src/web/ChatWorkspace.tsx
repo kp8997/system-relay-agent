@@ -90,6 +90,7 @@ import { ExpandedPromptEditor } from "./ExpandedPromptEditor.js";
 import {
   BellIcon,
   ColumnsIcon,
+  PanelTopIcon,
   ExpandWideIcon,
   ShrinkWideIcon,
   ChevronDownIcon,
@@ -464,9 +465,19 @@ export interface SessionStreamIndicator {
 
 export interface ChatWorkspaceProps {
   onStreamStatusChange?: (indicator: SessionStreamIndicator) => void;
+  /** Called when read mode starts or ends so the app shell can hide its own chrome. */
+  onReadModeChange?: (readMode: boolean) => void;
+  /** Whether the app header is currently hidden by read mode, and a way to bring it back. */
+  appHeaderHidden?: boolean;
+  onToggleAppHeader?: () => void;
 }
 
-export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {}) {
+export function ChatWorkspace({
+  onStreamStatusChange,
+  onReadModeChange,
+  appHeaderHidden = false,
+  onToggleAppHeader
+}: ChatWorkspaceProps = {}) {
   const [repos, setRepos] = useState<RepoSummary[]>([]);
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
   const [selectedProviderId, setSelectedProviderId] = useState<string>(DEFAULT_PROVIDER_ID);
@@ -547,6 +558,9 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
     const next = !wideMode;
     setWideMode(next);
     writeLayoutFlag(WIDE_MODE_KEY, next);
+    if (next) {
+      setSidebarOpen(false);
+    }
     if (!next && splitView) {
       setSplitView(false);
       writeLayoutFlag(SPLIT_VIEW_KEY, false);
@@ -2504,6 +2518,17 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
   };
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  /** Read mode: wide chat with the sidebar rail and app header tucked away. */
+  const readMode = wideMode && Boolean(activeSession) && mainView === "chat";
+  const readModeRef = useRef(false);
+  useEffect(() => {
+    if (readMode && !readModeRef.current) {
+      setSidebarOpen(false);
+    }
+    readModeRef.current = readMode;
+    onReadModeChange?.(readMode);
+  }, [readMode, onReadModeChange]);
+  useEffect(() => () => onReadModeChange?.(false), [onReadModeChange]);
   const activeAgentBadgeLabel = activeSession
     ? formatAgentBadge(
         providers.find((provider) => provider.id === activeSession.providerId)?.displayName ??
@@ -3469,7 +3494,13 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
   };
 
   return (
-    <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/60 lg:flex-row">
+    <section
+      data-testid="chat-workspace"
+      data-read-mode={readMode ? "true" : undefined}
+      className={`relative flex min-h-0 flex-1 flex-col overflow-hidden bg-zinc-950/60 lg:flex-row ${
+        readMode ? "" : "rounded-2xl border border-zinc-800/90"
+      }`}
+    >
       {sidebarOpen && (
         <div
           aria-hidden="true"
@@ -3482,7 +3513,9 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
         className={`${
           sidebarOpen
             ? "fixed inset-y-0 left-0 z-40 flex w-[min(24rem,92vw)] shrink-0 bg-[#141416] pl-[env(safe-area-inset-left)] shadow-2xl lg:bg-transparent lg:pl-0 lg:static lg:z-auto lg:w-auto lg:shadow-none"
-            : "hidden lg:flex lg:shrink-0"
+            : readMode
+              ? "hidden"
+              : "hidden lg:flex lg:shrink-0"
         }`}
       >
         <ActivityRail
@@ -4031,6 +4064,17 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
 
             {activeSession && mainView === "chat" && (
               <>
+                {readMode && onToggleAppHeader && (
+                  <IconButton
+                    label={appHeaderHidden ? "Show app header" : "Hide app header"}
+                    tooltip={appHeaderHidden ? "Show app header" : "Hide app header"}
+                    active={!appHeaderHidden}
+                    aria-pressed={!appHeaderHidden}
+                    onClick={onToggleAppHeader}
+                  >
+                    <PanelTopIcon />
+                  </IconButton>
+                )}
                 {wideMode && (
                   <IconButton
                     label={splitView ? "Close split view" : "Split view"}
@@ -4047,8 +4091,12 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                   </IconButton>
                 )}
                 <IconButton
-                  label={wideMode ? "Exit wide view" : "Wide view"}
-                  tooltip={wideMode ? "Exit wide view" : "Wide view: use the full width"}
+                  label={wideMode ? "Exit read mode" : "Read mode"}
+                  tooltip={
+                    wideMode
+                      ? "Exit read mode"
+                      : "Read mode: full width, hides the sidebar and app header"
+                  }
                   active={wideMode}
                   aria-pressed={wideMode}
                   onClick={toggleWideMode}
@@ -4180,14 +4228,16 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
             <div
               className={
                 mainView === "chat"
-                  ? "relative flex min-h-0 flex-1 flex-col justify-between gap-2.5 p-2.5 sm:gap-3 sm:p-4"
+                  ? `relative flex min-h-0 flex-1 flex-col justify-between gap-2.5 ${
+                      readMode ? "p-2 sm:gap-2 sm:px-3 sm:py-2" : "p-2.5 sm:gap-3 sm:p-4"
+                    }`
                   : "hidden"
               }
             >
             <div
               data-testid="chat-panes"
               className={`mx-auto flex min-h-0 w-full flex-1 gap-3 ${
-                splitView ? "max-w-none flex-col md:flex-row" : wideMode ? "max-w-6xl" : "max-w-3xl"
+                splitView ? "max-w-none flex-col md:flex-row" : wideMode ? "max-w-[100rem]" : "max-w-3xl"
               }`}
             >
             <div
@@ -4289,7 +4339,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
             </div>
 
             {showJumpToLatest && (
-              <div className={`pointer-events-none mx-auto flex w-full justify-end gap-1.5 sm:gap-2 ${wideMode ? (splitView ? "max-w-none" : "max-w-6xl") : "max-w-3xl"}`}>
+              <div className={`pointer-events-none mx-auto flex w-full justify-end gap-1.5 sm:gap-2 ${wideMode ? (splitView ? "max-w-none" : "max-w-[100rem]") : "max-w-3xl"}`}>
                 <button
                   type="button"
                   aria-label="Jump to previous message"
@@ -4309,7 +4359,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
               </div>
             )}
 
-            <div className={`mx-auto flex w-full shrink-0 flex-col gap-2 pb-[max(0.25rem,env(safe-area-inset-bottom))] sm:gap-2.5 ${wideMode ? (splitView ? "max-w-none" : "max-w-6xl") : "max-w-3xl"}`}>
+            <div className={`mx-auto flex w-full shrink-0 flex-col gap-2 pb-[max(0.25rem,env(safe-area-inset-bottom))] sm:gap-2.5 ${wideMode ? (splitView ? "max-w-none" : "max-w-[100rem]") : "max-w-3xl"}`}>
               {(() => {
                 if (
                   !activeRepoName ||
