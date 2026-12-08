@@ -88,4 +88,79 @@ describe("useAutoHideChrome", () => {
     expect(screen.getByTestId("s").textContent).toBe("shown");
     fireEvent.blur(document.body);
   });
+
+  it("touch: scrolling up reveals, scrolling down or tapping outside hides", () => {
+    vi.useFakeTimers();
+    function WithPane() {
+      const { revealed } = useAutoHideChrome(true);
+      return (
+        <div>
+          <div data-chrome-overlay data-testid="bar" />
+          <div data-testid="pane" />
+          <span data-testid="s">{revealed ? "shown" : "hidden"}</span>
+        </div>
+      );
+    }
+    render(<WithPane />);
+    act(() => {
+      vi.advanceTimersByTime(2500);
+    });
+    const pane = screen.getByTestId("pane");
+    const touchDown = (target: Element) => {
+      const ev = new Event("pointerdown", { bubbles: true }) as Event & { pointerType: string };
+      ev.pointerType = "touch";
+      act(() => {
+        target.dispatchEvent(ev);
+      });
+    };
+    const scrollTo = (top: number) => {
+      Object.defineProperty(pane, "scrollTop", { value: top, configurable: true });
+      act(() => {
+        pane.dispatchEvent(new Event("scroll"));
+      });
+    };
+
+    touchDown(pane);
+    scrollTo(1000); // baseline
+    scrollTo(1020); // under threshold
+    expect(screen.getByTestId("s").textContent).toBe("hidden");
+    scrollTo(900); // up 100px
+    expect(screen.getByTestId("s").textContent).toBe("shown");
+    scrollTo(1000); // down 100px
+    expect(screen.getByTestId("s").textContent).toBe("hidden");
+
+    scrollTo(800);
+    expect(screen.getByTestId("s").textContent).toBe("shown");
+    // A tap inside the bars keeps them; a tap outside hides them.
+    touchDown(screen.getByTestId("bar"));
+    expect(screen.getByTestId("s").textContent).toBe("shown");
+    touchDown(pane);
+    expect(screen.getByTestId("s").textContent).toBe("hidden");
+  });
+
+  it("mouse scrolling does not toggle the bars", () => {
+    vi.useFakeTimers();
+    function WithPane() {
+      const { revealed } = useAutoHideChrome(true);
+      return (
+        <div>
+          <div data-testid="pane" />
+          <span data-testid="s">{revealed ? "shown" : "hidden"}</span>
+        </div>
+      );
+    }
+    render(<WithPane />);
+    act(() => {
+      vi.advanceTimersByTime(2500);
+    });
+    const pane = screen.getByTestId("pane");
+    movePointer(400);
+    for (const top of [1000, 500]) {
+      Object.defineProperty(pane, "scrollTop", { value: top, configurable: true });
+      act(() => {
+        pane.dispatchEvent(new Event("scroll"));
+      });
+    }
+    expect(screen.getByTestId("s").textContent).toBe("hidden");
+  });
 });

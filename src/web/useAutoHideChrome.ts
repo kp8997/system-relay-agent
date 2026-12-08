@@ -1,16 +1,38 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-/** Pixels from the top edge of the window that bring the hidden toolbars back. */
+/** Pixels below the top edge (after the safe area) that bring the hidden toolbars back. */
 export const REVEAL_EDGE_PX = 6;
 /** Extra distance below the toolbars the pointer may travel before they hide again. */
 const HIDE_MARGIN_PX = 24;
+/** How far a touch scroll has to travel up (reveal) or down (hide), like Safari's toolbar. */
+export const TOUCH_SCROLL_PX = 40;
 /** How long the toolbars stay visible after read mode starts, so people see where they went. */
 const INTRO_MS = 2200;
 
 /**
- * Browser-fullscreen style chrome: while `active`, toolbars are hidden and slide back when the pointer
- * reaches the top edge, then hide again once it moves away. Elements marked `data-chrome-overlay` define
- * the area that keeps them open, and so does an open menu inside them (`aria-expanded="true"`) or keyboard focus (`:focus-visible`, not a mouse click).
+ * Height of the top safe area (the iOS status bar in a standalone PWA with
+ * `black-translucent`). Taps and pointer events there never reach the page.
+ */
+function measureSafeAreaTop(): number {
+  if (typeof document === "undefined" || !document.body) {
+    return 0;
+  }
+  const probe = document.createElement("div");
+  probe.style.cssText =
+    "position:fixed;top:0;left:0;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top,0px)";
+  document.body.appendChild(probe);
+  const height = probe.getBoundingClientRect().height;
+  probe.remove();
+  return Number.isFinite(height) ? height : 0;
+}
+
+/**
+ * Browser-fullscreen style chrome: while `active`, toolbars are hidden and come back when
+ * - a mouse or trackpad pointer reaches the top edge (below the safe area), or
+ * - a touch scroll moves up, like Safari's toolbar.
+ * They hide again when the pointer moves away, a touch scroll moves down, or a tap lands outside them.
+ * Elements marked `data-chrome-overlay` define the area that keeps them open, and so does an open menu
+ * inside them (`aria-expanded="true"`) or keyboard focus (`:focus-visible`, not a mouse click).
  */
 export function useAutoHideChrome(active: boolean) {
   const [revealed, setRevealed] = useState(false);
@@ -27,15 +49,26 @@ export function useAutoHideChrome(active: boolean) {
       return;
     }
     set(true);
-    const intro = window.setTimeout(() => set(false), INTRO_MS);
+    let intro: number | undefined = window.setTimeout(() => set(false), INTRO_MS);
+    const cancelIntro = () => {
+      window.clearTimeout(intro);
+      intro = undefined;
+    };
+    const revealEdge = measureSafeAreaTop() + REVEAL_EDGE_PX;
+    let lastPointerType = "mouse";
+    const scrollTops = new WeakMap<EventTarget, number>();
 
     const overlays = () => Array.from(document.querySelectorAll<HTMLElement>("[data-chrome-overlay]"));
+    const keepOpen = (els: HTMLElement[]) =>
+      els.some((el) => el.querySelector('[aria-expanded="true"]') || el.querySelector(":focus-visible"));
+
     const onMove = (event: PointerEvent) => {
+      lastPointerType = event.pointerType || "mouse";
       if (event.pointerType === "touch") {
         return;
       }
-      if (event.clientY <= REVEAL_EDGE_PX) {
-        window.clearTimeout(intro);
+      if (event.clientY <= revealEdge) {
+        cancelIntro();
         if (!revealedRef.current) {
           set(true);
         }
@@ -46,18 +79,73 @@ export function useAutoHideChrome(active: boolean) {
       }
       const els = overlays();
       const bottom = els.reduce((max, el) => Math.max(max, el.getBoundingClientRect().bottom), 0);
-      const menuOpen = els.some(
-        (el) => el.querySelector('[aria-expanded="true"]') || el.querySelector(":focus-visible")
-      );
-      if (!menuOpen && event.clientY > bottom + HIDE_MARGIN_PX) {
-        window.clearTimeout(intro);
+      if (!keepOpen(els) && event.clientY > bottom + HIDE_MARGIN_PX) {
+        cancelIntro();
         set(false);
       }
     };
+
+    // Touch: a tap outside the revealed toolbars puts them away.
+    const onDown = (event: PointerEvent) => {
+      lastPointerType = event.pointerType || "mouse";
+      if (event.pointerType !== "touch" || !revealedRef.current) {
+        return;
+      }
+      const els = overlays();
+      const target = event.target as Node | null;
+      if (target && els.some((el) => el.contains(target))) {
+        return;
+      }
+      // The reveal handle itself toggles; let its click handler decide.
+      if (target instanceof Element && target.closest("[data-chrome-handle]")) {
+        return;
+      }
+      if (!keepOpen(els)) {
+        cancelIntro();
+        set(false);
+      }
+    };
+
+    // Touch: scrolling up reveals, scrolling down hides (Safari-style).
+    const onScroll = (event: Event) => {
+      const el = event.target;
+      if (!(el instanceof HTMLElement)) {
+        return;
+      }
+      const top = el.scrollTop;
+      const previous = scrollTops.get(el);
+      if (previous === undefined) {
+        scrollTops.set(el, top);
+        return;
+      }
+      const delta = top - previous;
+      if (Math.abs(delta) < TOUCH_SCROLL_PX) {
+        return;
+      }
+      scrollTops.set(el, top);
+      if (lastPointerType !== "touch") {
+        return;
+      }
+      if (el.closest("[data-chrome-overlay]")) {
+        return;
+      }
+      if (delta < 0 && !revealedRef.current) {
+        cancelIntro();
+        set(true);
+      } else if (delta > 0 && revealedRef.current && !keepOpen(overlays())) {
+        cancelIntro();
+        set(false);
+      }
+    };
+
     document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerdown", onDown, true);
+    document.addEventListener("scroll", onScroll, true);
     return () => {
-      window.clearTimeout(intro);
+      cancelIntro();
       document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerdown", onDown, true);
+      document.removeEventListener("scroll", onScroll, true);
     };
   }, [active, set]);
 

@@ -85,6 +85,7 @@ import {
 import { ActivityRail, type ActivityRailTab } from "./ActivityRail.js";
 import type { BrainCaptureDraft } from "./BrainSidebar.js";
 import { getCursorStore } from "./cursorStore.js";
+import { useEscapeLayer } from "./keyboardLayers.js";
 import { IconButton } from "./IconButton.js";
 import { ExpandedPromptEditor } from "./ExpandedPromptEditor.js";
 import {
@@ -2536,6 +2537,12 @@ export function ChatWorkspace({
     onReadModeChange?.(readMode);
   }, [readMode, onReadModeChange]);
   useEffect(() => () => onReadModeChange?.(false), [onReadModeChange]);
+  // Esc leaves read mode, like leaving browser fullscreen. Low priority: open dialogs and menus close first.
+  useEscapeLayer(readMode, () => {
+    if (wideMode) {
+      toggleWideMode();
+    }
+  }, 10);
   const activeAgentBadgeLabel = activeSession
     ? formatAgentBadge(
         providers.find((provider) => provider.id === activeSession.providerId)?.displayName ??
@@ -4118,7 +4125,7 @@ export function ChatWorkspace({
                   tooltip={
                     wideMode
                       ? "Exit read mode"
-                      : "Read mode: full width, hides the sidebar and app header"
+                      : "Read mode: full width, hides the sidebar and app header (Esc to leave)"
                   }
                   active={wideMode}
                   aria-pressed={wideMode}
@@ -4252,7 +4259,11 @@ export function ChatWorkspace({
               className={
                 mainView === "chat"
                   ? `relative flex min-h-0 flex-1 flex-col justify-between gap-2.5 ${
-                      readMode ? "p-2 sm:gap-2 sm:px-3 sm:py-2" : "p-2.5 sm:gap-3 sm:p-4"
+                      readMode
+                        ? chromeAutoHide
+                          ? "p-2 pt-[max(0.5rem,env(safe-area-inset-top))] sm:gap-2 sm:px-3 sm:pb-2"
+                          : "p-2 sm:gap-2 sm:px-3 sm:py-2"
+                        : "p-2.5 sm:gap-3 sm:p-4"
                     }`
                   : "hidden"
               }
