@@ -47,8 +47,10 @@ function usePinToVisibleArea(panelRef: React.RefObject<HTMLDivElement | null>): 
 }
 
 /**
- * While the editor is open nothing behind it may move: page scrolling is switched off, touch drags
- * only scroll the textarea (and only while it has room to scroll), and the app root is inert so
+ * While the editor is open nothing behind it may move. The body is frozen with `position: fixed`
+ * (iOS Safari ignores `overflow: hidden` for touch scrolling), touch drags only scroll the textarea
+ * (and only while it has room to scroll), the textarea is kept a pixel off its ends so iOS never
+ * hands leftover or momentum scroll to the page, and the app root is inert so
  * the iOS form arrows can't hop to the composer behind. Returns a function that lifts the inert
  * flag early, so a close handler can move focus back to the composer.
  */
@@ -58,14 +60,23 @@ function useLockBackground(textareaRef: React.RefObject<HTMLTextAreaElement | nu
     const html = document.documentElement;
     const body = document.body;
     const root = document.getElementById("root");
+    const scrollX = window.scrollX;
+    const scrollY = window.scrollY;
     const saved = {
       htmlOverflow: html.style.overflow,
-      bodyOverflow: body.style.overflow,
-      overscroll: html.style.overscrollBehavior
+      overscroll: html.style.overscrollBehavior,
+      body: body.getAttribute("style")
     };
     html.style.overflow = "hidden";
-    body.style.overflow = "hidden";
     html.style.overscrollBehavior = "none";
+    Object.assign(body.style, {
+      overflow: "hidden",
+      position: "fixed",
+      top: `${-scrollY}px`,
+      left: `${-scrollX}px`,
+      right: "0",
+      width: "100%"
+    });
     const wasInert = root?.hasAttribute("inert") ?? false;
     root?.setAttribute("inert", "");
     releaseRef.current = () => {
@@ -75,6 +86,13 @@ function useLockBackground(textareaRef: React.RefObject<HTMLTextAreaElement | nu
     let lastY = 0;
     const onTouchStart = (e: TouchEvent) => {
       lastY = e.touches[0]?.clientY ?? 0;
+      const ta = textareaRef.current;
+      if (!ta || !(e.target instanceof Node) || !ta.contains(e.target)) return;
+      // At either end iOS chains the drag (and its momentum) to the page; one pixel in, it can't.
+      const max = ta.scrollHeight - ta.clientHeight;
+      if (max <= 1) return;
+      if (ta.scrollTop <= 0) ta.scrollTop = 1;
+      else if (ta.scrollTop >= max) ta.scrollTop = max - 1;
     };
     const onTouchMove = (e: TouchEvent) => {
       const y = e.touches[0]?.clientY ?? lastY;
@@ -83,7 +101,7 @@ function useLockBackground(textareaRef: React.RefObject<HTMLTextAreaElement | nu
       const ta = textareaRef.current;
       if (ta && e.target instanceof Node && ta.contains(e.target)) {
         const canScrollUp = ta.scrollTop > 0;
-        const canScrollDown = ta.scrollTop + ta.clientHeight < ta.scrollHeight - 1;
+        const canScrollDown = ta.scrollTop < ta.scrollHeight - ta.clientHeight;
         if ((dy > 0 && canScrollUp) || (dy < 0 && canScrollDown)) return;
       }
       if (e.cancelable) e.preventDefault();
@@ -94,8 +112,10 @@ function useLockBackground(textareaRef: React.RefObject<HTMLTextAreaElement | nu
       document.removeEventListener("touchstart", onTouchStart);
       document.removeEventListener("touchmove", onTouchMove);
       html.style.overflow = saved.htmlOverflow;
-      body.style.overflow = saved.bodyOverflow;
       html.style.overscrollBehavior = saved.overscroll;
+      if (saved.body === null) body.removeAttribute("style");
+      else body.setAttribute("style", saved.body);
+      if (scrollX || scrollY) window.scrollTo(scrollX, scrollY);
       releaseRef.current();
       releaseRef.current = () => {};
     };
@@ -133,7 +153,8 @@ export function ExpandedPromptEditor({
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.focus();
+    // Don't let Safari scroll the page to "reveal" the caret; the panel already sits in view.
+    el.focus({ preventScroll: true });
     el.setSelectionRange(el.value.length, el.value.length);
   }, []);
 
