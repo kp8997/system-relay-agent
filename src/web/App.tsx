@@ -185,13 +185,15 @@ export function App() {
   const headerHeight = chromeRevealed && autoHide ? (headerRef.current?.offsetHeight ?? 0) : 0;
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-[#141416] text-zinc-100">
+    // fixed inset-0 rather than h-dvh: in an iOS home-screen app with a translucent status bar, 100dvh
+    // comes out one status bar short, leaving a dead strip under the composer.
+    <div className="fixed inset-0 flex flex-col overflow-hidden bg-[#141416] text-zinc-100">
       {autoHide && !chromeRevealed && (
         <button
           type="button"
           data-chrome-handle
           aria-label="Show toolbar"
-          title="Show toolbar (or move the pointer to the top edge, scroll up, or press Esc to leave read mode)"
+          title="Show toolbar (or move the pointer to the top edge, or press Esc to leave read mode)"
           onClick={toggleChrome}
           className="group fixed top-[env(safe-area-inset-top)] left-1/2 z-[60] flex h-11 w-28 -translate-x-1/2 items-start justify-center pt-1.5 focus-visible:outline-none"
         >

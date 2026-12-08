@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 export const REVEAL_EDGE_PX = 6;
 /** Extra distance below the toolbars the pointer may travel before they hide again. */
 const HIDE_MARGIN_PX = 24;
-/** How far a touch scroll has to travel up (reveal) or down (hide), like Safari's toolbar. */
+/** How far a touch scroll has to travel down before revealed toolbars put themselves away. */
 export const TOUCH_SCROLL_PX = 40;
 /** How long the toolbars stay visible after read mode starts, so people see where they went. */
 const INTRO_MS = 2200;
@@ -29,8 +29,10 @@ function measureSafeAreaTop(): number {
 /**
  * Browser-fullscreen style chrome: while `active`, toolbars are hidden and come back when
  * - a mouse or trackpad pointer reaches the top edge (below the safe area), or
- * - a touch scroll moves up, like Safari's toolbar.
- * They hide again when the pointer moves away, a touch scroll moves down, or a tap lands outside them.
+ * - the reveal handle is tapped (`toggle`).
+ * Scrolling never brings them back: reading back through a long chat on a phone would keep
+ * covering the content. They hide again when the pointer moves away, a touch scroll moves down,
+ * or a tap lands outside them.
  * Elements marked `data-chrome-overlay` define the area that keeps them open, and so does an open menu
  * inside them (`aria-expanded="true"`) or keyboard focus (`:focus-visible`, not a mouse click).
  */
@@ -106,7 +108,7 @@ export function useAutoHideChrome(active: boolean) {
       }
     };
 
-    // Touch: scrolling up reveals, scrolling down hides (Safari-style).
+    // Touch: scrolling down puts revealed toolbars away (scrolling up does not bring them back).
     const onScroll = (event: Event) => {
       const el = event.target;
       if (!(el instanceof HTMLElement)) {
@@ -129,10 +131,7 @@ export function useAutoHideChrome(active: boolean) {
       if (el.closest("[data-chrome-overlay]")) {
         return;
       }
-      if (delta < 0 && !revealedRef.current) {
-        cancelIntro();
-        set(true);
-      } else if (delta > 0 && revealedRef.current && !keepOpen(overlays())) {
+      if (delta > 0 && revealedRef.current && !keepOpen(overlays())) {
         cancelIntro();
         set(false);
       }

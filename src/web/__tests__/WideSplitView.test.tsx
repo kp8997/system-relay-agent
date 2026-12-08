@@ -142,6 +142,38 @@ describe("Wide view and split view", () => {
     expect(screen.getByRole("button", { name: "Read mode" })).toBeTruthy();
   });
 
+  it("read mode keeps the composer to one line until it's used", async () => {
+    mockApi();
+    await getCursorStore().setActiveSessionId("sess-w-1");
+    render(<ChatWorkspace />);
+    await waitFor(() => expect(screen.getAllByText("First answer").length).toBe(1));
+    const prompt = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    const form = prompt.closest("form") as HTMLFormElement;
+    // Normal mode: full composer.
+    expect(prompt.rows).toBe(2);
+    expect(form.getAttribute("data-compact")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Read mode" }));
+    expect(prompt.rows).toBe(1);
+    expect(form.getAttribute("data-compact")).toBe("true");
+    expect(screen.getByRole("button", { name: "Send" }).closest("div.hidden")).toBeTruthy();
+
+    // Focusing it brings the tools back; a tap inside the form (Attach, Send) keeps them.
+    fireEvent.focus(prompt);
+    expect(prompt.rows).toBe(2);
+    expect(screen.getByRole("button", { name: "Send" }).closest("div.hidden")).toBeNull();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "+ Attach" }));
+    expect(form.getAttribute("data-compact")).toBeNull();
+
+    // A tap elsewhere with nothing typed folds it back to one line...
+    fireEvent.pointerDown(screen.getByTestId("chat-panes"));
+    expect(form.getAttribute("data-compact")).toBe("true");
+    // ...but a draft keeps it open.
+    fireEvent.change(prompt, { target: { value: "draft" } });
+    fireEvent.pointerDown(screen.getByTestId("chat-panes"));
+    expect(form.getAttribute("data-compact")).toBeNull();
+  });
+
   it("restores wide + split from the saved preference", async () => {
     window.localStorage.setItem("relay:chatWide", "1");
     window.localStorage.setItem("relay:chatSplit", "1");
