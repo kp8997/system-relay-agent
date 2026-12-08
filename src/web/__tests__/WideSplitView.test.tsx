@@ -237,6 +237,37 @@ describe("Wide view and split view", () => {
     expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
   });
 
+  it("split view: each pane keeps its own scroll, and the reference pane opens a screen above the main pane", async () => {
+    mockApi();
+    await getCursorStore().setActiveSessionId("sess-w-1");
+    // jsdom has no layout: give the two scroll panes sizes so the open position can be checked.
+    const sizes: Record<string, { scrollHeight: number; clientHeight: number }> = {
+      "chat-primary-pane": { scrollHeight: 3000, clientHeight: 600 },
+      "chat-split-scroll": { scrollHeight: 6000, clientHeight: 600 }
+    };
+    const size = (el: Element, key: "scrollHeight" | "clientHeight") =>
+      sizes[el.getAttribute("data-testid") ?? ""]?.[key] ?? 0;
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return size(this, "scrollHeight");
+    });
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return size(this, "clientHeight");
+    });
+    render(<ChatWorkspace />);
+    await waitFor(() => expect(screen.getAllByText("First answer").length).toBe(1));
+    fireEvent.click(screen.getByRole("button", { name: "Read mode" }));
+
+    const primary = screen.getByTestId("chat-primary-pane");
+    expect(primary.className).toContain("overscroll-y-contain");
+    primary.scrollTop = 1200; // halfway through its 2400px range
+
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+    const split = screen.getByTestId("chat-split-scroll");
+    expect(split.className).toContain("overscroll-y-contain");
+    // One screen above halfway through its 5400px range: earlier messages, not stuck at the top.
+    expect(split.scrollTop).toBe(2700 - 600);
+  });
+
   it("restores wide + split from the saved preference", async () => {
     window.localStorage.setItem("relay:chatWide", "1");
     window.localStorage.setItem("relay:chatSplit", "1");

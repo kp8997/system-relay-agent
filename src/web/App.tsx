@@ -275,8 +275,12 @@ export function App() {
       </header>
 
       <main
-        className={`mx-auto flex min-h-0 w-full flex-1 flex-col overflow-y-auto ${
-          readModeActive ? "max-w-none p-0" : "max-w-7xl px-2 py-2 sm:px-4 sm:py-3"
+        className={`mx-auto flex min-h-0 w-full flex-1 flex-col ${
+          // Read mode: only the chat panes scroll. A scrollable shell would take over drags that
+          // reach a pane's end (iOS scroll chaining) and move the whole layout instead.
+          readModeActive
+            ? "max-w-none overflow-hidden p-0"
+            : "max-w-7xl overflow-y-auto overscroll-y-contain px-2 py-2 sm:px-4 sm:py-3"
         }`}
       >
         {state.kind === "loading" && (
