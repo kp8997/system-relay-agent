@@ -44,6 +44,7 @@
     { "number": "33", "added": "2026-12-03", "area": "data", "title": "Note images alongside Markdown" },
     { "number": "34", "added": "2026-12-04", "area": "workspace", "title": "Session output files and downloads" },
     { "number": "35", "added": "2026-12-05", "area": "chat", "title": "Message queue while the agent works" },
-    { "number": "36", "added": "2026-12-06", "area": "operations", "title": "Monitor benchmark and Guide tab" }
+    { "number": "36", "added": "2026-12-06", "area": "operations", "title": "Monitor benchmark and Guide tab" },
+    { "number": "37", "added": "2026-12-08", "area": "chat", "title": "Full-screen prompt editor" }
   ]
 }
