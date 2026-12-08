@@ -137,4 +137,28 @@ describe("ExpandedPromptEditor", () => {
     fireEvent.touchStart(textarea, { touches: [{ clientY: 200 }] });
     expect(textarea.scrollTop).toBe(599);
   });
+
+  it("never cancels text-editing drags: selection handles and long press", () => {
+    setup({ value: "short text that fits without scrolling" });
+    const textarea = screen.getByLabelText("Prompt (full screen)") as HTMLTextAreaElement;
+    const dragOnText = (startTime: number, moveTime: number) => {
+      const start = createEvent.touchStart(textarea, { touches: [{ clientY: 100 }] });
+      Object.defineProperty(start, "timeStamp", { value: startTime });
+      fireEvent(textarea, start);
+      const move = createEvent.touchMove(textarea, { touches: [{ clientY: 140 }], cancelable: true });
+      Object.defineProperty(move, "timeStamp", { value: moveTime });
+      fireEvent(textarea, move);
+      return move.defaultPrevented;
+    };
+
+    // Plain quick drag on text that can't scroll: blocked, so the page behind can't move.
+    textarea.setSelectionRange(3, 3);
+    expect(dragOnText(1000, 1050)).toBe(true);
+    // Dragging a selection handle (a selection exists): allowed.
+    textarea.setSelectionRange(0, 5);
+    expect(dragOnText(2000, 2050)).toBe(false);
+    // Long press then drag (select / move caret) with no selection yet: allowed.
+    textarea.setSelectionRange(3, 3);
+    expect(dragOnText(3000, 3500)).toBe(false);
+  });
 });
