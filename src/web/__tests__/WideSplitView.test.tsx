@@ -133,6 +133,13 @@ describe("Wide view and split view", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Exit read mode" }));
     await waitFor(() => expect(onReadModeChange).toHaveBeenLastCalledWith(false));
+
+    // Esc also leaves read mode, like leaving browser fullscreen.
+    fireEvent.click(screen.getByRole("button", { name: "Read mode" }));
+    await waitFor(() => expect(onReadModeChange).toHaveBeenLastCalledWith(true));
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(onReadModeChange).toHaveBeenLastCalledWith(false));
+    expect(screen.getByRole("button", { name: "Read mode" })).toBeTruthy();
   });
 
   it("restores wide + split from the saved preference", async () => {

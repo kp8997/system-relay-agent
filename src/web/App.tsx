@@ -3,7 +3,7 @@ import { useAutoHideChrome } from "./useAutoHideChrome";
 import { ChatWorkspace, type SessionStreamIndicator } from "./ChatWorkspace";
 import { fetchHealth, type HealthState } from "./healthClient";
 import { IconButton } from "./IconButton";
-import { RefreshCwIcon } from "./icons";
+import { ChevronDownIcon, RefreshCwIcon } from "./icons";
 import { MonitorView } from "./MonitorView";
 
 // The guide bundles the architecture docs, so it only downloads when the tab is opened.
@@ -189,11 +189,16 @@ export function App() {
       {autoHide && !chromeRevealed && (
         <button
           type="button"
+          data-chrome-handle
           aria-label="Show toolbar"
-          title="Show toolbar (or move the pointer to the top edge)"
+          title="Show toolbar (or move the pointer to the top edge, scroll up, or press Esc to leave read mode)"
           onClick={toggleChrome}
-          className="fixed top-0 left-1/2 z-[60] h-3.5 w-16 -translate-x-1/2 rounded-b-lg bg-zinc-700/70 opacity-60 transition hover:bg-zinc-500 hover:opacity-100 focus-visible:ring-2 focus-visible:ring-sky-400"
-        />
+          className="group fixed top-[env(safe-area-inset-top)] left-1/2 z-[60] flex h-11 w-28 -translate-x-1/2 items-start justify-center pt-1.5 focus-visible:outline-none"
+        >
+          <span className="flex h-6 items-center gap-1 rounded-full border border-zinc-700/80 bg-zinc-900/90 px-3 text-zinc-300 shadow-lg backdrop-blur transition group-hover:border-zinc-500 group-hover:text-zinc-100 group-focus-visible:ring-2 group-focus-visible:ring-sky-400">
+            <ChevronDownIcon className="h-3.5 w-3.5" />
+          </span>
+        </button>
       )}
       <header
         ref={headerRef}
