@@ -86,8 +86,8 @@ describe("Wide view and split view", () => {
     expect(screen.queryByRole("button", { name: "Split view" })).toBeNull();
     expect(screen.getByTestId("chat-panes").className).toContain("max-w-3xl");
 
-    fireEvent.click(screen.getByRole("button", { name: "Wide view" }));
-    expect(screen.getByTestId("chat-panes").className).toContain("max-w-6xl");
+    fireEvent.click(screen.getByRole("button", { name: "Read mode" }));
+    expect(screen.getByTestId("chat-panes").className).toContain("max-w-[100rem]");
     expect(window.localStorage.getItem("relay:chatWide")).toBe("1");
 
     fireEvent.click(screen.getByRole("button", { name: "Split view" }));
@@ -97,10 +97,42 @@ describe("Wide view and split view", () => {
     expect(screen.getByTestId("chat-panes").className).toContain("md:flex-row");
 
     // Leaving wide mode also closes the split.
-    fireEvent.click(screen.getByRole("button", { name: "Exit wide view" }));
+    fireEvent.click(screen.getByRole("button", { name: "Exit read mode" }));
     expect(screen.queryByTestId("chat-split-pane")).toBeNull();
     expect(window.localStorage.getItem("relay:chatSplit")).toBeNull();
     expect(screen.getAllByText("First answer").length).toBe(1);
+  });
+
+  it("read mode hides the sidebar rail, reports to the app shell and offers the header toggle", async () => {
+    mockApi();
+    await getCursorStore().setActiveSessionId("sess-w-1");
+    const onReadModeChange = vi.fn();
+    const onToggleAppHeader = vi.fn();
+    render(
+      <ChatWorkspace
+        onReadModeChange={onReadModeChange}
+        onToggleAppHeader={onToggleAppHeader}
+        appHeaderHidden
+      />
+    );
+    await waitFor(() => expect(screen.getAllByText("First answer").length).toBe(1));
+    expect(screen.queryByRole("button", { name: "Show app header" })).toBeNull();
+    expect(screen.getByTestId("chat-workspace").getAttribute("data-read-mode")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Read mode" }));
+    await waitFor(() => expect(onReadModeChange).toHaveBeenLastCalledWith(true));
+    expect(screen.getByTestId("chat-workspace").getAttribute("data-read-mode")).toBe("true");
+    expect(screen.queryByLabelText("Workspace sidebar")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show app header" }));
+    expect(onToggleAppHeader).toHaveBeenCalledTimes(1);
+
+    // The sidebar can be brought back with its own toggle.
+    fireEvent.click(screen.getByRole("button", { name: "Toggle sidebar" }));
+    expect(screen.getByLabelText("Workspace sidebar")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Exit read mode" }));
+    await waitFor(() => expect(onReadModeChange).toHaveBeenLastCalledWith(false));
   });
 
   it("restores wide + split from the saved preference", async () => {
