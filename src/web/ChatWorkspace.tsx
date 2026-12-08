@@ -86,11 +86,13 @@ import { ActivityRail, type ActivityRailTab } from "./ActivityRail.js";
 import type { BrainCaptureDraft } from "./BrainSidebar.js";
 import { getCursorStore } from "./cursorStore.js";
 import { IconButton } from "./IconButton.js";
+import { ExpandedPromptEditor } from "./ExpandedPromptEditor.js";
 import {
   BellIcon,
   ChevronDownIcon,
   ChevronUpIcon,
   ImageIcon,
+  MaximizeIcon,
   MessageSquareIcon,
   PanelLeftIcon,
   PlusIcon,
@@ -599,6 +601,7 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
   const toastTimersRef = useRef<Map<string, number>>(new Map());
   const lastHiddenAtRef = useRef<number | null>(null);
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [promptExpanded, setPromptExpanded] = useState<boolean>(false);
   const liveActivityRef = useRef<TurnActivityRecord>(EMPTY_TURN_ACTIVITY);
   activeSessionIdRef.current = activeSessionId;
   const sessionsRef = useRef<SessionRecord[]>(sessions);
@@ -4558,6 +4561,15 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                   <label htmlFor="prompt-input" className="sr-only">
                     Prompt
                   </label>
+                  <div className="relative">
+                  <button
+                    type="button"
+                    aria-label="Open full-screen editor"
+                    onClick={() => setPromptExpanded(true)}
+                    className="absolute top-0 right-0 z-10 flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100 focus-visible:ring-2 focus-visible:ring-sky-400"
+                  >
+                    <MaximizeIcon className="h-4 w-4" />
+                  </button>
                   <textarea
                     ref={promptTextareaRef}
                     id="prompt-input"
@@ -4656,8 +4668,38 @@ export function ChatWorkspace({ onStreamStatusChange }: ChatWorkspaceProps = {})
                         ? "Queue a follow-up — it starts when the agent finishes…"
                         : `Ask about ${activeSession.repoName ?? "this workspace"}…`
                     }
-                    className="w-full resize-none bg-transparent text-base leading-relaxed text-zinc-100 placeholder:text-zinc-400 outline-none focus:outline-none focus-visible:outline-none disabled:opacity-60 sm:text-sm"
+                    className="w-full pr-10 resize-none bg-transparent text-base leading-relaxed text-zinc-100 placeholder:text-zinc-400 outline-none focus:outline-none focus-visible:outline-none disabled:opacity-60 sm:text-sm"
                   />
+                  </div>
+                  {promptExpanded && (
+                    <ExpandedPromptEditor
+                      value={promptInput}
+                      placeholder={
+                        isSending
+                          ? "Queue a follow-up — it starts when the agent finishes…"
+                          : `Ask about ${activeSession.repoName ?? "this workspace"}…`
+                      }
+                      sendLabel={isSending ? "Queue" : "Send"}
+                      canSend={
+                        !hasUploadingImages &&
+                        (promptInput.trim().length > 0 || readyAttachmentIds.length > 0)
+                      }
+                      onChange={(next) => {
+                        setPromptInput(next);
+                        if (activeSessionId) {
+                          writeSessionDraft(activeSessionId, next);
+                        }
+                      }}
+                      onSend={() => {
+                        setPromptExpanded(false);
+                        submitComposer();
+                      }}
+                      onClose={() => {
+                        setPromptExpanded(false);
+                        promptTextareaRef.current?.focus();
+                      }}
+                    />
+                  )}
 
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-2">
                     <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
