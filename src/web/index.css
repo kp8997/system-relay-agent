@@ -9,6 +9,16 @@
   --accent-primary: #38bdf8;
 }
 
+/*
+ * The app shell is a fixed, full-screen box whose panes scroll inside it; the page itself never
+ * should. Without this, iOS rubber-bands the whole page when a pane is at its end and then keeps
+ * routing the next drags there, so a pane "won't scroll" until the bounce settles.
+ */
+html,
+body {
+  overscroll-behavior-y: none;
+}
+
 body {
   background-color: var(--surface-canvas);
   color: #f4f4f5;

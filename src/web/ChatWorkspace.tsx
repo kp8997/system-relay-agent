@@ -1,4 +1,4 @@
-import { type FormEvent, Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { defaultChoiceLabel, groupModelChoices, selectValue, withoutAgentDefault } from "./modelLabels.js";
 import { pairTurnUsages } from "./turnUsagePairing.js";
 import {
@@ -691,6 +691,27 @@ export function ChatWorkspace({
     jumpToLatest,
     pinToBottom
   } = useAutoFollowScroll(activeSessionId);
+  // Open the reference pane one screen above where the main pane is (same relative position),
+  // rather than at the very top: it shows earlier messages straight away, and a first drag
+  // has room to scroll either way instead of bouncing the page.
+  useLayoutEffect(() => {
+    if (!splitView) {
+      return;
+    }
+    const split = splitScrollRef.current;
+    const primary = scrollContainerRef.current;
+    if (!split || !primary) {
+      return;
+    }
+    const primaryRange = primary.scrollHeight - primary.clientHeight;
+    const splitRange = split.scrollHeight - split.clientHeight;
+    if (primaryRange > 0 && splitRange > 0) {
+      const matched = (primary.scrollTop / primaryRange) * splitRange;
+      split.scrollTop = Math.round(Math.max(0, matched - split.clientHeight));
+    }
+    // Only when the pane opens; afterwards the two panes scroll independently.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [splitView]);
 
   const updateLiveActivity = useCallback(
     (updater: (prev: TurnActivityRecord) => TurnActivityRecord) => {
@@ -4337,7 +4358,7 @@ export function ChatWorkspace({
               ref={scrollContainerRef}
               data-testid="chat-primary-pane"
               onScroll={handleScroll}
-              className="min-h-0 min-w-0 flex-1 overflow-y-auto pr-1"
+              className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-y-contain pr-1"
             >
               <div ref={contentRef} data-session-images className="flex min-h-full flex-col gap-4">
                 {hasMoreMessages && (
@@ -4416,7 +4437,11 @@ export function ChatWorkspace({
                     </button>
                   </div>
                 </div>
-                <div ref={splitScrollRef} className="min-h-0 flex-1 overflow-y-auto p-3">
+                <div
+                  ref={splitScrollRef}
+                  data-testid="chat-split-scroll"
+                  className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain p-3"
+                >
                   <div data-session-images className="flex min-h-full flex-col gap-4">
                     {messages.length === 0 ? (
                       <div className="my-auto py-12 text-center text-sm text-zinc-400">
