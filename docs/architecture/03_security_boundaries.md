@@ -29,6 +29,10 @@ flowchart TB
   lower-cased and must equal `ALLOWED_TAILSCALE_USER`. Missing header: `401`. Any other login: `403`.
 - The dev bypass (`dev@local.tailnet`) only works when the header is missing **and** not in production.
 
+Voice clips go to the `relay-speech` container over a Unix socket in a volume that only the relay
+and that container mount. It has no network at all (`network_mode: none`), a read-only root and no
+capabilities, so audio never leaves the VM and sandboxes can't reach it.
+
 ## 2. The sandbox container
 
 `buildDockerSandboxArgs` starts every agent with these flags:

@@ -74,6 +74,13 @@ docker run --rm --user 0:0 --entrypoint chown \
   "$SANDBOX_IMAGE" \
   -R "${SANDBOX_UID}:${SANDBOX_GID}" /run/relay-broker
 
+echo "==> Ensuring speech socket volume ownership (${SANDBOX_UID}:${SANDBOX_GID})"
+docker volume create system-relay-speech >/dev/null
+docker run --rm --user 0:0 --entrypoint chown \
+  -v system-relay-speech:/run/relay-speech \
+  "$SANDBOX_IMAGE" \
+  -R "${SANDBOX_UID}:${SANDBOX_GID}" /run/relay-speech
+
 echo "==> Ensuring ADB wallet folder ownership (${ADB_WALLET_HOST_DIR}, ${SANDBOX_UID}:${SANDBOX_GID})"
 mkdir -p "$(dirname "$ADB_WALLET_HOST_DIR")"
 docker run --rm --user 0:0 --entrypoint sh \

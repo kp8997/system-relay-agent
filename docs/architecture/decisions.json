@@ -53,6 +53,7 @@
     { "number": "42", "added": "2026-12-08", "area": "chat", "title": "Read mode: content only on phones" },
     { "number": "43", "added": "2026-12-09", "area": "chat", "title": "Jump buttons without layout shift (smooth iPad scrolling)" },
     { "number": "44", "added": "2026-12-09", "area": "chat", "title": "Composer folds on a tap, not at the start of a swipe" },
-    { "number": "45", "added": "2026-12-09", "area": "chat", "title": "Split view: each pane keeps its own scroll" }
+    { "number": "45", "added": "2026-12-09", "area": "chat", "title": "Split view: each pane keeps its own scroll" },
+    { "number": "46", "added": "2026-12-09", "area": "chat", "title": "Voice input: whisper.cpp speech-to-text on the VM" }
   ]
 }

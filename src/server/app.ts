@@ -330,6 +330,14 @@ import {
   verificationMediaMimeType
 } from "./googleDrive.js";
 import {
+  DEFAULT_SPEECH_LANGUAGE,
+  isSpeechLanguage,
+  SPEECH_MAX_WAV_BYTES,
+  type SpeechStatusResponse,
+  type TranscribeResponse
+} from "../shared/speech.js";
+import { createSpeechService, SpeechError, type SpeechService } from "./speech.js";
+import {
   buildVerificationNudgePrompt,
   buildVerificationTurnPrompt,
   collectVerificationOutput,
@@ -450,6 +458,8 @@ export interface RelayAppDependencies {
   adbClient?: AdbClient | null;
   memoryIndex?: MemoryIndex | null;
   historyStore?: HistoryStore | null;
+  /** Plan 46: speech-to-text override (tests). */
+  speechService?: SpeechService;
 }
 
 /** Plan 23 C: each app's repo image service, read by its runtime's launcher at spawn time. */
@@ -891,7 +901,8 @@ function createRelayAppWithResolvedRuntime(
     brokerLogReader: providedBrokerLogReader,
     adbClient: providedAdbClient,
     memoryIndex: providedMemoryIndex,
-    historyStore: providedHistoryStore
+    historyStore: providedHistoryStore,
+    speechService: providedSpeechService
   }: RelayAppDependencies,
   activeRuntime: AgentRuntime | undefined
 ): {
@@ -1102,6 +1113,41 @@ function createRelayAppWithResolvedRuntime(
       user
     };
     return c.json(payload, healthy ? 200 : 503);
+  });
+
+  // Plan 46: voice input. The client sends a 16 kHz mono WAV; whisper.cpp turns it into text.
+  const speechService = providedSpeechService ?? createSpeechService(config.speech);
+
+  app.get("/api/speech", (c) => {
+    const payload: SpeechStatusResponse = { available: speechService.isAvailable() };
+    return c.json(payload);
+  });
+
+  app.post("/api/speech/transcribe", async (c) => {
+    const languageParam = c.req.query("language") ?? DEFAULT_SPEECH_LANGUAGE;
+    if (!isSpeechLanguage(languageParam)) {
+      return c.json(errorBody("bad_request", `Unsupported language "${languageParam}"`), 400);
+    }
+    const declaredLength = Number.parseInt(c.req.header("content-length") ?? "", 10);
+    if (Number.isFinite(declaredLength) && declaredLength > SPEECH_MAX_WAV_BYTES + 1024) {
+      return c.json(errorBody("payload_too_large", "Recording is longer than 2 minutes"), 413);
+    }
+    let wav: Buffer;
+    try {
+      wav = await readBoundedRequestBuffer(c.req.raw, SPEECH_MAX_WAV_BYTES + 1024);
+    } catch {
+      return c.json(errorBody("payload_too_large", "Recording is longer than 2 minutes"), 413);
+    }
+    try {
+      const result: TranscribeResponse = await speechService.transcribe(wav, languageParam);
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof SpeechError) {
+        return c.json(errorBody(err.code, err.message), err.status);
+      }
+      console.warn("[speech] transcription failed", err);
+      return c.json(errorBody("failed", "Transcription failed"), 502);
+    }
   });
 
   const serverMetrics =
