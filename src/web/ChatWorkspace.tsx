@@ -89,6 +89,16 @@ import { useEscapeLayer } from "./keyboardLayers.js";
 import { IconButton } from "./IconButton.js";
 import { ExpandedPromptEditor } from "./ExpandedPromptEditor.js";
 import {
+  insertTranscript,
+  useDictation,
+  useSpeechAvailable,
+  useVoiceLanguage,
+  VoiceErrorNotice,
+  VoiceInputButton,
+  VoiceLanguageSelect,
+  VoiceRecordingBar
+} from "./voiceInput.js";
+import {
   BellIcon,
   ColumnsIcon,
   PanelTopIcon,
@@ -671,6 +681,7 @@ export function ChatWorkspace({
   const lastHiddenAtRef = useRef<number | null>(null);
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [promptExpanded, setPromptExpanded] = useState<boolean>(false);
+  const expandedTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const liveActivityRef = useRef<TurnActivityRecord>(EMPTY_TURN_ACTIVITY);
   activeSessionIdRef.current = activeSessionId;
   const sessionsRef = useRef<SessionRecord[]>(sessions);
@@ -2121,6 +2132,43 @@ export function ChatWorkspace({
   const [isDraggingImages, setIsDraggingImages] = useState(false);
   const [previewDraftImage, setPreviewDraftImage] = useState<DraftImageUpload | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Plan 46: voice input. Dictated text goes in at the caret of whichever prompt is showing
+  // (the composer or the full-screen editor). It is never sent by itself.
+  const speechAvailable = useSpeechAvailable();
+  const voiceLanguage = useVoiceLanguage();
+  const dictation = useDictation({
+    language: voiceLanguage,
+    onTranscript: (text) => {
+      const textarea = promptExpanded ? expandedTextareaRef.current : promptTextareaRef.current;
+      const current = promptInputRef.current;
+      const hasCaret = textarea !== null && textarea.value === current;
+      const result = insertTranscript(
+        current,
+        hasCaret ? textarea.selectionStart : current.length,
+        hasCaret ? textarea.selectionEnd : current.length,
+        text
+      );
+      promptInputRef.current = result.value;
+      setPromptInput(result.value);
+      setPromptCaret(result.caret);
+      if (activeSessionId) {
+        writeSessionDraft(activeSessionId, result.value);
+      }
+      if (textarea) {
+        requestAnimationFrame(() => {
+          // Only move the caret of a focused field: focusing would pop the iOS keyboard.
+          if (document.activeElement === textarea) {
+            textarea.setSelectionRange(result.caret, result.caret);
+          }
+        });
+      }
+    }
+  });
+  const cancelDictation = dictation.cancel;
+  useEffect(() => {
+    cancelDictation();
+  }, [activeSessionId, cancelDictation]);
   const draftImagesRef = useRef<DraftImageUpload[]>(draftImages);
   draftImagesRef.current = draftImages;
   const activeBlobUrlsRef = useRef<Set<string>>(new Set());
@@ -4857,6 +4905,8 @@ export function ChatWorkspace({
                     </div>
                   )}
 
+                  <VoiceErrorNotice dictation={dictation} />
+
                   {draftImages.length > 0 && activeCapabilities?.supportsImagePrompt === false && (
                     <div
                       role="status"
@@ -4878,6 +4928,19 @@ export function ChatWorkspace({
                   >
                     <MaximizeIcon className="h-4 w-4" />
                   </button>
+                  {speechAvailable && (
+                    <div className="absolute top-0 right-9 z-10">
+                      <VoiceInputButton
+                        dictation={dictation}
+                        language={voiceLanguage}
+                        onStart={() => setComposerActive(true)}
+                      />
+                    </div>
+                  )}
+                  <VoiceRecordingBar
+                    dictation={dictation}
+                    className="absolute inset-0 z-20 min-h-12"
+                  />
                   <textarea
                     ref={promptTextareaRef}
                     id="prompt-input"
@@ -4977,7 +5040,7 @@ export function ChatWorkspace({
                         ? "Queue a follow-up — it starts when the agent finishes…"
                         : `Ask about ${activeSession.repoName ?? "this workspace"}…`
                     }
-                    className="w-full pr-10 resize-none bg-transparent text-base leading-relaxed text-zinc-100 placeholder:text-zinc-400 outline-none focus:outline-none focus-visible:outline-none disabled:opacity-60 sm:text-sm"
+                    className={`w-full ${speechAvailable ? "pr-20" : "pr-10"} resize-none bg-transparent text-base leading-relaxed text-zinc-100 placeholder:text-zinc-400 outline-none focus:outline-none focus-visible:outline-none disabled:opacity-60 sm:text-sm`}
                   />
                   </div>
                   {promptExpanded && (
@@ -5007,6 +5070,18 @@ export function ChatWorkspace({
                         setPromptExpanded(false);
                         promptTextareaRef.current?.focus();
                       }}
+                      textareaRef={expandedTextareaRef}
+                      voiceControl={
+                        speechAvailable ? (
+                          <VoiceInputButton dictation={dictation} language={voiceLanguage} variant="toolbar" />
+                        ) : undefined
+                      }
+                      voiceNotice={
+                        <>
+                          <VoiceRecordingBar dictation={dictation} className="min-h-12" />
+                          <VoiceErrorNotice dictation={dictation} />
+                        </>
+                      }
                     />
                   )}
 
@@ -5229,6 +5304,8 @@ export function ChatWorkspace({
                           ))}
                         </select>
                       ))}
+
+                      {speechAvailable && <VoiceLanguageSelect />}
                       </div>
                     </div>
 

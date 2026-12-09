@@ -6,6 +6,7 @@ import type { StorageBackend } from "../shared/storage.js";
 import { DEFAULT_STORAGE_MAX_BYTES } from "./storage/storageService.js";
 import { DEFAULT_SANDBOX_BROKER_VOLUME } from "./relayBroker.js";
 import { assertValidRepoName } from "./repos.js";
+import { DEFAULT_SPEECH_TIMEOUT_MS, type SpeechConfig } from "./speech.js";
 import {
   DEFAULT_DEV_AUTH_USER,
   normalizeTailscaleUser,
@@ -258,6 +259,8 @@ export interface ServerConfig {
    * each sandbox's bearer token with `secret` (random per start). Absent = off.
    */
   broker?: { socketPath: string; secret: string; adminRepos: string[] };
+  /** Plan 46: speech-to-text through the relay-speech socket. Absent = voice input off. */
+  speech?: SpeechConfig;
   auth: TailscaleAuthOptions;
   runtimeMode: RuntimeMode;
   staticDir?: string;
@@ -493,6 +496,18 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): LoadedSe
             socketPath: env.RELAY_BROKER_SOCKET.trim(),
             secret: randomBytes(32).toString("hex"),
             adminRepos: parseBrokerAdminRepos(env.RELAY_BROKER_ADMIN_REPOS)
+          }
+        }
+      : {}),
+    ...(env.SPEECH_SOCKET?.trim()
+      ? {
+          speech: {
+            socketPath: env.SPEECH_SOCKET.trim(),
+            timeoutMs: parsePositiveIntEnv(
+              env.SPEECH_TIMEOUT_MS,
+              DEFAULT_SPEECH_TIMEOUT_MS,
+              "SPEECH_TIMEOUT_MS"
+            )
           }
         }
       : {}),

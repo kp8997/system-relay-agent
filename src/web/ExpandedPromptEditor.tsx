@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { type MutableRefObject, type ReactNode, useEffect, useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { XIcon } from "./icons.js";
 import { useEscapeLayer } from "./keyboardLayers.js";
@@ -11,6 +11,12 @@ interface ExpandedPromptEditorProps {
   onChange: (next: string) => void;
   onSend: () => void;
   onClose: () => void;
+  /** Plan 46: receives the editor's textarea so dictation can insert at its caret. */
+  textareaRef?: MutableRefObject<HTMLTextAreaElement | null>;
+  /** Plan 46: the mic button, shown before Done. */
+  voiceControl?: ReactNode;
+  /** Plan 46: voice errors, shown above the text. */
+  voiceNotice?: ReactNode;
 }
 
 const BACKDROP_COLOR = "#09090b"; // zinc-950
@@ -149,9 +155,19 @@ export function ExpandedPromptEditor({
   canSend,
   onChange,
   onSend,
-  onClose
+  onClose,
+  textareaRef: externalTextareaRef,
+  voiceControl,
+  voiceNotice
 }: ExpandedPromptEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  useEffect(() => {
+    if (!externalTextareaRef) return;
+    externalTextareaRef.current = textareaRef.current;
+    return () => {
+      externalTextareaRef.current = null;
+    };
+  }, [externalTextareaRef]);
   const panelRef = useRef<HTMLDivElement | null>(null);
   usePinToVisibleArea(panelRef);
   const releaseBackground = useLockBackground(textareaRef);
@@ -198,6 +214,7 @@ export function ExpandedPromptEditor({
           </button>
           <span className="text-xs text-zinc-400">{value.length.toLocaleString()} characters</span>
           <div className="flex items-center gap-2">
+            {voiceControl}
             <button
               type="button"
               onClick={close}
@@ -215,6 +232,7 @@ export function ExpandedPromptEditor({
             </button>
           </div>
         </div>
+        {voiceNotice ? <div className="flex flex-col gap-2 px-3 pt-2 empty:hidden">{voiceNotice}</div> : null}
         <textarea
           ref={textareaRef}
           aria-label="Prompt (full screen)"

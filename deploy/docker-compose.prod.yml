@@ -20,6 +20,9 @@ volumes:
   # Plan 28: brokered diagnostics and safe actions for sandboxes (relay rw, sandboxes ro).
   agent_broker:
     name: system-relay-agent-broker
+  # Plan 46: whisper.cpp's Unix socket (relay and relay-speech only, never sandboxes).
+  speech_socket:
+    name: system-relay-speech
 
 services:
   tailscale:
@@ -171,6 +174,8 @@ services:
       RELAY_EGRESS_SOCKET: ${RELAY_EGRESS_SOCKET-/run/relay-egress/relay.sock}
       # Plan 28: brokered diagnostics and safe actions over a separate Unix socket. Empty = off.
       RELAY_BROKER_SOCKET: ${RELAY_BROKER_SOCKET-/run/relay-broker/broker.sock}
+      # Plan 46: voice input. whisper.cpp in relay-speech answers on this socket. Empty = off.
+      SPEECH_SOCKET: ${SPEECH_SOCKET-/run/relay-speech/whisper.sock}
       SANDBOX_BROKER_VOLUME: ${SANDBOX_BROKER_VOLUME:-system-relay-agent-broker}
       RELAY_BROKER_ADMIN_REPOS: ${RELAY_BROKER_ADMIN_REPOS:-}
       # Plan 21: nightly backups to OCI Object Storage (instance-principal auth, no keys).
@@ -216,6 +221,7 @@ services:
       - gemini_oauth:/var/lib/system-relay-agent/providers/agy:rw
       - egress_control:/run/relay-egress:rw
       - agent_broker:/run/relay-broker:rw
+      - speech_socket:/run/relay-speech:rw
       # Plan 32: the ADB instance wallet (tnsnames.ora + ewallet.pem). deploy-compose.sh creates the
       # folder and gives it to the relay user (700/600); scripts/setup-adb.sh installs the wallet.
       # Empty is fine: the relay stays on local search while ADB_BACKEND=off.
@@ -223,3 +229,33 @@ services:
       # Optional: bind-mount host SSH-installed skill directories read-only and list them in EXTRA_SKILLS_DIRS:
       # - /home/ubuntu/.agents/skills:/srv/host-skills/agents:ro
       - /var/run/docker.sock:/var/run/docker.sock
+
+  # Plan 46: speech-to-text for voice input. whisper.cpp ("small" multilingual model) on a Unix
+  # socket shared with the relay. No network at all, read-only, no capabilities.
+  relay-speech:
+    build:
+      context: ..
+      dockerfile: docker/speech.Dockerfile
+      args:
+        AGENT_UID: "${SANDBOX_UID:-1001}"
+        AGENT_GID: "${SANDBOX_GID:-1001}"
+    image: system-relay-speech:latest
+    container_name: system-relay-speech
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "${SANDBOX_UID:-1001}:${SANDBOX_GID:-1001}"
+    # Idle it only holds the model (~400 MB). A clip uses up to SPEECH_CPUS cores for a few seconds.
+    mem_limit: 1g
+    cpus: "${SPEECH_CPUS:-3}"
+    pids_limit: 64
+    environment:
+      SPEECH_THREADS: "${SPEECH_CPUS:-3}"
+    volumes:
+      - speech_socket:/run/relay-speech:rw

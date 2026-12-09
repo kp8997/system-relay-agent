@@ -124,6 +124,11 @@ import type {
   MemorySimilarResponse,
   UsageHistoryResponse
 } from "../shared/memory.js";
+import type {
+  SpeechLanguage,
+  SpeechStatusResponse,
+  TranscribeResponse
+} from "../shared/speech.js";
 
 async function readErrorMessage(response: Response, fallback: string): Promise<string> {
   const body = (await response.json().catch(() => null)) as Partial<ChatApiErrorResponse> | null;
@@ -1746,5 +1751,32 @@ export async function fetchAuditHistory(
     `/api/history/audit${suffix ? `?${suffix}` : ""}`,
     { signal },
     "Failed to load audit history"
+  );
+}
+
+/** Plan 46: is server-side speech-to-text running? */
+export async function fetchSpeechStatus(signal?: AbortSignal): Promise<SpeechStatusResponse> {
+  return requestJson<SpeechStatusResponse>(
+    "/api/speech",
+    signal ? { signal } : {},
+    "Failed to check voice input"
+  );
+}
+
+/** Plan 46: turns a 16 kHz mono WAV into text on the relay (whisper.cpp). */
+export async function transcribeSpeech(
+  wav: Blob,
+  language: SpeechLanguage,
+  signal?: AbortSignal
+): Promise<TranscribeResponse> {
+  return requestJson<TranscribeResponse>(
+    `/api/speech/transcribe?language=${encodeURIComponent(language)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "audio/wav" },
+      body: wav,
+      ...(signal ? { signal } : {})
+    },
+    "Transcription failed"
   );
 }

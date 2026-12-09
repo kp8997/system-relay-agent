@@ -37,10 +37,11 @@ flowchart TD
 | --- | --- | --- |
 | `system-relay-app:latest` | `docker/relay.Dockerfile` | Two stages on `node:22-bookworm-slim`. Adds the Docker CLI and runs as `relay-agent` (UID 1001). Keeps the full `node_modules`, because pruning broke backups. |
 | `system-relay-proxy:latest` | `docker/proxy.Dockerfile` | `node:22-alpine`, compiles only `src/proxy`. |
+| `system-relay-speech:latest` | `docker/speech.Dockerfile` | Builds whisper.cpp `v1.9.6` natively (NEON, dot-product) and bakes in the `small` model (`q8_0`) after a SHA-256 check. The first build takes a few minutes; later deploys reuse the cached layers. |
 | `system-relay-sandbox:latest` | `docker/sandbox.Dockerfile` | Built by `deploy-compose.sh` before Compose, with `SANDBOX_UID`/`SANDBOX_GID`. Contains `agy`, `claude-agent-acp` (pinned version), pnpm, uv, `gh` and Playwright Chromium. |
 | `system-relay-repo-<repo>-<hash>` | a repo's `.relay/sandbox.Dockerfile` | Optional, built by the relay at run time. See below. |
 
-Only the relay image has a rollback. The proxy and sandbox images are rebuilt in place and stay
+Only the relay image has a rollback. The proxy, speech and sandbox images are rebuilt in place and stay
 on the new version even if the deploy fails.
 
 ## Setting up a host
@@ -48,7 +49,7 @@ on the new version even if the deploy fails.
 `deploy/bootstrap-host.sh` is run once by hand on the VM. It checks Docker, creates
 `/srv/agent-workspace` (repos, context, uploaded documents, skills) owned by 1001:1001, creates the
 data, Gemini OAuth and Tailscale volumes, and copies `deploy/.env.production.example` to `.env`
-with `DOCKER_GID` filled in. Each deploy then fixes the owner of the broker socket volume and the
+with `DOCKER_GID` filled in. Each deploy then fixes the owner of the broker and speech socket volumes and the
 ADB wallet folder.
 
 | Where | Names |
