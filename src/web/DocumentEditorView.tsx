@@ -1,4 +1,5 @@
 import type { EditorView } from "@codemirror/view";
+import { saveFile } from "./fileSave.js";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   isTaskLocked,
@@ -170,19 +171,11 @@ function deriveNotePath(rawTitle: string, existingPaths: readonly string[]): str
 }
 
 function triggerDownload(url: string, filename: string) {
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
+  saveFile({ url }, filename);
 }
 
 function downloadMarkdownText(filename: string, text: string) {
-  const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  triggerDownload(url, filename);
-  URL.revokeObjectURL(url);
+  saveFile({ blob: new Blob([text], { type: "text/markdown;charset=utf-8" }) }, filename);
 }
 
 type LibraryImageRef = TaskImageRef | NoteImageRef;
