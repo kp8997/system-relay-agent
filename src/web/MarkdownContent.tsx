@@ -1,4 +1,5 @@
 import { createContext, isValidElement, lazy, type ReactNode, Suspense, useContext, useMemo, useState } from "react";
+import { saveFile } from "./fileSave.js";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useImageGallery, type GalleryImage } from "./sessionImageGallery.js";
@@ -59,12 +60,7 @@ const ImageLightboxContext = createContext<((target: LightboxImageTarget, trigge
 const VideoLightboxContext = createContext<((target: LightboxVideoTarget) => void) | null>(null);
 
 function downloadImage(src: string, filename: string) {
-  const link = document.createElement("a");
-  link.href = src;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
+  saveFile({ url: src }, filename);
 }
 
 function extractTextContent(node: ReactNode): string {

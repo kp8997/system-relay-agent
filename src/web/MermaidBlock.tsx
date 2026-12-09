@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useState } from "react";
+import { saveFile } from "./fileSave.js";
 import { IconButton } from "./IconButton.js";
 import {
   CheckIcon,
@@ -148,18 +149,10 @@ export function MermaidBlock({ code, isStreaming = false }: MermaidBlockProps) {
   }, [normalizedCode]);
 
   const handleDownloadSvg = useCallback(() => {
-    if (!svg || typeof URL.createObjectURL !== "function") {
+    if (!svg) {
       return;
     }
-    const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
-    const objectUrl = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = objectUrl;
-    link.download = "diagram.svg";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(objectUrl);
+    saveFile({ blob: new Blob([svg], { type: "image/svg+xml;charset=utf-8" }) }, "diagram.svg");
   }, [svg]);
 
   const showSource = isStreaming || Boolean(error) || viewMode === "source" || !svg;

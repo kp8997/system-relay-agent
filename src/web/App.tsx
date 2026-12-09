@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useAutoHideChrome } from "./useAutoHideChrome";
 import { ChatWorkspace, type SessionStreamIndicator } from "./ChatWorkspace";
+import { FileSaveSheet } from "./FileSaveSheet";
 import { fetchHealth, type HealthState } from "./healthClient";
 import { IconButton } from "./IconButton";
 import { ChevronDownIcon, RefreshCwIcon } from "./icons";
@@ -345,6 +346,7 @@ export function App() {
           </>
         )}
       </main>
+      <FileSaveSheet />
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { lazy, Suspense } from "react";
 import type { ArtifactRecord } from "../shared/chat.js";
 import { artifactDownloadUrl } from "./chatClient.js";
+import { saveFile } from "./fileSave.js";
 
 const LazyMediaLightbox = lazy(async () => {
   const mod = await import("./MediaLightbox.js");
@@ -17,15 +18,6 @@ export function isLightboxImage(mimeType: string | undefined): boolean {
 
 export function artifactFileName(artifact: ArtifactRecord): string {
   return artifact.filePath?.split("/").pop() || artifact.title;
-}
-
-function triggerDownload(url: string, filename: string): void {
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
 }
 
 export interface ArtifactImageLightboxProps {
@@ -53,7 +45,7 @@ export function ArtifactImageLightbox({ images, index, onIndexChange, downloadNa
         title={name}
         ariaLabel={`Image preview: ${name}`}
         media={{ kind: "image", src: artifactDownloadUrl(current.id, { inline: true }), alt: name }}
-        onDownload={() => triggerDownload(artifactDownloadUrl(current.id), downloadName?.(current) ?? name)}
+        onDownload={() => saveFile({ url: artifactDownloadUrl(current.id) }, downloadName?.(current) ?? name)}
         downloadLabel="Download image"
         onPrev={index > 0 ? () => onIndexChange(index - 1) : undefined}
         onNext={index < total - 1 ? () => onIndexChange(index + 1) : undefined}

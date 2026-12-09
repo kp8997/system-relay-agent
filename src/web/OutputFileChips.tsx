@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { ArtifactRecord } from "../shared/chat.js";
 import { ArtifactImageLightbox, isLightboxImage } from "./ArtifactImageLightbox.js";
 import { artifactDownloadUrl, canPreviewArtifactInline, formatArtifactSize } from "./chatClient.js";
+import { saveFile } from "./fileSave.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
 
 export interface OutputFileChipsProps {
@@ -80,6 +81,10 @@ export function OutputFileChips({ files, onOpenLibrary }: OutputFileChipsProps) 
               <a
                 href={artifactDownloadUrl(file.id)}
                 download={name}
+                onClick={(event) => {
+                  event.preventDefault();
+                  saveFile({ url: artifactDownloadUrl(file.id) }, name);
+                }}
                 aria-label={`Download ${name}`}
                 className="min-h-7 shrink-0 rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 focus-visible:ring-2 focus-visible:ring-sky-400"
               >

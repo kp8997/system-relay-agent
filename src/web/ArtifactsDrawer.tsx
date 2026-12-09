@@ -7,6 +7,7 @@ import {
   fetchArtifacts,
   formatArtifactSize
 } from "./chatClient.js";
+import { saveFile } from "./fileSave.js";
 import { FileTypeIcon } from "./FileTypeIcon.js";
 import { IconButton } from "./IconButton.js";
 import { XIcon } from "./icons.js";
@@ -226,18 +227,10 @@ export function ArtifactsDrawer({
   };
 
   const handleDownload = (artifact: ArtifactRecord) => {
-    if (typeof URL.createObjectURL !== "function") {
-      return;
-    }
-    const blob = new Blob([artifact.content], { type: "text/markdown;charset=utf-8" });
-    const objectUrl = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = objectUrl;
-    link.download = buildDownloadFilename(artifact);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(objectUrl);
+    saveFile(
+      { blob: new Blob([artifact.content], { type: "text/markdown;charset=utf-8" }) },
+      buildDownloadFilename(artifact)
+    );
   };
 
   return (
@@ -443,6 +436,10 @@ export function ArtifactsDrawer({
                           <a
                             href={artifactDownloadUrl(selected.id)}
                             download={buildDownloadFilename(selected)}
+                            onClick={(event) => {
+                              event.preventDefault();
+                              saveFile({ url: artifactDownloadUrl(selected.id) }, buildDownloadFilename(selected));
+                            }}
                             className="min-h-8 cursor-pointer rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25"
                           >
                             Download

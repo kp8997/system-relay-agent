@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { saveFile } from "./fileSave.js";
 import {
   MAX_IMAGES_PER_MESSAGE as MAX_TASK_IMAGES,
   type ProviderSummary,
@@ -47,12 +48,7 @@ const LazyVerificationMediaLightbox = lazy(async () => {
 });
 
 function downloadImage(src: string, filename: string) {
-  const link = document.createElement("a");
-  link.href = src;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
+  saveFile({ url: src }, filename);
 }
 
 export interface TasksPanelProps {

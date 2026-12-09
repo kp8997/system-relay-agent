@@ -1,4 +1,5 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { saveFile } from "./fileSave.js";
 import {
   isTaskLocked,
   MAX_IMAGES_PER_MESSAGE,
@@ -84,15 +85,6 @@ function isMarkdownUploadFile(file: File): boolean {
 
 function isImageUploadFile(file: File): boolean {
   return file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|heic|avif)$/i.test(file.name);
-}
-
-function triggerDownload(url: string, filename: string) {
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
 }
 
 export function DocumentLibrary({
@@ -976,7 +968,7 @@ export function DocumentLibrary({
                             onSupersedeBrainNote={
                               onOpenBrainNote ? () => onOpenBrainNote(doc.id) : undefined
                             }
-                            onDownload={() => triggerDownload(rawDocumentUrl(doc.id), doc.filename)}
+                            onDownload={() => saveFile({ url: rawDocumentUrl(doc.id) }, doc.filename)}
                             onToggleArchive={() => void handleToggleArchive(doc)}
                             onRequestDelete={() => setConfirmDeleteId(doc.id)}
                           />

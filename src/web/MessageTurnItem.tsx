@@ -1,4 +1,5 @@
 import { lazy, memo, Suspense, useCallback, useState } from "react";
+import { saveFile } from "./fileSave.js";
 import type {
   ChatMessage,
   MessageAttachmentRecord,
@@ -105,12 +106,7 @@ export const MessageTurnItem = memo(function MessageTurnItem({
   const [confirmingRevert, setConfirmingRevert] = useState(false);
 
   const handleDownloadAttachment = useCallback((attachment: Pick<MessageAttachmentRecord, "url" | "filename">) => {
-    const link = document.createElement("a");
-    link.href = attachment.url;
-    link.download = attachment.filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+    saveFile({ url: attachment.url }, attachment.filename);
   }, []);
 
   if (message.role === "user") {
