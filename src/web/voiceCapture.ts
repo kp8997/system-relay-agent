@@ -32,6 +32,15 @@ export interface MicCapture {
   readonly sampleRate: number;
   /** Called for every audio block (~3 ms) until close(). */
   onFrame(listener: (frame: MicFrame) => void): () => void;
+  /**
+   * Plan 47: lets go of the microphone but keeps the (already unlocked) AudioContext, so iOS
+   * switches back to normal playback (speaker, full volume) while a reply is read aloud.
+   */
+  suspendInput(): void;
+  /** Takes the microphone again. No tap needed: the context stays unlocked. */
+  resumeInput(): Promise<void>;
+  /** Called once if the OS takes the microphone away (a call, another app). */
+  onEnded(listener: () => void): void;
   close(): void;
 }
 
@@ -97,9 +106,8 @@ export async function openMicCapture(): Promise<MicCapture> {
   const context = new Ctor();
   void context.resume().catch(() => {});
 
-  let stream: MediaStream;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
+  const requestStream = () =>
+    navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: 1,
         echoCancellation: true,
@@ -107,6 +115,10 @@ export async function openMicCapture(): Promise<MicCapture> {
         autoGainControl: true
       }
     });
+
+  let stream: MediaStream | null;
+  try {
+    stream = await requestStream();
   } catch (err) {
     void context.close().catch(() => {});
     throw micErrorFrom(err);
@@ -118,6 +130,34 @@ export async function openMicCapture(): Promise<MicCapture> {
   let source: MediaStreamAudioSourceNode | null = null;
   let tap: AudioWorkletNode | null = null;
   let sink: GainNode | null = null;
+  const endedListeners = new Set<() => void>();
+
+  const stopStream = () => {
+    for (const track of stream?.getTracks() ?? []) {
+      track.stop();
+    }
+    stream = null;
+    try {
+      source?.disconnect();
+    } catch {
+      // Already disconnected.
+    }
+    source = null;
+  };
+
+  // The OS can take the mic away (a call, another app). track.stop() doesn't fire "ended".
+  const watchStream = (watched: MediaStream) => {
+    for (const track of watched.getAudioTracks()) {
+      track.addEventListener("ended", () => {
+        if (stream === watched && !closed) {
+          for (const listener of endedListeners) {
+            listener();
+          }
+          close();
+        }
+      });
+    }
+  };
 
   const close = () => {
     if (closed) {
@@ -125,11 +165,8 @@ export async function openMicCapture(): Promise<MicCapture> {
     }
     closed = true;
     listeners.clear();
-    for (const track of stream.getTracks()) {
-      track.stop();
-    }
+    stopStream();
     try {
-      source?.disconnect();
       tap?.disconnect();
       sink?.disconnect();
     } catch {
@@ -150,7 +187,7 @@ export async function openMicCapture(): Promise<MicCapture> {
     if (context.state === "suspended") {
       await context.resume().catch(() => {});
     }
-    source = context.createMediaStreamSource(stream);
+    source = context.createMediaStreamSource(stream!);
     tap = new AudioWorkletNode(context, "relay-mic-tap", {
       numberOfInputs: 1,
       numberOfOutputs: 1,
@@ -178,16 +215,47 @@ export async function openMicCapture(): Promise<MicCapture> {
     throw micErrorFrom(err);
   }
 
-  // The OS can take the mic away (a call, another app): treat it as the end of the recording.
-  for (const track of stream.getAudioTracks()) {
-    track.addEventListener("ended", () => close());
-  }
+  watchStream(stream);
 
   return {
     sampleRate: context.sampleRate,
     onFrame(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
+    },
+    suspendInput() {
+      if (!closed) {
+        stopStream();
+      }
+    },
+    async resumeInput() {
+      if (closed || stream) {
+        return;
+      }
+      let next: MediaStream;
+      try {
+        next = await requestStream();
+      } catch (err) {
+        throw micErrorFrom(err);
+      }
+      if (closed || stream) {
+        for (const track of next.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
+      if (context.state === "suspended") {
+        await context.resume().catch(() => {});
+      }
+      stream = next;
+      source = context.createMediaStreamSource(next);
+      if (tap) {
+        source.connect(tap);
+      }
+      watchStream(next);
+    },
+    onEnded(listener) {
+      endedListeners.add(listener);
     },
     close
   };

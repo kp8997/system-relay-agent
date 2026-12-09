@@ -51,6 +51,9 @@ function fakeMic(sampleRate = 48000): MicCapture {
         frameListener = null;
       };
     },
+    suspendInput: () => {},
+    resumeInput: async () => {},
+    onEnded: () => {},
     close: closeMic
   };
 }
