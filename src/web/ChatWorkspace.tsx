@@ -89,6 +89,11 @@ import { useEscapeLayer } from "./keyboardLayers.js";
 import { IconButton } from "./IconButton.js";
 import { ExpandedPromptEditor } from "./ExpandedPromptEditor.js";
 import {
+  useVoiceConversation,
+  VoiceConversationButton,
+  VoiceConversationPanel
+} from "./voiceConversation.js";
+import {
   insertTranscript,
   useDictation,
   useSpeechAvailable,
@@ -682,6 +687,7 @@ export function ChatWorkspace({
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [promptExpanded, setPromptExpanded] = useState<boolean>(false);
   const expandedTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const handleCancelTurnRef = useRef<() => Promise<void> | void>(() => {});
   const liveActivityRef = useRef<TurnActivityRecord>(EMPTY_TURN_ACTIVITY);
   activeSessionIdRef.current = activeSessionId;
   const sessionsRef = useRef<SessionRecord[]>(sessions);
@@ -2684,6 +2690,31 @@ export function ChatWorkspace({
   const latestAssistantMessage =
     lastMessage && lastMessage.role === "assistant" ? lastMessage : null;
   const latestAssistantContent = latestAssistantMessage?.content ?? "";
+
+  // Plan 47: hands-free voice conversation with this session's agent (either provider).
+  const voiceAgentName = activeSession
+    ? formatAgentBadge(
+        providers.find((provider) => provider.id === activeSession.providerId)?.displayName ??
+          activeSession.providerId,
+        null
+      )
+    : "Agent";
+  const voiceConvo = useVoiceConversation({
+    language: voiceLanguage,
+    agentName: voiceAgentName,
+    agentBusy: isSending,
+    latestReply: latestAssistantMessage
+      ? { id: latestAssistantMessage.id, content: latestAssistantMessage.content }
+      : null,
+    needsAttention: pendingApprovals.length > 0 || pendingQuestions.length > 0,
+    turnError,
+    send: (text) => sendPromptTextRef.current(text),
+    cancelTurn: () => void handleCancelTurnRef.current()
+  });
+  const stopVoiceConvo = voiceConvo.stop;
+  useEffect(() => {
+    stopVoiceConvo();
+  }, [activeSessionId, stopVoiceConvo]);
   const detectedQuestionCandidate = useMemo(
     () => (latestAssistantContent ? detectAssistantQuestion(latestAssistantContent) : null),
     [latestAssistantContent]
@@ -3135,6 +3166,7 @@ export function ChatWorkspace({
       setIsCancelling(false);
     }
   };
+  handleCancelTurnRef.current = handleCancelTurn;
 
   const handleResolveApproval = async (approvalId: string, decision: ApprovalDecision) => {
     if (!activeSession) {
@@ -4760,6 +4792,13 @@ export function ChatWorkspace({
                 </div>
               )}
 
+              {voiceConvo.active ? (
+                <VoiceConversationPanel
+                  convo={voiceConvo}
+                  agentName={voiceAgentName}
+                  language={voiceLanguage}
+                />
+              ) : (
               <form
                 ref={composerFormRef}
                 data-compact={composerCompact ? "true" : undefined}
@@ -4929,7 +4968,11 @@ export function ChatWorkspace({
                     <MaximizeIcon className="h-4 w-4" />
                   </button>
                   {speechAvailable && (
-                    <div className="absolute top-0 right-9 z-10">
+                    <div className="absolute top-0 right-9 z-10 flex">
+                      <VoiceConversationButton
+                        disabled={dictation.state !== "idle"}
+                        onStart={() => voiceConvo.start()}
+                      />
                       <VoiceInputButton
                         dictation={dictation}
                         language={voiceLanguage}
@@ -5040,7 +5083,7 @@ export function ChatWorkspace({
                         ? "Queue a follow-up — it starts when the agent finishes…"
                         : `Ask about ${activeSession.repoName ?? "this workspace"}…`
                     }
-                    className={`w-full ${speechAvailable ? "pr-20" : "pr-10"} resize-none bg-transparent text-base leading-relaxed text-zinc-100 placeholder:text-zinc-400 outline-none focus:outline-none focus-visible:outline-none disabled:opacity-60 sm:text-sm`}
+                    className={`w-full ${speechAvailable ? "pr-28" : "pr-10"} resize-none bg-transparent text-base leading-relaxed text-zinc-100 placeholder:text-zinc-400 outline-none focus:outline-none focus-visible:outline-none disabled:opacity-60 sm:text-sm`}
                   />
                   </div>
                   {promptExpanded && (
@@ -5334,6 +5377,7 @@ export function ChatWorkspace({
                   </div>
                 </div>
               </form>
+              )}
             </div>
             </div>
           </>

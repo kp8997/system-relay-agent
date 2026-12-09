@@ -591,6 +591,15 @@ export function PanelTopIcon(props: IconProps) {
   );
 }
 
+export function PauseIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M5.5 3.5v9" />
+      <path d="M10.5 3.5v9" />
+    </BaseIcon>
+  );
+}
+
 export function MicIcon(props: IconProps) {
   return (
     <BaseIcon {...props}>
