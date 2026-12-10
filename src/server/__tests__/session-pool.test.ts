@@ -52,12 +52,20 @@ function parsePoolInfo(text: string): PoolInfo {
 }
 
 function createFakePool(
-  options: { warmIdleMs?: number; maxWarmSessions?: number; env?: Record<string, string> } = {}
+  options: {
+    warmIdleMs?: number;
+    maxWarmSessions?: number;
+    autonomousSettleMs?: number;
+    maxBackgroundHoldMs?: number;
+    env?: Record<string, string>;
+  } = {}
 ) {
   const scriptPath = resolveFakeAcpScriptPath();
   return new WarmAcpSessionPool({
     warmIdleMs: options.warmIdleMs ?? 10_000,
     maxWarmSessions: options.maxWarmSessions ?? 4,
+    ...(options.autonomousSettleMs !== undefined ? { autonomousSettleMs: options.autonomousSettleMs } : {}),
+    ...(options.maxBackgroundHoldMs !== undefined ? { maxBackgroundHoldMs: options.maxBackgroundHoldMs } : {}),
     buildProcessSpec(input) {
       return {
         command: process.execPath,
@@ -834,6 +842,143 @@ describe("WarmAcpSessionPool and Warm Runtime Lifecycle", () => {
       expect(seen[1]!.how).toBe("new");
       expect(parsePoolInfo(turn2.fullText).news).toBe(1);
       expect(turn2.fullText).toContain("Secret keyword PINEAPPLE");
+    });
+  });
+
+  describe("post-turn wakeups and background-aware warm pool (plan 49)", () => {
+    it("pauses idle eviction past warmIdleMs while background work is open, delivers the wakeup, then evicts", async () => {
+      const repoPath = makeTempDir("relay-pool-bg-hold-");
+      const pool = createFakePool({
+        warmIdleMs: 100,
+        maxWarmSessions: 4,
+        autonomousSettleMs: 50,
+        maxBackgroundHoldMs: 2_000
+      });
+      const wakeupTexts: string[] = [];
+      let wakeupPromise: Promise<unknown> | null = null;
+      pool.onAutonomousTurn((_sessionId, attach) => {
+        wakeupPromise = attach({
+          onDelta: (delta) => {
+            wakeupTexts.push(delta);
+          }
+        });
+        return true;
+      });
+
+      try {
+        await pool.runTurn({
+          sessionId: "sess-bg",
+          repoName: "alpha",
+          repoPath,
+          prompt: "[POST_TURN_BACKGROUND_HOLD]",
+          onDelta: () => {}
+        });
+        // Past warmIdleMs (100ms), still kept alive until background watcher finishes at ~180ms.
+        await new Promise((resolve) => setTimeout(resolve, 130));
+        expect(pool.getPoolSize()).toBe(1);
+
+        await new Promise((resolve) => setTimeout(resolve, 180));
+        expect(wakeupPromise).not.toBeNull();
+        await wakeupPromise;
+        expect(wakeupTexts.join("")).toContain("Background watch completed!");
+
+        // Once background work is done and autonomous turn settles, normal warmIdleMs (100ms) evicts it.
+        await new Promise((resolve) => setTimeout(resolve, 220));
+        expect(pool.getPoolSize()).toBe(0);
+      } finally {
+        await pool.close();
+      }
+    });
+
+    it("caps leaked background work with maxBackgroundHoldMs and evicts once reached", async () => {
+      const repoPath = makeTempDir("relay-pool-bg-cap-");
+      const pool = createFakePool({
+        warmIdleMs: 80,
+        maxWarmSessions: 4,
+        maxBackgroundHoldMs: 250
+      });
+
+      try {
+        await pool.runTurn({
+          sessionId: "sess-leaked",
+          repoName: "alpha",
+          repoPath,
+          prompt: "[POST_TURN_LEAKED_BACKGROUND]",
+          onDelta: () => {}
+        });
+        await new Promise((resolve) => setTimeout(resolve, 130));
+        expect(pool.getPoolSize()).toBe(1);
+
+        await new Promise((resolve) => setTimeout(resolve, 220));
+        expect(pool.getPoolSize()).toBe(0);
+      } finally {
+        await pool.close();
+      }
+    });
+
+    it("prefers evicting plain idle sessions over older sessions with open background work", async () => {
+      const repoPath = makeTempDir("relay-pool-bg-lru-");
+      const pool = createFakePool({
+        warmIdleMs: 60_000,
+        maxWarmSessions: 2,
+        maxBackgroundHoldMs: 60_000
+      });
+
+      try {
+        await pool.runTurn({
+          sessionId: "sess-bg-old",
+          repoName: "alpha",
+          repoPath,
+          prompt: "[POST_TURN_LEAKED_BACKGROUND]",
+          onDelta: () => {}
+        });
+        await pool.runTurn({
+          sessionId: "sess-plain-new",
+          repoName: "alpha",
+          repoPath,
+          prompt: "plain turn",
+          onDelta: () => {}
+        });
+        await pool.runTurn({
+          sessionId: "sess-third",
+          repoName: "alpha",
+          repoPath,
+          prompt: "third turn",
+          onDelta: () => {}
+        });
+
+        expect(pool.getSessionIds().sort()).toEqual(["sess-bg-old", "sess-third"]);
+      } finally {
+        await pool.close();
+      }
+    });
+
+    it("does not open an autonomous turn on trailing metadata-only updates", async () => {
+      const repoPath = makeTempDir("relay-pool-meta-");
+      const pool = createFakePool({
+        warmIdleMs: 5_000,
+        maxWarmSessions: 4,
+        autonomousSettleMs: 50
+      });
+      let autonomousOpened = 0;
+      pool.onAutonomousTurn(() => {
+        autonomousOpened += 1;
+        return false;
+      });
+
+      try {
+        await pool.runTurn({
+          sessionId: "sess-meta",
+          repoName: "alpha",
+          repoPath,
+          prompt: "[POST_TURN_TRAILING_METADATA]",
+          onDelta: () => {}
+        });
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        expect(autonomousOpened).toBe(0);
+      } finally {
+        await pool.close();
+      }
     });
   });
 });

@@ -167,8 +167,31 @@ export interface RunTurnResult {
   usage?: TurnUsageSummary;
 }
 
+export type AutonomousTurnHandlers = Pick<
+  RunTurnInput,
+  | "onDelta"
+  | "onThoughtDelta"
+  | "onToolCall"
+  | "onBackgroundTaskUpdate"
+  | "onPlanUpdate"
+  | "onUsageUpdate"
+  | "onConfigOptionUpdate"
+  | "onAvailableCommandsUpdate"
+  | "onSessionInfoUpdate"
+  | "hasRunningBackgroundTasks"
+  | "onLiveness"
+  | "registerTurnControls"
+  | "onPermissionRequest"
+  | "onQuestionRequest"
+  | "signal"
+>;
+
+export type AutonomousTurnAttach = (handlers: AutonomousTurnHandlers) => Promise<RunTurnResult>;
+export type AutonomousTurnHandler = (sessionId: string, attach: AutonomousTurnAttach) => boolean;
+
 export interface AgentRuntime {
   runTurn(input: RunTurnInput): Promise<RunTurnResult>;
+  onAutonomousTurn?(handler: AutonomousTurnHandler | null): void;
   invalidateSession?(sessionId: string): Promise<void> | void;
   invalidateByProvider?(providerId: string): Promise<number> | number;
   getPoolSnapshot?(): WarmPoolEntrySnapshot[];
@@ -219,6 +242,10 @@ export interface TurnLimitOptions {
   turnMaxMs?: number;
   /** Quiet time before the client is told the agent is still working (ms). */
   quietNoticeMs?: number;
+  /** Quiet time after which an autonomous post-turn wakeup settles without an explicit idle signal (ms). */
+  autonomousSettleMs?: number;
+  /** Maximum time an idle container stays pinned for open post-turn background work (ms). */
+  maxBackgroundHoldMs?: number;
 }
 
 export interface StdioAcpRuntimeOptions extends TurnLimitOptions {
@@ -247,7 +274,9 @@ type RefableStream = {
 };
 
 interface ActiveTurnExecution {
-  input: RunTurnInput;
+  input: AutonomousTurnHandlers;
+  autonomous?: boolean;
+  settleAutonomous?: () => void;
   settled: boolean;
   deltaChain: Promise<void>;
   fullTextParts: string[];
@@ -284,6 +313,11 @@ function readPositiveMsEnv(name: string, fallback: number): number {
 export const DEFAULT_ACP_TIMEOUT_MS = readPositiveMsEnv("RELAY_ACP_IDLE_TIMEOUT_MS", 20 * 60_000);
 export const DEFAULT_TURN_MAX_MS = readPositiveMsEnv("RELAY_ACP_TURN_MAX_MS", 60 * 60_000);
 export const DEFAULT_QUIET_NOTICE_MS = 60_000;
+export const DEFAULT_AUTONOMOUS_SETTLE_MS = readPositiveMsEnv("RELAY_ACP_AUTONOMOUS_SETTLE_MS", 10_000);
+export const DEFAULT_BACKGROUND_HOLD_MAX_MS = readPositiveMsEnv(
+  "RELAY_ACP_BACKGROUND_HOLD_MAX_MS",
+  DEFAULT_TURN_MAX_MS
+);
 export const TURN_NEAR_LIMIT_WARNING_MS = 10 * 60_000;
 export const TURN_EXTENSION_MS = 30 * 60_000;
 /** Grace between session/cancel and a forced kill when a limit stops a turn. */
@@ -377,7 +411,9 @@ export const RELAY_AGENT_INSTRUCTIONS = [
   "",
   "Tools already installed in this sandbox (don't search other repositories for them or install your own): Playwright with headless Chromium (`require(\"playwright\")` works from any folder, browsers in `/ms-playwright`; Chromium isn't on PATH). To make a PDF, render HTML with `page.pdf({ format: \"A4\", printBackground: true })`. To check a PDF's pages, render them to PNGs with `pdftoppm -png -r 80 file.pdf /workspace/outputs/.scratch/page` and look at the images (`.scratch/` is for working files: the app doesn't list it for download); `pdfinfo` gives the page count.",
   "",
-  "A tool call refused instantly with \"User refused permission\" usually comes from the relay's path rules, not the user: file writes must stay inside the active repository (hidden folders are refused except `.worktrees/<name>/`) or `/workspace/outputs/` (including its `.scratch/` and `.verify/`); secret files (`.env`, `.git/`, agent config such as `.gemini/`) can't be read, and other repositories are off limits. Move the file to an allowed place instead of retrying the same call."
+  "A tool call refused instantly with \"User refused permission\" usually comes from the relay's path rules, not the user: file writes must stay inside the active repository (hidden folders are refused except `.worktrees/<name>/`) or `/workspace/outputs/` (including its `.scratch/` and `.verify/`); secret files (`.env`, `.git/`, agent config such as `.gemini/`) can't be read, and other repositories are off limits. Move the file to an allowed place instead of retrying the same call.",
+  "",
+  "When the user asks you to wait for CI, a workflow, a deploy, or another external step and then act or report back (such as merging once checks pass), wait synchronously inside the current turn (for example `gh pr checks --watch` or `gh run watch` in the foreground). Do not launch a background watcher or timer and end your turn: an active foreground command stays alive up to the turn limit and is automatically resumed if the relay restarts during a deploy, whereas background work after `end_turn` is lost on restart or container eviction."
 ].join("\n");
 
 /** The relay instructions as a chat note, for agents that can't take them as a system prompt. */
@@ -598,12 +634,26 @@ type ParsedSessionUpdate =
   | { kind: "thought"; delta: string }
   | { kind: "tool_call"; update: ToolCallUpdate; rawMeta: RawToolCallMetadata }
   | { kind: "background_task_update"; task: BackgroundTaskRecord }
+  | { kind: "session_state"; state: "idle" | "active" }
   | { kind: "plan_update"; entries: PlanStepEntry[]; focus?: string }
   | { kind: "usage_update"; usage: ContextUsageSnapshot }
   | { kind: "config_option_update"; configOptions: AcpConfigOption[] }
   | { kind: "current_mode_update"; modeId: string }
   | { kind: "available_commands_update"; availableCommands: AcpAvailableCommand[] }
   | { kind: "session_info_update"; title: string };
+
+function isSubstantiveAutonomousUpdate(update: ParsedSessionUpdate): boolean {
+  switch (update.kind) {
+    case "message":
+    case "thought":
+      return update.delta.length > 0;
+    case "tool_call":
+    case "plan_update":
+      return true;
+    default:
+      return false;
+  }
+}
 
 export function parseUsageUpdate(updateObj: Record<string, unknown>): ContextUsageSnapshot | null {
   const used = updateObj.used;
@@ -1380,6 +1430,25 @@ export function extractSessionUpdate(
       const task = parseNativeBackgroundTaskUpdate(sessionUpdate, updateObj);
       return task ? { kind: "background_task_update", task } : null;
     }
+    if (
+      sessionUpdate === "session_state_changed" ||
+      sessionUpdate === "state_update" ||
+      sessionUpdate === "session_status"
+    ) {
+      const rawState =
+        typeof updateObj.state === "string"
+          ? updateObj.state.trim().toLowerCase()
+          : typeof updateObj.status === "string"
+            ? updateObj.status.trim().toLowerCase()
+            : "";
+      if (rawState === "idle" || rawState === "ready" || rawState === "completed") {
+        return { kind: "session_state", state: "idle" };
+      }
+      if (rawState === "active" || rawState === "running" || rawState === "working" || rawState === "busy") {
+        return { kind: "session_state", state: "active" };
+      }
+      return null;
+    }
     if (sessionUpdate === "plan") {
       const entries = parsePlanEntries(updateObj.entries);
       const focus =
@@ -1559,6 +1628,10 @@ export interface LiveAcpConnectionOptions {
   timeoutMs?: number;
   turnMaxMs?: number;
   quietNoticeMs?: number;
+  autonomousSettleMs?: number;
+  maxBackgroundHoldMs?: number;
+  onAutonomousTurnRequest?: (attach: AutonomousTurnAttach) => boolean;
+  onBackgroundWorkChange?: (hasBackgroundWork: boolean) => void;
 }
 
 /**
@@ -1589,6 +1662,15 @@ export class LiveAcpConnection {
   private readonly timeoutMs: number;
   private readonly turnMaxMs: number;
   private readonly quietNoticeMs: number;
+  private readonly autonomousSettleMs: number;
+  private readonly maxBackgroundHoldMs: number;
+  private readonly onAutonomousTurnRequest?: (attach: AutonomousTurnAttach) => boolean;
+  private readonly onBackgroundWorkChange?: (hasBackgroundWork: boolean) => void;
+  private readonly openBackgroundTaskIds = new Set<string>();
+  private readonly postTurnOpenToolCallIds = new Set<string>();
+  private readonly pendingIdleBackgroundUpdates = new Map<string, BackgroundTaskRecord>();
+  private backgroundHoldStartedAt: number | null = null;
+  private lastReportedBackgroundWork = false;
 
   private activeAcpSessionId: string | undefined;
   private agentInfo: AcpAgentInfo | null = null;
@@ -1639,6 +1721,10 @@ export class LiveAcpConnection {
       options.quietNoticeMs ?? DEFAULT_QUIET_NOTICE_MS,
       Math.max(1, Math.floor(this.timeoutMs / 2))
     );
+    this.autonomousSettleMs = options.autonomousSettleMs ?? DEFAULT_AUTONOMOUS_SETTLE_MS;
+    this.maxBackgroundHoldMs = options.maxBackgroundHoldMs ?? DEFAULT_BACKGROUND_HOLD_MAX_MS;
+    this.onAutonomousTurnRequest = options.onAutonomousTurnRequest;
+    this.onBackgroundWorkChange = options.onBackgroundWorkChange;
 
     this.child = spawn(options.spec.command, options.spec.args, {
       cwd: options.spec.cwd,
@@ -1725,6 +1811,60 @@ export class LiveAcpConnection {
       this.child.signalCode === null &&
       !this.child.stdin.destroyed
     );
+  }
+
+  hasOpenBackgroundWork(): boolean {
+    if (this.openBackgroundTaskIds.size === 0 && this.postTurnOpenToolCallIds.size === 0) {
+      return false;
+    }
+    if (
+      this.backgroundHoldStartedAt !== null &&
+      Date.now() - this.backgroundHoldStartedAt >= this.maxBackgroundHoldMs
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  getRemainingBackgroundHoldMs(): number {
+    if (!this.hasOpenBackgroundWork() || this.backgroundHoldStartedAt === null) {
+      return 0;
+    }
+    return Math.max(0, this.maxBackgroundHoldMs - (Date.now() - this.backgroundHoldStartedAt));
+  }
+
+  private syncBackgroundWorkState(): void {
+    const hasRawWork =
+      this.openBackgroundTaskIds.size > 0 || this.postTurnOpenToolCallIds.size > 0;
+    if (hasRawWork) {
+      if (this.backgroundHoldStartedAt === null) {
+        this.backgroundHoldStartedAt = Date.now();
+      }
+    } else {
+      this.backgroundHoldStartedAt = null;
+    }
+    const effective = this.hasOpenBackgroundWork();
+    if (effective !== this.lastReportedBackgroundWork) {
+      this.lastReportedBackgroundWork = effective;
+      this.onBackgroundWorkChange?.(effective);
+    }
+  }
+
+  private tryOpenAutonomousTurn(): boolean {
+    if (
+      this.activeTurn ||
+      !this.initialized ||
+      this.replayingHistory ||
+      this.disposed ||
+      !this.isAlive() ||
+      !this.onAutonomousTurnRequest
+    ) {
+      return false;
+    }
+    const accepted = this.onAutonomousTurnRequest((handlers) =>
+      this.attachAutonomousTurn(handlers)
+    );
+    return Boolean(accepted && this.activeTurn);
   }
 
   onUnexpectedClose(listener: () => void): () => void {
@@ -1834,6 +1974,16 @@ export class LiveAcpConnection {
 
     if (message.id !== undefined && message.id !== null && typeof message.method === "string") {
       const requestId = message.id;
+      if (
+        !this.activeTurn &&
+        (message.method === "session/request_permission" ||
+          message.method === "elicitation/create" ||
+          message.method === "relay/ask_question" ||
+          message.method === "session/ask_question" ||
+          message.method === "session/request_user_input")
+      ) {
+        this.tryOpenAutonomousTurn();
+      }
       const turn = this.activeTurn;
       if (message.method === "session/request_permission" && turn?.input.onPermissionRequest && !turn.settled) {
         turn.pauseTimeoutForHumanWait();
@@ -1960,6 +2110,56 @@ export class LiveAcpConnection {
         this.currentModeId = parsedUpdate.modeId;
       } else if (parsedUpdate.kind === "available_commands_update") {
         this.availableCommands = parsedUpdate.availableCommands;
+      } else if (parsedUpdate.kind === "background_task_update") {
+        if (parsedUpdate.task.status === "running") {
+          this.openBackgroundTaskIds.add(parsedUpdate.task.id);
+        } else {
+          this.openBackgroundTaskIds.delete(parsedUpdate.task.id);
+        }
+        if (!this.activeTurn && !this.replayingHistory) {
+          if (this.pendingIdleBackgroundUpdates.has(parsedUpdate.task.id)) {
+            this.pendingIdleBackgroundUpdates.delete(parsedUpdate.task.id);
+          } else if (this.pendingIdleBackgroundUpdates.size >= 50) {
+            const oldestKey = this.pendingIdleBackgroundUpdates.keys().next().value;
+            if (oldestKey !== undefined) {
+              this.pendingIdleBackgroundUpdates.delete(oldestKey);
+            }
+          }
+          this.pendingIdleBackgroundUpdates.set(parsedUpdate.task.id, parsedUpdate.task);
+        }
+        this.syncBackgroundWorkState();
+      } else if (
+        parsedUpdate.kind === "tool_call" &&
+        this.postTurnOpenToolCallIds.has(parsedUpdate.update.callId)
+      ) {
+        const normalized = parsedUpdate.update.status.trim().toLowerCase();
+        if (normalized !== "pending" && normalized !== "in_progress" && normalized !== "running") {
+          this.postTurnOpenToolCallIds.delete(parsedUpdate.update.callId);
+          this.syncBackgroundWorkState();
+        }
+      }
+
+      if (parsedUpdate.kind === "session_state") {
+        if (
+          parsedUpdate.state === "idle" &&
+          this.activeTurn?.autonomous &&
+          !this.activeTurn.settled &&
+          this.activeTurn.openToolCallIds.size === 0 &&
+          this.activeTurn.waitingForHumanCount === 0
+        ) {
+          this.activeTurn.settleAutonomous?.();
+        }
+        return;
+      }
+
+      if (
+        !this.activeTurn &&
+        this.initialized &&
+        !this.replayingHistory &&
+        !this.disposed &&
+        isSubstantiveAutonomousUpdate(parsedUpdate)
+      ) {
+        this.tryOpenAutonomousTurn();
       }
 
       const turn = this.activeTurn;
@@ -2341,6 +2541,341 @@ export class LiveAcpConnection {
     return await this.initPromise;
   }
 
+  private createActiveTurnContext(options: {
+    input: AutonomousTurnHandlers;
+    autonomous: boolean;
+    tickMs: number;
+    onWatchdogTick: (ctx: {
+      now: number;
+      turn: ActiveTurnExecution;
+      getLastActivityAt: () => number;
+      setLastActivityAt: (t: number) => void;
+    }) => boolean;
+    reject: (error: Error) => void;
+  }): {
+    turn: ActiveTurnExecution;
+    turnStartedAt: number;
+    getLastActivityAt: () => number;
+  } {
+    const { input, autonomous, tickMs, onWatchdogTick, reject } = options;
+    const turnStartedAt = Date.now();
+    let lastActivityAt = turnStartedAt;
+    let humanWaitStartedAt: number | null = null;
+    let humanWaitTotalMs = 0;
+    let turnMaxMs = this.turnMaxMs;
+    let quietNotified = false;
+    let nearLimitNotified = false;
+
+    const emitLiveness = (update: TurnLivenessPayload) => {
+      try {
+        input.onLiveness?.(update);
+      } catch {
+        // Liveness notices are best-effort.
+      }
+    };
+    const activeElapsedMs = (now: number) =>
+      now -
+      turnStartedAt -
+      humanWaitTotalMs -
+      (humanWaitStartedAt !== null ? now - humanWaitStartedAt : 0);
+
+    const stopForLimit = (limit: "idle" | "max", message: string) => {
+      if (turn.settled) {
+        return;
+      }
+      console.warn(
+        `[acp] stopping turn (${limit}): ${message}; quiet ${Date.now() - lastActivityAt}ms, ` +
+          `open tool calls [${[...turn.openToolCallIds].join(", ")}]`
+      );
+      this.broken = true;
+      // Ask the agent to stop first; force-kill only if it doesn't exit in time.
+      if (this.activeAcpSessionId && !this.child.stdin.destroyed && this.child.stdin.writable) {
+        this.child.stdin.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/cancel",
+            params: { sessionId: this.activeAcpSessionId }
+          })}\n`
+        );
+        const graceTimer = setTimeout(() => this.terminateChild(true), LIMIT_STOP_GRACE_MS);
+        graceTimer.unref();
+      } else {
+        this.terminateChild(true);
+      }
+      turn.fail(new TurnLimitError(limit, message));
+    };
+
+    const watchdogTick = () => {
+      if (turn.settled) {
+        return;
+      }
+      const now = Date.now();
+      if (turn.waitingForHumanCount > 0) {
+        // Waiting on the user is neither silence nor active time.
+        return;
+      }
+      if (
+        onWatchdogTick({
+          now,
+          turn,
+          getLastActivityAt: () => lastActivityAt,
+          setLastActivityAt: (t) => {
+            lastActivityAt = t;
+          }
+        })
+      ) {
+        return;
+      }
+      const quietMs = now - lastActivityAt;
+      if (!quietNotified && quietMs >= this.quietNoticeMs) {
+        quietNotified = true;
+        emitLiveness({ state: "quiet", quietSince: new Date(lastActivityAt).toISOString() });
+      }
+      if (quietMs >= this.timeoutMs) {
+        stopForLimit(
+          "idle",
+          `ACP turn timed out: no activity from the agent for ${formatMinutes(this.timeoutMs)} (after ${this.timeoutMs}ms)`
+        );
+        return;
+      }
+      const activeMs = activeElapsedMs(now);
+      // Warn before stopping, even if one tick crosses both points.
+      const warnAtMs = turnMaxMs - Math.min(TURN_NEAR_LIMIT_WARNING_MS, Math.floor(turnMaxMs / 6));
+      if (!nearLimitNotified && activeMs >= warnAtMs) {
+        nearLimitNotified = true;
+        emitLiveness({
+          state: "near_limit",
+          limitAt: new Date(now + Math.max(0, turnMaxMs - activeMs)).toISOString()
+        });
+      }
+      if (activeMs >= turnMaxMs) {
+        stopForLimit("max", `ACP turn stopped: reached the ${formatMinutes(turnMaxMs)} turn limit`);
+        return;
+      }
+    };
+
+    const onAbort = () => {
+      if (turn.settled) {
+        return;
+      }
+      this.disposed = true;
+      if (this.activeAcpSessionId && !this.child.stdin.destroyed && this.child.stdin.writable) {
+        const cancelNotification = {
+          jsonrpc: "2.0",
+          method: "session/cancel",
+          params: { sessionId: this.activeAcpSessionId }
+        };
+        this.child.stdin.write(`${JSON.stringify(cancelNotification)}\n`, () => {
+          this.terminateChild(false);
+        });
+      } else {
+        this.terminateChild(true);
+      }
+      turn.fail(new TurnCancelledError());
+    };
+
+    const turn: ActiveTurnExecution = {
+      input,
+      autonomous,
+      settled: false,
+      deltaChain: Promise.resolve(),
+      fullTextParts: [],
+      lastContextUsage: null,
+      waitingForHumanCount: 0,
+      openToolCallIds: new Set<string>(),
+      cleanup: () => {
+        if (turn.watchdogHandle) {
+          clearInterval(turn.watchdogHandle);
+          turn.watchdogHandle = undefined;
+        }
+        input.signal?.removeEventListener("abort", onAbort);
+        try {
+          input.registerTurnControls?.(null);
+        } catch {
+          // Ignore consumer errors during cleanup.
+        }
+        if (this.activeTurn === turn) {
+          this.activeTurn = null;
+        }
+      },
+      fail: (error: Error) => {
+        if (turn.settled) {
+          return;
+        }
+        turn.settled = true;
+        turn.cleanup();
+        reject(error);
+      },
+      noteActivity: () => {
+        lastActivityAt = Date.now();
+        if (quietNotified) {
+          quietNotified = false;
+          emitLiveness({ state: "active" });
+        }
+      },
+      noteToolCall: (callId: string, status: string) => {
+        const normalized = status.toLowerCase();
+        if (normalized === "pending" || normalized === "in_progress" || normalized === "running") {
+          turn.openToolCallIds.add(callId);
+        } else {
+          turn.openToolCallIds.delete(callId);
+        }
+      },
+      pauseTimeoutForHumanWait: () => {
+        turn.waitingForHumanCount += 1;
+        if (humanWaitStartedAt === null) {
+          humanWaitStartedAt = Date.now();
+        }
+      },
+      resumeTimeoutAfterHumanWait: () => {
+        turn.waitingForHumanCount = Math.max(0, turn.waitingForHumanCount - 1);
+        if (turn.waitingForHumanCount === 0 && humanWaitStartedAt !== null) {
+          humanWaitTotalMs += Date.now() - humanWaitStartedAt;
+          humanWaitStartedAt = null;
+        }
+        turn.noteActivity();
+      }
+    };
+
+    try {
+      input.registerTurnControls?.({
+        extend: (ms: number) => {
+          if (turn.settled || !(ms > 0)) {
+            return null;
+          }
+          turnMaxMs += ms;
+          nearLimitNotified = false;
+          emitLiveness({ state: "active" });
+          const now = Date.now();
+          return new Date(now + (turnMaxMs - activeElapsedMs(now))).toISOString();
+        }
+      });
+    } catch {
+      // Controls are optional.
+    }
+
+    this.activeTurn = turn;
+    turn.watchdogHandle = setInterval(watchdogTick, tickMs);
+    turn.watchdogHandle.unref();
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+
+    return {
+      turn,
+      turnStartedAt,
+      getLastActivityAt: () => lastActivityAt
+    };
+  }
+
+  private captureRemainingOpenToolCalls(turn: ActiveTurnExecution): void {
+    for (const callId of turn.openToolCallIds) {
+      this.postTurnOpenToolCallIds.add(callId);
+    }
+    this.syncBackgroundWorkState();
+  }
+
+  private attachAutonomousTurn(handlers: AutonomousTurnHandlers): Promise<RunTurnResult> {
+    if (!this.isAlive()) {
+      return Promise.reject(new Error("ACP connection is closed"));
+    }
+    if (handlers.signal?.aborted) {
+      return Promise.reject(new TurnCancelledError());
+    }
+    if (this.activeTurn) {
+      return Promise.reject(new Error("ACP connection already has an active turn"));
+    }
+
+    this.refActive();
+
+    return new Promise<RunTurnResult>((resolve, reject) => {
+      let settlingAutonomous = false;
+      const tickMs = Math.max(
+        15,
+        Math.min(
+          1_000,
+          Math.floor(Math.min(this.timeoutMs, this.quietNoticeMs, this.autonomousSettleMs) / 4)
+        )
+      );
+
+      const settleAutonomous = () => {
+        if (turn.settled || settlingAutonomous) {
+          return;
+        }
+        settlingAutonomous = true;
+        if (turn.watchdogHandle) {
+          clearInterval(turn.watchdogHandle);
+          turn.watchdogHandle = undefined;
+        }
+        const settleSnapshotAt = getLastActivityAt();
+        const finish = () => {
+          if (turn.settled) {
+            return;
+          }
+          const currentChain = turn.deltaChain;
+          void currentChain.then(
+            () => {
+              if (turn.settled) {
+                return;
+              }
+              if (turn.deltaChain !== currentChain) {
+                finish();
+                return;
+              }
+              this.captureRemainingOpenToolCalls(turn);
+              const durationMs = Math.max(0, settleSnapshotAt - turnStartedAt);
+              const usage = parsePromptResultUsage(
+                { stopReason: "autonomous", usage: {} },
+                turn.lastContextUsage,
+                durationMs
+              );
+              turn.settled = true;
+              turn.cleanup();
+              this.unrefIdle();
+              resolve({
+                fullText: turn.fullTextParts.join(""),
+                ...(usage ? { usage } : {})
+              });
+            },
+            (err) => {
+              turn.fail(err instanceof Error ? err : new Error(String(err)));
+            }
+          );
+        };
+        finish();
+      };
+
+      const { turn, turnStartedAt, getLastActivityAt } = this.createActiveTurnContext({
+        input: handlers,
+        autonomous: true,
+        tickMs,
+        reject,
+        onWatchdogTick: ({ now, turn: currentTurn, getLastActivityAt: getLast, setLastActivityAt }) => {
+          if (currentTurn.openToolCallIds.size > 0) {
+            setLastActivityAt(now);
+            return false;
+          }
+          if (now - getLast() >= this.autonomousSettleMs) {
+            settleAutonomous();
+            return true;
+          }
+          return false;
+        }
+      });
+
+      turn.settleAutonomous = settleAutonomous;
+
+      const bufferedUpdates = [...this.pendingIdleBackgroundUpdates.values()];
+      this.pendingIdleBackgroundUpdates.clear();
+      if (bufferedUpdates.length > 0 && handlers.onBackgroundTaskUpdate) {
+        for (const task of bufferedUpdates) {
+          turn.deltaChain = turn.deltaChain.then(() => handlers.onBackgroundTaskUpdate!(task));
+          turn.deltaChain.catch((err) => {
+            turn.fail(err instanceof Error ? err : new Error(String(err)));
+          });
+        }
+      }
+    });
+  }
+
   async executeTurn(
     input: RunTurnInput,
     options: { includePriorHistory?: boolean } = {}
@@ -2355,203 +2890,30 @@ export class LiveAcpConnection {
       throw new Error("ACP connection already has an active turn");
     }
 
+    this.postTurnOpenToolCallIds.clear();
+    this.pendingIdleBackgroundUpdates.clear();
+    this.syncBackgroundWorkState();
     this.refActive();
 
     return await new Promise<RunTurnResult>((resolve, reject) => {
-      const turnStartedAt = Date.now();
-      let lastActivityAt = turnStartedAt;
-      let humanWaitStartedAt: number | null = null;
-      let humanWaitTotalMs = 0;
-      let turnMaxMs = this.turnMaxMs;
-      let quietNotified = false;
-      let nearLimitNotified = false;
-      const tickMs = Math.max(20, Math.min(5_000, Math.floor(Math.min(this.timeoutMs, this.quietNoticeMs) / 4)));
+      const tickMs = Math.max(
+        20,
+        Math.min(5_000, Math.floor(Math.min(this.timeoutMs, this.quietNoticeMs) / 4))
+      );
 
-      const emitLiveness = (update: TurnLivenessPayload) => {
-        try {
-          input.onLiveness?.(update);
-        } catch {
-          // Liveness notices are best-effort.
-        }
-      };
-      const activeElapsedMs = (now: number) =>
-        now -
-        turnStartedAt -
-        humanWaitTotalMs -
-        (humanWaitStartedAt !== null ? now - humanWaitStartedAt : 0);
-      const hasOpenWork = () =>
-        turn.openToolCallIds.size > 0 || Boolean(input.hasRunningBackgroundTasks?.());
-
-      const stopForLimit = (limit: "idle" | "max", message: string) => {
-        if (turn.settled) {
-          return;
-        }
-        console.warn(
-          `[acp] stopping turn (${limit}): ${message}; quiet ${Date.now() - lastActivityAt}ms, ` +
-            `open tool calls [${[...turn.openToolCallIds].join(", ")}]`
-        );
-        this.broken = true;
-        // Ask the agent to stop first; force-kill only if it doesn't exit in time.
-        if (this.activeAcpSessionId && !this.child.stdin.destroyed && this.child.stdin.writable) {
-          this.child.stdin.write(
-            `${JSON.stringify({
-              jsonrpc: "2.0",
-              method: "session/cancel",
-              params: { sessionId: this.activeAcpSessionId }
-            })}\n`
-          );
-          const graceTimer = setTimeout(() => this.terminateChild(true), LIMIT_STOP_GRACE_MS);
-          graceTimer.unref();
-        } else {
-          this.terminateChild(true);
-        }
-        turn.fail(new TurnLimitError(limit, message));
-      };
-
-      const watchdogTick = () => {
-        if (turn.settled) {
-          return;
-        }
-        const now = Date.now();
-        if (turn.waitingForHumanCount > 0) {
-          // Waiting on the user is neither silence nor active time.
-          return;
-        }
-        if (hasOpenWork()) {
-          // A running tool call or background task keeps the silence clock at zero.
-          lastActivityAt = now;
-        }
-        const quietMs = now - lastActivityAt;
-        if (!quietNotified && quietMs >= this.quietNoticeMs) {
-          quietNotified = true;
-          emitLiveness({ state: "quiet", quietSince: new Date(lastActivityAt).toISOString() });
-        }
-        if (quietMs >= this.timeoutMs) {
-          stopForLimit(
-            "idle",
-            `ACP turn timed out: no activity from the agent for ${formatMinutes(this.timeoutMs)} (after ${this.timeoutMs}ms)`
-          );
-          return;
-        }
-        const activeMs = activeElapsedMs(now);
-        // Warn before stopping, even if one tick crosses both points.
-        const warnAtMs = turnMaxMs - Math.min(TURN_NEAR_LIMIT_WARNING_MS, Math.floor(turnMaxMs / 6));
-        if (!nearLimitNotified && activeMs >= warnAtMs) {
-          nearLimitNotified = true;
-          emitLiveness({
-            state: "near_limit",
-            limitAt: new Date(now + Math.max(0, turnMaxMs - activeMs)).toISOString()
-          });
-        }
-        if (activeMs >= turnMaxMs) {
-          stopForLimit("max", `ACP turn stopped: reached the ${formatMinutes(turnMaxMs)} turn limit`);
-          return;
-        }
-      };
-
-      const turn: ActiveTurnExecution = {
+      const { turn, turnStartedAt } = this.createActiveTurnContext({
         input,
-        settled: false,
-        deltaChain: Promise.resolve(),
-        fullTextParts: [],
-        lastContextUsage: null,
-        waitingForHumanCount: 0,
-        openToolCallIds: new Set<string>(),
-        cleanup: () => {
-          if (turn.watchdogHandle) {
-            clearInterval(turn.watchdogHandle);
-            turn.watchdogHandle = undefined;
+        autonomous: false,
+        tickMs,
+        reject,
+        onWatchdogTick: ({ now, turn: currentTurn, setLastActivityAt }) => {
+          if (currentTurn.openToolCallIds.size > 0 || Boolean(input.hasRunningBackgroundTasks?.())) {
+            // A running tool call or background task keeps the silence clock at zero.
+            setLastActivityAt(now);
           }
-          input.signal?.removeEventListener("abort", onAbort);
-          try {
-            input.registerTurnControls?.(null);
-          } catch {
-            // Ignore consumer errors during cleanup.
-          }
-          if (this.activeTurn === turn) {
-            this.activeTurn = null;
-          }
-        },
-        fail: (error: Error) => {
-          if (turn.settled) {
-            return;
-          }
-          turn.settled = true;
-          turn.cleanup();
-          reject(error);
-        },
-        noteActivity: () => {
-          lastActivityAt = Date.now();
-          if (quietNotified) {
-            quietNotified = false;
-            emitLiveness({ state: "active" });
-          }
-        },
-        noteToolCall: (callId: string, status: string) => {
-          const normalized = status.toLowerCase();
-          if (normalized === "pending" || normalized === "in_progress" || normalized === "running") {
-            turn.openToolCallIds.add(callId);
-          } else {
-            turn.openToolCallIds.delete(callId);
-          }
-        },
-        pauseTimeoutForHumanWait: () => {
-          turn.waitingForHumanCount += 1;
-          if (humanWaitStartedAt === null) {
-            humanWaitStartedAt = Date.now();
-          }
-        },
-        resumeTimeoutAfterHumanWait: () => {
-          turn.waitingForHumanCount = Math.max(0, turn.waitingForHumanCount - 1);
-          if (turn.waitingForHumanCount === 0 && humanWaitStartedAt !== null) {
-            humanWaitTotalMs += Date.now() - humanWaitStartedAt;
-            humanWaitStartedAt = null;
-          }
-          turn.noteActivity();
+          return false;
         }
-      };
-
-      try {
-        input.registerTurnControls?.({
-          extend: (ms: number) => {
-            if (turn.settled || !(ms > 0)) {
-              return null;
-            }
-            turnMaxMs += ms;
-            nearLimitNotified = false;
-            emitLiveness({ state: "active" });
-            const now = Date.now();
-            return new Date(now + (turnMaxMs - activeElapsedMs(now))).toISOString();
-          }
-        });
-      } catch {
-        // Controls are optional.
-      }
-
-      const onAbort = () => {
-        if (turn.settled) {
-          return;
-        }
-        this.disposed = true;
-        if (this.activeAcpSessionId && !this.child.stdin.destroyed && this.child.stdin.writable) {
-          const cancelNotification = {
-            jsonrpc: "2.0",
-            method: "session/cancel",
-            params: { sessionId: this.activeAcpSessionId }
-          };
-          this.child.stdin.write(`${JSON.stringify(cancelNotification)}\n`, () => {
-            this.terminateChild(false);
-          });
-        } else {
-          this.terminateChild(true);
-        }
-        turn.fail(new TurnCancelledError());
-      };
-
-      this.activeTurn = turn;
-      turn.watchdogHandle = setInterval(watchdogTick, tickMs);
-      turn.watchdogHandle.unref();
-      input.signal?.addEventListener("abort", onAbort, { once: true });
+      });
 
       void (async () => {
         try {
@@ -2594,6 +2956,7 @@ export class LiveAcpConnection {
           if (turn.settled) {
             return;
           }
+          this.captureRemainingOpenToolCalls(turn);
           const durationMs = Math.max(0, Date.now() - turnStartedAt);
           const usage = parsePromptResultUsage(promptResult, turn.lastContextUsage, durationMs);
           turn.settled = true;
@@ -2708,6 +3071,10 @@ export function createFakeAcpRuntime(options: FakeAcpRuntimeOptions = {}): Agent
     return new WarmAcpSessionPool({
       buildProcessSpec,
       timeoutMs: options.timeoutMs,
+      turnMaxMs: options.turnMaxMs,
+      quietNoticeMs: options.quietNoticeMs,
+      autonomousSettleMs: options.autonomousSettleMs,
+      maxBackgroundHoldMs: options.maxBackgroundHoldMs,
       warmIdleMs,
       maxWarmSessions: options.maxWarmSessions
     });

@@ -34,7 +34,7 @@ export const DEFAULT_SANDBOX_CPUS = "2";
 export const DEFAULT_SANDBOX_PIDS_LIMIT = 1024;
 /** Plan 23: /tmp may run programs (npx, build tools, native compiles); it counts toward memory. */
 export const DEFAULT_SANDBOX_TMP_SIZE = "1g";
-export const DEFAULT_SANDBOX_WARM_IDLE_MS = 600_000;
+export const DEFAULT_SANDBOX_WARM_IDLE_MS = 1_800_000;
 export const DEFAULT_SANDBOX_MAX_WARM_SESSIONS = 4;
 export const DEFAULT_DOCKER_BIN = "docker";
 export const DEFAULT_CONTEXT_ROOT = "./workspace/context";
@@ -143,6 +143,10 @@ export interface DockerSandboxOptions extends Partial<SandboxConfig> {
   /** Plan 34: per-session writable outputs folders, mounted at `/workspace/outputs`. */
   sessionOutputsRoot?: string;
   timeoutMs?: number;
+  turnMaxMs?: number;
+  quietNoticeMs?: number;
+  autonomousSettleMs?: number;
+  maxBackgroundHoldMs?: number;
   provider?: AgentProviderAdapter;
   providerRegistry?: ProviderRegistry;
 }
@@ -663,6 +667,10 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
   if (warmIdleMs === 0) {
     return new StdioAcpRuntime({
       timeoutMs: options.timeoutMs,
+      turnMaxMs: options.turnMaxMs,
+      quietNoticeMs: options.quietNoticeMs,
+      autonomousSettleMs: options.autonomousSettleMs,
+      maxBackgroundHoldMs: options.maxBackgroundHoldMs,
       buildProcessSpec
     });
   }
@@ -673,6 +681,10 @@ export function createDockerAcpRuntime(options: DockerSandboxOptions): AgentRunt
       registry.get(providerId)?.extractProviderMeta(initResult, newSessionResult) ?? null,
     getExtraFingerprint: (providerId) => computeSkillsFingerprint(rawSkillsRoot, providerId),
     timeoutMs: options.timeoutMs,
+    turnMaxMs: options.turnMaxMs,
+    quietNoticeMs: options.quietNoticeMs,
+    autonomousSettleMs: options.autonomousSettleMs,
+    maxBackgroundHoldMs: options.maxBackgroundHoldMs,
     warmIdleMs,
     maxWarmSessions
   });

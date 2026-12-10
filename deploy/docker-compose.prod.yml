@@ -145,7 +145,7 @@ services:
       SANDBOX_REPO_IMAGES: ${SANDBOX_REPO_IMAGES:-on}
       # Plan 23 D: repos' .relay/services.json (Postgres, Redis…) on a per-session internal network.
       SANDBOX_REPO_SERVICES: ${SANDBOX_REPO_SERVICES:-on}
-      SANDBOX_WARM_IDLE_MS: "${SANDBOX_WARM_IDLE_MS:-600000}"
+      SANDBOX_WARM_IDLE_MS: "${SANDBOX_WARM_IDLE_MS:-1800000}"
       SANDBOX_MAX_WARM_SESSIONS: "${SANDBOX_MAX_WARM_SESSIONS:-4}"
       SANDBOX_SKILLS_ROOT: "${SANDBOX_SKILLS_ROOT:-${WORKSPACE_HOST_ROOT:-/srv/agent-workspace}/skills}"
       EXTRA_SKILLS_DIRS: "${EXTRA_SKILLS_DIRS:-}"

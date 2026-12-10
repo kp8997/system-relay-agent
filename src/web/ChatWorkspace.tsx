@@ -1359,6 +1359,7 @@ export function ChatWorkspace({
     let detailLatestEventId = 0;
     let detailCompletedAssistantTurn = false;
     let highestAppliedLiveEventId = 0;
+    let liveTurnOpen = false;
     // Live events wait until the session has loaded: the snapshot already contains every event
     // up to its latestEventId (including a running turn's text and activity), so only newer
     // events apply. Otherwise a slow load loses the snapshot or repeats text (plan 24).
@@ -1439,6 +1440,16 @@ export function ChatWorkspace({
     const recordCursor = (eventId: number) => {
       lastEventIdRef.current = Math.max(lastEventIdRef.current, eventId);
       void cursorStore.setLastEventId(sessionId, eventId);
+    };
+
+    const ensureLiveTurnActive = () => {
+      if (liveTurnOpen) {
+        return;
+      }
+      liveTurnOpen = true;
+      markSessionBlank(sessionId, false);
+      setTurnError(null);
+      setIsSending(true);
     };
 
     /** Move the live turn's tool calls and thinking onto its saved reply, then clear them. */
@@ -1529,6 +1540,7 @@ export function ChatWorkspace({
         cancelDeltaFrame();
         setMessages((prev) => upsertMessage(prev, event.payload.message));
         if (!isHistoricalAlreadyLoaded) {
+          liveTurnOpen = true;
           setStreamingText("");
           resetLiveActivity();
           setTurnError(null);
@@ -1537,11 +1549,13 @@ export function ChatWorkspace({
         }
       } else if (event.type === "thought_delta") {
         if (!isHistoricalAlreadyLoaded) {
+          ensureLiveTurnActive();
           pendingThoughtDelta += event.payload.delta;
           scheduleDeltaFlush();
         }
       } else if (event.type === "tool_call") {
         if (!isHistoricalAlreadyLoaded) {
+          ensureLiveTurnActive();
           flushPendingDeltas();
           updateLiveActivity((prev) => ({
             ...prev,
@@ -1550,6 +1564,7 @@ export function ChatWorkspace({
         }
       } else if (event.type === "background_task_update") {
         if (!isHistoricalAlreadyLoaded) {
+          ensureLiveTurnActive();
           flushPendingDeltas();
           updateLiveActivity((prev) => ({
             ...prev,
@@ -1558,6 +1573,7 @@ export function ChatWorkspace({
         }
       } else if (event.type === "plan_update") {
         if (!isHistoricalAlreadyLoaded) {
+          ensureLiveTurnActive();
           flushPendingDeltas();
           updateLiveActivity((prev) => ({
             ...prev,
@@ -1567,12 +1583,14 @@ export function ChatWorkspace({
         }
       } else if (event.type === "assistant_delta") {
         if (!isHistoricalAlreadyLoaded) {
+          ensureLiveTurnActive();
           pendingAssistantDelta += event.payload.delta;
           scheduleDeltaFlush();
         }
       } else if (event.type === "approval_required") {
         const approval = event.payload.approval;
         if (!isHistoricalAlreadyLoaded && !resolvedApprovalIds.has(approval.id)) {
+          ensureLiveTurnActive();
           flushPendingDeltas();
           setPendingApprovals((prev) => upsertPendingApproval(prev, approval));
         }
@@ -1607,6 +1625,7 @@ export function ChatWorkspace({
       } else if (event.type === "question_required") {
         const question = event.payload.question;
         if (!isHistoricalAlreadyLoaded && !resolvedQuestionIds.has(question.id)) {
+          ensureLiveTurnActive();
           flushPendingDeltas();
           setPendingQuestions((prev) => upsertPendingQuestion(prev, question));
         }
@@ -1694,6 +1713,7 @@ export function ChatWorkspace({
           setContextUsage(computeContextUsage(event.payload));
         }
       } else if (event.type === "turn_done") {
+        liveTurnOpen = false;
         setRelayNotice(null);
         if (!isHistoricalAlreadyLoaded) {
           keepLiveActivityFor(event.payload.message.id);
@@ -1726,6 +1746,7 @@ export function ChatWorkspace({
         setIsSending(false);
         setIsCancelling(false);
       } else if (event.type === "turn_error") {
+        liveTurnOpen = false;
         // The reply written before the error is saved: keep it instead of clearing it.
         const partialReply = event.payload.message;
         if (!isHistoricalAlreadyLoaded && partialReply) {
@@ -1747,6 +1768,7 @@ export function ChatWorkspace({
         setIsSending(false);
         setIsCancelling(false);
       } else if (event.type === "turn_cancelled") {
+        liveTurnOpen = false;
         // Paused by a relay update (not the user): say it continues by itself.
         setRelayNotice(
           !isHistoricalAlreadyLoaded && event.payload.reason?.startsWith(RESTART_PAUSE_REASON_PREFIX)
@@ -1802,6 +1824,7 @@ export function ChatWorkspace({
         setPendingQuestions([]);
         setIsCancelling(false);
         if (event.payload.reason === "retry" && !isHistoricalAlreadyLoaded) {
+          liveTurnOpen = true;
           pendingAssistantDelta = "";
           pendingThoughtDelta = "";
           cancelDeltaFrame();
@@ -1809,6 +1832,7 @@ export function ChatWorkspace({
           resetLiveActivity();
           setIsSending(true);
         } else if (!isHistoricalAlreadyLoaded) {
+          liveTurnOpen = false;
           setIsSending(false);
         }
       }
@@ -1900,6 +1924,7 @@ export function ChatWorkspace({
         });
 
         if (highestAppliedLiveEventId <= detailLatestEventId) {
+          liveTurnOpen = detail.activeTurn;
           setIsSending(detail.activeTurn);
           if (detail.activeTurn) {
             // Reloaded mid-turn: show what the reply has written so far; new deltas append.

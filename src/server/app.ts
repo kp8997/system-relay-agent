@@ -140,7 +140,11 @@ import {
   TURN_EXTENSION_MS,
   TurnCancelledError,
   type AgentRuntime,
+  type AutonomousTurnAttach,
+  type AutonomousTurnHandler,
+  type AutonomousTurnHandlers,
   type PermissionRequestOutcome,
+  type RunTurnResult,
   type TurnControls
 } from "./acpRuntime.js";
 import { createTailscaleAuthMiddleware, type AuthVariables } from "./auth.js";
@@ -5187,29 +5191,35 @@ function createRelayAppWithResolvedRuntime(
     priorMessages: ChatMessage[];
   }
 
-  const startTurnExecution = ({
+  type ManagedTurnSource =
+    | {
+        kind: "prompt";
+        resolvedAttachments: ResolvedAttachedResource[];
+        runtimePromptText: string;
+        turnImages: TurnImagePayload[];
+        priorMessages: ChatMessage[];
+      }
+    | {
+        kind: "autonomous";
+        attach: AutonomousTurnAttach;
+      };
+
+  const runManagedTurn = ({
     sessionId,
     detail,
     resolvedRepoPath,
-    resolvedAttachments,
-    runtimePromptText,
-    turnImages,
-    priorMessages
-  }: StartTurnExecutionInput): void => {
+    source
+  }: {
+    sessionId: string;
+    detail: NonNullable<ReturnType<RelayDatabase["getSession"]>>;
+    resolvedRepoPath: string | null;
+    source: ManagedTurnSource;
+  }): void => {
     if (!activeRuntime) {
       throw new Error("Active runtime is required to start turn execution");
     }
 
     const abortController = new AbortController();
-    const attachedScopePaths = resolvedAttachments.map((item) =>
-      config.runtimeMode === "docker-acp" ? item.containerPath : item.hostPath
-    );
-    const primaryAttachment = resolvedAttachments[0];
-    const turnRepoPath =
-      resolvedRepoPath ??
-      (primaryAttachment!.resource.kind === "file"
-        ? path.dirname(primaryAttachment!.hostPath)
-        : primaryAttachment!.hostPath);
     let turnOutputsDir: string | undefined;
     try {
       turnOutputsDir = ensureSessionOutputsDir(sessionOutputsRoot, sessionId);
@@ -5299,289 +5309,211 @@ function createRelayAppWithResolvedRuntime(
         }
       });
 
-      try {
-        // Plan 23 C: notice a new or changed repo image (asks; never waits for a build).
-        if (repoImageService && detail.session.repoName) {
-          await repoImageService
-            .prepare({ repoName: detail.session.repoName, sessionId })
-            .catch((error: unknown) => console.warn("Repo image check failed", error));
-        }
-        // Plan 23 D: start or update this session's services before its sandbox starts.
-        if (repoServices && detail.session.repoName) {
-          await repoServices
-            .prepare({ repoName: detail.session.repoName, sessionId })
-            .catch((error: unknown) => console.warn("Repo services check failed", error));
-        }
-        if (resolvedRepoPath) {
-          excludeVerifyOutput(resolvedRepoPath);
-          excludeAgentWorktrees(resolvedRepoPath);
-        }
-        let effectivePromptText = runtimePromptText;
-        // Plan 48 D3: memory brief (first turn for autoBrief sessions, every turn in Ask Brain).
-        const brief = await buildMemoryBrief({
-          session: detail.session,
-          prompt: runtimePromptText,
-          isFirstTurn: priorMessages.length === 0,
-          search: searchMemoryWithFallback,
-          listRecentSessions: () =>
-            db
-              .listSessions({ nonEmptyOnly: true })
-              .sort((x, y) => y.updatedAt.localeCompare(x.updatedAt))
-        });
-        if (brief) {
-          effectivePromptText = `${brief}\n\n${runtimePromptText}`;
-        }
-        // Another session running in the same checkout: steer this agent into its own worktree.
-        const checkoutNote = sharedCheckoutNote(
-          countOtherActiveSessionsOnRepo(activeTurns, sessionId, detail.session.repoName)
-        );
-        if (checkoutNote) {
-          effectivePromptText = `${checkoutNote}\n\n${effectivePromptText}`;
-        }
-        const { fullText, usage } = await activeRuntime.runTurn({
-          sessionId,
-          providerId: detail.session.providerId,
-          repoName: detail.session.repoName,
-          repoPath: turnRepoPath,
-          attachedResources: detail.session.attachedResources,
-          attachedScopePaths,
-          mode: detail.session.mode,
-          model: detail.session.model,
-          effort: detail.session.effort,
-          acpConfig: detail.session.acpConfig,
-          prompt: effectivePromptText,
-          ...(turnImages.length > 0 ? { images: turnImages } : {}),
-          priorMessages,
-          signal: abortController.signal,
-          // Auto (task) sandboxes get less CPU so manual sessions stay responsive.
-          ...(detail.session.origin === "auto" ? { sandboxCpus: taskSandboxCpus } : {}),
-          // Reopen the agent's own session after a restart or recycle (plan 20).
-          agentSessionId: db.getAgentSessionId(sessionId),
-          onAgentSession(info) {
-            try {
-              const stored = db.getAgentSessionId(sessionId);
-              db.setAgentSessionId(sessionId, info.agentSessionId);
-              console.log(
-                `[relay] session ${sessionId}: ${info.how} ${detail.session.providerId} conversation ${info.agentSessionId}` +
-                  (stored && info.how === "new" ? ` (could not reopen ${stored})` : "")
-              );
-              // Plan 26: show it when it matters (reopened, or a stored one couldn't be).
-              if (info.how !== "new" || stored) {
-                safeAppendAndPublish(sessionId, "agent_session_opened", {
-                  how: info.how,
-                  providerId: detail.session.providerId
-                });
-              }
-            } catch {
-              // Database may already be closed during shutdown.
-            }
-          },
-          hasRunningBackgroundTasks: () => tracker.hasRunningTasks(),
-          onLiveness(update) {
-            if (abortController.signal.aborted) {
-              return;
-            }
-            safeAppendAndPublish(sessionId, "turn_liveness", update);
-          },
-          registerTurnControls(controls) {
-            if (controls) {
-              turnControlsBySession.set(sessionId, controls);
-            } else {
-              turnControlsBySession.delete(sessionId);
-            }
-          },
-          onDelta(delta) {
-            if (!delta || abortController.signal.aborted) {
-              return;
-            }
-            tracker.onAssistantDelta();
-            streamedText += delta;
-            safeAppendAndPublish(sessionId, "assistant_delta", { delta });
-          },
-          onThoughtDelta(delta) {
-            if (!delta || abortController.signal.aborted) {
-              return;
-            }
-            hadOutput = true;
-            safeAppendAndPublish(sessionId, "thought_delta", { delta });
-          },
-          onToolCall(update, rawMeta) {
-            if (abortController.signal.aborted) {
-              return;
-            }
-            tracker.onToolCall(rawMeta ?? update);
-            hadOutput = true;
-            const combined = `${update.title} ${update.detail ?? ""}`;
-            if (/write|edit|create|save|patch/i.test(combined)) {
-              recordWrittenPaths(extractMarkdownPathsFromToolText(combined));
-            }
-            safeAppendAndPublish(sessionId, "tool_call", update);
-          },
-          onBackgroundTaskUpdate(task) {
-            if (abortController.signal.aborted) {
-              return;
-            }
-            tracker.onNativeBackgroundUpdate(task);
-          },
-          onPlanUpdate(planUpdate) {
-            if (abortController.signal.aborted) {
-              return;
-            }
-            safeAppendAndPublish(sessionId, "plan_update", planUpdate);
-          },
-          onUsageUpdate(usageUpdate) {
-            if (abortController.signal.aborted) {
-              return;
-            }
-            safeAppendAndPublish(sessionId, "usage_update", usageUpdate);
-            if (usageUpdate.rateLimit) {
-              providerControl.noteRateLimit?.(detail.session.providerId, usageUpdate.rateLimit);
-            }
-          },
-          onCapabilitiesObserved(snapshot) {
-            providerControl.recordCapabilities(detail.session.providerId, snapshot);
-          },
-          onConfigOptionUpdate(update) {
-            if (abortController.signal.aborted) {
-              return;
-            }
-            try {
-              const latest = db.getSession(sessionId);
-              if (latest) {
-                const mergedAcpConfig = { ...latest.session.acpConfig, ...update.configValues };
-                const effortVal = mergedAcpConfig.thought_level;
-                db.updateSession(sessionId, {
-                  acpConfig: mergedAcpConfig,
-                  ...(mergedAcpConfig.model ? { model: mergedAcpConfig.model } : {}),
-                  ...(effortVal && VALID_REASONING_EFFORTS.has(effortVal as ReasoningEffort)
-                    ? { effort: effortVal as ReasoningEffort }
-                    : {})
-                });
-              }
-            } catch {
-              // Ignore DB errors if closed mid-shutdown.
-            }
-            safeAppendAndPublish(sessionId, "config_option_update", update);
-          },
-          onAvailableCommandsUpdate(commands) {
-            if (abortController.signal.aborted) {
-              return;
-            }
-            const existingCaps = providerControl.getCachedCapabilities(detail.session.providerId);
-            const hadCommands = Boolean(existingCaps && existingCaps.availableCommands.length > 0);
-            const changed =
-              hadCommands &&
-              JSON.stringify(existingCaps!.availableCommands) !== JSON.stringify(commands);
-            if (existingCaps) {
-              providerControl.recordCapabilities(detail.session.providerId, {
-                ...existingCaps,
-                availableCommands: commands
+      const turnHandlers: AutonomousTurnHandlers = {
+        signal: abortController.signal,
+        hasRunningBackgroundTasks: () => tracker.hasRunningTasks(),
+        onLiveness(update) {
+          if (abortController.signal.aborted) {
+            return;
+          }
+          safeAppendAndPublish(sessionId, "turn_liveness", update);
+        },
+        registerTurnControls(controls) {
+          if (controls) {
+            turnControlsBySession.set(sessionId, controls);
+          } else {
+            turnControlsBySession.delete(sessionId);
+          }
+        },
+        onDelta(delta) {
+          if (!delta || abortController.signal.aborted) {
+            return;
+          }
+          tracker.onAssistantDelta();
+          streamedText += delta;
+          safeAppendAndPublish(sessionId, "assistant_delta", { delta });
+        },
+        onThoughtDelta(delta) {
+          if (!delta || abortController.signal.aborted) {
+            return;
+          }
+          hadOutput = true;
+          safeAppendAndPublish(sessionId, "thought_delta", { delta });
+        },
+        onToolCall(update, rawMeta) {
+          if (abortController.signal.aborted) {
+            return;
+          }
+          tracker.onToolCall(rawMeta ?? update);
+          hadOutput = true;
+          const combined = `${update.title} ${update.detail ?? ""}`;
+          if (/write|edit|create|save|patch/i.test(combined)) {
+            recordWrittenPaths(extractMarkdownPathsFromToolText(combined));
+          }
+          safeAppendAndPublish(sessionId, "tool_call", update);
+        },
+        onBackgroundTaskUpdate(task) {
+          if (abortController.signal.aborted) {
+            return;
+          }
+          tracker.onNativeBackgroundUpdate(task);
+        },
+        onPlanUpdate(planUpdate) {
+          if (abortController.signal.aborted) {
+            return;
+          }
+          safeAppendAndPublish(sessionId, "plan_update", planUpdate);
+        },
+        onUsageUpdate(usageUpdate) {
+          if (abortController.signal.aborted) {
+            return;
+          }
+          safeAppendAndPublish(sessionId, "usage_update", usageUpdate);
+          if (usageUpdate.rateLimit) {
+            providerControl.noteRateLimit?.(detail.session.providerId, usageUpdate.rateLimit);
+          }
+        },
+        onConfigOptionUpdate(update) {
+          if (abortController.signal.aborted) {
+            return;
+          }
+          try {
+            const latest = db.getSession(sessionId);
+            if (latest) {
+              const mergedAcpConfig = { ...latest.session.acpConfig, ...update.configValues };
+              const effortVal = mergedAcpConfig.thought_level;
+              db.updateSession(sessionId, {
+                acpConfig: mergedAcpConfig,
+                ...(mergedAcpConfig.model ? { model: mergedAcpConfig.model } : {}),
+                ...(effortVal && VALID_REASONING_EFFORTS.has(effortVal as ReasoningEffort)
+                  ? { effort: effortVal as ReasoningEffort }
+                  : {})
               });
             }
-            if (changed) {
-              safeAppendAndPublish(sessionId, "available_commands_update", {
-                availableCommands: commands
-              });
-            }
-          },
-          onSessionInfoUpdate(title) {
-            if (abortController.signal.aborted || !title.trim()) {
+          } catch {
+            // Ignore DB errors if closed mid-shutdown.
+          }
+          safeAppendAndPublish(sessionId, "config_option_update", update);
+        },
+        onAvailableCommandsUpdate(commands) {
+          if (abortController.signal.aborted) {
+            return;
+          }
+          const existingCaps = providerControl.getCachedCapabilities(detail.session.providerId);
+          const hadCommands = Boolean(existingCaps && existingCaps.availableCommands.length > 0);
+          const changed =
+            hadCommands &&
+            JSON.stringify(existingCaps!.availableCommands) !== JSON.stringify(commands);
+          if (existingCaps) {
+            providerControl.recordCapabilities(detail.session.providerId, {
+              ...existingCaps,
+              availableCommands: commands
+            });
+          }
+          if (changed) {
+            safeAppendAndPublish(sessionId, "available_commands_update", {
+              availableCommands: commands
+            });
+          }
+        },
+        onSessionInfoUpdate(title) {
+          if (abortController.signal.aborted || !title.trim()) {
+            return;
+          }
+          try {
+            if (!db.applyAgentTitle(sessionId, title.trim())) {
+              // The user renamed this session: keep their title.
               return;
             }
-            try {
-              if (!db.applyAgentTitle(sessionId, title.trim())) {
-                // The user renamed this session: keep their title.
-                return;
-              }
-            } catch {
-              // Ignore DB errors if closed mid-shutdown.
-              return;
-            }
-            safeAppendAndPublish(sessionId, "session_info_update", { title: title.trim() });
-          },
-          async onPermissionRequest(params) {
-            if (abortController.signal.aborted) {
-              throw new TurnCancelledError();
-            }
+          } catch {
+            // Ignore DB errors if closed mid-shutdown.
+            return;
+          }
+          safeAppendAndPublish(sessionId, "session_info_update", { title: title.trim() });
+        },
+        async onPermissionRequest(params) {
+          if (abortController.signal.aborted) {
+            throw new TurnCancelledError();
+          }
 
-            const classification = classifyPermissionRequest(params, pathScope);
-            if (classification.action === "auto_deny") {
-              recordAutoDeny(sessionId, params, classification);
+          const classification = classifyPermissionRequest(params, pathScope);
+          if (classification.action === "auto_deny") {
+            recordAutoDeny(sessionId, params, classification);
+            return buildPermissionOutcome(params, "deny");
+          }
+          if (classification.action === "allow") {
+            if (classification.accessMode === "write") {
+              recordWrittenPaths(classification.targetPaths);
+              recordWrittenPaths(classification.resolvedPaths);
+            }
+            return buildPermissionOutcome(params, "approve");
+          }
+          if (
+            classification.tier === 1 &&
+            db.isToolApprovedForSession(sessionId, classification.toolName)
+          ) {
+            if (classification.accessMode === "write") {
+              recordWrittenPaths(classification.targetPaths);
+              recordWrittenPaths(classification.resolvedPaths);
+            }
+            return buildPermissionOutcome(params, "approve_session");
+          }
+
+          let notePreview: ProposedNoteDiffPreview | null = null;
+          if (classification.noteProposal) {
+            const proposal = classification.noteProposal;
+            let proposedContent = proposal.proposedContent;
+            if (
+              proposedContent === undefined &&
+              proposal.oldText !== undefined &&
+              proposal.newText !== undefined
+            ) {
+              const currentPath = path.resolve(
+                workspaceRoots.uploadedDocsRoot,
+                "notes",
+                proposal.noteRelPath
+              );
+              const existing = fs.existsSync(currentPath)
+                ? fs.readFileSync(currentPath, "utf8")
+                : "";
+              if (!existing.includes(proposal.oldText)) {
+                return buildPermissionOutcome(params, "deny");
+              }
+              proposedContent = existing.replace(proposal.oldText, proposal.newText);
+            }
+            if (proposedContent === undefined) {
               return buildPermissionOutcome(params, "deny");
             }
-            if (classification.action === "allow") {
-              if (classification.accessMode === "write") {
-                recordWrittenPaths(classification.targetPaths);
-                recordWrittenPaths(classification.resolvedPaths);
-              }
-              return buildPermissionOutcome(params, "approve");
+            try {
+              notePreview = computeProposedNoteDiff(
+                workspaceRoots.uploadedDocsRoot,
+                proposal.noteRelPath,
+                proposedContent
+              );
+            } catch {
+              return buildPermissionOutcome(params, "deny");
             }
-            if (
-              classification.tier === 1 &&
-              db.isToolApprovedForSession(sessionId, classification.toolName)
-            ) {
-              if (classification.accessMode === "write") {
-                recordWrittenPaths(classification.targetPaths);
-                recordWrittenPaths(classification.resolvedPaths);
-              }
-              return buildPermissionOutcome(params, "approve_session");
-            }
+          }
 
-            let notePreview: ProposedNoteDiffPreview | null = null;
-            if (classification.noteProposal) {
-              const proposal = classification.noteProposal;
-              let proposedContent = proposal.proposedContent;
-              if (
-                proposedContent === undefined &&
-                proposal.oldText !== undefined &&
-                proposal.newText !== undefined
-              ) {
-                const currentPath = path.resolve(
-                  workspaceRoots.uploadedDocsRoot,
-                  "notes",
-                  proposal.noteRelPath
-                );
-                const existing = fs.existsSync(currentPath)
-                  ? fs.readFileSync(currentPath, "utf8")
-                  : "";
-                if (!existing.includes(proposal.oldText)) {
-                  return buildPermissionOutcome(params, "deny");
-                }
-                proposedContent = existing.replace(proposal.oldText, proposal.newText);
-              }
-              if (proposedContent === undefined) {
-                return buildPermissionOutcome(params, "deny");
-              }
-              try {
-                notePreview = computeProposedNoteDiff(
-                  workspaceRoots.uploadedDocsRoot,
-                  proposal.noteRelPath,
-                  proposedContent
-                );
-              } catch {
-                return buildPermissionOutcome(params, "deny");
-              }
-            }
+          // Task sessions follow the task's autonomy; chat sessions their own (plan 22).
+          // Both are read fresh, so changing them mid-turn applies to the next request.
+          const taskAutonomy = currentTaskAutonomy();
+          const newDependency = Boolean(
+            classification.command && isNewDependencyCommand(classification.command)
+          );
+          const autoApproved = autoApproves(
+            {
+              task: taskAutonomy,
+              session: taskAutonomy === null ? db.getSessionAutonomy(sessionId) : null
+            },
+            classification,
+            { newDependencies: db.isToolApprovedForSession(sessionId, NEW_DEPENDENCY_GRANT) }
+          );
 
-            // Task sessions follow the task's autonomy; chat sessions their own (plan 22).
-            // Both are read fresh, so changing them mid-turn applies to the next request.
-            const taskAutonomy = currentTaskAutonomy();
-            const newDependency = Boolean(
-              classification.command && isNewDependencyCommand(classification.command)
-            );
-            const autoApproved = autoApproves(
-              {
-                task: taskAutonomy,
-                session: taskAutonomy === null ? db.getSessionAutonomy(sessionId) : null
-              },
-              classification,
-              { newDependencies: db.isToolApprovedForSession(sessionId, NEW_DEPENDENCY_GRANT) }
-            );
-
-            let decision: ApprovalDecision;
-            if (autoApproved) {
-              decision = "approve";
-            } else {
+          let decision: ApprovalDecision;
+          if (autoApproved) {
+            decision = "approve";
+          } else {
             const approval = db.createApproval({
               sessionId,
               toolName: classification.toolName,
@@ -5634,75 +5566,173 @@ function createRelayAppWithResolvedRuntime(
               });
               abortController.signal.addEventListener("abort", onAbort, { once: true });
             }).finally(() => setTaskBlocked(false));
-            }
-
-            if (decision === "approve" || decision === "approve_session") {
-              if (classification.command) {
-                const brokerAction = parseMutatingRelayCtlAction(classification.command);
-                if (brokerAction) {
-                  relayBroker?.allowPendingAction(sessionId, brokerAction);
-                }
-              }
-              if (classification.accessMode === "write") {
-                recordWrittenPaths(classification.targetPaths);
-                recordWrittenPaths(classification.resolvedPaths);
-              }
-              if (notePreview) {
-                const saved = await saveLivingNote({
-                  db,
-                  uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
-                  notePath: notePreview.noteRelPath,
-                  content: notePreview.proposedContent,
-                  commitMessage: `AI-approved note update: ${notePreview.noteRelPath}`
-                });
-                storageService.enqueue("adb_index_document", { target: saved.document.id });
-              }
-            }
-
-            // A narrow session grant is kept by the relay; the agent is told "once" so it keeps
-            // asking, instead of remembering "always" for the whole tool.
-            return buildPermissionOutcome(
-              params,
-              decision === "approve_session" && newDependency ? "approve" : decision
-            );
-          },
-          async onQuestionRequest(params) {
-            if (abortController.signal.aborted) {
-              throw new TurnCancelledError();
-            }
-
-            const parsed = parseQuestionRequestParams(params);
-            const question = db.createQuestion({
-              sessionId,
-              prompt: parsed.prompt,
-              options: parsed.options,
-              allowFreeText: parsed.allowFreeText
-            });
-            safeAppendAndPublish(sessionId, "question_required", { question });
-            setTaskBlocked(true);
-
-            return await new Promise<QuestionAnswer>((resolve, reject) => {
-              const onAbort = () => {
-                pendingQuestionWaiters.delete(question.id);
-                reject(new TurnCancelledError());
-              };
-              pendingQuestionWaiters.set(question.id, {
-                sessionId,
-                resolve(answer) {
-                  abortController.signal.removeEventListener("abort", onAbort);
-                  pendingQuestionWaiters.delete(question.id);
-                  resolve(answer);
-                },
-                reject(err) {
-                  abortController.signal.removeEventListener("abort", onAbort);
-                  pendingQuestionWaiters.delete(question.id);
-                  reject(err);
-                }
-              });
-              abortController.signal.addEventListener("abort", onAbort, { once: true });
-            }).finally(() => setTaskBlocked(false));
           }
-        });
+
+          if (decision === "approve" || decision === "approve_session") {
+            if (classification.command) {
+              const brokerAction = parseMutatingRelayCtlAction(classification.command);
+              if (brokerAction) {
+                relayBroker?.allowPendingAction(sessionId, brokerAction);
+              }
+            }
+            if (classification.accessMode === "write") {
+              recordWrittenPaths(classification.targetPaths);
+              recordWrittenPaths(classification.resolvedPaths);
+            }
+            if (notePreview) {
+              const saved = await saveLivingNote({
+                db,
+                uploadedDocsRoot: workspaceRoots.uploadedDocsRoot,
+                notePath: notePreview.noteRelPath,
+                content: notePreview.proposedContent,
+                commitMessage: `AI-approved note update: ${notePreview.noteRelPath}`
+              });
+              storageService.enqueue("adb_index_document", { target: saved.document.id });
+            }
+          }
+
+          // A narrow session grant is kept by the relay; the agent is told "once" so it keeps
+          // asking, instead of remembering "always" for the whole tool.
+          return buildPermissionOutcome(
+            params,
+            decision === "approve_session" && newDependency ? "approve" : decision
+          );
+        },
+        async onQuestionRequest(params) {
+          if (abortController.signal.aborted) {
+            throw new TurnCancelledError();
+          }
+
+          const parsed = parseQuestionRequestParams(params);
+          const question = db.createQuestion({
+            sessionId,
+            prompt: parsed.prompt,
+            options: parsed.options,
+            allowFreeText: parsed.allowFreeText
+          });
+          safeAppendAndPublish(sessionId, "question_required", { question });
+          setTaskBlocked(true);
+
+          return await new Promise<QuestionAnswer>((resolve, reject) => {
+            const onAbort = () => {
+              pendingQuestionWaiters.delete(question.id);
+              reject(new TurnCancelledError());
+            };
+            pendingQuestionWaiters.set(question.id, {
+              sessionId,
+              resolve(answer) {
+                abortController.signal.removeEventListener("abort", onAbort);
+                pendingQuestionWaiters.delete(question.id);
+                resolve(answer);
+              },
+              reject(err) {
+                abortController.signal.removeEventListener("abort", onAbort);
+                pendingQuestionWaiters.delete(question.id);
+                reject(err);
+              }
+            });
+            abortController.signal.addEventListener("abort", onAbort, { once: true });
+          }).finally(() => setTaskBlocked(false));
+        }
+      };
+
+      try {
+        let turnResult: RunTurnResult;
+        if (source.kind === "autonomous") {
+          turnResult = await source.attach(turnHandlers);
+        } else {
+          const attachedScopePaths = source.resolvedAttachments.map((item) =>
+            config.runtimeMode === "docker-acp" ? item.containerPath : item.hostPath
+          );
+          const primaryAttachment = source.resolvedAttachments[0];
+          const turnRepoPath =
+            resolvedRepoPath ??
+            (primaryAttachment!.resource.kind === "file"
+              ? path.dirname(primaryAttachment!.hostPath)
+              : primaryAttachment!.hostPath);
+
+          // Plan 23 C: notice a new or changed repo image (asks; never waits for a build).
+          if (repoImageService && detail.session.repoName) {
+            await repoImageService
+              .prepare({ repoName: detail.session.repoName, sessionId })
+              .catch((error: unknown) => console.warn("Repo image check failed", error));
+          }
+          // Plan 23 D: start or update this session's services before its sandbox starts.
+          if (repoServices && detail.session.repoName) {
+            await repoServices
+              .prepare({ repoName: detail.session.repoName, sessionId })
+              .catch((error: unknown) => console.warn("Repo services check failed", error));
+          }
+          if (resolvedRepoPath) {
+            excludeVerifyOutput(resolvedRepoPath);
+            excludeAgentWorktrees(resolvedRepoPath);
+          }
+          let effectivePromptText = source.runtimePromptText;
+          // Plan 48 D3: memory brief (first turn for autoBrief sessions, every turn in Ask Brain).
+          const brief = await buildMemoryBrief({
+            session: detail.session,
+            prompt: source.runtimePromptText,
+            isFirstTurn: source.priorMessages.length === 0,
+            search: searchMemoryWithFallback,
+            listRecentSessions: () =>
+              db
+                .listSessions({ nonEmptyOnly: true })
+                .sort((x, y) => y.updatedAt.localeCompare(x.updatedAt))
+          });
+          if (brief) {
+            effectivePromptText = `${brief}\n\n${source.runtimePromptText}`;
+          }
+          // Another session running in the same checkout: steer this agent into its own worktree.
+          const checkoutNote = sharedCheckoutNote(
+            countOtherActiveSessionsOnRepo(activeTurns, sessionId, detail.session.repoName)
+          );
+          if (checkoutNote) {
+            effectivePromptText = `${checkoutNote}\n\n${effectivePromptText}`;
+          }
+          turnResult = await activeRuntime.runTurn({
+            ...turnHandlers,
+            sessionId,
+            providerId: detail.session.providerId,
+            repoName: detail.session.repoName,
+            repoPath: turnRepoPath,
+            attachedResources: detail.session.attachedResources,
+            attachedScopePaths,
+            mode: detail.session.mode,
+            model: detail.session.model,
+            effort: detail.session.effort,
+            acpConfig: detail.session.acpConfig,
+            prompt: effectivePromptText,
+            ...(source.turnImages.length > 0 ? { images: source.turnImages } : {}),
+            priorMessages: source.priorMessages,
+            // Auto (task) sandboxes get less CPU so manual sessions stay responsive.
+            ...(detail.session.origin === "auto" ? { sandboxCpus: taskSandboxCpus } : {}),
+            // Reopen the agent's own session after a restart or recycle (plan 20).
+            agentSessionId: db.getAgentSessionId(sessionId),
+            onAgentSession(info) {
+              try {
+                const stored = db.getAgentSessionId(sessionId);
+                db.setAgentSessionId(sessionId, info.agentSessionId);
+                console.log(
+                  `[relay] session ${sessionId}: ${info.how} ${detail.session.providerId} conversation ${info.agentSessionId}` +
+                    (stored && info.how === "new" ? ` (could not reopen ${stored})` : "")
+                );
+                // Plan 26: show it when it matters (reopened, or a stored one couldn't be).
+                if (info.how !== "new" || stored) {
+                  safeAppendAndPublish(sessionId, "agent_session_opened", {
+                    how: info.how,
+                    providerId: detail.session.providerId
+                  });
+                }
+              } catch {
+                // Database may already be closed during shutdown.
+              }
+            },
+            onCapabilitiesObserved(snapshot) {
+              providerControl.recordCapabilities(detail.session.providerId, snapshot);
+            }
+          });
+        }
+        const { fullText, usage } = turnResult;
 
         if (abortController.signal.aborted) {
           rejectSessionWaiters(sessionId, new TurnCancelledError());
@@ -5866,6 +5896,54 @@ function createRelayAppWithResolvedRuntime(
 
     activeTurns.set(sessionId, { abortController, done, repoName: detail.session.repoName });
   };
+
+  const startTurnExecution = ({
+    sessionId,
+    detail,
+    resolvedRepoPath,
+    resolvedAttachments,
+    runtimePromptText,
+    turnImages,
+    priorMessages
+  }: StartTurnExecutionInput): void => {
+    runManagedTurn({
+      sessionId,
+      detail,
+      resolvedRepoPath,
+      source: {
+        kind: "prompt",
+        resolvedAttachments,
+        runtimePromptText,
+        turnImages,
+        priorMessages
+      }
+    });
+  };
+
+  const handleAutonomousTurn: AutonomousTurnHandler = (sessionId, attach) => {
+    if (draining || !activeRuntime || activeTurns.has(sessionId) || db.hasPendingTurn(sessionId)) {
+      return false;
+    }
+    const detail = db.getSession(sessionId);
+    if (!detail) {
+      return false;
+    }
+    const resolvedTargets = resolveSessionTurnTargets(detail.session);
+    if (!resolvedTargets.ok) {
+      return false;
+    }
+    runManagedTurn({
+      sessionId,
+      detail,
+      resolvedRepoPath: resolvedTargets.resolvedRepoPath,
+      source: {
+        kind: "autonomous",
+        attach
+      }
+    });
+    return true;
+  };
+  activeRuntime?.onAutonomousTurn?.(handleAutonomousTurn);
 
   // ---- Task runner: PRD tasks run in auto sessions with no browser attached --------------
   const startTaskTurn = async (task: TaskRecord, prompt: string): Promise<StartedTaskTurn> => {
@@ -7191,6 +7269,7 @@ function createRelayAppWithResolvedRuntime(
       taskRunnerRef.current?.dispose();
       unsubscribePush();
       notificationHub.dispose();
+      activeRuntime?.onAutonomousTurn?.(null);
       void adbClient.close();
     }
   };

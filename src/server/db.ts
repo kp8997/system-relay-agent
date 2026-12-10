@@ -2511,9 +2511,9 @@ export function createDatabase(dbPath: string): RelayDatabase {
       AND e.id = (
         SELECT MAX(id) FROM events
         WHERE session_id = e.session_id
-          AND type IN ('user_message', 'session_reverted', 'turn_done', 'turn_cancelled', 'turn_error')
+          AND type IN ('user_message', 'session_reverted', 'assistant_delta', 'thought_delta', 'tool_call', 'turn_done', 'turn_cancelled', 'turn_error')
       )
-      AND e.type IN ('user_message', 'session_reverted')
+      AND e.type IN ('user_message', 'session_reverted', 'assistant_delta', 'thought_delta', 'tool_call')
   `);
   const listPendingTurnsStmt = db.prepare(`
     SELECT session_id, kind, message_id, created_at FROM pending_turns ORDER BY created_at, session_id
@@ -4332,7 +4332,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
       const rows = listOpenTurnsStmt.all(sinceIso) as Array<{ session_id: string; type: string; payload_json: string }>;
       return rows
         .filter((row) => {
-          if (row.type === "user_message") return true;
+          if (row.type !== "session_reverted") return true;
           // A retry starts a turn; a plain revert doesn't.
           try {
             return (JSON.parse(row.payload_json) as { reason?: string }).reason === "retry";

@@ -133,7 +133,7 @@ function createTestConfig(
       memoryLimit: "2g",
       cpus: "1.5",
       pidsLimit: 256,
-      warmIdleMs: 600_000,
+      warmIdleMs: 1_800_000,
       maxWarmSessions: 4
     },
     ...overrides
