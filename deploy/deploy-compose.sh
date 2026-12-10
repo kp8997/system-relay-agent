@@ -121,3 +121,6 @@ fi
 echo "==> Deploy succeeded and Relay is healthy."
 docker image rm -f system-relay-app:previous >/dev/null 2>&1 || true
 docker image prune -f >/dev/null 2>&1 || true
+# Each build leaves ~2-4 GB of superseded layers in the BuildKit cache and nothing else clears it
+# (it reached 80 GB by Dec 2026). Keep a week so routine rebuilds stay fast.
+docker builder prune -f --filter until=168h >/dev/null 2>&1 || true
