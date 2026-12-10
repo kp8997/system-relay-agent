@@ -483,6 +483,44 @@ describe("agent worktrees under .worktrees/", () => {
   });
 });
 
+describe("reading the notes library in a read-only session", () => {
+  const setup = () => {
+    const { roots } = createWorkspaceFixtures();
+    fs.mkdirSync(path.join(roots.uploadedDocsRoot, "notes"), { recursive: true });
+    fs.writeFileSync(path.join(roots.uploadedDocsRoot, "notes", "cv.md"), "# CV\n");
+    const scope: SessionPathScope = {
+      roots,
+      repoName: null,
+      attachedResources: [{ zone: "uploaded_documents", path: "notes", kind: "directory" }]
+    };
+    return { scope };
+  };
+  const shell = (command: string, title: string, scope: SessionPathScope) =>
+    classifyPermissionRequest(
+      { toolCall: { title, kind: "execute", rawInput: { command } } },
+      scope
+    );
+
+  it("lets the agent list and read notes even when the title names the notes folder", () => {
+    const { scope } = setup();
+    const ls = shell("ls -la /workspace/uploaded_documents/notes", "ls -la /workspace/uploaded_documents/notes", scope);
+    expect(ls.action).not.toBe("auto_deny");
+    expect(ls.accessMode).toBe("read");
+    const cat = shell("cat /workspace/uploaded_documents/notes/cv.md", "Read uploaded_documents/notes/cv.md", scope);
+    expect(cat.action).not.toBe("auto_deny");
+  });
+
+  it("still blocks a shell write into notes from a read-only session", () => {
+    const { scope } = setup();
+    const write = shell(
+      "echo hi > /workspace/uploaded_documents/notes/cv.md",
+      "Write uploaded_documents/notes/cv.md",
+      scope
+    );
+    expect(write.action).toBe("auto_deny");
+  });
+});
+
 describe("commands with parent paths", () => {
   const run = (command: string, scope: SessionPathScope) =>
     classifyPermissionRequest({ toolCall: { toolName: "Bash", kind: "execute", rawInput: { command } } }, scope);

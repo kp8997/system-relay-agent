@@ -1148,7 +1148,12 @@ export function classifyPermissionRequest(
       READ_ONLY_TOOL_NAMES.has(lowerName) ||
       /^(read|view|list|grep|find|search|glob|ls|cat)/i.test(lowerName));
 
-  if (explicitDeleteTool || (command && isTier2Command(command)) || /uploaded_documents\/notes/i.test(title)) {
+  // A title naming the notes library marks a note edit (tier 2), but not a read of it: `ls` or `cat`
+  // on notes is how a read-only session looks up your documents.
+  const readsOnly =
+    explicitReadTool || (isShellTool && Boolean(command) && !isMutatingShellCommand(command ?? ""));
+  const touchesNotes = /uploaded_documents\/notes/i.test(title) && !readsOnly;
+  if (explicitDeleteTool || (command && isTier2Command(command)) || touchesNotes) {
     tier = 2;
     accessMode = "write";
   } else if (explicitReadTool) {
