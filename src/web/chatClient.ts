@@ -31,6 +31,7 @@ import type {
   DeleteSkillResponse,
   DocumentArchiveFilter,
   DocumentRecord,
+  DocumentSearchItem,
   DocumentZone,
   ExplorerFileResponse,
   GetDocumentContentResponse,
@@ -1640,6 +1641,25 @@ export async function fetchBrainNotes(
     "Failed to load brain notes"
   );
   return data.notes;
+}
+
+/** Plan 48 D5: library notes included in the Brain. */
+export async function fetchBrainDocuments(signal?: AbortSignal): Promise<DocumentSearchItem[]> {
+  const data = await requestJson<{ documents: DocumentSearchItem[] }>(
+    "/api/memory/brain-documents",
+    { signal },
+    "Failed to load Brain documents"
+  );
+  return data.documents;
+}
+
+export async function setDocumentInBrain(docId: string, inBrain: boolean): Promise<DocumentRecord> {
+  const data = await requestJson<{ document: DocumentRecord }>(
+    `/api/memory/brain-documents/${encodeURIComponent(docId)}`,
+    { method: inBrain ? "PUT" : "DELETE" },
+    inBrain ? "Failed to add the note to the Brain" : "Failed to remove the note from the Brain"
+  );
+  return data.document;
 }
 
 export async function fetchBrainNote(

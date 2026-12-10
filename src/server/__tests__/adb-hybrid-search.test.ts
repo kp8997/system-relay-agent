@@ -100,6 +100,7 @@ describe("OracleMemoryIndex.search (chunks mode)", () => {
 
   function makeIndex(options: { keyword: "ok" | "error"; vectorTop: Array<[string, number]> }) {
     const sql: string[] = [];
+    const bindLog: Array<Record<string, unknown>> = [];
     const rows = {
       related: itemRow("related", "Related", "Rendering PDF pages for review"),
       exact: itemRow("exact", "Exact", "Ran pdftoppm -png on the CV")
@@ -108,8 +109,9 @@ describe("OracleMemoryIndex.search (chunks mode)", () => {
       async execute<T>(statement: string, binds?: unknown) {
         sql.push(statement);
         const b = (binds ?? {}) as Record<string, unknown>;
+        bindLog.push(b);
         if (/FROM memory_meta/i.test(statement)) return { rows: [{ VALUE: "chunks" } as T] };
-        if (/CONTAINS\(content/i.test(statement)) {
+        if (/CONTAINS\((?:mi\.)?content/i.test(statement)) {
           if (options.keyword === "error") throw new Error("DRG-50901: text query parser syntax error");
           expect(b.textQuery).toBe("{pdftoppm}");
           return { rows: [{ ITEM_ID: "exact", SCORE: 11 } as T] };
@@ -136,7 +138,7 @@ describe("OracleMemoryIndex.search (chunks mode)", () => {
         createPool: async () => ({ getConnection: async () => conn, close: async () => {} })
       })
     });
-    return { index: new OracleMemoryIndex(client), sql };
+    return { index: new OracleMemoryIndex(client), sql, binds: bindLog };
   }
 
   it("finds an exact term the vectors rank low, and ranks it first", async () => {
@@ -145,6 +147,23 @@ describe("OracleMemoryIndex.search (chunks mode)", () => {
     expect(res.state).toBe("ok");
     expect(res.hits.map((h) => h.id)).toEqual(["exact", "related"]);
     expect(sql.some((s) => /mc\.item_id IN/i.test(s))).toBe(true);
+  });
+
+  it("narrows both legs to what the viewer may see before ranking (plan 48)", async () => {
+    const { index, sql, binds } = makeIndex({ keyword: "ok", vectorTop: [["related", 0.42]] });
+    await index.search({
+      query: "pdftoppm",
+      scope: "all",
+      viewer: { kind: "repo", repoName: "relay", sessionId: "s9" },
+      limit: 10
+    });
+    const vector = sql.findIndex((s) => /FROM memory_chunks mc\s+JOIN memory_items/i.test(s));
+    const keyword = sql.findIndex((s) => /CONTAINS\(mi\.content/i.test(s));
+    for (const idx of [vector, keyword]) {
+      expect(sql[idx]).toMatch(/mi\.repo_name = :vRepo/);
+      expect(sql[idx]).toMatch(/FETCH FIRST :lim ROWS ONLY/);
+      expect(binds[idx]).toMatchObject({ vRepo: "relay", vSid: "s9", lim: 60 });
+    }
   });
 
   it("stays vector-only when Oracle Text fails", async () => {

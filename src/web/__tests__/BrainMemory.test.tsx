@@ -188,7 +188,7 @@ describe("Plan 32 Second Brain UI & Monitor History integration", () => {
       expect(await screen.findByTestId("brain-local-fallback-badge")).toHaveTextContent(
         "Local search (ADB offline)"
       );
-      await user.type(screen.getByLabelText("Search Brain and memory"), "circuit breaker");
+      await user.type(screen.getByLabelText("Filter Brain notes"), "circuit");
       expect(await screen.findByText("Circuit Breaker Strategy")).toBeInTheDocument();
 
       // New Conversation modal Suggested Memory + Auto-brief opt-in
@@ -204,6 +204,63 @@ describe("Plan 32 Second Brain UI & Monitor History integration", () => {
         const list = db.listSessions();
         expect(list.some((s) => s.autoBrief === true)).toBe(true);
       });
+    } finally {
+      db.close();
+    }
+  }, 45_000);
+
+  it("asks Brain from the sidebar in a session that reads all memory (plan 48)", async () => {
+    const { db } = wireApp("memory");
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+      const rail = await screen.findByRole("navigation", { name: "Activity rail" });
+      await user.click(within(rail).getByRole("button", { name: "Brain" }));
+
+      await user.type(await screen.findByLabelText("Ask Brain"), "What company did I work at?");
+      await user.keyboard("{Enter}");
+
+      await vi.waitFor(() => {
+        const ask = db.listSessions().find((s) => s.title === "Ask Brain");
+        expect(ask?.memoryAccess).toBe("all");
+        expect(ask?.mode).toBe("plan");
+        expect(db.getSession(ask!.id)?.messages[0]?.content).toBe("What company did I work at?");
+      });
+    } finally {
+      db.close();
+    }
+  }, 45_000);
+
+  it("adds a library note to the Brain from the Brain tab and removes it again (plan 48)", async () => {
+    const { db } = wireApp("off");
+    try {
+      const doc = db.upsertDocument({
+        zone: "notes",
+        relativePath: "notes/cv.md",
+        title: "My CV",
+        filename: "cv.md",
+        mimeType: "text/markdown",
+        extension: ".md",
+        sizeBytes: 40,
+        sha256: "sha-cv",
+        extractedText: "Frontend engineer at Employment Hero",
+        extractionStatus: "indexed"
+      });
+      const user = userEvent.setup();
+      render(<App />);
+      const rail = await screen.findByRole("navigation", { name: "Activity rail" });
+      await user.click(within(rail).getByRole("button", { name: "Brain" }));
+
+      await user.click(await screen.findByRole("button", { name: "Add from Documents" }));
+      const picker = await screen.findByRole("region", { name: "Add from Documents" });
+      await user.click(await within(picker).findByRole("button", { name: "Add My CV to the Brain" }));
+
+      const inBrain = await screen.findByRole("list", { name: "Documents in the Brain" });
+      expect(within(inBrain).getByText("My CV")).toBeInTheDocument();
+      expect(db.getDocumentById(doc.id)?.document.inBrainAt).toBeTruthy();
+
+      await user.click(within(inBrain).getByRole("button", { name: "Remove My CV from the Brain" }));
+      await vi.waitFor(() => expect(db.getDocumentById(doc.id)?.document.inBrainAt).toBeFalsy());
     } finally {
       db.close();
     }

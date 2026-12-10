@@ -21,6 +21,7 @@ import {
   runTaskAgain,
   searchMemory,
   setDocumentArchived,
+  setDocumentInBrain,
   stopTask,
   uploadNoteImage,
   uploadOriginalDocumentFile,
@@ -243,7 +244,8 @@ export function DocumentLibrary({
   const visibleDocuments = useMemo(() => {
     let list = documents;
     if (filter === "brain") {
-      list = list.filter(isBrainDocument);
+      // Plan 48 D5: library notes included in the Brain show here too.
+      list = list.filter((doc) => isBrainDocument(doc) || Boolean(doc.inBrainAt));
     } else if (filter === "notes") {
       // Brain notes live in the notes folder too, but they have their own tab.
       list = list.filter((doc) => !isBrainDocument(doc));
@@ -447,6 +449,24 @@ export function DocumentLibrary({
       await loadDocuments();
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Failed to update archive status");
+    } finally {
+      setBusyDocId(null);
+    }
+  };
+
+  const handleToggleInBrain = async (doc: DocumentSearchItem) => {
+    setBusyDocId(doc.id);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const nextInBrain = !doc.inBrainAt;
+      await setDocumentInBrain(doc.id, nextInBrain);
+      setStatusMessage(
+        nextInBrain ? `Added "${doc.title}" to the Brain.` : `Removed "${doc.title}" from the Brain.`
+      );
+      await loadDocuments();
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "Failed to update the Brain");
     } finally {
       setBusyDocId(null);
     }
@@ -917,6 +937,15 @@ export function DocumentLibrary({
                                 {doc.extension.replace(/^\./, "") || "File"}
                               </span>
                             )}
+                            {doc.inBrainAt && !isBrainDocument(doc) && (
+                              <span
+                                title="Included in the Brain"
+                                className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-200"
+                              >
+                                <BrainIcon className="h-2.5 w-2.5" />
+                                In Brain
+                              </span>
+                            )}
                             {doc.archivedAt && (
                               <span className="hidden shrink-0 items-center rounded-full border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-400 sm:inline-flex">
                                 Archived
@@ -965,6 +994,7 @@ export function DocumentLibrary({
                             onDistillToBrain={
                               onDistillToBrain ? () => void handleDistillDoc(doc) : undefined
                             }
+                            onToggleInBrain={() => void handleToggleInBrain(doc)}
                             onSupersedeBrainNote={
                               onOpenBrainNote ? () => onOpenBrainNote(doc.id) : undefined
                             }

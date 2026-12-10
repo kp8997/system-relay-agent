@@ -125,7 +125,7 @@ relay-ctl providers              # non-secret provider status and cached quota
 - \`logs\`, \`monitor\`, \`backups\`, \`providers\`, and \`--all\` require \`RELAY_BROKER_ADMIN_REPOS\` or a one-time UI approval.
 `;
 
-const RELAY_MEMORY_SKILL_VERSION = 1;
+const RELAY_MEMORY_SKILL_VERSION = 2;
 export const RELAY_MEMORY_SKILL = `---
 name: relay-memory
 description: Search Second Brain notes, prior sessions, docs, artifacts, and verifications via relay-ctl memory, and propose curated durable notes (always user-approved) when an important pattern, bugfix, or decision emerges.
@@ -137,13 +137,16 @@ relay-version: ${RELAY_MEMORY_SKILL_VERSION}
 
 Use this skill when prior decisions, debugging lessons, conventions, or cross-session context could help — or when you finish work containing reusable architectural insight.
 
+**Search before you say you don't know.** When the user asks about themselves (their work, CV, preferences), about earlier sessions ("last time", "what did we decide"), or about anything you have no context for, run \`relay-ctl memory search\` first. A \`[Relevant memory …]\` or \`[Recent sessions …]\` block at the top of the prompt lists ids you can open directly. Read the full item with \`relay-ctl memory get <id>\` or a session with \`relay-ctl session <id>\` before you answer, and name where the answer came from.
+
 ## 1. Retrieve prior context (read-only)
 
 1. Search curated Brain notes + sessions + docs + verifications:
    - \`relay-ctl memory search "<keywords or question>"\`
    - Filter scope: \`--scope brain\` (highest authority), \`--scope sessions\`, \`--scope docs\`, or \`--scope all\`.
    - Include historical superseded notes only if needed: \`--include-superseded\`.
-   - Cross-repository search requires \`--all\` (broker admin approval).
+   - A repo session sees its repo, global Brain notes and library documents. Ask Brain sessions see everything. Otherwise cross-repository search requires \`--all\` (broker admin approval).
+   - Rephrase and search again with different words before giving up: search is semantic plus keyword.
 2. Read a full note or item before acting on it:
    - \`relay-ctl memory get <item-id>\`
 3. Inspect graph edges & semantic neighbors (derived_from, supersedes, wikilinks):

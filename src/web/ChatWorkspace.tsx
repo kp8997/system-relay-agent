@@ -51,7 +51,6 @@ import {
   discardSessionIfEmpty,
   extendSessionTurn,
   fetchArtifacts,
-  fetchBrainNotes,
   startVerification,
   fetchSessionFootprint,
   deleteSessionAttachment,
@@ -3499,36 +3498,37 @@ export function ChatWorkspace({
     [selectSession]
   );
 
-  const handleAskBrain = useCallback(async () => {
-    if (isCreatingSession) return;
-    setWorkspaceError(null);
-    setIsCreatingSession(true);
-    try {
-      const existingBrainNotes = await fetchBrainNotes({ status: "all", archived: "all" }).catch(
-        () => []
-      );
-      const created = await createSession({
-        repoName: null,
-        providerId: selectedProviderId,
-        mode: "plan",
-        autoBrief: true,
-        attachedResources:
-          existingBrainNotes.length > 0
-            ? [{ zone: "uploaded_documents", path: "notes/brain", kind: "directory" }]
-            : [{ zone: "uploaded_documents", path: "notes", kind: "directory" }],
-        title: "Ask Brain"
-      });
-      markSessionBlank(created.id, true);
-      setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
-      selectSession(created.id);
-      setActiveRailTab("sessions");
-      setMainView("chat");
-    } catch (err) {
-      setWorkspaceError(err instanceof Error ? err.message : "Failed to start Ask Brain session");
-    } finally {
-      setIsCreatingSession(false);
-    }
-  }, [isCreatingSession, selectedProviderId, markSessionBlank, selectSession]);
+  // Plan 48 D6: Ask Brain is a plan-mode chat that reads all memory (`memoryAccess: "all"`).
+  // The question is sent before the session opens, so its turn and memory brief start at once.
+  const handleAskBrain = useCallback(
+    async (question: string) => {
+      if (isCreatingSession) return;
+      setWorkspaceError(null);
+      setIsCreatingSession(true);
+      try {
+        const created = await createSession({
+          repoName: null,
+          providerId: selectedProviderId,
+          mode: "plan",
+          autoBrief: true,
+          memoryAccess: "all",
+          attachedResources: [{ zone: "uploaded_documents", path: "notes", kind: "directory" }],
+          title: "Ask Brain"
+        });
+        setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+        await sendSessionMessage(created.id, question);
+        markSessionBlank(created.id, false);
+        selectSession(created.id);
+        setActiveRailTab("sessions");
+        setMainView("chat");
+      } catch (err) {
+        setWorkspaceError(err instanceof Error ? err.message : "Failed to start Ask Brain session");
+      } finally {
+        setIsCreatingSession(false);
+      }
+    },
+    [isCreatingSession, selectedProviderId, markSessionBlank, selectSession]
+  );
 
   const handleSaveMessageToBrain = useCallback(
     (message: ChatMessage) => {
@@ -3997,18 +3997,16 @@ export function ChatWorkspace({
                 fallback={<p className="p-2 text-xs text-zinc-400">Loading Second Brain…</p>}
               >
                 <BrainSidebar
-                  repos={repos}
                   selectedNoteId={selectedBrainNoteId}
                   refreshToken={brainRefreshToken}
                   captureDraft={brainCaptureDraft}
                   onConsumeCaptureDraft={() => setBrainCaptureDraft(null)}
                   onOpenBrainNote={(id) => handleOpenBrainNote(id)}
-                  onOpenSessionMessage={handleOpenSessionMessage}
                   onOpenDocumentPath={() => {
-                    setDocumentLibraryInitialFilter(undefined);
+                    setDocumentLibraryInitialFilter("brain");
                     setDocumentLibraryOpen(true);
                   }}
-                  onAskBrain={() => void handleAskBrain()}
+                  onAskBrain={handleAskBrain}
                   onCloseMobile={() => setSidebarOpen(false)}
                   onNoteMutated={() => setBrainRefreshToken((prev) => prev + 1)}
                 />

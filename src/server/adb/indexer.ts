@@ -19,6 +19,7 @@ import type { SecretRedactor } from "../redactor.js";
 import type { AdbClient } from "./client.js";
 import { computeContentSha256 } from "./dedup.js";
 import { buildSnippet, resolveSourceKindsForScope, type MemoryIndex } from "./memoryIndex.js";
+import { canViewMemoryItem, type MemoryViewer, type VisibilityItem } from "../memoryVisibility.js";
 
 /**
  * Plan 32: fail-closed indexing pipeline from SQLite + Git notes into Oracle ADB
@@ -258,6 +259,7 @@ export async function indexDocumentIntoMemory(
 
   // Regular document or PRD task
   const isTask = doc.zone === "tasks";
+  const inBrain = !isTask && Boolean(doc.inBrainAt);
   const taskRecord = isTask ? ctx.db.getTaskByPath(doc.relativePath) : null;
   const rawBody = stripHtmlComments(stored.extractedText || "").trim();
   const textForIndex =
@@ -270,7 +272,8 @@ export async function indexDocumentIntoMemory(
   const item: MemoryItemRecord = {
     id: isTask && taskRecord ? `task:${taskRecord.id}` : `doc:${doc.id}`,
     sourceKind: isTask ? "task" : "document",
-    authorityTier: 2,
+    // Plan 48 D5: a library note included in the Brain carries Brain-note authority.
+    authorityTier: inBrain ? 3 : 2,
     status: doc.archivedAt ? "archived" : "active",
     sourceGroupKey: `doc:${doc.id}`,
     repoName: taskRecord?.repo ?? null,
@@ -284,6 +287,7 @@ export async function indexDocumentIntoMemory(
       zone: doc.zone,
       mimeType: doc.mimeType,
       extractionStatus: doc.extractionStatus,
+      ...(inBrain ? { inBrain: true } : {}),
       ...(taskRecord ? { taskState: taskRecord.state, labels: taskRecord.labels } : {})
     },
     createdAt: doc.createdAt,
@@ -412,6 +416,19 @@ export async function reindexAllIntoMemory(
   return { sessions, documents, artifacts, verifications };
 }
 
+/** Title words that carry meaning (for the session-title leg of the SQLite fallback). */
+function significantTokens(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((t) => t.length >= 3 && !FALLBACK_STOPWORDS.has(t));
+}
+
+const FALLBACK_STOPWORDS = new Set([
+  "the", "and", "for", "with", "what", "when", "where", "which", "who", "how", "did", "does",
+  "was", "were", "are", "you", "your", "about", "this", "that", "from", "have", "has", "can"
+]);
+
 /**
  * Local SQLite FTS5 + session title fallback when Oracle ADB is off or degraded.
  */
@@ -420,7 +437,11 @@ export function searchLocalFallback(
   options: {
     query: string;
     scope?: MemorySearchScope;
+    /** PWA repo filter. */
     repoName?: string | null;
+    /** Plan 48 D1: what the caller may see. */
+    viewer?: MemoryViewer;
+    excludeSessionId?: string;
     limit?: number;
     state?: "off" | "degraded" | "stopped";
     degradedReason?: string;
@@ -431,30 +452,37 @@ export function searchLocalFallback(
   const allowedKinds = new Set(resolveSourceKindsForScope(scope));
   const trimmed = options.query.trim();
   const hits: MemorySearchHit[] = [];
+  const visible = (item: VisibilityItem): boolean =>
+    (!options.viewer || canViewMemoryItem(options.viewer, item)) &&
+    !(options.excludeSessionId && item.sessionId === options.excludeSessionId);
 
   if (allowedKinds.has("brain_note") || allowedKinds.has("document") || allowedKinds.has("task")) {
     const docs = trimmed
-      ? db.searchDocuments(trimmed, { archived: "active", limit })
+      ? db.searchDocuments(trimmed, { archived: "active", limit: limit * 2 })
       : db.listDocuments({ archived: "active", limit });
     for (const doc of docs) {
       const isBrain = isBrainNotePath(doc.relativePath);
       const isTask = doc.zone === "tasks";
+      const inBrain = !isBrain && !isTask && Boolean(doc.inBrainAt);
       const sourceKind = isBrain ? "brain_note" : isTask ? "task" : "document";
       if (!allowedKinds.has(sourceKind)) continue;
-      if (options.repoName && doc.task?.repo && doc.task.repo !== options.repoName) continue;
+      if (scope === "brain" && sourceKind === "document" && !inBrain) continue;
+      const repoName = doc.task?.repo ?? null;
+      if (options.repoName && repoName && repoName !== options.repoName) continue;
+      if (!visible({ sourceKind, repoName, sessionId: null })) continue;
       hits.push({
         id: isBrain ? `brain:${doc.id}` : isTask && doc.task ? `task:${doc.task.id}` : `doc:${doc.id}`,
         sourceKind,
-        authorityTier: isBrain ? 3 : 2,
+        authorityTier: isBrain || inBrain ? 3 : 2,
         status: doc.brainStatus ?? "active",
         sourceGroupKey: isBrain ? `brain:${doc.id}` : `doc:${doc.id}`,
-        repoName: doc.task?.repo ?? null,
+        repoName,
         sessionId: null,
         messageId: null,
         filePath: doc.relativePath,
         title: doc.title,
         snippet: doc.snippet ?? doc.relativePath,
-        score: isBrain ? 0.9 : 0.7,
+        score: isBrain || inBrain ? 0.9 : 0.7,
         ...(doc.brainKind ? { brainKind: doc.brainKind } : {}),
         createdAt: doc.createdAt,
         updatedAt: doc.updatedAt
@@ -465,6 +493,9 @@ export function searchLocalFallback(
   if (allowedKinds.has("artifact")) {
     for (const art of db.listArtifacts({ query: trimmed || undefined, limit })) {
       if (options.repoName && art.repoName !== options.repoName) continue;
+      if (!visible({ sourceKind: "artifact", repoName: art.repoName, sessionId: art.sessionId })) {
+        continue;
+      }
       hits.push({
         id: `art:${art.id}`,
         sourceKind: "artifact",
@@ -485,28 +516,34 @@ export function searchLocalFallback(
   }
 
   if (allowedKinds.has("session_message")) {
-    const qLower = trimmed.toLowerCase();
+    const queryTokens = significantTokens(trimmed);
     for (const session of db.listSessions({ nonEmptyOnly: true })) {
-      if (options.repoName && session.repoName !== options.repoName) continue;
-      if (!qLower || session.title.toLowerCase().includes(qLower)) {
-        hits.push({
-          id: `session:${session.id}`,
-          sourceKind: "session_message",
-          authorityTier: 1,
-          status: "active",
-          sourceGroupKey: `session:${session.id}`,
-          repoName: session.repoName,
-          sessionId: session.id,
-          messageId: null,
-          filePath: null,
-          title: session.title,
-          snippet: `${session.repoName ?? "Context session"} · ${session.providerId}`,
-          score: 0.45,
-          createdAt: session.createdAt,
-          updatedAt: session.updatedAt
-        });
-      }
       if (hits.length >= limit) break;
+      if (options.repoName && session.repoName !== options.repoName) continue;
+      if (
+        !visible({ sourceKind: "session_message", repoName: session.repoName, sessionId: session.id })
+      ) {
+        continue;
+      }
+      const titleTokens = new Set(significantTokens(session.title));
+      const matches = queryTokens.length === 0 || queryTokens.some((t) => titleTokens.has(t));
+      if (!matches) continue;
+      hits.push({
+        id: `session:${session.id}`,
+        sourceKind: "session_message",
+        authorityTier: 1,
+        status: "active",
+        sourceGroupKey: `session:${session.id}`,
+        repoName: session.repoName,
+        sessionId: session.id,
+        messageId: null,
+        filePath: null,
+        title: session.title,
+        snippet: `${session.repoName ?? "Context session"} · ${session.providerId}`,
+        score: 0.45,
+        createdAt: session.createdAt,
+        updatedAt: session.updatedAt
+      });
     }
   }
 
