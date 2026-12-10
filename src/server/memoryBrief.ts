@@ -105,7 +105,7 @@ export async function buildMemoryBrief(input: BuildMemoryBriefInput): Promise<st
   if (hits.length > 0) {
     sections.push(
       [
-        "[Relevant memory — `relay-ctl memory get <id>` reads the full item; `relay-ctl memory search \"<words>\"` looks further]",
+        "[Relevant memory — `relay-ctl memory get <id>` reads the full item. If these don't answer it, run `relay-ctl memory search \"<other words>\"` before saying you don't know]",
         ...hits.map(hitLine)
       ].join("\n")
     );

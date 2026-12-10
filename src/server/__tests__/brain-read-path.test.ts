@@ -1,8 +1,12 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { MemoryItemRecord, MemorySearchResponse } from "../../shared/memory.js";
 import { chunkForEmbedding } from "../adb/chunking.js";
 import { searchLocalFallback } from "../adb/indexer.js";
 import { MemoryMemoryIndex, type MemorySearchQuery } from "../adb/memoryIndex.js";
+import { serializeBrainNote } from "../brainNotes.js";
 import { createDatabase } from "../db.js";
 import { buildMemoryBrief, shouldBrief } from "../memoryBrief.js";
 import { canViewMemoryItem, viewerForSession, type MemoryViewer } from "../memoryVisibility.js";
@@ -233,6 +237,57 @@ describe("library notes in the Brain (plan 48 D5)", () => {
       expect(ids({ kind: "all" }).sort()).toEqual([beta.id, personal.id].sort());
     } finally {
       db.close();
+    }
+  });
+
+  it("keeps a repo-scoped Brain note inside its repo (front matter repos)", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "brain-scope-"));
+    const db = createDatabase(":memory:");
+    try {
+      const rel = "notes/brain/beta-deploy.md";
+      fs.mkdirSync(path.join(root, "notes/brain"), { recursive: true });
+      fs.writeFileSync(
+        path.join(root, rel),
+        serializeBrainNote(
+          {
+            id: "brain_beta",
+            title: "Beta deploy",
+            kind: "decision",
+            status: "active",
+            repos: ["beta"],
+            tags: [],
+            derivedFrom: [],
+            supersedes: [],
+            links: [],
+            createdAt: "2026-12-10T00:00:00Z",
+            updatedAt: "2026-12-10T00:00:00Z"
+          },
+          "Deploy beta with blue green"
+        )
+      );
+      db.upsertDocument({
+        zone: "notes",
+        relativePath: rel,
+        title: "Beta deploy",
+        filename: "beta-deploy.md",
+        mimeType: "text/markdown",
+        extension: ".md",
+        sizeBytes: 60,
+        sha256: "sha-beta",
+        extractedText: "Deploy beta with blue green",
+        extractionStatus: "indexed"
+      });
+      const paths = (viewer: MemoryViewer) =>
+        searchLocalFallback(db, { query: "blue green", scope: "brain", viewer, uploadedDocsRoot: root }).hits.map(
+          (h) => h.filePath
+        );
+      expect(paths({ kind: "repo", repoName: "beta", sessionId: "s" })).toEqual([rel]);
+      expect(paths({ kind: "repo", repoName: "alpha", sessionId: "s" })).toEqual([]);
+      expect(paths({ kind: "personal", sessionId: "s" })).toEqual([]);
+      expect(paths({ kind: "all" })).toEqual([rel]);
+    } finally {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

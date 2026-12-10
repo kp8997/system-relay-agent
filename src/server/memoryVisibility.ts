@@ -50,9 +50,8 @@ export function canViewMemoryItem(viewer: MemoryViewer, item: VisibilityItem): b
     if (metadataRepos(item.metadata).includes(viewer.repoName)) return true;
     return isUnscopedKnowledge(item);
   }
-  // personal: anything not tied to a repository.
-  if (item.repoName) return false;
-  if (item.sourceKind === "brain_note") return metadataRepos(item.metadata).length === 0;
+  // personal: anything not tied to a repository, including repo-less sessions' items.
+  if (item.repoName || item.sourceKind === "brain_note") return isUnscopedKnowledge(item);
   return true;
 }
 

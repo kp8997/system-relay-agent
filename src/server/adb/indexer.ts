@@ -416,6 +416,20 @@ export async function reindexAllIntoMemory(
   return { sessions, documents, artifacts, verifications };
 }
 
+function readBrainNoteRepos(
+  uploadedDocsRoot: string | undefined,
+  doc: { relativePath: string; title: string; id: string; updatedAt: string }
+): string[] {
+  if (!uploadedDocsRoot) return [];
+  const absPath = path.join(uploadedDocsRoot, doc.relativePath);
+  if (!fs.existsSync(absPath)) return [];
+  return parseBrainNote(fs.readFileSync(absPath, "utf8"), {
+    fallbackTitle: doc.title,
+    fallbackId: doc.id,
+    nowIso: doc.updatedAt
+  }).frontmatter.repos;
+}
+
 /** Title words that carry meaning (for the session-title leg of the SQLite fallback). */
 function significantTokens(text: string): string[] {
   return text
@@ -445,6 +459,8 @@ export function searchLocalFallback(
     limit?: number;
     state?: "off" | "degraded" | "stopped";
     degradedReason?: string;
+    /** Lets the viewer check read a Brain note's `repos` front matter. */
+    uploadedDocsRoot?: string;
   }
 ): MemorySearchResponse {
   const limit = Math.min(50, Math.max(1, options.limit ?? 20));
@@ -467,9 +483,11 @@ export function searchLocalFallback(
       const sourceKind = isBrain ? "brain_note" : isTask ? "task" : "document";
       if (!allowedKinds.has(sourceKind)) continue;
       if (scope === "brain" && sourceKind === "document" && !inBrain) continue;
-      const repoName = doc.task?.repo ?? null;
+      // A Brain note's scope lives in its front matter, as it does in the ADB index.
+      const brainRepos = isBrain ? readBrainNoteRepos(options.uploadedDocsRoot, doc) : [];
+      const repoName = doc.task?.repo ?? (brainRepos.length === 1 ? brainRepos[0]! : null);
       if (options.repoName && repoName && repoName !== options.repoName) continue;
-      if (!visible({ sourceKind, repoName, sessionId: null })) continue;
+      if (!visible({ sourceKind, repoName, sessionId: null, metadata: { repos: brainRepos } })) continue;
       hits.push({
         id: isBrain ? `brain:${doc.id}` : isTask && doc.task ? `task:${doc.task.id}` : `doc:${doc.id}`,
         sourceKind,

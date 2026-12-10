@@ -83,7 +83,7 @@ get and walk memory in every repo, and list and read other sessions (`relay-ctl 
 Each memory item has an authority tier: **3** for Brain notes and Brain documents, **2** for documents,
 tasks, artifacts and verifications, **1** for session messages. With ADB on, the visibility rule is
 applied in SQL first (`repo_name` / `session_id`), so other repos' rows never take up places. Then a
-search takes the 60 closest items by vector cosine distance plus the 60 best Oracle Text keyword matches, multiplies each score by 1.35 / 1.12 / 1.0 for its tier, keeps at most 2 hits
+search takes the 60 closest items by vector cosine distance plus the 60 best Oracle Text keyword matches (in `hvx` index mode, which cannot take the extra SQL, 300 candidates filtered afterwards), multiplies each score by 1.35 / 1.12 / 1.0 for its tier, keeps at most 2 hits
 per source (one session, one document), and folds near-duplicates (lexical similarity ≥ 0.92) into the
 higher-authority hit as "also in" links. Scopes narrow the kinds: `brain`, `docs`, `sessions`,
 `history`, `all`.
@@ -152,7 +152,7 @@ only and is not saved in your message.
 
 It searches every kind the session may see (Brain, documents, sessions, artifacts) with the first 600
 characters of your message, leaves out the session's own messages, and waits at most 2.5 seconds. Up
-to 6 hits become `[Relevant memory …]` lines with id, kind, title, path and a 280-character snippet.
+to 6 hits become `[Relevant memory …]` lines with id, kind, title, path and the search snippet (about 220 characters).
 Ask Brain sessions also get a `[Recent sessions …]` block: the last 6 sessions with id, title, repo
 and age, so "what did we do last time?" can be answered with `relay-ctl session <id>`. With ADB off
 or failing, the brief uses the SQLite fallback.

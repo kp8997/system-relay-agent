@@ -127,7 +127,7 @@ import {
   SessionOutputsError,
   sessionOutputsDirFor
 } from "./sessionOutputs.js";
-import type { BrainNoteStatus, MemoryItemStatus } from "../shared/memory.js";
+import type { BrainNoteStatus, MemoryItemStatus, MemorySearchResponse } from "../shared/memory.js";
 import {
   generateBrainNoteId,
   serializeBrainNote,
@@ -373,7 +373,8 @@ import {
   MemoryMemoryIndex,
   NoopMemoryIndex,
   OracleMemoryIndex,
-  type MemoryIndex
+  type MemoryIndex,
+  type MemorySearchQuery
 } from "./adb/memoryIndex.js";
 import {
   listBrainNotesFromDisk,
@@ -1218,6 +1219,27 @@ function createRelayAppWithResolvedRuntime(
         : adbConfig.backend === "memory"
           ? new MemoryMemoryIndex()
           : new NoopMemoryIndex();
+  /** Plan 48: search ADB; when it is off or failing, answer from SQLite and keep the ADB state. */
+  const searchMemoryWithFallback = async (
+    query: MemorySearchQuery
+  ): Promise<MemorySearchResponse> => {
+    const fallback = (state: "off" | "degraded" | "stopped", degradedReason?: string) =>
+      searchLocalFallback(db, {
+        query: query.query,
+        scope: query.scope,
+        viewer: query.viewer,
+        excludeSessionId: query.excludeSessionId,
+        limit: query.limit,
+        state,
+        degradedReason,
+        uploadedDocsRoot: workspaceRoots.uploadedDocsRoot
+      });
+    if (!memoryIndex.enabled) {
+      return fallback(adbClient.state === "ok" ? "off" : adbClient.state);
+    }
+    const res = await memoryIndex.search(query);
+    return res.state === "ok" ? res : fallback(res.state, res.degradedReason);
+  };
   const historyStore: HistoryStore =
     providedHistoryStore !== undefined && providedHistoryStore !== null
       ? providedHistoryStore
@@ -4790,37 +4812,15 @@ function createRelayAppWithResolvedRuntime(
           },
           memory: {
             enabled: memoryIndex.enabled,
-            async search(params) {
-              // Plan 48 D1: one visibility rule, applied before ranking (ADB) or filtering (SQLite).
-              const localSearch = (
-                state: "off" | "degraded" | "stopped",
-                degradedReason?: string
-              ) =>
-                searchLocalFallback(db, {
-                  query: params.query,
-                  scope: params.scope,
-                  viewer: params.viewer,
-                  limit: params.limit,
-                  state,
-                  ...(degradedReason ? { degradedReason } : {})
-                });
-              if (!memoryIndex.enabled) {
-                return localSearch(adbClient.state === "ok" ? "off" : adbClient.state);
-              }
-              const res = await memoryIndex.search({
+            search: (params) =>
+              searchMemoryWithFallback({
                 query: params.query,
                 scope: params.scope,
                 viewer: params.viewer,
                 includeSuperseded: params.includeSuperseded,
                 includeArchived: false,
                 limit: params.limit
-              });
-              if (res.state !== "ok") {
-                // Same as the PWA's /api/memory/search: answer from SQLite, keep the ADB state.
-                return localSearch(res.state, res.degradedReason);
-              }
-              return res;
-            },
+              }),
             async getItem(rawId) {
               const found = loadBrainNoteRecord(db, workspaceRoots.uploadedDocsRoot, rawId);
               const resolvedId = found ? `brain:${found.docId}` : rawId;
@@ -5322,21 +5322,7 @@ function createRelayAppWithResolvedRuntime(
           session: detail.session,
           prompt: runtimePromptText,
           isFirstTurn: priorMessages.length === 0,
-          search: async (query) => {
-            const fallback = (state: "off" | "degraded" | "stopped", degradedReason?: string) =>
-              searchLocalFallback(db, {
-                query: query.query,
-                scope: query.scope,
-                ...(query.viewer ? { viewer: query.viewer } : {}),
-                ...(query.excludeSessionId ? { excludeSessionId: query.excludeSessionId } : {}),
-                limit: query.limit,
-                state,
-                ...(degradedReason ? { degradedReason } : {})
-              });
-            if (!memoryIndex.enabled) return fallback("off");
-            const res = await memoryIndex.search(query);
-            return res.state === "ok" ? res : fallback(res.state, res.degradedReason);
-          },
+          search: searchMemoryWithFallback,
           listRecentSessions: () =>
             db
               .listSessions({ nonEmptyOnly: true })

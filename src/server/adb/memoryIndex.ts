@@ -22,7 +22,12 @@ import { truncateUtf8 } from "./historyStore.js";
 import { applyAuthorityAndDiversity, lexicalCosineSimilarity } from "./dedup.js";
 import { buildOracleTextQuery, fuseHybridScores } from "./hybridSearch.js";
 import { chunkForEmbedding } from "./chunking.js";
-import { canViewMemoryItem, viewerSqlFilter, type MemoryViewer } from "../memoryVisibility.js";
+import {
+  canViewMemoryItem,
+  metadataRepos,
+  viewerSqlFilter,
+  type MemoryViewer
+} from "../memoryVisibility.js";
 
 /**
  * Plan 32: `MemoryIndex` port (`NoopMemoryIndex`, `MemoryMemoryIndex`, `OracleMemoryIndex`).
@@ -46,6 +51,8 @@ export interface MemorySearchQuery {
 
 /** How many nearest items each search leg ranks before authority and diversity rules. */
 const CANDIDATE_POOL = 60;
+/** hvx mode filters after ranking, so a restricted viewer needs a deeper pool. */
+const HVX_FILTERED_POOL = 300;
 
 export interface MemoryIndex {
   readonly enabled: boolean;
@@ -142,10 +149,9 @@ function itemMatchesFilter(
   if (!query.includeArchived && item.status === "archived") {
     return false;
   }
+  // PWA repo filter (the viewer check above is what limits sessions).
   if (query.repoName) {
-    const repos = Array.isArray(item.metadata.repos)
-      ? (item.metadata.repos as unknown[]).filter((v): v is string => typeof v === "string")
-      : [];
+    const repos = metadataRepos(item.metadata);
     const matchesRepo = item.repoName === query.repoName || repos.includes(query.repoName);
     const isGlobalBrain =
       Boolean(query.includeGlobalBrain) &&
@@ -897,7 +903,11 @@ export class OracleMemoryIndex implements MemoryIndex {
             search_text: this.prefixQueryText(trimmed),
             search_fusion: "RERANK",
             search_scorer: "WRRF",
-            return: { values: ["id", "score"], topN: CANDIDATE_POOL }
+            // hvx can't take the visibility SQL, so rank a deeper pool before the JS check.
+            return: {
+              values: ["id", "score"],
+              topN: query.viewer && query.viewer.kind !== "all" ? HVX_FILTERED_POOL : CANDIDATE_POOL
+            }
           });
           const hvxRes = await conn.execute<{ OUT_DOC?: string }>(
             `SELECT DBMS_HYBRID_VECTOR.SEARCH(JSON(:payload)) AS OUT_DOC FROM DUAL`,
@@ -1127,6 +1137,8 @@ export class OracleMemoryIndex implements MemoryIndex {
     const res = await this.search({
       query: `${input.title} ${input.content.slice(0, 800)}`,
       scope: "brain",
+      // Only real Brain notes: the duplicate guard offers "Update existing" on a match.
+      sourceKinds: ["brain_note"],
       includeSuperseded: false,
       limit: input.limit ?? 5
     });

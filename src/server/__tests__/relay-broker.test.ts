@@ -1096,7 +1096,7 @@ describe("relay broker Tier A reads & security boundaries", () => {
         promptAction,
         memory: {
           enabled: true,
-          search: async ({ allRepos }) => ({
+          search: async ({ viewer }) => ({
             state: "ok",
             hits: [
               {
@@ -1115,7 +1115,7 @@ describe("relay broker Tier A reads & security boundaries", () => {
                 createdAt: alphaNote.createdAt,
                 updatedAt: alphaNote.updatedAt
               },
-              ...(allRepos
+              ...(viewer.kind === "all"
                 ? [
                     {
                       id: betaNote.id,
@@ -1294,6 +1294,11 @@ describe("relay broker Tier A reads & security boundaries", () => {
       expect(
         (await broker.handle({ method: "GET", url: `/broker/sessions/${betaSession.id}/messages`, authorization: askAuth })).status
       ).toBe(200);
+      // ...but not another repo's verification jobs: those still need admin_read.
+      const job = db.createVerificationJob({ sessionId: betaSession.id, taskId: null, repoName: "beta", kind: "screenshots" });
+      expect(
+        (await broker.handle({ method: "GET", url: `/broker/verifications/${job.id}`, authorization: askAuth })).status
+      ).toBe(403);
       expect(promptAdminRead).not.toHaveBeenCalled();
     } finally {
       db.close();

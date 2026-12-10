@@ -46,7 +46,8 @@ New module `src/server/memoryVisibility.ts` defines a `MemoryViewer` and `canVie
 
 The Oracle query applies a SQL superset of this rule (`repo_name IS NULL OR repo_name = :repo OR
 session_id = :sid`) in both the vector and keyword legs, before `FETCH FIRST`. The exact rule then runs
-in JS. The candidate pool grows from 30 to 60. The broker, the in-memory index and the SQLite fallback
+in JS. The candidate pool grows from 30 to 60. The `hvx` index mode can't take extra SQL, so for a
+restricted viewer it ranks 300 candidates and filters them in JS. The broker, the in-memory index and the SQLite fallback
 all use the same function, so the four copies of the repo filter become one.
 
 ### D2. Ask Brain sessions get `memoryAccess: "all"`
@@ -61,7 +62,8 @@ in `plan` mode, and every write (`memory propose`, note edits) still asks.
 ### D3. A richer brief
 
 - The brief searches **all kinds** the viewer can see (Brain, documents, sessions, artifacts) and
-  drops hits from the current session. It returns up to 6 hits with 280-character snippets.
+  drops hits from the current session. It returns up to 6 hits with the search snippet (about 220
+  characters, capped at 280).
 - Ask Brain sessions (`memoryAccess: "all"`) get a brief on **every turn**, plus a "Recent sessions"
   block: the last 6 non-empty sessions with their id, title, repo and age. That lets the agent answer
   "what did we do last time?" with `relay-ctl session <id>`.

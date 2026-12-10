@@ -193,8 +193,6 @@ export interface RelayBrokerDeps {
       sessionId: string;
       query: string;
       scope: MemorySearchScope;
-      repoName: string | null;
-      allRepos: boolean;
       /** Plan 48 D1: what this caller may see; applied before ranking. */
       viewer: MemoryViewer;
       includeSuperseded: boolean;
@@ -425,10 +423,14 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
   }
 
   function memoryViewerFor(caller: CallerContext, allowAll: boolean): MemoryViewer {
-    if (caller.memoryAll || (allowAll && caller.adminGranted)) {
+    if (allowAll && caller.adminGranted) {
       return { kind: "all" };
     }
-    return viewerForSession({ id: caller.session.id, repoName: caller.repoName });
+    return viewerForSession({
+      id: caller.session.id,
+      repoName: caller.repoName,
+      memoryAccess: caller.session.memoryAccess
+    });
   }
 
   function canAccessMemoryItem(
@@ -512,10 +514,6 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
     ownerSessionId: string | null
   ): boolean {
     if (caller.adminGranted) {
-      return true;
-    }
-    if (caller.memoryAll && ownerSessionId !== null) {
-      // Ask Brain sessions read other sessions' history (not tasks, logs or verifications).
       return true;
     }
     if (caller.repoName !== null) {
@@ -772,7 +770,11 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
           message: "Session not found"
         });
       }
-      if (!canAccessRepoResource(caller, target.session.repoName, target.session.id)) {
+      // Plan 48 D2: Ask Brain sessions read other sessions' history (not tasks, logs or verifications).
+      if (
+        !caller.memoryAll &&
+        !canAccessRepoResource(caller, target.session.repoName, target.session.id)
+      ) {
         return respond(caller, action, 403, "repo_read", "denied", {
           error: "forbidden",
           message: "Session is outside this session's scope"
@@ -1183,8 +1185,6 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
         sessionId: caller.session.id,
         query: q,
         scope,
-        repoName: caller.repoName,
-        allRepos: caller.memoryAll || (all && caller.adminGranted),
         viewer: memoryViewerFor(caller, all),
         includeSuperseded,
         limit
