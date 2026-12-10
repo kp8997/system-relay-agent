@@ -1025,3 +1025,34 @@ describe("pickAgentSessionReopenMethod", () => {
     expect(pickAgentSessionReopenMethod({})).toBeNull();
   });
 });
+
+describe("post-turn wakeups and foreground wait instructions", () => {
+  it("instructs agents to wait synchronously in the foreground for CI and deploys", () => {
+    expect(RELAY_AGENT_INSTRUCTIONS).toContain("gh pr checks --watch");
+    expect(RELAY_AGENT_INSTRUCTIONS).toContain("gh run watch");
+    expect(RELAY_AGENT_INSTRUCTIONS).toContain("Do not launch a background watcher or timer and end your turn");
+  });
+
+  it("parses session_state_changed, state_update, and session_status updates", () => {
+    expect(
+      extractSessionUpdate({
+        update: { sessionUpdate: "session_state_changed", state: "idle" }
+      })
+    ).toEqual({ kind: "session_state", state: "idle" });
+    expect(
+      extractSessionUpdate({
+        update: { sessionUpdate: "state_update", state: "ready" }
+      })
+    ).toEqual({ kind: "session_state", state: "idle" });
+    expect(
+      extractSessionUpdate({
+        update: { sessionUpdate: "session_status", status: "completed" }
+      })
+    ).toEqual({ kind: "session_state", state: "idle" });
+    expect(
+      extractSessionUpdate({
+        update: { sessionUpdate: "session_state_changed", state: "working" }
+      })
+    ).toEqual({ kind: "session_state", state: "active" });
+  });
+});

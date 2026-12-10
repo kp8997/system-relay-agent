@@ -4,12 +4,14 @@ import {
   TurnCancelledError,
   type AcpCapabilitiesSnapshot,
   type AgentRuntime,
+  type AutonomousTurnAttach,
+  type AutonomousTurnHandler,
   type BuildAcpProcessSpec,
   type RunTurnInput,
   type RunTurnResult
 } from "./acpRuntime.js";
 
-const DEFAULT_WARM_IDLE_MS = 600_000;
+const DEFAULT_WARM_IDLE_MS = 1_800_000;
 const DEFAULT_MAX_WARM_SESSIONS = 4;
 
 export interface WarmAcpSessionPoolOptions {
@@ -21,6 +23,10 @@ export interface WarmAcpSessionPoolOptions {
   ) => ProviderMeta | null;
   getExtraFingerprint?: (providerId: string) => string;
   timeoutMs?: number;
+  turnMaxMs?: number;
+  quietNoticeMs?: number;
+  autonomousSettleMs?: number;
+  maxBackgroundHoldMs?: number;
   warmIdleMs?: number;
   maxWarmSessions?: number;
 }
@@ -94,10 +100,15 @@ export class WarmAcpSessionPool implements AgentRuntime {
   ) => ProviderMeta | null;
   private readonly getExtraFingerprint?: (providerId: string) => string;
   private readonly timeoutMs: number | undefined;
+  private readonly turnMaxMs: number | undefined;
+  private readonly quietNoticeMs: number | undefined;
+  private readonly autonomousSettleMs: number | undefined;
+  private readonly maxBackgroundHoldMs: number | undefined;
   private readonly warmIdleMs: number;
   private readonly maxWarmSessions: number;
   private readonly entries = new Map<string, PoolEntry>();
   private readonly lastSnapshots = new Map<string, AcpCapabilitiesSnapshot>();
+  private autonomousTurnHandler: AutonomousTurnHandler | null = null;
   private accessSeq = 0;
   private closing = false;
 
@@ -106,8 +117,16 @@ export class WarmAcpSessionPool implements AgentRuntime {
     this.extractProviderMeta = options.extractProviderMeta;
     this.getExtraFingerprint = options.getExtraFingerprint;
     this.timeoutMs = options.timeoutMs;
+    this.turnMaxMs = options.turnMaxMs;
+    this.quietNoticeMs = options.quietNoticeMs;
+    this.autonomousSettleMs = options.autonomousSettleMs;
+    this.maxBackgroundHoldMs = options.maxBackgroundHoldMs;
     this.warmIdleMs = Math.max(0, options.warmIdleMs ?? DEFAULT_WARM_IDLE_MS);
     this.maxWarmSessions = Math.max(1, options.maxWarmSessions ?? DEFAULT_MAX_WARM_SESSIONS);
+  }
+
+  onAutonomousTurn(handler: AutonomousTurnHandler | null): void {
+    this.autonomousTurnHandler = handler;
   }
 
   getPoolSize(): number {
@@ -148,20 +167,28 @@ export class WarmAcpSessionPool implements AgentRuntime {
 
   private async evictIdleToCapacity(maxAllowedEntries: number): Promise<void> {
     while (this.entries.size > maxAllowedEntries) {
-      let oldestIdle: PoolEntry | null = null;
+      let oldestPlainIdle: PoolEntry | null = null;
+      let oldestBackgroundIdle: PoolEntry | null = null;
       for (const candidate of this.entries.values()) {
         if (candidate.busy) {
           continue;
         }
-        if (!oldestIdle || candidate.lastUsedSeq < oldestIdle.lastUsedSeq) {
-          oldestIdle = candidate;
+        if (candidate.connection.hasOpenBackgroundWork()) {
+          if (!oldestBackgroundIdle || candidate.lastUsedSeq < oldestBackgroundIdle.lastUsedSeq) {
+            oldestBackgroundIdle = candidate;
+          }
+        } else {
+          if (!oldestPlainIdle || candidate.lastUsedSeq < oldestPlainIdle.lastUsedSeq) {
+            oldestPlainIdle = candidate;
+          }
         }
       }
-      if (!oldestIdle) {
+      const victim = oldestPlainIdle ?? oldestBackgroundIdle;
+      if (!victim) {
         // Never terminate sessions actively executing a turn.
         break;
       }
-      await this.disposeEntry(oldestIdle);
+      await this.disposeEntry(victim);
     }
   }
 
@@ -170,13 +197,77 @@ export class WarmAcpSessionPool implements AgentRuntime {
     if (this.closing || this.warmIdleMs <= 0) {
       return;
     }
+    const delayMs = entry.connection.hasOpenBackgroundWork()
+      ? Math.max(1, entry.connection.getRemainingBackgroundHoldMs())
+      : this.warmIdleMs;
     const timer = setTimeout(() => {
       if (this.entries.get(entry.sessionId) === entry && !entry.busy) {
         void this.disposeEntry(entry);
       }
-    }, this.warmIdleMs);
+    }, delayMs);
     timer.unref();
     entry.idleTimer = timer;
+  }
+
+  private handleAutonomousTurnRequest(entry: PoolEntry, attach: AutonomousTurnAttach): boolean {
+    if (
+      this.closing ||
+      entry.busy ||
+      !this.autonomousTurnHandler ||
+      this.entries.get(entry.sessionId) !== entry ||
+      !entry.connection.isAlive()
+    ) {
+      return false;
+    }
+
+    this.clearIdleTimer(entry);
+    entry.busy = true;
+    entry.lastUsedSeq = ++this.accessSeq;
+    entry.lastUsedAt = new Date().toISOString();
+
+    let attachCalled = false;
+    const wrappedAttach: AutonomousTurnAttach = async (handlers) => {
+      attachCalled = true;
+      try {
+        const result = await attach(handlers);
+        this.lastSnapshots.set(entry.providerId, entry.connection.getCapabilitiesSnapshot());
+        entry.turnCount += 1;
+        entry.busy = false;
+        entry.lastUsedSeq = ++this.accessSeq;
+        entry.lastUsedAt = new Date().toISOString();
+
+        if (this.closing || this.warmIdleMs === 0 || !entry.connection.isAlive()) {
+          await this.disposeEntry(entry);
+        } else {
+          if (this.entries.size > this.maxWarmSessions) {
+            await this.evictIdleToCapacity(this.maxWarmSessions);
+          }
+          if (this.entries.get(entry.sessionId) === entry && entry.connection.isAlive()) {
+            this.armIdleTimer(entry);
+          }
+        }
+        return result;
+      } catch (error) {
+        await this.disposeEntry(entry);
+        throw error;
+      }
+    };
+
+    let accepted = false;
+    try {
+      accepted = this.autonomousTurnHandler(entry.sessionId, wrappedAttach);
+    } catch {
+      accepted = false;
+    }
+
+    if (!accepted || !attachCalled) {
+      entry.busy = false;
+      if (!this.closing && this.entries.get(entry.sessionId) === entry && entry.connection.isAlive()) {
+        this.armIdleTimer(entry);
+      }
+      return false;
+    }
+    return true;
   }
 
   async runTurn(input: RunTurnInput): Promise<RunTurnResult> {
@@ -229,6 +320,7 @@ export class WarmAcpSessionPool implements AgentRuntime {
       });
 
       const extractMeta = this.extractProviderMeta;
+      const entryRef: { current?: PoolEntry } = {};
       const connection = new LiveAcpConnection({
         spec,
         providerId,
@@ -244,7 +336,19 @@ export class WarmAcpSessionPool implements AgentRuntime {
         extractProviderMeta: extractMeta
           ? (initRes, newSessionRes) => extractMeta(providerId, initRes, newSessionRes)
           : undefined,
-        timeoutMs: this.timeoutMs
+        timeoutMs: this.timeoutMs,
+        turnMaxMs: this.turnMaxMs,
+        quietNoticeMs: this.quietNoticeMs,
+        autonomousSettleMs: this.autonomousSettleMs,
+        maxBackgroundHoldMs: this.maxBackgroundHoldMs,
+        onAutonomousTurnRequest: (attach) =>
+          entryRef.current ? this.handleAutonomousTurnRequest(entryRef.current, attach) : false,
+        onBackgroundWorkChange: () => {
+          const current = entryRef.current;
+          if (current && !this.closing && this.entries.get(input.sessionId) === current && !current.busy) {
+            this.armIdleTimer(current);
+          }
+        }
       });
 
       const now = new Date().toISOString();
@@ -260,6 +364,7 @@ export class WarmAcpSessionPool implements AgentRuntime {
         lastUsedAt: now,
         idleTimer: null
       };
+      entryRef.current = createdEntry;
 
       connection.onUnexpectedClose(() => {
         if (this.entries.get(input.sessionId) === createdEntry && !createdEntry.busy) {

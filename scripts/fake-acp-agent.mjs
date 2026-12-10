@@ -1,6 +1,7 @@
 import path from "node:path";
 import process from "node:process";
 import readline from "node:readline";
+import { setTimeout } from "node:timers";
 import { setTimeout as delay } from "node:timers/promises";
 
 let activeSessionId = "fake-acp-session-1";
@@ -901,6 +902,26 @@ async function handleMessage(msg) {
       }
     }
 
+    if (currentPromptText.includes("[POST_TURN_BACKGROUND_HOLD]")) {
+      emitSessionUpdate(targetSessionId, {
+        sessionUpdate: "subagent_update",
+        id: "bg-watch-1",
+        title: "CI Watcher",
+        typeName: "command",
+        status: "running"
+      });
+    }
+
+    if (currentPromptText.includes("[POST_TURN_LEAKED_BACKGROUND]")) {
+      emitSessionUpdate(targetSessionId, {
+        sessionUpdate: "subagent_update",
+        id: "bg-leaked-1",
+        title: "Leaked Watcher",
+        typeName: "command",
+        status: "running"
+      });
+    }
+
     if (currentPromptText.includes("[POOL_INFO]")) {
       extraChunks.push(
         `POOL_INFO(pid=${process.pid},inits=${initializeCount},news=${sessionNewCount},turns=${promptCount},mode=${sessionMode},sessionId=${targetSessionId}) `
@@ -981,6 +1002,112 @@ async function handleMessage(msg) {
         }
       }
     });
+
+    if (currentPromptText.includes("[POST_TURN_WAKEUP]")) {
+      setTimeout(() => {
+        if (turnCancelled) {
+          return;
+        }
+        emitThoughtChunk(targetSessionId, "CI passed, checking merge status... ");
+        emitToolCall(targetSessionId, {
+          sessionUpdate: "tool_call",
+          callId: "auto-tc-1",
+          title: "Check CI status",
+          status: "in_progress",
+          detail: "gh pr checks"
+        });
+        setTimeout(() => {
+          if (turnCancelled) {
+            return;
+          }
+          emitToolCall(targetSessionId, {
+            sessionUpdate: "tool_call_update",
+            callId: "auto-tc-1",
+            title: "Check CI status",
+            status: "completed",
+            detail: "gh pr checks"
+          });
+          emitTextChunk(targetSessionId, "Autonomous wakeup: CI passed and merged.");
+          if (currentPromptText.includes("[POST_TURN_WAKEUP_IDLE]")) {
+            emitSessionUpdate(targetSessionId, {
+              sessionUpdate: "session_state_changed",
+              state: "idle"
+            });
+          }
+        }, 15);
+      }, 40);
+    } else if (currentPromptText.includes("[POST_TURN_WAKEUP_IDLE]")) {
+      setTimeout(() => {
+        if (turnCancelled) {
+          return;
+        }
+        emitTextChunk(targetSessionId, "Autonomous wakeup: CI passed and merged.");
+        emitSessionUpdate(targetSessionId, {
+          sessionUpdate: "session_state_changed",
+          state: "idle"
+        });
+      }, 40);
+    }
+
+    if (currentPromptText.includes("[POST_TURN_WAKEUP_WITH_APPROVAL]")) {
+      setTimeout(() => {
+        if (turnCancelled) {
+          return;
+        }
+        void sendClientRequest("session/request_permission", {
+          sessionId: targetSessionId,
+          toolCall: {
+            toolCallId: "perm-auto-merge-1",
+            toolName: "run_command",
+            kind: "execute",
+            title: "gh pr merge 212 --squash",
+            rawInput: { command: "gh pr merge 212 --squash" }
+          },
+          options: DEFAULT_PERMISSION_OPTIONS
+        }).then(
+          (res) => {
+            if (turnCancelled) {
+              return;
+            }
+            emitTextChunk(targetSessionId, `AutonomousMerge=${formatPermissionOutcome(res)}`);
+          },
+          () => {}
+        );
+      }, 40);
+    }
+
+    if (currentPromptText.includes("[POST_TURN_BACKGROUND_HOLD]")) {
+      setTimeout(() => {
+        if (turnCancelled) {
+          return;
+        }
+        emitSessionUpdate(targetSessionId, {
+          sessionUpdate: "subagent_update",
+          id: "bg-watch-1",
+          title: "CI Watcher",
+          typeName: "command",
+          status: "completed"
+        });
+        emitTextChunk(targetSessionId, "Background watch completed!");
+      }, 180);
+    }
+
+    if (currentPromptText.includes("[POST_TURN_TRAILING_METADATA]")) {
+      setTimeout(() => {
+        if (turnCancelled) {
+          return;
+        }
+        emitSessionUpdate(targetSessionId, {
+          sessionUpdate: "usage_update",
+          used: contextUsed,
+          size: CONTEXT_WINDOW_SIZE
+        });
+        emitSessionUpdate(targetSessionId, {
+          sessionUpdate: "session_info_update",
+          title: "Trailing Metadata Only"
+        });
+      }, 30);
+    }
   }
 }
 

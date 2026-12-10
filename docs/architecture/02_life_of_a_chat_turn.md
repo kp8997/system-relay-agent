@@ -9,8 +9,9 @@ flow:
    to the `events` table first, then published. The row's `id` is the cursor: the stream replays from
    it, and the PWA saves it, so a phone that slept or switched networks picks up exactly where it
    left off.
-3. **The sandbox stays warm.** A session's sandbox and agent process survive between turns (10
-   minutes idle, up to 4 sessions), so only the first turn pays the start-up cost.
+3. **The sandbox stays warm.** A session's sandbox and agent process survive between turns (30
+   minutes idle, paused while post-turn background work is open, up to 4 sessions), so only the
+   first turn pays the start-up cost.
 
 ## The happy path
 
@@ -109,6 +110,18 @@ stateDiagram-v2
 - **Crash.** On boot, the relay looks for turns from the last hour that started but never ended. It
   keeps the text they had streamed, marks them cancelled, and asks the agent to continue, only once.
 
+## Post-turn wakeups
+
+Agents are instructed to wait synchronously inside the active turn when waiting on CI or deploys
+(for example `gh pr checks --watch`), so the active turn stays protected up to the turn limit and
+auto-resumes if the relay restarts during a deploy.
+
+If an agent still ends its turn and later sends unsolicited `session/update` frames or
+permission/question requests while its sandbox is still warm, the relay opens an autonomous
+follow-up turn (`stopReason: "autonomous"`): it streams events to the UI, pauses idle eviction
+while explicit background work remains open (bounded by `RELAY_ACP_BACKGROUND_HOLD_MAX_MS`), handles
+approvals and questions, saves the reply, sends push notifications, and drains queued messages.
+
 ## Where in the code
 
 - Send, queue, approve, answer, cancel routes and the turn itself: `src/server/app.ts`
@@ -122,4 +135,5 @@ stateDiagram-v2
 Previous: [Overview](01_overview.md). History: [interactive ACP and resilience](../../ai_plan/04_phase2_interactive_acp_and_resilience_spec.md),
 [resume and graceful deploys](../../ai_plan/20_agent_session_resume_drain_and_cleanup.md),
 [crash recovery](../../ai_plan/26_storage_isolation_and_crash_recovery.md),
-[message queue](../../ai_plan/35_message_queue.md).
+[message queue](../../ai_plan/35_message_queue.md),
+[post-turn wakeups and warm TTL](../../ai_plan/49_post_turn_wakeups_and_warm_ttl.md).

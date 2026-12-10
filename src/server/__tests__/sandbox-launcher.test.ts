@@ -478,7 +478,7 @@ describe("Docker Sandbox Launcher", () => {
       memoryLimit: "4g",
       cpus: "2",
       pidsLimit: 1024,
-      warmIdleMs: 600_000,
+      warmIdleMs: 1_800_000,
       maxWarmSessions: 4
     });
 

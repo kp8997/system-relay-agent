@@ -53,7 +53,7 @@ flowchart LR
 | **relay** | The brain. Serves the PWA and `/api/*`, stores sessions and the event log in SQLite, starts and talks to agent sandboxes, streams events to the PWA over SSE, and holds every credential the agent must not see (GitHub PAT, Drive, push keys, backups). Runs as `1001:1001` with access to the Docker socket. |
 | **relay-proxy** | The only way out to the internet for sandboxes. Allows ports 80/443 to allowlisted hostnames, refuses raw IPs and anything that resolves to a private, loopback, Tailscale or metadata address. For a host not on the list, it asks the relay, which asks you. |
 | **relay-speech** | Speech-to-text for voice input: whisper.cpp's server with the multilingual `small` model. It listens on a Unix socket in the `system-relay-speech` volume, shared only with the relay. No network (`network_mode: none`), read-only, no capabilities, 1 GB memory, up to 3 CPUs. See [plan 46](../../ai_plan/46_voice_input.md). |
-| **agent sandbox** | One container per chat session, started by the relay with `docker run --rm -i`. Read-only root, all capabilities dropped, 4 GB / 2 CPU / 1024 pids, a 1 GB `/tmp`, no Docker socket, and only the internal network. Sessions stay warm for 10 minutes after the last turn (max 4 at once, least recently used is stopped first). |
+| **agent sandbox** | One container per chat session, started by the relay with `docker run --rm -i`. Read-only root, all capabilities dropped, 4 GB / 2 CPU / 1024 pids, a 1 GB `/tmp`, no Docker socket, and only the internal network. Sessions stay warm for 30 minutes after the last turn (paused while post-turn background work is open; max 4 at once, least recently used is stopped first). |
 
 ## Agents
 
