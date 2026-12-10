@@ -376,6 +376,48 @@ export function registerAdbRoutes({
     return c.json({ notes });
   });
 
+  // ---- Plan 48 D5: library notes included in the Brain --------------------------------------
+
+  app.get("/api/memory/brain-documents", (c) => {
+    c.header("Cache-Control", "no-store");
+    return c.json({ documents: db.listBrainDocuments() });
+  });
+
+  const setInBrain = async (docId: string, inBrain: boolean) => {
+    const stored = db.getDocumentById(docId);
+    if (!stored) {
+      return { status: 404 as const, body: { error: "not_found", message: "Document not found" } };
+    }
+    const doc = stored.document;
+    if (doc.zone !== "notes" || isBrainNotePath(doc.relativePath)) {
+      return {
+        status: 400 as const,
+        body: {
+          error: "invalid_document",
+          message: isBrainNotePath(doc.relativePath)
+            ? "This is already a Brain note"
+            : "Only library notes can be added to the Brain"
+        }
+      };
+    }
+    const updated = db.setDocumentInBrain(docId, inBrain);
+    // Re-index now so Ask Brain sees the change on the next question. Best effort.
+    await indexDocumentIntoMemory(indexerCtx, docId).catch((error: unknown) => {
+      console.warn("[adb] brain document index failed:", error instanceof Error ? error.message : error);
+    });
+    return { status: 200 as const, body: { document: updated } };
+  };
+
+  app.put("/api/memory/brain-documents/:docId", async (c) => {
+    const res = await setInBrain(decodeURIComponent(c.req.param("docId")), true);
+    return c.json(res.body, res.status);
+  });
+
+  app.delete("/api/memory/brain-documents/:docId", async (c) => {
+    const res = await setInBrain(decodeURIComponent(c.req.param("docId")), false);
+    return c.json(res.body, res.status);
+  });
+
   app.get("/api/memory/brain/:id", (c) => {
     const targetId = decodeURIComponent(c.req.param("id"));
     const found = loadBrainNoteRecord(db, uploadedDocsRoot, targetId);

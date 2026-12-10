@@ -1096,7 +1096,7 @@ describe("relay broker Tier A reads & security boundaries", () => {
         promptAction,
         memory: {
           enabled: true,
-          search: async ({ allRepos }) => ({
+          search: async ({ viewer }) => ({
             state: "ok",
             hits: [
               {
@@ -1115,7 +1115,7 @@ describe("relay broker Tier A reads & security boundaries", () => {
                 createdAt: alphaNote.createdAt,
                 updatedAt: alphaNote.updatedAt
               },
-              ...(allRepos
+              ...(viewer.kind === "all"
                 ? [
                     {
                       id: betaNote.id,
@@ -1215,6 +1215,91 @@ describe("relay broker Tier A reads & security boundaries", () => {
       expect(proposeBrainNote).toHaveBeenCalledWith(
         expect.objectContaining({ content: "Body with [REDACTED]" })
       );
+    } finally {
+      db.close();
+    }
+  });
+  it("gives Ask Brain sessions memory and session reads across repos without admin_read (plan 48)", async () => {
+    const db = createDatabase(":memory:");
+    try {
+      const askBrain = db.createSession({ repoName: null, title: "Ask Brain", memoryAccess: "all" });
+      const repoSession = db.createSession({ repoName: "alpha", title: "Alpha work" });
+      const betaSession = db.createSession({ repoName: "beta", title: "Beta work" });
+      db.addMessage({ sessionId: betaSession.id, role: "user", content: "Beta history" });
+      const promptAdminRead = vi.fn(async () => "deny" as const);
+      const viewers: unknown[] = [];
+      const betaMessage = {
+        id: "msg:beta-1",
+        sourceKind: "session_message" as const,
+        authorityTier: 1 as const,
+        status: "active" as const,
+        sourceGroupKey: `session:${betaSession.id}`,
+        repoName: "beta",
+        sessionId: betaSession.id,
+        messageId: "beta-1",
+        filePath: null,
+        title: "Beta work (User)",
+        content: "Beta history",
+        contentSha256: "sha-beta",
+        metadata: {},
+        createdAt: "2026-12-10T00:00:00Z",
+        updatedAt: "2026-12-10T00:00:00Z"
+      };
+      const libraryDoc = {
+        ...betaMessage,
+        id: "doc:cv",
+        sourceKind: "document" as const,
+        authorityTier: 2 as const,
+        sourceGroupKey: "doc:cv",
+        repoName: null,
+        sessionId: null,
+        messageId: null,
+        filePath: "notes/cv.pdf",
+        title: "CV"
+      };
+      const identity = createBrokerIdentity("secret-ask-brain");
+      const broker = createRelayBroker({
+        identity,
+        db,
+        redactor: createSecretRedactor({ secretValues: [] }),
+        promptAdminRead,
+        memory: {
+          enabled: true,
+          search: async ({ viewer }) => {
+            viewers.push(viewer);
+            return { state: "ok", hits: [] };
+          },
+          getItem: async (id) => (id === betaMessage.id ? betaMessage : id === libraryDoc.id ? libraryDoc : null),
+          getRelated: async () => ({ state: "ok", item: null, related: [] }),
+          findSimilarBrainNotes: async () => ({ state: "ok", matches: [] }),
+          proposeBrainNote: vi.fn()
+        }
+      });
+      const askAuth = `Bearer ${identity.bearerFor(askBrain.id)}`;
+      const repoAuth = `Bearer ${identity.bearerFor(repoSession.id)}`;
+
+      expect((await broker.handle({ method: "GET", url: "/broker/memory/search?q=x", authorization: askAuth })).status).toBe(200);
+      expect((await broker.handle({ method: "GET", url: "/broker/memory/search?q=x", authorization: repoAuth })).status).toBe(200);
+      expect(viewers).toEqual([
+        { kind: "all" },
+        { kind: "repo", repoName: "alpha", sessionId: repoSession.id }
+      ]);
+
+      // Ask Brain reads another repo's message and session; a repo session can't, but sees library docs.
+      expect((await broker.handle({ method: "GET", url: `/broker/memory/items/${betaMessage.id}`, authorization: askAuth })).status).toBe(200);
+      expect((await broker.handle({ method: "GET", url: `/broker/memory/items/${betaMessage.id}`, authorization: repoAuth })).status).toBe(403);
+      expect((await broker.handle({ method: "GET", url: `/broker/memory/items/${libraryDoc.id}`, authorization: repoAuth })).status).toBe(200);
+      const sessions = await broker.handle({ method: "GET", url: "/broker/sessions", authorization: askAuth });
+      expect((sessions.body as { sessions: Array<{ id: string }> }).sessions.map((x) => x.id)).toContain(betaSession.id);
+      expect(
+        (await broker.handle({ method: "GET", url: `/broker/sessions/${betaSession.id}/messages`, authorization: askAuth })).status
+      ).toBe(200);
+      // ...but not another repo's verification jobs: those still need admin_read.
+      const job = db.createVerificationJob({ sessionId: betaSession.id, taskId: null, repoName: "beta", kind: "screenshots" });
+      expect(
+        (await broker.handle({ method: "GET", url: `/broker/verifications/${job.id}`, authorization: askAuth })).status
+      ).toBe(403);
+      expect(promptAdminRead).not.toHaveBeenCalled();
     } finally {
       db.close();
     }

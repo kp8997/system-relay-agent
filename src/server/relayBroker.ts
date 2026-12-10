@@ -32,6 +32,7 @@ import {
   type DockerLogReadResult
 } from "./dockerLogs.js";
 import type { SecretRedactor } from "./redactor.js";
+import { canViewMemoryItem, viewerForSession, type MemoryViewer } from "./memoryVisibility.js";
 
 /**
  * Plan 28: brokered relay diagnostics and safe repo actions over a dedicated Unix socket.
@@ -192,8 +193,8 @@ export interface RelayBrokerDeps {
       sessionId: string;
       query: string;
       scope: MemorySearchScope;
-      repoName: string | null;
-      allRepos: boolean;
+      /** Plan 48 D1: what this caller may see; applied before ranking. */
+      viewer: MemoryViewer;
       includeSuperseded: boolean;
       limit: number;
     }): Promise<MemorySearchResponse>;
@@ -237,6 +238,8 @@ interface CallerContext {
   session: SessionRecord;
   repoName: string | null;
   adminGranted: boolean;
+  /** Plan 48 D2: an Ask Brain session — reads memory and sessions across every repository. */
+  memoryAll: boolean;
 }
 
 function clampLimit(raw: string | null, defaultValue: number, max = 100): number {
@@ -419,29 +422,23 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
     }
   }
 
+  function memoryViewerFor(caller: CallerContext, allowAll: boolean): MemoryViewer {
+    if (allowAll && caller.adminGranted) {
+      return { kind: "all" };
+    }
+    return viewerForSession({
+      id: caller.session.id,
+      repoName: caller.repoName,
+      memoryAccess: caller.session.memoryAccess
+    });
+  }
+
   function canAccessMemoryItem(
     caller: CallerContext,
     item: MemoryItemRecord,
     allowAll: boolean
   ): boolean {
-    if (allowAll && caller.adminGranted) {
-      return true;
-    }
-    if (item.sessionId !== null && item.sessionId === caller.session.id) {
-      return true;
-    }
-    const metaRepos = Array.isArray(item.metadata?.repos)
-      ? (item.metadata.repos as unknown[]).filter((v): v is string => typeof v === "string")
-      : [];
-    const isGlobalBrain =
-      item.sourceKind === "brain_note" && item.repoName === null && metaRepos.length === 0;
-    if (isGlobalBrain) {
-      return true;
-    }
-    if (caller.repoName !== null) {
-      return item.repoName === caller.repoName || metaRepos.includes(caller.repoName);
-    }
-    return false;
+    return canViewMemoryItem(memoryViewerFor(caller, allowAll), item);
   }
 
   function hasStoredAdminRead(sessionId: string, repoName: string | null): boolean {
@@ -748,7 +745,7 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
       const sessions = deps.db
         .listSessions()
         .filter((s) => {
-          if (all) return true;
+          if (all || caller.memoryAll) return true;
           if (caller.repoName !== null) return s.repoName === caller.repoName;
           return s.id === caller.session.id;
         })
@@ -773,7 +770,11 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
           message: "Session not found"
         });
       }
-      if (!canAccessRepoResource(caller, target.session.repoName, target.session.id)) {
+      // Plan 48 D2: Ask Brain sessions read other sessions' history (not tasks, logs or verifications).
+      if (
+        !caller.memoryAll &&
+        !canAccessRepoResource(caller, target.session.repoName, target.session.id)
+      ) {
         return respond(caller, action, 403, "repo_read", "denied", {
           error: "forbidden",
           message: "Session is outside this session's scope"
@@ -1158,7 +1159,7 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
           message: "Memory search service is unavailable"
         });
       }
-      const all = url.searchParams.get("all") === "1";
+      const all = url.searchParams.get("all") === "1" && !caller.memoryAll;
       if (all) {
         const granted = await ensureAdminRead(
           caller,
@@ -1184,8 +1185,7 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
         sessionId: caller.session.id,
         query: q,
         scope,
-        repoName: caller.repoName,
-        allRepos: all && caller.adminGranted,
+        viewer: memoryViewerFor(caller, all),
         includeSuperseded,
         limit
       });
@@ -1447,7 +1447,12 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
         };
       }
       return await routeRequest(
-        { session: detail.session, repoName: callerRepo, adminGranted },
+        {
+          session: detail.session,
+          repoName: callerRepo,
+          adminGranted,
+          memoryAll: detail.session.memoryAccess === "all"
+        },
         request.method.toUpperCase(),
         url,
         request.body

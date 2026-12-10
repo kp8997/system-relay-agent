@@ -311,6 +311,8 @@ export interface SessionRecord {
   autonomy?: SessionAutonomy;
   /** Plan 32: opt-in turn-1 Second Brain memory briefing. */
   autoBrief?: boolean;
+  /** Plan 48: `all` for Ask Brain sessions: memory reads across every repository. */
+  memoryAccess?: "repo" | "all";
 }
 
 /** What deleting a session frees: shown in the delete confirmation. */
@@ -847,6 +849,8 @@ export interface CreateSessionRequest {
   effort?: ReasoningEffort | null;
   title?: string;
   autoBrief?: boolean;
+  /** Plan 48: `all` starts an Ask Brain session that reads memory across every repository. */
+  memoryAccess?: "repo" | "all";
 }
 
 export interface CreateSessionResponse {
@@ -1180,6 +1184,8 @@ export interface DocumentRecord {
   sha256: string;
   extractionStatus: DocumentExtractionStatus;
   archivedAt?: string | null;
+  /** Plan 48: set when this library note is included in the Brain. */
+  inBrainAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }

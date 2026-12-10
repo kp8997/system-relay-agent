@@ -108,6 +108,8 @@ export interface CreateSessionInput {
   origin?: "manual" | "auto";
   taskId?: string | null;
   autoBrief?: boolean;
+  /** Plan 48 D2: `all` only for Ask Brain sessions the user starts from the Brain tab. */
+  memoryAccess?: "repo" | "all";
 }
 
 export interface UpsertPushSubscriptionInput {
@@ -512,6 +514,9 @@ export interface RelayDatabase {
     options?: { zone?: DocumentZone; archived?: DocumentArchiveFilter; limit?: number }
   ): DocumentSearchItem[];
   setDocumentArchived(id: string, archived: boolean): DocumentRecord | null;
+  /** Plan 48 D5: include (or stop including) a library note in the Brain. */
+  setDocumentInBrain(id: string, inBrain: boolean): DocumentRecord | null;
+  listBrainDocuments(): DocumentSearchItem[];
   deleteDocument(id: string): DocumentRecord | null;
   getTotalDocumentBytes(): number;
   recordTurnUsage(input: RecordTurnUsageInput): TurnUsageRecord;
@@ -543,6 +548,7 @@ interface SessionRow {
   task_id?: string | null;
   autonomy?: string | null;
   auto_brief?: number | null;
+  memory_access?: string | null;
 }
 
 interface TurnUsageRow {
@@ -636,6 +642,7 @@ interface DocumentRow {
   extraction_status: DocumentExtractionStatus;
   brain_kind?: BrainNoteKind | null;
   brain_status?: BrainNoteStatus | null;
+  in_brain_at?: string | null;
   archived_at: string | null;
   created_at: string;
   updated_at: string;
@@ -1296,7 +1303,8 @@ function mapSessionRow(row: SessionRow): SessionRecord {
     origin: row.origin === "auto" ? "auto" : "manual",
     taskId: row.task_id ?? null,
     autonomy: row.autonomy === "auto" || row.autonomy === "full" ? row.autonomy : "ask",
-    autoBrief: row.auto_brief === 1
+    autoBrief: row.auto_brief === 1,
+    ...(row.memory_access === "all" ? { memoryAccess: "all" as const } : {})
   };
 }
 
@@ -1383,6 +1391,7 @@ function mapDocumentRow(row: DocumentRow): DocumentRecord {
     sha256: row.sha256,
     extractionStatus: row.extraction_status,
     archivedAt: row.archived_at ?? null,
+    ...(row.in_brain_at ? { inBrainAt: row.in_brain_at } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
@@ -2237,6 +2246,10 @@ function ensurePlan32Columns(db: Database.Database): void {
     addIfMissing("git_action_audit", "exported_at", "TEXT");
     addIfMissing("documents", "brain_kind", "TEXT");
     addIfMissing("documents", "brain_status", "TEXT");
+    // Plan 48 D5: a library note included in the Brain (indexed as authority tier 3).
+    addIfMissing("documents", "in_brain_at", "TEXT");
+    // Plan 48 D2: `all` lets an Ask Brain session read memory across every repository.
+    addIfMissing("sessions", "memory_access", "TEXT NOT NULL DEFAULT 'repo'");
   });
   upgrade();
 }
@@ -2441,26 +2454,26 @@ export function createDatabase(dbPath: string): RelayDatabase {
   const insertSessionStmt = db.prepare(`
     INSERT INTO sessions (
       id, repo_name, attached_resources_json, provider_id, acp_config_json,
-      mode, model, effort, title, created_at, updated_at, origin, task_id, auto_brief, activity_seq
+      mode, model, effort, title, created_at, updated_at, origin, task_id, auto_brief, memory_access, activity_seq
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(activity_seq) FROM sessions), 0) + 1)
   `);
   const listSessionsStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy, auto_brief
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy, auto_brief, memory_access
     FROM sessions
     ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC, activity_seq DESC
   `);
   const listNonEmptySessionsStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy, auto_brief
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy, auto_brief, memory_access
     FROM sessions s
     WHERE EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)
     ORDER BY (pinned_at IS NULL) ASC, pinned_at DESC, updated_at DESC, activity_seq DESC
   `);
   const getSessionStmt = db.prepare(`
     SELECT id, repo_name, attached_resources_json, provider_id, acp_config_json,
-           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy, auto_brief
+           mode, model, effort, title, created_at, updated_at, pinned_at, origin, task_id, autonomy, auto_brief, memory_access
     FROM sessions
     WHERE id = ?
   `);
@@ -3077,13 +3090,13 @@ export function createDatabase(dbPath: string): RelayDatabase {
 
   const getDocumentByIdStmt = db.prepare(`
     SELECT id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
-           extracted_text, extraction_status, brain_kind, brain_status, archived_at, created_at, updated_at
+           extracted_text, extraction_status, brain_kind, brain_status, in_brain_at, archived_at, created_at, updated_at
     FROM documents
     WHERE id = ?
   `);
   const getDocumentByPathStmt = db.prepare(`
     SELECT id, zone, relative_path, title, filename, mime_type, extension, size_bytes, sha256,
-           extracted_text, extraction_status, brain_kind, brain_status, archived_at, created_at, updated_at
+           extracted_text, extraction_status, brain_kind, brain_status, in_brain_at, archived_at, created_at, updated_at
     FROM documents
     WHERE relative_path = ?
   `);
@@ -3119,7 +3132,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
   `);
   const DOCUMENT_WITH_TASK_SELECT = `
     d.id, d.zone, d.relative_path, d.title, d.filename, d.mime_type, d.extension, d.size_bytes,
-    d.sha256, d.extracted_text, d.extraction_status, d.brain_kind, d.brain_status, d.archived_at, d.created_at, d.updated_at,
+    d.sha256, d.extracted_text, d.extraction_status, d.brain_kind, d.brain_status, d.in_brain_at, d.archived_at, d.created_at, d.updated_at,
     t.id AS task_id, t.state AS task_state, t.auto_run AS task_auto_run, t.repo AS task_repo,
     t.agent AS task_agent, t.model AS task_model, t.labels_json AS task_labels_json,
     t.attempts AS task_attempts, t.last_error AS task_last_error,
@@ -3751,6 +3764,7 @@ export function createDatabase(dbPath: string): RelayDatabase {
           : deriveDefaultSessionTitle(repoName, attachedResources);
 
       const autoBrief = Boolean(input.autoBrief);
+      const memoryAccess = input.memoryAccess === "all" ? "all" : "repo";
       insertSessionStmt.run(
         id,
         repoName,
@@ -3765,7 +3779,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
         now,
         input.origin === "auto" ? "auto" : "manual",
         input.taskId ?? null,
-        autoBrief ? 1 : 0
+        autoBrief ? 1 : 0,
+        memoryAccess
       );
 
       return {
@@ -3784,7 +3799,8 @@ export function createDatabase(dbPath: string): RelayDatabase {
         origin: input.origin === "auto" ? "auto" : "manual",
         taskId: input.taskId ?? null,
         autonomy: "ask",
-        autoBrief
+        autoBrief,
+        ...(memoryAccess === "all" ? { memoryAccess } : {})
       };
     },
     updateSession(sessionId: string, input: UpdateSessionInput): SessionRecord | null {
@@ -4941,6 +4957,32 @@ export function createDatabase(dbPath: string): RelayDatabase {
               brainStatus: row.brain_status ?? "active"
             }
           : {})
+      }));
+    },
+    setDocumentInBrain(id: string, inBrain: boolean): DocumentRecord | null {
+      const existing = getDocumentByIdStmt.get(id) as DocumentRow | undefined;
+      if (!existing) {
+        return null;
+      }
+      const next = inBrain ? (existing.in_brain_at ?? new Date().toISOString()) : null;
+      db.prepare("UPDATE documents SET in_brain_at = ? WHERE id = ?").run(next, id);
+      return mapDocumentRow({ ...existing, in_brain_at: next });
+    },
+    listBrainDocuments(): DocumentSearchItem[] {
+      const rows = db
+        .prepare(
+          `SELECT ${DOCUMENT_WITH_TASK_SELECT}
+           FROM documents d
+           LEFT JOIN tasks t ON t.path = d.relative_path
+           WHERE d.in_brain_at IS NOT NULL AND d.archived_at IS NULL
+           ORDER BY d.in_brain_at DESC`
+        )
+        .all() as DocumentWithTaskRow[];
+      return rows.map((row) => ({
+        ...mapDocumentRow(row),
+        snippet: buildDocumentSnippet(row.extracted_text),
+        rank: null,
+        task: mapDocumentTaskSummary(row)
       }));
     },
     setDocumentArchived(id: string, archived: boolean): DocumentRecord | null {

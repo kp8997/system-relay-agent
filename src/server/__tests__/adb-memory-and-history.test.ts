@@ -470,7 +470,7 @@ describe("Plan 32 HTTP API, FTS fallback, supersede workflow & autoBrief injecti
       expect(prdContent).toContain("auto_brief: true");
       expect(parsePrd(prdContent).fields.autoBrief).toBe(true);
 
-      // 6. Auto-brief session turn 1 receives [Relevant Second Brain notes] while DB stores clean prompt
+      // 6. Auto-brief session turn 1 receives [Relevant memory] while DB stores clean prompt
       const sessRes = await handle.app.request("/api/sessions", {
         method: "POST",
         headers: { ...authHeaders, "Content-Type": "application/json" },
@@ -491,7 +491,7 @@ describe("Plan 32 HTTP API, FTS fallback, supersede workflow & autoBrief injecti
       });
       expect(sendRes.status).toBe(202);
       await vi.waitFor(() => expect(capturedPrompts.length).toBeGreaterThanOrEqual(1));
-      expect(capturedPrompts[0]).toContain("[Relevant Second Brain notes");
+      expect(capturedPrompts[0]).toContain("[Relevant memory");
       expect(capturedPrompts[0]).toContain("Oracle ADB 23ai Thin Mode Setup (Updated)");
 
       // Turn 2 does NOT repeat turn-1 auto-brief
@@ -661,9 +661,17 @@ describe("OracleMemoryIndex upsert binds", () => {
     expect(merge.binds.content).toEqual({ val: expect.stringContaining("Long assistant reply."), type: CLOB });
     expect(Buffer.byteLength(merge.binds.title as string, "utf8")).toBeLessThanOrEqual(512);
 
-    const chunk = calls.find((c) => /INSERT INTO memory_chunks/.test(c.sql))!;
-    expect(chunk.binds.content).toEqual({ val: longContent, type: CLOB });
-    expect(Buffer.byteLength(chunk.binds.embedInput as string, "utf8")).toBeLessThanOrEqual(4000);
+    // Plan 48 D4: a long item is embedded as several overlapping windows (at most 12).
+    const chunks = calls.filter((c) => /INSERT INTO memory_chunks/.test(c.sql));
+    expect(chunks).toHaveLength(12);
+    expect(chunks.map((c) => c.binds.chunkNo)).toEqual([...Array(12).keys()]);
+    for (const chunk of chunks) {
+      const { val, type } = chunk.binds.content as { val: string; type: symbol };
+      expect(type).toBe(CLOB);
+      expect(longContent).toContain(val);
+      expect(val.length).toBeLessThanOrEqual(1200);
+      expect(Buffer.byteLength(chunk.binds.embedInput as string, "utf8")).toBeLessThanOrEqual(4000);
+    }
   });
 });
 

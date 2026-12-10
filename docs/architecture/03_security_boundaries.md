@@ -140,7 +140,13 @@ sequenceDiagram
 The actions broker (`relay-ctl`, socket at `/run/relay-broker/broker.sock`, mounted `:ro`) is how the
 agent reaches relay data instead of `relay.db` or the Docker socket. It checks the HMAC token.
 Same-repo reads are allowed. Cross-repo and relay-wide reads (logs, monitor, backups) need an
-`admin_read` grant. Actions (`verify run`, `task run/stop`) need `auto` or higher, or your approval.
+`admin_read` grant. There is one exception: an **Ask Brain** session (`sessions.memory_access = 'all'`).
+Only the PWA can set that, when you start one from the Brain tab, and it runs in `plan` mode. It may
+search, get and walk memory in every repo and list and read other sessions without `admin_read`.
+Tasks, verifications, logs and the other relay-wide reads still need the grant. Memory reads in every
+other session follow one visibility rule (`memoryVisibility.ts`; see
+[Memory and search](06_memory_and_search.md#who-can-see-what)).
+Actions (`verify run`, `task run/stop`) need `auto` or higher, or your approval.
 They are rate-limited (verify: 30 s cooldown, 10 per hour; task run: 5 per 10 minutes). Second Brain
 note proposals always ask. Every call is written to `broker_audit`.
 

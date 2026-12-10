@@ -1,25 +1,24 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import type { RepoSummary } from "../shared/chat.js";
+import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useMemo, useState } from "react";
+import type { DocumentSearchItem } from "../shared/chat.js";
 import {
   BRAIN_NOTE_KINDS,
   type AdbStatusResponse,
   type BrainNoteKind,
   type BrainNoteRecord,
-  type MemorySearchHit,
-  type MemorySearchResponse,
-  type MemorySearchScope,
   type MemorySimilarMatch
 } from "../shared/memory.js";
 import {
   checkSimilarMemory,
   createBrainNote,
   fetchAdbStatus,
+  fetchBrainDocuments,
   fetchBrainNotes,
-  searchMemory,
+  fetchDocuments,
+  setDocumentInBrain,
   supersedeBrainNote,
   updateBrainNote
 } from "./chatClient.js";
-import { BrainIcon, LinkIcon, PlusIcon, XIcon } from "./icons.js";
+import { BrainIcon, FileTextIcon, LinkIcon, PlusIcon, XIcon } from "./icons.js";
 import { formatRelativeTimeShort } from "./relativeTime.js";
 
 export interface BrainCaptureDraft {
@@ -33,26 +32,17 @@ export interface BrainCaptureDraft {
 }
 
 export interface BrainSidebarProps {
-  repos: readonly RepoSummary[];
   selectedNoteId: string | null;
   refreshToken: number;
   captureDraft: BrainCaptureDraft | null;
   onConsumeCaptureDraft: () => void;
   onOpenBrainNote: (id: string, filePath?: string | null) => void;
-  onOpenSessionMessage: (sessionId: string, messageId: string | null) => void;
   onOpenDocumentPath: (relativePath: string) => void;
-  onAskBrain: () => void;
+  /** Plan 48 D6: start an Ask Brain session with this question as its first message. */
+  onAskBrain: (question: string) => Promise<void> | void;
   onCloseMobile: () => void;
   onNoteMutated?: () => void;
 }
-
-const SCOPE_OPTIONS: ReadonlyArray<{ id: MemorySearchScope; label: string }> = [
-  { id: "all", label: "All" },
-  { id: "brain", label: "Brain" },
-  { id: "sessions", label: "Sessions" },
-  { id: "docs", label: "Docs" },
-  { id: "history", label: "History" }
-];
 
 const KIND_LABELS: Record<BrainNoteKind, string> = {
   til: "TIL",
@@ -73,48 +63,51 @@ function splitCommaList(value: string): string[] {
   );
 }
 
-function sourceBadgeLabel(hit: MemorySearchHit): string {
-  switch (hit.sourceKind) {
-    case "brain_note":
-      return hit.brainKind ? KIND_LABELS[hit.brainKind] : "Brain";
-    case "session_message":
-      return "Session";
-    case "task":
-      return "Task";
-    case "artifact":
-      return "Artifact";
-    case "verification":
-      return "Verify";
-    default:
-      return "Doc";
+function closeOnMobile(onCloseMobile: () => void) {
+  if (typeof window !== "undefined" && window.innerWidth < 1024) {
+    onCloseMobile();
   }
 }
 
+/** A library note that could join the Brain: notes zone, not a Brain note, not already in. */
+function canJoinBrain(doc: DocumentSearchItem): boolean {
+  return !doc.isBrainNote && !doc.relativePath.startsWith("notes/brain/") && !doc.inBrainAt;
+}
+
+/**
+ * Plan 48 D6: the Brain tab does three things (ask, write a note, include a library note) and
+ * lists what the Brain holds.
+ */
 export function BrainSidebar({
-  repos,
   selectedNoteId,
   refreshToken,
   captureDraft,
   onConsumeCaptureDraft,
   onOpenBrainNote,
-  onOpenSessionMessage,
   onOpenDocumentPath,
   onAskBrain,
   onCloseMobile,
   onNoteMutated
 }: BrainSidebarProps) {
-  const [query, setQuery] = useState("");
-  const [scope, setScope] = useState<MemorySearchScope>("all");
-  const [repoFilter, setRepoFilter] = useState<string>("");
-  const [includeSuperseded, setIncludeSuperseded] = useState(false);
+  const [question, setQuestion] = useState("");
+  const [asking, setAsking] = useState(false);
+  const [filter, setFilter] = useState("");
 
   const [adbStatus, setAdbStatus] = useState<AdbStatusResponse | null>(null);
   const [notes, setNotes] = useState<BrainNoteRecord[]>([]);
-  const [searchResult, setSearchResult] = useState<MemorySearchResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [brainDocs, setBrainDocs] = useState<DocumentSearchItem[]>([]);
+  const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [listToken, setListToken] = useState(0);
 
-  // Quick capture modal/panel state
+  // Add from Documents picker
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerQuery, setPickerQuery] = useState("");
+  const [pickerDocs, setPickerDocs] = useState<DocumentSearchItem[]>([]);
+  const [pickerLoading, setPickerLoading] = useState(false);
+  const [busyDocId, setBusyDocId] = useState<string | null>(null);
+
+  // Quick capture panel state
   const [captureOpen, setCaptureOpen] = useState(false);
   const [capTitle, setCapTitle] = useState("");
   const [capKind, setCapKind] = useState<BrainNoteKind>("decision");
@@ -151,63 +144,45 @@ export function BrainSidebar({
     return () => controller.abort();
   }, [refreshToken]);
 
-  const trimmedQuery = query.trim();
-
-  // Browse Brain notes when query is empty; search hybrid memory when query is entered.
   useEffect(() => {
     const controller = new AbortController();
-    if (!trimmedQuery) {
-      setSearchResult(null);
-      setLoading(true);
-      setErrorMessage(null);
-      void fetchBrainNotes(
-        {
-          repo: repoFilter || undefined,
-          status: includeSuperseded ? undefined : "active"
-        },
-        controller.signal
-      )
-        .then((list) => {
-          setNotes(list);
-          setLoading(false);
-        })
-        .catch((err) => {
-          if (controller.signal.aborted) return;
-          setErrorMessage(err instanceof Error ? err.message : "Failed to load brain notes");
-          setLoading(false);
-        });
-      return () => controller.abort();
-    }
+    setErrorMessage(null);
+    void Promise.all([
+      fetchBrainNotes({ status: "active" }, controller.signal),
+      fetchBrainDocuments(controller.signal).catch(() => [] as DocumentSearchItem[])
+    ])
+      .then(([noteList, docList]) => {
+        setNotes(noteList);
+        setBrainDocs(docList);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setErrorMessage(err instanceof Error ? err.message : "Failed to load the Brain");
+        setLoading(false);
+      });
+    return () => controller.abort();
+  }, [refreshToken, listToken]);
 
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      setLoading(true);
-      setErrorMessage(null);
-      void searchMemory(
-        {
-          query: trimmedQuery,
-          scope,
-          repo: repoFilter || null,
-          includeSuperseded,
-          limit: 30
-        },
-        controller.signal
-      )
+      setPickerLoading(true);
+      void fetchDocuments({ query: pickerQuery, zone: "notes" }, controller.signal)
         .then((res) => {
-          setSearchResult(res);
-          setLoading(false);
+          setPickerDocs(res.documents.filter(canJoinBrain));
+          setPickerLoading(false);
         })
-        .catch((err) => {
-          if (controller.signal.aborted) return;
-          setErrorMessage(err instanceof Error ? err.message : "Failed to search memory");
-          setLoading(false);
+        .catch(() => {
+          if (!controller.signal.aborted) setPickerLoading(false);
         });
-    }, 200);
-
+    }, 150);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [trimmedQuery, scope, repoFilter, includeSuperseded, refreshToken]);
+  }, [pickerOpen, pickerQuery, listToken]);
 
   // Live debounced duplicate guard while composing a Quick Capture note
   useEffect(() => {
@@ -231,9 +206,42 @@ export function BrainSidebar({
     };
   }, [captureOpen, capTitle, capContent]);
 
-  const showLocalFallbackBadge =
-    searchResult?.fallback === "sqlite_fts" ||
-    (adbStatus !== null && adbStatus.state !== "ok");
+  const showLocalFallbackBadge = adbStatus !== null && adbStatus.state !== "ok";
+
+  const submitQuestion = async (event?: FormEvent) => {
+    event?.preventDefault();
+    const text = question.trim();
+    if (!text || asking) return;
+    setAsking(true);
+    try {
+      await onAskBrain(text);
+      setQuestion("");
+      closeOnMobile(onCloseMobile);
+    } finally {
+      setAsking(false);
+    }
+  };
+
+  const handleQuestionKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      void submitQuestion();
+    }
+  };
+
+  const toggleDocumentInBrain = async (doc: DocumentSearchItem, inBrain: boolean) => {
+    setBusyDocId(doc.id);
+    setErrorMessage(null);
+    try {
+      await setDocumentInBrain(doc.id, inBrain);
+      setListToken((prev) => prev + 1);
+      onNoteMutated?.();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Failed to update the Brain");
+    } finally {
+      setBusyDocId(null);
+    }
+  };
 
   const closeAndResetCapture = useCallback(() => {
     setCaptureOpen(false);
@@ -245,7 +253,7 @@ export function BrainSidebar({
   const handleOpenNewCapture = () => {
     setCapTitle("");
     setCapKind("decision");
-    setCapReposText(repoFilter);
+    setCapReposText("");
     setCapTagsText("");
     setCapDerivedFrom([]);
     setCapContent("");
@@ -282,9 +290,7 @@ export function BrainSidebar({
       closeAndResetCapture();
       onNoteMutated?.();
       onOpenBrainNote(created.note.id, created.note.relativePath);
-      if (typeof window !== "undefined" && window.innerWidth < 1024) {
-        onCloseMobile();
-      }
+      closeOnMobile(onCloseMobile);
     } catch (err) {
       setCaptureError(err instanceof Error ? err.message : "Failed to save brain note");
     } finally {
@@ -334,37 +340,30 @@ export function BrainSidebar({
     }
   };
 
-  const handleSelectHit = (hit: MemorySearchHit) => {
-    if (hit.sourceKind === "brain_note") {
-      onOpenBrainNote(hit.id, hit.filePath);
-    } else if (hit.sourceKind === "session_message" && hit.sessionId) {
-      onOpenSessionMessage(hit.sessionId, hit.messageId);
-    } else if (hit.filePath) {
-      onOpenDocumentPath(hit.filePath);
-    } else if (hit.sessionId) {
-      onOpenSessionMessage(hit.sessionId, hit.messageId);
-    }
-    if (typeof window !== "undefined" && window.innerWidth < 1024) {
-      onCloseMobile();
-    }
-  };
-
-  const groupedNotes = useMemo(() => {
-    const groups = new Map<BrainNoteKind, BrainNoteRecord[]>();
-    for (const kind of BRAIN_NOTE_KINDS) {
-      groups.set(kind, []);
-    }
-    for (const note of notes) {
-      const bucket = groups.get(note.kind) ?? [];
-      bucket.push(note);
-      groups.set(note.kind, bucket);
-    }
-    return BRAIN_NOTE_KINDS.map((kind) => ({
-      kind,
-      label: KIND_LABELS[kind],
-      items: groups.get(kind) ?? []
-    })).filter((g) => g.items.length > 0);
-  }, [notes]);
+  const filterLower = filter.trim().toLowerCase();
+  const visibleNotes = useMemo(
+    () =>
+      [...notes]
+        .filter(
+          (note) =>
+            !filterLower ||
+            note.title.toLowerCase().includes(filterLower) ||
+            note.tags.some((tag) => tag.toLowerCase().includes(filterLower))
+        )
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    [notes, filterLower]
+  );
+  const visibleDocs = useMemo(
+    () =>
+      brainDocs.filter(
+        (doc) =>
+          !filterLower ||
+          doc.title.toLowerCase().includes(filterLower) ||
+          doc.relativePath.toLowerCase().includes(filterLower)
+      ),
+    [brainDocs, filterLower]
+  );
+  const isEmpty = !loading && notes.length === 0 && brainDocs.length === 0;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
@@ -375,29 +374,40 @@ export function BrainSidebar({
             Brain
           </h2>
         </div>
-        <div className="flex items-center gap-1">
+        <button
+          type="button"
+          onClick={handleOpenNewCapture}
+          className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-100 transition hover:border-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-7"
+        >
+          <PlusIcon className="h-3 w-3" />
+          <span>Note</span>
+        </button>
+      </div>
+
+      <form
+        onSubmit={(e) => void submitQuestion(e)}
+        className="mx-1 flex flex-col gap-1.5 rounded-xl border border-sky-500/30 bg-sky-950/20 p-2"
+      >
+        <textarea
+          aria-label="Ask Brain"
+          rows={2}
+          placeholder="Ask about your notes, documents or past sessions…"
+          value={question}
+          onChange={(e) => setQuestion(e.target.value)}
+          onKeyDown={handleQuestionKeyDown}
+          className="w-full resize-none rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none sm:text-xs"
+        />
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[10px] text-zinc-500">Read-only chat that searches everything</span>
           <button
-            type="button"
-            onClick={handleOpenNewCapture}
-            className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-100 transition hover:border-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-7"
+            type="submit"
+            disabled={!question.trim() || asking}
+            className="min-h-9 rounded-lg bg-sky-500/90 px-3 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-sky-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 disabled:opacity-40 sm:min-h-7"
           >
-            <PlusIcon className="h-3 w-3" />
-            <span>Note</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onAskBrain();
-              if (typeof window !== "undefined" && window.innerWidth < 1024) {
-                onCloseMobile();
-              }
-            }}
-            className="inline-flex min-h-9 items-center rounded-lg border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[11px] font-medium text-sky-200 transition hover:border-sky-400/70 hover:bg-sky-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-7"
-          >
-            Ask Brain
+            {asking ? "Starting…" : "Ask"}
           </button>
         </div>
-      </div>
+      </form>
 
       {showLocalFallbackBadge && (
         <div
@@ -407,62 +417,6 @@ export function BrainSidebar({
           Local search (ADB offline)
         </div>
       )}
-
-      <div className="px-1">
-        <input
-          type="search"
-          aria-label="Search Brain and memory"
-          placeholder="Search decisions, sessions, docs…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          className="min-h-10 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none sm:min-h-8 sm:text-xs"
-        />
-      </div>
-
-      <div className="flex flex-wrap gap-1 px-1" role="group" aria-label="Memory search scope">
-        {SCOPE_OPTIONS.map((opt) => (
-          <button
-            key={opt.id}
-            type="button"
-            aria-pressed={scope === opt.id}
-            onClick={() => setScope(opt.id)}
-            className={`min-h-8 rounded-md px-2 py-0.5 text-[11px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-6 ${
-              scope === opt.id
-                ? "bg-sky-500/20 text-sky-200 border border-sky-500/40"
-                : "border border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            {opt.label}
-          </button>
-        ))}
-      </div>
-
-      <div className="flex items-center justify-between gap-2 px-1">
-        <select
-          aria-label="Filter memory by repository"
-          value={repoFilter}
-          onChange={(e) => setRepoFilter(e.target.value)}
-          className="min-h-9 min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-base text-zinc-200 focus:border-sky-500 focus:outline-none sm:min-h-7 sm:text-xs"
-        >
-          <option value="">All repos</option>
-          {repos.map((r) => (
-            <option key={r.name} value={r.name}>
-              {r.name}
-            </option>
-          ))}
-        </select>
-
-        <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[11px] text-zinc-400 select-none">
-          <input
-            type="checkbox"
-            checked={includeSuperseded}
-            onChange={(e) => setIncludeSuperseded(e.target.checked)}
-            aria-label="Include superseded notes"
-            className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-950 text-sky-500 focus:ring-sky-400"
-          />
-          <span>Superseded</span>
-        </label>
-      </div>
 
       {captureOpen && (
         <section
@@ -617,6 +571,60 @@ export function BrainSidebar({
         </section>
       )}
 
+      {pickerOpen && (
+        <section
+          aria-label="Add from Documents"
+          className="mx-1 flex max-h-72 flex-col gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900/90 p-2 text-xs shadow-lg"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-zinc-100">Add from Documents</span>
+            <button
+              type="button"
+              aria-label="Close Add from Documents"
+              onClick={() => setPickerOpen(false)}
+              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <XIcon className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <input
+            type="search"
+            aria-label="Search library notes"
+            placeholder="Search library notes…"
+            value={pickerQuery}
+            onChange={(e) => setPickerQuery(e.target.value)}
+            className="min-h-9 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none sm:min-h-8 sm:text-xs"
+          />
+          <ul className="flex min-h-0 flex-col gap-1 overflow-y-auto">
+            {pickerLoading && pickerDocs.length === 0 ? (
+              <li className="py-3 text-center text-[11px] text-zinc-500">Loading…</li>
+            ) : pickerDocs.length === 0 ? (
+              <li className="py-3 text-center text-[11px] text-zinc-500">No library notes to add.</li>
+            ) : (
+              pickerDocs.map((doc) => (
+                <li key={doc.id} className="flex items-center gap-1.5">
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[11px] text-zinc-100">{doc.title}</span>
+                    <span className="block truncate font-mono text-[10px] text-zinc-500">
+                      {doc.relativePath}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`Add ${doc.title} to the Brain`}
+                    disabled={busyDocId === doc.id}
+                    onClick={() => void toggleDocumentInBrain(doc, true)}
+                    className="min-h-8 shrink-0 rounded-md border border-sky-500/40 bg-sky-500/15 px-2 text-[10px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+                  >
+                    Add
+                  </button>
+                </li>
+              ))
+            )}
+          </ul>
+        </section>
+      )}
+
       {errorMessage && (
         <div
           role="alert"
@@ -626,135 +634,41 @@ export function BrainSidebar({
         </div>
       )}
 
+      <div className="flex items-center gap-1.5 px-1">
+        <input
+          type="search"
+          aria-label="Filter Brain notes"
+          placeholder="Filter notes…"
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          className="min-h-9 min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-base text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none sm:min-h-7 sm:text-xs"
+        />
+        <button
+          type="button"
+          aria-expanded={pickerOpen}
+          onClick={() => {
+            setPickerOpen((open) => !open);
+            setPickerQuery("");
+          }}
+          className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-7"
+        >
+          <FileTextIcon className="h-3 w-3" />
+          <span>Add from Documents</span>
+        </button>
+      </div>
+
       <div className="min-h-0 flex-1 overflow-y-auto px-1">
         {loading ? (
           <div className="space-y-2 py-2">
             <div className="h-12 rounded-lg bg-zinc-900/80 motion-safe:animate-pulse" />
             <div className="h-12 rounded-lg bg-zinc-900/60 motion-safe:animate-pulse" />
           </div>
-        ) : trimmedQuery ? (
-          searchResult && searchResult.hits.length > 0 ? (
-            <ul className="flex flex-col gap-1.5 pb-2">
-              {searchResult.hits.map((hit) => {
-                const isSelected = selectedNoteId === hit.id;
-                return (
-                  <li key={hit.id}>
-                    <button
-                      type="button"
-                      onClick={() => handleSelectHit(hit)}
-                      className={`w-full rounded-xl border p-2 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
-                        isSelected
-                          ? "border-sky-500/60 bg-sky-950/30"
-                          : "border-zinc-800/90 bg-zinc-900/50 hover:border-zinc-700 hover:bg-zinc-900"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-1.5">
-                        <span className="line-clamp-1 text-xs font-medium text-zinc-100">
-                          {hit.title}
-                        </span>
-                        <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
-                          {sourceBadgeLabel(hit)}
-                        </span>
-                      </div>
-                      {hit.snippet && (
-                        <p className="mt-1 line-clamp-2 text-[11px] text-zinc-400">
-                          {hit.snippet}
-                        </p>
-                      )}
-                      <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px] text-zinc-500">
-                        {hit.status === "superseded" && (
-                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-medium text-amber-200">
-                            Superseded
-                          </span>
-                        )}
-                        {hit.repoName && (
-                          <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 font-mono text-zinc-300">
-                            {hit.repoName}
-                          </span>
-                        )}
-                        {hit.alsoIn && hit.alsoIn.length > 0 && (
-                          <span className="rounded bg-zinc-800/60 px-1.5 py-0.5 text-zinc-400">
-                            +{hit.alsoIn.length} also in
-                          </span>
-                        )}
-                      </div>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          ) : (
-            <p className="py-6 text-center text-xs text-zinc-500">
-              No memory hits matched “{trimmedQuery}”.
-            </p>
-          )
-        ) : groupedNotes.length > 0 ? (
-          <div className="flex flex-col gap-3 pb-2">
-            {groupedNotes.map((group) => (
-              <div key={group.kind} className="flex flex-col gap-1">
-                <div className="px-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                  {group.label} ({group.items.length})
-                </div>
-                <ul className="flex flex-col gap-1">
-                  {group.items.map((note) => {
-                    const isSelected = selectedNoteId === note.id;
-                    return (
-                      <li key={note.id}>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onOpenBrainNote(note.id, note.relativePath);
-                            if (typeof window !== "undefined" && window.innerWidth < 1024) {
-                              onCloseMobile();
-                            }
-                          }}
-                          className={`w-full rounded-xl border p-2 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
-                            isSelected
-                              ? "border-sky-500/60 bg-sky-950/30"
-                              : "border-zinc-800/80 bg-zinc-900/40 hover:border-zinc-700 hover:bg-zinc-900"
-                          }`}
-                        >
-                          <div className="flex items-start justify-between gap-1.5">
-                            <span className="line-clamp-1 text-xs font-medium text-zinc-100">
-                              {note.title}
-                            </span>
-                            <span className="shrink-0 text-[10px] text-zinc-500 tabular-nums">
-                              {formatRelativeTimeShort(note.updatedAt)}
-                            </span>
-                          </div>
-                          <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px]">
-                            {note.status === "superseded" && (
-                              <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-medium text-amber-200">
-                                Superseded
-                              </span>
-                            )}
-                            {note.repos.map((r) => (
-                              <span
-                                key={r}
-                                className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-zinc-300"
-                              >
-                                {r}
-                              </span>
-                            ))}
-                            {note.tags.slice(0, 3).map((tag) => (
-                              <span key={tag} className="text-zinc-500">
-                                #{tag}
-                              </span>
-                            ))}
-                          </div>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            ))}
-          </div>
-        ) : (
+        ) : isEmpty ? (
           <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-zinc-800 p-4 text-center">
             <BrainIcon className="h-5 w-5 text-zinc-500" />
             <p className="text-xs text-zinc-400">
-              No Brain notes yet. Capture decisions, postmortems, or ask Brain across your workspace.
+              The Brain is empty. Write a note, or add one of your library notes. Ask still searches
+              your documents and past sessions.
             </p>
             <button
               type="button"
@@ -763,6 +677,110 @@ export function BrainSidebar({
             >
               + Create first Brain note
             </button>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-3 pb-2">
+            {visibleNotes.length > 0 && (
+              <ul aria-label="Brain notes" className="flex flex-col gap-1">
+                {visibleNotes.map((note) => {
+                  const isSelected = selectedNoteId === note.id;
+                  return (
+                    <li key={note.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onOpenBrainNote(note.id, note.relativePath);
+                          closeOnMobile(onCloseMobile);
+                        }}
+                        className={`w-full rounded-xl border p-2 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                          isSelected
+                            ? "border-sky-500/60 bg-sky-950/30"
+                            : "border-zinc-800/80 bg-zinc-900/40 hover:border-zinc-700 hover:bg-zinc-900"
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-1.5">
+                          <span className="line-clamp-1 text-xs font-medium text-zinc-100">
+                            {note.title}
+                          </span>
+                          <span className="shrink-0 text-[10px] text-zinc-500 tabular-nums">
+                            {formatRelativeTimeShort(note.updatedAt)}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px]">
+                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-medium text-zinc-300">
+                            {KIND_LABELS[note.kind]}
+                          </span>
+                          {note.repos.map((r) => (
+                            <span
+                              key={r}
+                              className="rounded bg-zinc-800/70 px-1.5 py-0.5 font-mono text-zinc-400"
+                            >
+                              {r}
+                            </span>
+                          ))}
+                          {note.tags.slice(0, 3).map((tag) => (
+                            <span key={tag} className="text-zinc-500">
+                              #{tag}
+                            </span>
+                          ))}
+                        </div>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+
+            {visibleDocs.length > 0 && (
+              <div className="flex flex-col gap-1">
+                <div className="px-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                  From Documents ({visibleDocs.length})
+                </div>
+                <ul aria-label="Documents in the Brain" className="flex flex-col gap-1">
+                  {visibleDocs.map((doc) => (
+                    <li
+                      key={doc.id}
+                      className="flex items-center gap-1 rounded-xl border border-zinc-800/80 bg-zinc-900/40 p-1 pl-2"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onOpenDocumentPath(doc.relativePath);
+                          closeOnMobile(onCloseMobile);
+                        }}
+                        className="min-w-0 flex-1 rounded-lg py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <FileTextIcon className="h-3 w-3 shrink-0 text-zinc-500" />
+                          <span className="line-clamp-1 text-xs font-medium text-zinc-100">
+                            {doc.title}
+                          </span>
+                        </span>
+                        <span className="mt-0.5 block truncate font-mono text-[10px] text-zinc-500">
+                          {doc.relativePath}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${doc.title} from the Brain`}
+                        title="Remove from the Brain (the document stays in your library)"
+                        disabled={busyDocId === doc.id}
+                        onClick={() => void toggleDocumentInBrain(doc, false)}
+                        className="shrink-0 rounded-md p-2 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-50"
+                      >
+                        <XIcon className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {visibleNotes.length === 0 && visibleDocs.length === 0 && (
+              <p className="py-6 text-center text-xs text-zinc-500">
+                Nothing matches “{filter.trim()}”.
+              </p>
+            )}
           </div>
         )}
       </div>

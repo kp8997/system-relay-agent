@@ -21,6 +21,13 @@ import { ADB_INDEX_MODE_META_KEY } from "./ddl.js";
 import { truncateUtf8 } from "./historyStore.js";
 import { applyAuthorityAndDiversity, lexicalCosineSimilarity } from "./dedup.js";
 import { buildOracleTextQuery, fuseHybridScores } from "./hybridSearch.js";
+import { chunkForEmbedding } from "./chunking.js";
+import {
+  canViewMemoryItem,
+  metadataRepos,
+  viewerSqlFilter,
+  type MemoryViewer
+} from "../memoryVisibility.js";
 
 /**
  * Plan 32: `MemoryIndex` port (`NoopMemoryIndex`, `MemoryMemoryIndex`, `OracleMemoryIndex`).
@@ -33,10 +40,19 @@ export interface MemorySearchQuery {
   sourceKinds?: readonly MemorySourceKind[];
   /** When set, includes matching global brain notes (repos: []) alongside repoName hits. */
   includeGlobalBrain?: boolean;
+  /** Plan 48: who is asking. Applied before ranking; omitted means no visibility limit. */
+  viewer?: MemoryViewer;
+  /** Plan 48: leave out this session's own items (the brief already has them in context). */
+  excludeSessionId?: string;
   includeSuperseded?: boolean;
   includeArchived?: boolean;
   limit?: number;
 }
+
+/** How many nearest items each search leg ranks before authority and diversity rules. */
+const CANDIDATE_POOL = 60;
+/** hvx mode filters after ranking, so a restricted viewer needs a deeper pool. */
+const HVX_FILTERED_POOL = 300;
 
 export interface MemoryIndex {
   readonly enabled: boolean;
@@ -80,7 +96,8 @@ export function resolveSourceKindsForScope(
   }
   switch (scope) {
     case "brain":
-      return ["brain_note"];
+      // Library notes included in the Brain (plan 48 D5) are documents with `metadata.inBrain`.
+      return ["brain_note", "document"];
     case "sessions":
       return ["session_message"];
     case "docs":
@@ -117,16 +134,24 @@ function itemMatchesFilter(
   if (!allowedKinds.has(item.sourceKind)) {
     return false;
   }
+  if (query.scope === "brain" && item.sourceKind === "document" && item.metadata.inBrain !== true) {
+    return false;
+  }
+  if (query.excludeSessionId && item.sessionId === query.excludeSessionId) {
+    return false;
+  }
+  if (query.viewer && !canViewMemoryItem(query.viewer, item)) {
+    return false;
+  }
   if (!query.includeSuperseded && item.status === "superseded") {
     return false;
   }
   if (!query.includeArchived && item.status === "archived") {
     return false;
   }
+  // PWA repo filter (the viewer check above is what limits sessions).
   if (query.repoName) {
-    const repos = Array.isArray(item.metadata.repos)
-      ? (item.metadata.repos as unknown[]).filter((v): v is string => typeof v === "string")
-      : [];
+    const repos = metadataRepos(item.metadata);
     const matchesRepo = item.repoName === query.repoName || repos.includes(query.repoName);
     const isGlobalBrain =
       Boolean(query.includeGlobalBrain) &&
@@ -138,6 +163,33 @@ function itemMatchesFilter(
     }
   }
   return true;
+}
+
+/** SQL `AND …` narrowing for search candidates: visibility, PWA repo filter, Brain scope. */
+function buildCandidateFilter(
+  query: MemorySearchQuery,
+  alias: string
+): { clause: string; binds: Record<string, unknown> } {
+  let clause = "";
+  const binds: Record<string, unknown> = {};
+  if (query.viewer) {
+    const v = viewerSqlFilter(query.viewer, alias);
+    clause += v.clause;
+    Object.assign(binds, v.binds);
+  }
+  if (query.repoName) {
+    // Multi-repo Brain notes store no repo_name; the exact repos check runs in JS.
+    clause += ` AND (${alias}.repo_name IS NULL OR ${alias}.repo_name = :fRepo)`;
+    binds.fRepo = query.repoName;
+  }
+  if (query.scope === "brain") {
+    clause += ` AND ${alias}.authority_tier = 3`;
+  }
+  if (query.excludeSessionId) {
+    clause += ` AND (${alias}.session_id IS NULL OR ${alias}.session_id <> :xSid)`;
+    binds.xSid = query.excludeSessionId;
+  }
+  return { clause, binds };
 }
 
 function keywordOverlapScore(haystack: string, query: string): number {
@@ -713,19 +765,28 @@ export class OracleMemoryIndex implements MemoryIndex {
         if (indexMode === "chunks") {
           await conn.execute("DELETE FROM memory_chunks WHERE item_id = :id", { id: item.id });
           const safeModel = this.client.config.embedModel.replace(/[^A-Za-z0-9_]/g, "");
-          await conn.execute(
-            `INSERT INTO memory_chunks (id, item_id, chunk_no, content, embedding)
-             SELECT :chunkId, :itemId, 0, :content,
-                    VECTOR_EMBEDDING(${safeModel} USING :embedInput AS data)
-             FROM DUAL`,
-            {
-              chunkId: `${item.id}:0`,
-              itemId: item.id,
-              content: this.client.clobBind(item.content),
-              // Fits VARCHAR2 under either MAX_STRING_SIZE; the model reads far less than this.
-              embedInput: truncateUtf8(indexedContent, 4000)
-            }
-          );
+          // Plan 48 D4: one embedding per window; search takes the best chunk per item.
+          const windows = chunkForEmbedding(item.content || item.title);
+          for (const [chunkNo, window] of windows.entries()) {
+            // Every chunk carries the title so a window from the middle still says what it is.
+            const embedText = this.prefixIndexText(
+              chunkNo === 0 ? `${item.title}\n\n${window}` : `${item.title}\n…${window}`
+            );
+            await conn.execute(
+              `INSERT INTO memory_chunks (id, item_id, chunk_no, content, embedding)
+               SELECT :chunkId, :itemId, :chunkNo, :content,
+                      VECTOR_EMBEDDING(${safeModel} USING :embedInput AS data)
+               FROM DUAL`,
+              {
+                chunkId: `${item.id}:${chunkNo}`,
+                itemId: item.id,
+                chunkNo,
+                content: this.client.clobBind(window),
+                // Fits VARCHAR2 under either MAX_STRING_SIZE; the model reads far less than this.
+                embedInput: truncateUtf8(embedText, 4000)
+              }
+            );
+          }
         }
 
         await conn.execute("DELETE FROM memory_edges WHERE src_id = :id", { id: item.id });
@@ -823,9 +884,13 @@ export class OracleMemoryIndex implements MemoryIndex {
         const indexMode = modeRes.rows?.[0]?.VALUE === "hvx" ? "hvx" : "chunks";
 
         const kindPlaceholders = allowedKinds.map((_, i) => `:k${i}`).join(", ");
+        // Plan 48 D1: narrow to what the caller may see *before* ranking, or other repos'
+        // messages fill the pool and everything visible is cut.
+        const scopeFilter = buildCandidateFilter(query, "mi");
         const binds: Record<string, unknown> = {
           qText: this.prefixQueryText(trimmed),
-          lim: 30
+          lim: CANDIDATE_POOL,
+          ...scopeFilter.binds
         };
         allowedKinds.forEach((k, i) => {
           binds[`k${i}`] = k;
@@ -838,7 +903,11 @@ export class OracleMemoryIndex implements MemoryIndex {
             search_text: this.prefixQueryText(trimmed),
             search_fusion: "RERANK",
             search_scorer: "WRRF",
-            return: { values: ["id", "score"], topN: 30 }
+            // hvx can't take the visibility SQL, so rank a deeper pool before the JS check.
+            return: {
+              values: ["id", "score"],
+              topN: query.viewer && query.viewer.kind !== "all" ? HVX_FILTERED_POOL : CANDIDATE_POOL
+            }
           });
           const hvxRes = await conn.execute<{ OUT_DOC?: string }>(
             `SELECT DBMS_HYBRID_VECTOR.SEARCH(JSON(:payload)) AS OUT_DOC FROM DUAL`,
@@ -858,7 +927,7 @@ export class OracleMemoryIndex implements MemoryIndex {
                     MAX(1 - VECTOR_DISTANCE(mc.embedding, VECTOR_EMBEDDING(${safeModel} USING :qText AS data), COSINE)) AS SCORE
              FROM memory_chunks mc
              JOIN memory_items mi ON mi.id = mc.item_id
-             WHERE mi.source_kind IN (${kindPlaceholders})
+             WHERE mi.source_kind IN (${kindPlaceholders})${scopeFilter.clause}
              GROUP BY mc.item_id
              ORDER BY SCORE DESC
              FETCH FIRST :lim ROWS ONLY`,
@@ -874,15 +943,19 @@ export class OracleMemoryIndex implements MemoryIndex {
           const textQuery = buildOracleTextQuery(trimmed);
           if (textQuery) {
             try {
-              const kwBinds: Record<string, unknown> = { textQuery, lim: 30 };
+              const kwBinds: Record<string, unknown> = {
+                textQuery,
+                lim: CANDIDATE_POOL,
+                ...scopeFilter.binds
+              };
               allowedKinds.forEach((k, i) => {
                 kwBinds[`k${i}`] = k;
               });
               const kwRes = await conn.execute<{ ITEM_ID: string; SCORE: number }>(
                 `SELECT id AS ITEM_ID, SCORE(1) AS SCORE
-                 FROM memory_items
-                 WHERE CONTAINS(content, :textQuery, 1) > 0
-                   AND source_kind IN (${kindPlaceholders})
+                 FROM memory_items mi
+                 WHERE CONTAINS(mi.content, :textQuery, 1) > 0
+                   AND mi.source_kind IN (${kindPlaceholders})${scopeFilter.clause}
                  ORDER BY SCORE(1) DESC
                  FETCH FIRST :lim ROWS ONLY`,
                 kwBinds
@@ -921,7 +994,7 @@ export class OracleMemoryIndex implements MemoryIndex {
             }
           }
 
-          rawHits = fuseHybridScores(vectorScores, keywordScores).slice(0, 30);
+          rawHits = fuseHybridScores(vectorScores, keywordScores).slice(0, CANDIDATE_POOL);
         }
 
         if (rawHits.length === 0) {
@@ -1064,6 +1137,8 @@ export class OracleMemoryIndex implements MemoryIndex {
     const res = await this.search({
       query: `${input.title} ${input.content.slice(0, 800)}`,
       scope: "brain",
+      // Only real Brain notes: the duplicate guard offers "Update existing" on a match.
+      sourceKinds: ["brain_note"],
       includeSuperseded: false,
       limit: input.limit ?? 5
     });

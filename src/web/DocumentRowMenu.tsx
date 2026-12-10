@@ -40,6 +40,8 @@ export interface DocumentRowMenuProps {
   onDuplicateTask: () => void;
   onAttachToChat: () => void;
   onDistillToBrain?: () => void;
+  /** Plan 48 D5: include this library note in the Brain, or stop including it. */
+  onToggleInBrain?: () => void;
   onSupersedeBrainNote?: () => void;
   onDownload: () => void;
   onToggleArchive: () => void;
@@ -78,6 +80,7 @@ export function DocumentRowMenu({
   onDuplicateTask,
   onAttachToChat,
   onDistillToBrain,
+  onToggleInBrain,
   onSupersedeBrainNote,
   onDownload,
   onToggleArchive,
@@ -249,6 +252,19 @@ export function DocumentRowMenu({
   });
 
   const isBrainDoc = Boolean(doc.isBrainNote || doc.relativePath.startsWith("notes/brain/"));
+  if (!isBrainDoc && doc.zone === "notes" && onToggleInBrain) {
+    entries.push({
+      id: "toggle-in-brain",
+      label: doc.inBrainAt ? "Remove from Brain" : "Add to Brain",
+      icon: <BrainIcon className="h-3.5 w-3.5" />,
+      tone: doc.inBrainAt ? "default" : "accent",
+      disabled: busy,
+      title: doc.inBrainAt
+        ? "Stop using this note as Brain knowledge (the file stays in your library)"
+        : "Use this note as Brain knowledge: Ask Brain and agents rank it first",
+      onSelect: onToggleInBrain
+    });
+  }
   if (!isBrainDoc && onDistillToBrain) {
     entries.push({
       id: "distill-to-brain",

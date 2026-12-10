@@ -127,7 +127,7 @@ import {
   SessionOutputsError,
   sessionOutputsDirFor
 } from "./sessionOutputs.js";
-import type { BrainNoteStatus, MemoryItemStatus } from "../shared/memory.js";
+import type { BrainNoteStatus, MemoryItemStatus, MemorySearchResponse } from "../shared/memory.js";
 import {
   generateBrainNoteId,
   serializeBrainNote,
@@ -368,11 +368,13 @@ import {
   searchLocalFallback,
   type IndexerContext
 } from "./adb/indexer.js";
+import { buildMemoryBrief } from "./memoryBrief.js";
 import {
   MemoryMemoryIndex,
   NoopMemoryIndex,
   OracleMemoryIndex,
-  type MemoryIndex
+  type MemoryIndex,
+  type MemorySearchQuery
 } from "./adb/memoryIndex.js";
 import {
   listBrainNotesFromDisk,
@@ -1217,6 +1219,27 @@ function createRelayAppWithResolvedRuntime(
         : adbConfig.backend === "memory"
           ? new MemoryMemoryIndex()
           : new NoopMemoryIndex();
+  /** Plan 48: search ADB; when it is off or failing, answer from SQLite and keep the ADB state. */
+  const searchMemoryWithFallback = async (
+    query: MemorySearchQuery
+  ): Promise<MemorySearchResponse> => {
+    const fallback = (state: "off" | "degraded" | "stopped", degradedReason?: string) =>
+      searchLocalFallback(db, {
+        query: query.query,
+        scope: query.scope,
+        viewer: query.viewer,
+        excludeSessionId: query.excludeSessionId,
+        limit: query.limit,
+        state,
+        degradedReason,
+        uploadedDocsRoot: workspaceRoots.uploadedDocsRoot
+      });
+    if (!memoryIndex.enabled) {
+      return fallback(adbClient.state === "ok" ? "off" : adbClient.state);
+    }
+    const res = await memoryIndex.search(query);
+    return res.state === "ok" ? res : fallback(res.state, res.degradedReason);
+  };
   const historyStore: HistoryStore =
     providedHistoryStore !== undefined && providedHistoryStore !== null
       ? providedHistoryStore
@@ -3559,6 +3582,10 @@ function createRelayAppWithResolvedRuntime(
     }
 
     let attachedResources: AttachedResource[] = [];
+    if (body.memoryAccess === "all") {
+      // Ask Brain attaches the notes library; on a fresh install it doesn't exist yet.
+      fs.mkdirSync(path.join(workspaceRoots.uploadedDocsRoot, "notes"), { recursive: true });
+    }
     if (body.attachedResources !== undefined) {
       if (!Array.isArray(body.attachedResources)) {
         return c.json(errorBody("bad_request", "attachedResources must be an array"), 400);
@@ -3631,7 +3658,9 @@ function createRelayAppWithResolvedRuntime(
       model: parsedModel.value ?? defaultModel,
       effort: parsedEffort.value ?? null,
       title: typeof body.title === "string" ? body.title : undefined,
-      autoBrief: typeof body.autoBrief === "boolean" ? body.autoBrief : false
+      autoBrief: typeof body.autoBrief === "boolean" ? body.autoBrief : false,
+      // Plan 48 D2: only the PWA (you) can start a session that reads all memory.
+      ...(body.memoryAccess === "all" ? { memoryAccess: "all" as const } : {})
     });
     const payload: CreateSessionResponse = { session };
     return c.json(payload, 201);
@@ -4783,62 +4812,15 @@ function createRelayAppWithResolvedRuntime(
           },
           memory: {
             enabled: memoryIndex.enabled,
-            async search(params) {
-              const localSearch = (
-                state: "off" | "degraded" | "stopped",
-                degradedReason?: string
-              ) => {
-                const local = searchLocalFallback(db, {
-                  query: params.query,
-                  scope: params.scope,
-                  repoName: params.allRepos ? null : params.repoName,
-                  limit: params.limit,
-                  state,
-                  ...(degradedReason ? { degradedReason } : {})
-                });
-                if (!params.allRepos && params.repoName === null) {
-                  local.hits = local.hits.filter(
-                    (h) => h.sessionId === params.sessionId || (h.sourceKind === "brain_note" && !h.repoName)
-                  );
-                }
-                return local;
-              };
-              if (!memoryIndex.enabled) {
-                return localSearch(adbClient.state === "ok" ? "off" : adbClient.state);
-              }
-              const res = await memoryIndex.search({
+            search: (params) =>
+              searchMemoryWithFallback({
                 query: params.query,
                 scope: params.scope,
-                repoName: params.allRepos ? null : params.repoName,
-                includeGlobalBrain: true,
+                viewer: params.viewer,
                 includeSuperseded: params.includeSuperseded,
                 includeArchived: false,
                 limit: params.limit
-              });
-              if (res.state !== "ok") {
-                // Same as the PWA's /api/memory/search: answer from SQLite, keep the ADB state.
-                return localSearch(res.state, res.degradedReason);
-              }
-              if (!params.allRepos && params.repoName === null && res.state === "ok") {
-                const filtered = [];
-                for (const hit of res.hits) {
-                  if (hit.sessionId === params.sessionId) {
-                    filtered.push(hit);
-                    continue;
-                  }
-                  const item = await memoryIndex.getItem(hit.id);
-                  if (!item) continue;
-                  const metaRepos = Array.isArray(item.metadata?.repos)
-                    ? (item.metadata.repos as unknown[]).filter((v): v is string => typeof v === "string")
-                    : [];
-                  if (item.sourceKind === "brain_note" && !item.repoName && metaRepos.length === 0) {
-                    filtered.push(hit);
-                  }
-                }
-                res.hits = filtered;
-              }
-              return res;
-            },
+              }),
             async getItem(rawId) {
               const found = loadBrainNoteRecord(db, workspaceRoots.uploadedDocsRoot, rawId);
               const resolvedId = found ? `brain:${found.docId}` : rawId;
@@ -5335,28 +5317,19 @@ function createRelayAppWithResolvedRuntime(
           excludeAgentWorktrees(resolvedRepoPath);
         }
         let effectivePromptText = runtimePromptText;
-        if (priorMessages.length === 0 && detail.session.autoBrief && memoryIndex.enabled) {
-          const brief = await Promise.race([
-            memoryIndex
-              .search({
-                query: runtimePromptText.slice(0, 600),
-                scope: "brain",
-                repoName: detail.session.repoName,
-                includeGlobalBrain: true,
-                includeSuperseded: false,
-                includeArchived: false,
-                limit: 3
-              })
-              .catch(() => null),
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500))
-          ]);
-          if (brief && brief.state === "ok" && brief.hits.length > 0) {
-            const lines = brief.hits.slice(0, 3).map((hit) => {
-              const summary = hit.snippet.replace(/\s+/g, " ").slice(0, 140);
-              return `- [${hit.id}] ${hit.title}: ${summary}`;
-            });
-            effectivePromptText = `[Relevant Second Brain notes — inspect any full note with \`relay-ctl memory get <id>\`]\n${lines.join("\n")}\n\n${runtimePromptText}`;
-          }
+        // Plan 48 D3: memory brief (first turn for autoBrief sessions, every turn in Ask Brain).
+        const brief = await buildMemoryBrief({
+          session: detail.session,
+          prompt: runtimePromptText,
+          isFirstTurn: priorMessages.length === 0,
+          search: searchMemoryWithFallback,
+          listRecentSessions: () =>
+            db
+              .listSessions({ nonEmptyOnly: true })
+              .sort((x, y) => y.updatedAt.localeCompare(x.updatedAt))
+        });
+        if (brief) {
+          effectivePromptText = `${brief}\n\n${runtimePromptText}`;
         }
         // Another session running in the same checkout: steer this agent into its own worktree.
         const checkoutNote = sharedCheckoutNote(
