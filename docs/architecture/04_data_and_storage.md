@@ -164,6 +164,9 @@ hours) deletes agent files no relay session points to and untouched for a day
 Per-repo `system-relay-toolbox-<repo>-<hash>` volumes and the shared `system-relay-pnpm-store` hold
 caches and tools only. They are not backed up.
 
+Docker's build cache lives in `/var/lib/containerd` on the host. Each relay deploy ends with
+`docker builder prune --filter until=168h`, so cached build steps older than a week are dropped.
+
 ## Workspace folders on the host
 
 All under `WORKSPACE_HOST_ROOT` (default `/srv/agent-workspace`), bind-mounted into the relay at the
