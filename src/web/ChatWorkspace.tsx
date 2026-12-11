@@ -491,6 +491,7 @@ export interface ChatWorkspaceProps {
   chromeRevealed?: boolean;
   /** Height of the revealed app header, so the chat header slides in beneath it. */
   chromeOffset?: number;
+  onHideChrome?: () => void;
 }
 
 export function ChatWorkspace({
@@ -500,7 +501,8 @@ export function ChatWorkspace({
   onToggleToolbarPinned,
   chromeAutoHide = false,
   chromeRevealed = false,
-  chromeOffset = 0
+  chromeOffset = 0,
+  onHideChrome
 }: ChatWorkspaceProps = {}) {
   const [repos, setRepos] = useState<RepoSummary[]>([]);
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
@@ -2695,6 +2697,13 @@ export function ChatWorkspace({
     onReadModeChange?.(readMode);
   }, [readMode, onReadModeChange]);
   useEffect(() => () => onReadModeChange?.(false), [onReadModeChange]);
+  const prevSidebarOpenRef = useRef(sidebarOpen);
+  useEffect(() => {
+    if (sidebarOpen && !prevSidebarOpenRef.current && readMode && chromeAutoHide) {
+      onHideChrome?.();
+    }
+    prevSidebarOpenRef.current = sidebarOpen;
+  }, [sidebarOpen, readMode, chromeAutoHide, onHideChrome]);
   // Esc leaves read mode, like leaving browser fullscreen. Low priority: open dialogs and menus close first.
   useEscapeLayer(readMode, () => {
     if (wideMode) {
@@ -3702,16 +3711,18 @@ export function ChatWorkspace({
     >
       {sidebarOpen && (
         <div
+          data-testid="sidebar-backdrop"
           aria-hidden="true"
-          className="fixed inset-0 z-30 bg-black/35 lg:hidden"
+          className="fixed inset-0 z-40 bg-black/35 lg:hidden"
           onClick={() => setSidebarOpen(false)}
         />
       )}
 
       <div
+        data-testid="sidebar-drawer"
         className={`${
           sidebarOpen
-            ? "fixed inset-y-0 left-0 z-40 flex w-[min(24rem,92vw)] shrink-0 bg-[#141416] pl-[env(safe-area-inset-left)] shadow-2xl lg:bg-transparent lg:pl-0 lg:static lg:z-auto lg:w-auto lg:shadow-none"
+            ? "fixed inset-y-0 left-0 z-[45] flex w-[min(24rem,92vw)] shrink-0 bg-[#141416] pl-[env(safe-area-inset-left)] shadow-2xl lg:bg-transparent lg:pl-0 lg:static lg:z-auto lg:w-auto lg:shadow-none"
             : readMode
               ? "hidden"
               : "hidden lg:flex lg:shrink-0"
@@ -4049,7 +4060,7 @@ export function ChatWorkspace({
           style={readMode && chromeAutoHide ? { top: chromeOffset } : undefined}
           className={`flex items-start justify-between gap-2 border-b border-zinc-800/80 px-3 py-2 sm:px-3.5 sm:py-2.5 ${
             readMode && chromeAutoHide
-              ? `absolute inset-x-0 z-40 bg-zinc-950 shadow-xl transition-[transform,visibility,top] duration-200 ${
+              ? `absolute inset-x-0 z-[32] bg-zinc-950 shadow-xl transition-[transform,visibility,top] duration-200 ${
                   chromeRevealed ? "visible translate-y-0" : "invisible -translate-y-full"
                 }`
               : "bg-zinc-950/80"
@@ -4063,6 +4074,7 @@ export function ChatWorkspace({
                   sidebarOpen ? "Hide sidebar (⌘B / Ctrl+B)" : "Show sidebar (⌘B / Ctrl+B)"
                 }
                 aria-expanded={sidebarOpen}
+                data-chrome-no-pin=""
                 active={sidebarOpen}
                 onClick={() => setSidebarOpen((prev) => !prev)}
               >

@@ -2122,4 +2122,62 @@ describe("Header status unification and pinned header actions", () => {
       db.close();
     }
   });
+
+  it("hides read-mode auto-hide toolbars when opening the sidebar and stacks them below the mobile drawer", async () => {
+    window.localStorage?.clear();
+    const { db, app } = wireAppFetch("owner@example.com");
+    const createRes = await app.request("/api/sessions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Tailscale-User-Login": "owner@example.com"
+      },
+      body: JSON.stringify({ repoName: "alpha", title: "Sidebar Read Mode Session" })
+    });
+    expect(createRes.status).toBe(201);
+    const { session } = (await createRes.json()) as { session: { id: string } };
+    db.addMessage({ sessionId: session.id, role: "user", content: "Hello" });
+    db.addMessage({ sessionId: session.id, role: "assistant", content: "World" });
+
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      const sessionBtn = await screen.findByRole("button", { name: /Sidebar Read Mode Session/i });
+      await user.click(sessionBtn);
+
+      await user.click(await screen.findByRole("button", { name: "Read mode" }));
+
+      const appHeader = screen.getByTestId("app-header-bar").closest("header");
+      expect(appHeader).not.toBeNull();
+      await waitFor(() => {
+        expect(appHeader!.className).toContain("z-[35]");
+      });
+      expect(appHeader!.className).not.toContain("z-50");
+
+      const chatHeader = screen.getByTestId("chat-header");
+      expect(chatHeader.className).toContain("z-[32]");
+      expect(appHeader).not.toHaveAttribute("aria-hidden", "true");
+      expect(chatHeader).not.toHaveAttribute("aria-hidden", "true");
+
+      await user.click(screen.getByRole("button", { name: "Toggle sidebar" }));
+
+      await waitFor(() => {
+        expect(appHeader).toHaveAttribute("aria-hidden", "true");
+        expect(chatHeader).toHaveAttribute("aria-hidden", "true");
+      });
+
+      const handle = screen.getByRole("button", { name: "Show toolbar" });
+      expect(handle).toHaveAttribute("data-chrome-handle");
+      expect(handle.className).toContain("z-[35]");
+      expect(handle.className).not.toContain("z-[60]");
+
+      expect(screen.getByLabelText("Workspace sidebar")).toBeInTheDocument();
+      expect(screen.getByTestId("sidebar-drawer").className).toContain("z-[45]");
+      expect(screen.getByTestId("sidebar-backdrop").className).toContain("z-40");
+    } finally {
+      window.localStorage?.clear();
+      db.close();
+    }
+  });
 });
