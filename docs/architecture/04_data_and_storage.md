@@ -43,6 +43,7 @@ erDiagram
   sessions ||--o{ questions : asks
   sessions ||--o{ queued_messages : waits
   sessions ||--o| pending_turns : resumes
+  sessions ||--o| background_waits : wakes
   sessions ||--o{ turn_usage : counts
   sessions ||--o{ message_attachments : holds
   sessions ||--o{ artifacts : saves
@@ -93,6 +94,10 @@ erDiagram
     text kind
     text message_id
   }
+  background_waits {
+    text session_id PK
+    text started_at
+  }
   turn_usage {
     text id PK
     text session_id FK
@@ -137,6 +142,7 @@ erDiagram
 | `messages` | Final user and assistant text. Survives archiving, so the chat stays readable. |
 | `approvals`, `questions` | Permission requests and agent questions, pending until you answer. |
 | `queued_messages`, `pending_turns` | Messages waiting for the current turn, and turns to resume after a restart. |
+| `background_waits` | Sessions whose turn ended while the agent was still waiting on background work (a CI or deploy watch). Kept in step with the warm pool while the wait lasts, so after any restart, crash or deploy, the session is asked to check and report back. |
 | `turn_usage` | Tokens, context size, stop reason and duration per turn. |
 | `benchmark_runs` | Finished Monitor benchmark runs as JSON, newest 50 kept. |
 | `message_attachments`, `artifacts` | Index of attached files (bytes are on disk) and saved plans, diagrams and output files. |

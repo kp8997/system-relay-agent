@@ -385,6 +385,10 @@ export interface RelayDatabase {
   addPendingTurn(input: { sessionId: string; kind: PendingTurnKind; messageId?: string | null }): boolean;
   hasPendingTurn(sessionId: string): boolean;
   listPendingTurns(): PendingTurnRecord[];
+  /** Plan 51: record that a session's agent is waiting on background work (kept if already set). */
+  setBackgroundWait(sessionId: string): void;
+  clearBackgroundWait(sessionId: string): void;
+  listBackgroundWaits(): Array<{ sessionId: string; startedAt: string }>;
   /** Plan 27: images sent with a message (one per stored file), optionally created after `sinceIso`. */
   listSentAttachments(sinceIso: string | null): Array<{ sessionId: string; storedName: string }>;
   /**
@@ -1049,6 +1053,13 @@ const AUXILIARY_TABLES_SQL = `
     run_json TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_benchmark_runs_started ON benchmark_runs(started_at);
+
+  -- Plan 51: sessions whose turn ended while the agent was still waiting on background work (a CI
+  -- or deploy watch). Written while the wait is open, so it survives a crash as well as a deploy.
+  CREATE TABLE IF NOT EXISTS background_waits (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    started_at TEXT NOT NULL
+  );
 
   -- Plan 20: work to pick up after a relay restart. 'resume' = a turn the shutdown interrupted;
   -- 'message' = a message sent while the relay was draining; 'background' = a session whose turn
@@ -2526,6 +2537,13 @@ export function createDatabase(dbPath: string): RelayDatabase {
     INSERT OR IGNORE INTO pending_turns (session_id, kind, message_id, created_at) VALUES (?, ?, ?, ?)
   `);
   const hasPendingTurnStmt = db.prepare(`SELECT 1 FROM pending_turns WHERE session_id = ?`);
+  const setBackgroundWaitStmt = db.prepare(`
+    INSERT OR IGNORE INTO background_waits (session_id, started_at) VALUES (?, ?)
+  `);
+  const clearBackgroundWaitStmt = db.prepare(`DELETE FROM background_waits WHERE session_id = ?`);
+  const listBackgroundWaitsStmt = db.prepare(`
+    SELECT session_id, started_at FROM background_waits ORDER BY started_at, session_id
+  `);
   // The latest turn boundary per session; a turn is open when that boundary starts one.
   const listOpenTurnsStmt = db.prepare(`
     SELECT e.session_id, e.type, e.payload_json
@@ -4352,6 +4370,17 @@ export function createDatabase(dbPath: string): RelayDatabase {
     },
     hasPendingTurn(sessionId: string): boolean {
       return Boolean(hasPendingTurnStmt.get(sessionId));
+    },
+    setBackgroundWait(sessionId: string): void {
+      setBackgroundWaitStmt.run(sessionId, new Date().toISOString());
+    },
+    clearBackgroundWait(sessionId: string): void {
+      clearBackgroundWaitStmt.run(sessionId);
+    },
+    listBackgroundWaits(): Array<{ sessionId: string; startedAt: string }> {
+      return (listBackgroundWaitsStmt.all() as Array<{ session_id: string; started_at: string }>).map(
+        (row) => ({ sessionId: row.session_id, startedAt: row.started_at })
+      );
     },
     listOpenTurns(sinceIso: string): string[] {
       const rows = listOpenTurnsStmt.all(sinceIso) as Array<{ session_id: string; type: string; payload_json: string }>;
