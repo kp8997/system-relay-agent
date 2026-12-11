@@ -5,10 +5,12 @@ import { promisify } from "node:util";
 import { DEFAULT_ALLOWED_PROXY_HOSTS } from "../../proxy/allowlist.js";
 import {
   DEFAULT_PROVIDER_ID,
+  type OrchestratorSettings,
   type ProviderMeta,
   type ProviderQuotaBucket,
   type ProviderQuotaGroup,
   type ProviderSettingFieldSchema,
+  type ProviderSettingValue,
   type QuotaWindowKind
 } from "../../shared/chat.js";
 import {
@@ -30,6 +32,8 @@ export const AGY_PROVIDER_ID = DEFAULT_PROVIDER_ID;
 export const AGY_DEFAULT_OAUTH_VOLUME = "system-relay-gemini-oauth";
 export const AGY_CONTAINER_HOME_DIR = "/home/relay-agent";
 export const AGY_CONTAINER_CONFIG_DIR = `${AGY_CONTAINER_HOME_DIR}/.gemini`;
+export const AGY_SETTINGS_RELATIVE_PATH = "antigravity-cli/settings.json";
+export const AGY_LEGACY_SETTINGS_RELATIVE_PATH = "settings.json";
 export const AGY_SKILLS_CONTAINER_DIR = `${AGY_CONTAINER_CONFIG_DIR}/config/skills`;
 export const AGY_ALLOWED_EGRESS_HOSTS: readonly string[] = DEFAULT_ALLOWED_PROXY_HOSTS;
 /** `.env` key: base64 of `antigravity-cli/antigravity-oauth-token` from an existing login. */
@@ -52,45 +56,68 @@ export const AGY_CREDENTIAL_STAT_FILES = [
 
 export const AGY_ALLOWED_SETTINGS_SCHEMA: readonly ProviderSettingFieldSchema[] = [
   {
+    key: "orchestrator",
+    label: "Orchestrator Models",
+    description:
+      "Choose the Planner and Executor models (with effort levels) used when an Orchestrator model is active.",
+    type: "orchestrator"
+  },
+  {
     key: "agentMode",
     label: "Default Agent Mode",
-    description: "Default execution permission mode configured in settings.json.",
+    description: "Default execution mode configured in antigravity-cli/settings.json.",
     type: "select",
+    defaultValue: "auto",
     options: [
-      { value: "default", label: "Default" },
-      { value: "plan", label: "Plan" },
+      { value: "auto", label: "Auto (Default)" },
       { value: "accept-edits", label: "Accept Edits" },
-      { value: "auto", label: "Auto" }
+      { value: "plan", label: "Plan" }
     ]
   },
   {
     key: "toolPermission",
     label: "Tool Permission",
-    description: "Approval strictness for workspace and tool calls.",
+    description: "Approval policy for shell commands and tool calls.",
     type: "select",
+    defaultValue: "request-review",
     options: [
-      { value: "prompt", label: "Prompt before risky tools" },
-      { value: "workspace", label: "Auto-approve workspace edits" },
-      { value: "strict", label: "Strict (read-only)" }
+      { value: "request-review", label: "Request review (Default)" },
+      { value: "proceed-in-sandbox", label: "Proceed in sandbox" },
+      { value: "always-proceed", label: "Always proceed (Turbo)" },
+      { value: "strict", label: "Strict" }
     ]
   },
   {
-    key: "enableTerminalSandbox",
-    label: "Terminal Sandbox",
-    description: "Keep shell commands isolated inside the provider sandbox.",
-    type: "boolean"
+    key: "artifactReviewPolicy",
+    label: "Artifact Review Policy",
+    description: "Whether plans and reviewable artifacts pause for user review.",
+    type: "select",
+    defaultValue: "agent-decides",
+    options: [
+      { value: "agent-decides", label: "Agent decides (Default)" },
+      { value: "always-proceed", label: "Always proceed" }
+    ]
   },
   {
-    key: "modelProvider",
-    label: "Auth / Model Provider",
-    description: "Non-secret authentication backend identifier.",
-    type: "select",
-    options: [
-      { value: "oauth-personal", label: "Google AI (Personal OAuth)" },
-      { value: "oauth-business", label: "Gemini Enterprise" },
-      { value: "gemini-api-key", label: "Gemini API Key" },
-      { value: "agent-platform", label: "Agent Platform (Vertex AI)" }
-    ]
+    key: "showThinking",
+    label: "Stream Full Thinking",
+    description: "Stream the model's full thinking live in the transcript.",
+    type: "boolean",
+    defaultValue: false
+  },
+  {
+    key: "useG1Credits",
+    label: "Use Google AI Credits",
+    description: "Automatically fall back to Google AI Pro/Ultra credits when standard quota runs out.",
+    type: "boolean",
+    defaultValue: false
+  },
+  {
+    key: "allowNonWorkspaceAccess",
+    label: "Allow Non-Workspace File Access",
+    description: "Allow reading and editing files outside the active workspace without extra prompts.",
+    type: "boolean",
+    defaultValue: false
   }
 ];
 
@@ -476,7 +503,57 @@ function readActiveGoogleAccount(configDir: string): string | undefined {
   return undefined;
 }
 
-function isValidFieldValue(field: ProviderSettingFieldSchema, value: unknown): value is string | boolean {
+const AGY_MODEL_SLUG_REGEX = /^[a-zA-Z0-9._:/-]{1,120}$/;
+
+function sanitizeOrchestratorSetting(value: unknown): OrchestratorSettings | null {
+  if (!isPlainRecord(value)) {
+    return null;
+  }
+  const result: OrchestratorSettings = {};
+  if (typeof value.planner === "string" && AGY_MODEL_SLUG_REGEX.test(value.planner.trim())) {
+    result.planner = value.planner.trim();
+  }
+  if (typeof value.executor === "string" && AGY_MODEL_SLUG_REGEX.test(value.executor.trim())) {
+    result.executor = value.executor.trim();
+  }
+  return result.planner || result.executor ? result : null;
+}
+
+function validateOrchestratorPatch(
+  value: unknown
+): { ok: true; clearAll: boolean; roles: { planner?: string | null; executor?: string | null } } | { ok: false } {
+  if (value === null) {
+    return { ok: true, clearAll: true, roles: {} };
+  }
+  if (!isPlainRecord(value)) {
+    return { ok: false };
+  }
+  const keys = Object.getOwnPropertyNames(value);
+  if (keys.length === 0) {
+    return { ok: true, clearAll: true, roles: {} };
+  }
+  const roles: { planner?: string | null; executor?: string | null } = {};
+  for (const key of keys) {
+    if (FORBIDDEN_SETTING_KEYS.has(key) || (key !== "planner" && key !== "executor")) {
+      return { ok: false };
+    }
+    const rawRole = value[key];
+    if (rawRole === null || rawRole === "") {
+      roles[key] = null;
+      continue;
+    }
+    if (typeof rawRole !== "string" || !AGY_MODEL_SLUG_REGEX.test(rawRole.trim())) {
+      return { ok: false };
+    }
+    roles[key] = rawRole.trim();
+  }
+  return { ok: true, clearAll: false, roles };
+}
+
+function isValidScalarFieldValue(
+  field: ProviderSettingFieldSchema,
+  value: unknown
+): value is string | boolean {
   if (field.type === "boolean") {
     return typeof value === "boolean";
   }
@@ -489,18 +566,37 @@ function isValidFieldValue(field: ProviderSettingFieldSchema, value: unknown): v
   return value.trim().length > 0;
 }
 
-function filterAllowlistedSettings(raw: Record<string, unknown>): Record<string, string | boolean> {
-  const result: Record<string, string | boolean> = {};
+function filterAllowlistedSettings(raw: Record<string, unknown>): Record<string, ProviderSettingValue> {
+  const result: Record<string, ProviderSettingValue> = {};
   for (const field of AGY_ALLOWED_SETTINGS_SCHEMA) {
     if (!Object.prototype.hasOwnProperty.call(raw, field.key)) {
       continue;
     }
     const candidate = raw[field.key];
-    if (isValidFieldValue(field, candidate)) {
+    if (field.type === "orchestrator") {
+      const sanitized = sanitizeOrchestratorSetting(candidate);
+      if (sanitized) {
+        result[field.key] = sanitized;
+      }
+      continue;
+    }
+    if (isValidScalarFieldValue(field, candidate)) {
       result[field.key] = candidate;
     }
   }
   return result;
+}
+
+function resolveSettingsReadPath(configDir: string): string {
+  const primaryPath = path.join(configDir, AGY_SETTINGS_RELATIVE_PATH);
+  if (fs.existsSync(primaryPath)) {
+    return primaryPath;
+  }
+  const legacyPath = path.join(configDir, AGY_LEGACY_SETTINGS_RELATIVE_PATH);
+  if (fs.existsSync(legacyPath)) {
+    return legacyPath;
+  }
+  return primaryPath;
 }
 
 function readSettingsJsonObject(settingsFilePath: string): Record<string, unknown> {
@@ -585,7 +681,7 @@ export function createAgyProviderAdapter(
     supportsQuota: true,
     allowedEgressHosts: AGY_ALLOWED_EGRESS_HOSTS,
     settingsSchema: AGY_ALLOWED_SETTINGS_SCHEMA,
-    settingsPathLabel: `${AGY_CONTAINER_CONFIG_DIR}/settings.json`,
+    settingsPathLabel: `${AGY_CONTAINER_CONFIG_DIR}/${AGY_SETTINGS_RELATIVE_PATH}`,
 
     credentials: {
       envKeys: [AGY_OAUTH_TOKEN_ENV_KEY],
@@ -906,12 +1002,12 @@ export function createAgyProviderAdapter(
 
     async getAllowlistedSettings(
       ctx: ProviderSettingsContext
-    ): Promise<Record<string, string | boolean>> {
+    ): Promise<Record<string, ProviderSettingValue>> {
       const configDir = ctx.configHostDir?.trim();
       if (!configDir || !fs.existsSync(configDir)) {
         return {};
       }
-      const settingsPath = path.join(configDir, "settings.json");
+      const settingsPath = resolveSettingsReadPath(configDir);
       try {
         const parsed = readSettingsJsonObject(settingsPath);
         return filterAllowlistedSettings(parsed);
@@ -924,7 +1020,7 @@ export function createAgyProviderAdapter(
     async updateAllowlistedSettings(
       ctx: ProviderSettingsContext,
       patch: Record<string, unknown>
-    ): Promise<Record<string, string | boolean>> {
+    ): Promise<Record<string, ProviderSettingValue>> {
       if (!isPlainRecord(patch)) {
         throw new ProviderSettingsError("invalid_setting", "Settings payload must be an object", 400);
       }
@@ -950,7 +1046,17 @@ export function createAgyProviderAdapter(
           );
         }
         const value = patch[key];
-        if (!isValidFieldValue(field, value)) {
+        if (field.type === "orchestrator") {
+          if (!validateOrchestratorPatch(value).ok) {
+            throw new ProviderSettingsError(
+              "invalid_setting",
+              `Invalid value for setting "${key}"`,
+              400
+            );
+          }
+          continue;
+        }
+        if (value !== null && !isValidScalarFieldValue(field, value)) {
           throw new ProviderSettingsError(
             "invalid_setting",
             `Invalid value for setting "${key}"`,
@@ -968,10 +1074,11 @@ export function createAgyProviderAdapter(
         );
       }
 
-      const settingsPath = path.join(configDir, "settings.json");
+      const primaryPath = path.join(configDir, AGY_SETTINGS_RELATIVE_PATH);
+      const readPath = resolveSettingsReadPath(configDir);
       let existingRaw: Record<string, unknown> = {};
       try {
-        existingRaw = readSettingsJsonObject(settingsPath);
+        existingRaw = readSettingsJsonObject(readPath);
       } catch (error) {
         const message = error instanceof Error ? error.message : "Invalid existing settings.json";
         throw new ProviderSettingsError("config_unavailable", message, 422);
@@ -984,15 +1091,49 @@ export function createAgyProviderAdapter(
         }
       }
       for (const key of keys) {
-        merged[key] = patch[key];
+        const field = AGY_SETTINGS_SCHEMA_MAP.get(key)!;
+        const val = patch[key];
+        if (field.type === "orchestrator") {
+          const parsed = validateOrchestratorPatch(val);
+          if (!parsed.ok || parsed.clearAll) {
+            delete merged[key];
+            continue;
+          }
+          const nextOrch: OrchestratorSettings = { ...(sanitizeOrchestratorSetting(merged[key]) ?? {}) };
+          if (parsed.roles.planner === null) {
+            delete nextOrch.planner;
+          } else if (typeof parsed.roles.planner === "string") {
+            nextOrch.planner = parsed.roles.planner;
+          }
+          if (parsed.roles.executor === null) {
+            delete nextOrch.executor;
+          } else if (typeof parsed.roles.executor === "string") {
+            nextOrch.executor = parsed.roles.executor;
+          }
+          if (nextOrch.planner || nextOrch.executor) {
+            merged[key] = nextOrch;
+          } else {
+            delete merged[key];
+          }
+          continue;
+        }
+        if (val === null) {
+          delete merged[key];
+        } else {
+          merged[key] = val;
+        }
       }
 
-      const tempPath = path.join(configDir, `.settings.json.tmp.${process.pid}.${Date.now()}`);
+      fs.mkdirSync(path.dirname(primaryPath), { recursive: true });
+      const tempPath = path.join(
+        path.dirname(primaryPath),
+        `.settings.json.tmp.${process.pid}.${Date.now()}`
+      );
       fs.writeFileSync(tempPath, `${JSON.stringify(merged, null, 2)}\n`, {
         encoding: "utf8",
         mode: 0o644
       });
-      fs.renameSync(tempPath, settingsPath);
+      fs.renameSync(tempPath, primaryPath);
 
       return filterAllowlistedSettings(merged);
     }

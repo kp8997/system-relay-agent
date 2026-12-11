@@ -1794,8 +1794,8 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
       "utf8"
     );
     fs.writeFileSync(
-      path.join(configDir, "settings.json"),
-      JSON.stringify({ agentMode: "plan", enableTerminalSandbox: true }),
+      path.join(configDir, "antigravity-cli", "settings.json"),
+      JSON.stringify({ agentMode: "plan" }),
       "utf8"
     );
 
@@ -1927,7 +1927,7 @@ describe("Relay PWA Shell and Chat Workspace against Relay API contract", () => 
 
       expect(await within(dialog).findByText(/Settings saved cleanly/i)).toBeInTheDocument();
       const updatedDisk = JSON.parse(
-        fs.readFileSync(path.join(configDir, "settings.json"), "utf8")
+        fs.readFileSync(path.join(configDir, "antigravity-cli", "settings.json"), "utf8")
       ) as Record<string, unknown>;
       expect(updatedDisk.agentMode).toBe("auto");
     } finally {

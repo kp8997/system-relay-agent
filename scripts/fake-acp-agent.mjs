@@ -299,8 +299,26 @@ async function handleMessage(msg) {
         models: {
           currentModelId: "gemini-4-neon-high",
           availableModels: [
-            { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
-            { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" }
+            { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon Low" },
+            { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon Medium" },
+            { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon High" },
+            { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon Extra High" },
+            { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon Low" },
+            { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon Medium" },
+            { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon High" },
+            { modelId: "gemini-4-carbon-xhigh", name: "Gemini 4 Carbon Extra High" },
+            { modelId: "gemini-4-hydrogen-low", name: "Gemini 4 Hydrogen Low" },
+            { modelId: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen Medium" },
+            { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen High" },
+            { modelId: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen Extra High" },
+            { modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 Low" },
+            { modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 Medium" },
+            { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 High" },
+            { modelId: "claude-sonnet-5-5-low", name: "Claude Sonnet 5.5 Low" },
+            { modelId: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 Medium" },
+            { modelId: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 High" },
+            { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+            { modelId: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" }
           ]
         },
         modes: {

@@ -1,7 +1,7 @@
 import { createClaudeProviderAdapter } from "./claudeProvider.js";
 import { DEFAULT_PROVIDER_ID, type ProviderSummary } from "../../shared/chat.js";
 import { createAgyProviderAdapter, type CreateAgyProviderOptions } from "./agyProvider.js";
-import type { AgentProviderAdapter } from "./types.js";
+import type { AgentProviderAdapter, ProviderSettingsStore } from "./types.js";
 
 export const PROVIDER_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -107,15 +107,24 @@ export class ProviderRegistry {
   }
 }
 
+export interface CreateDefaultProviderRegistryOptions extends CreateAgyProviderOptions {
+  settingsStore?: ProviderSettingsStore;
+}
+
 /**
- * Builds the default server `ProviderRegistry` preloaded with the built-in `agy` adapter.
+ * Builds the default server `ProviderRegistry` preloaded with the built-in `agy` and `claude` adapters.
  */
 export function createDefaultProviderRegistry(
-  options: CreateAgyProviderOptions = {}
+  options: CreateDefaultProviderRegistryOptions = {}
 ): ProviderRegistry {
   const registry = new ProviderRegistry({ defaultProviderId: DEFAULT_PROVIDER_ID });
   registry.register(createAgyProviderAdapter(options));
-  registry.register(createClaudeProviderAdapter({ defaultImage: options.defaultImage }));
+  registry.register(
+    createClaudeProviderAdapter({
+      defaultImage: options.defaultImage,
+      settingsStore: options.settingsStore
+    })
+  );
   return registry;
 }
 

@@ -453,6 +453,10 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
         snapshot.availableCommands.length > 0
           ? snapshot.availableCommands
           : (existing?.availableCommands ?? []);
+      const mergedAvailableModels =
+        (snapshot.availableModels?.length ?? 0) > 0
+          ? snapshot.availableModels
+          : existing?.availableModels;
       cache.set(providerId, {
         providerId,
         agentInfo: snapshot.agentInfo,
@@ -462,6 +466,7 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
         configOptions: snapshot.configOptions,
         modes: snapshot.modes,
         currentModeId: snapshot.currentModeId,
+        ...(mergedAvailableModels ? { availableModels: mergedAvailableModels } : {}),
         availableCommands: mergedCommands,
         providerMeta: snapshot.providerMeta ?? existing?.providerMeta ?? null,
         fetchedAt: snapshot.fetchedAt
@@ -634,7 +639,10 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
             ...(file.sizeBytes !== undefined ? { sizeBytes: file.sizeBytes } : {}),
             ...(file.modifiedAt !== undefined ? { modifiedAt: file.modifiedAt } : {})
           })),
-          configDirConfigured: Boolean(sandbox.agyConfigDir),
+          configDirConfigured:
+            typeof snapshot.details?.configDirConfigured === "boolean"
+              ? snapshot.details.configDirConfigured
+              : Boolean(sandbox.agyConfigDir),
           ...describeCredentialSource(
             options.getCredentialState?.(adapter.id) ?? null,
             snapshot.auth.authenticated
@@ -715,11 +723,19 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
         };
       }
 
+      const settingsStore = db
+        ? {
+            get: (key: string) => db.getRelaySetting(key),
+            set: (key: string, value: string) => db.setRelaySetting(key, value)
+          }
+        : undefined;
+
       try {
         const settings = await adapter.getAllowlistedSettings({
           configHostDir: sandbox.agyConfigDir,
           oauthVolume: sandbox.oauthVolume,
-          dockerBin: sandbox.dockerBin
+          dockerBin: sandbox.dockerBin,
+          ...(settingsStore ? { settingsStore } : {})
         });
         return {
           providerId: adapter.id,
@@ -748,12 +764,20 @@ export function createProviderControl(options: CreateProviderControlOptions): Pr
         );
       }
 
+      const settingsStore = db
+        ? {
+            get: (key: string) => db.getRelaySetting(key),
+            set: (key: string, value: string) => db.setRelaySetting(key, value)
+          }
+        : undefined;
+
       try {
         const settings = await adapter.updateAllowlistedSettings(
           {
             configHostDir: sandbox.agyConfigDir,
             oauthVolume: sandbox.oauthVolume,
-            dockerBin: sandbox.dockerBin
+            dockerBin: sandbox.dockerBin,
+            ...(settingsStore ? { settingsStore } : {})
           },
           patch
         );

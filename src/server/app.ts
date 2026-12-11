@@ -105,6 +105,7 @@ import type {
 } from "../shared/chat.js";
 import {
   ARTIFACT_KINDS,
+  isOrchestratorModelId,
   isTaskLocked,
   PUSH_NOTIFICATION_KINDS,
   RESTART_PAUSE_REASON_PREFIX,
@@ -753,14 +754,23 @@ function parseOptionalEffortInput(
 
 function resolveProviderRegistry(
   config: ServerConfig,
-  providedRegistry?: ProviderRegistry
+  providedRegistry?: ProviderRegistry,
+  db?: RelayDatabase
 ): ProviderRegistry {
   if (providedRegistry) {
     return providedRegistry;
   }
   return createDefaultProviderRegistry({
     defaultImage: config.sandbox?.image,
-    defaultOAuthVolume: config.sandbox?.oauthVolume
+    defaultOAuthVolume: config.sandbox?.oauthVolume,
+    ...(db
+      ? {
+          settingsStore: {
+            get: (key: string) => db.getRelaySetting(key),
+            set: (key: string, value: string) => db.setRelaySetting(key, value)
+          }
+        }
+      : {})
   });
 }
 
@@ -882,7 +892,11 @@ export function createRelayAppHandle(dependencies: RelayAppDependencies): {
   egressGate: EgressGate | null;
   relayBroker: RelayBroker | null;
 } {
-  const providerRegistry = resolveProviderRegistry(dependencies.config, dependencies.providerRegistry);
+  const providerRegistry = resolveProviderRegistry(
+    dependencies.config,
+    dependencies.providerRegistry,
+    dependencies.db
+  );
   const activeRuntime = resolveActiveRuntime(dependencies.config, dependencies.runtime, providerRegistry);
   return createRelayAppWithResolvedRuntime({ ...dependencies, providerRegistry }, activeRuntime);
 }
@@ -890,7 +904,11 @@ export function createRelayAppHandle(dependencies: RelayAppDependencies): {
 export function createRelayApp(dependencies: RelayAppDependencies): Hono<{
   Variables: AuthVariables;
 }> {
-  const providerRegistry = resolveProviderRegistry(dependencies.config, dependencies.providerRegistry);
+  const providerRegistry = resolveProviderRegistry(
+    dependencies.config,
+    dependencies.providerRegistry,
+    dependencies.db
+  );
   const activeRuntime = resolveActiveRuntime(
     dependencies.config,
     dependencies.runtime,
@@ -938,7 +956,7 @@ function createRelayAppWithResolvedRuntime(
   relayBroker: RelayBroker | null;
 } {
   const app = new Hono<{ Variables: AuthVariables }>();
-  const providerRegistry = resolveProviderRegistry(config, providedRegistry);
+  const providerRegistry = resolveProviderRegistry(config, providedRegistry, db);
   // Agent sign-in from `.env` (seeded into credential volumes in docker mode).
   const sandboxForCredentials = config.sandbox ?? loadSandboxConfig({});
   const credentialSeeder = createCredentialSeeder({
@@ -1814,22 +1832,40 @@ function createRelayAppWithResolvedRuntime(
     return c.json({ deleted: true, id: notificationId }, 200);
   });
 
-  // ---- Default agent and model (Settings → Agents) ---------------------------------------
+  // ---- Default agent, model, effort, and autonomy (Settings → Agents) ----------------------
   const DEFAULT_AGENT_SETTING = "default_provider_id";
+  const DEFAULT_AUTONOMY_SETTING = "default_session_autonomy";
   const defaultModelSetting = (providerId: string) => `default_model:${providerId}`;
+  const defaultEffortSetting = (providerId: string) => `default_effort:${providerId}`;
   const resolveDefaultProviderId = (): string => {
     const stored = db.getRelaySetting(DEFAULT_AGENT_SETTING);
     return stored && providerRegistry.has(stored) ? stored : providerRegistry.getDefaultId();
   };
+  const resolveDefaultAutonomy = (): SessionAutonomy => {
+    const stored = db.getRelaySetting(DEFAULT_AUTONOMY_SETTING);
+    return stored && SESSION_AUTONOMY_LEVELS.includes(stored as SessionAutonomy)
+      ? (stored as SessionAutonomy)
+      : "ask";
+  };
   const readAgentSettings = (): AgentSettingsResponse => {
     const defaultModels: Record<string, string> = {};
+    const defaultEfforts: Record<string, ReasoningEffort> = {};
     for (const provider of providerRegistry.list()) {
       const model = db.getRelaySetting(defaultModelSetting(provider.id));
       if (model) {
         defaultModels[provider.id] = model;
       }
+      const effort = db.getRelaySetting(defaultEffortSetting(provider.id));
+      if (effort && VALID_REASONING_EFFORTS.has(effort as ReasoningEffort)) {
+        defaultEfforts[provider.id] = effort as ReasoningEffort;
+      }
     }
-    return { defaultProviderId: resolveDefaultProviderId(), defaultModels };
+    return {
+      defaultProviderId: resolveDefaultProviderId(),
+      defaultModels,
+      defaultEfforts,
+      defaultAutonomy: resolveDefaultAutonomy()
+    };
   };
 
   app.get("/api/settings/agents", (c) => c.json(readAgentSettings()));
@@ -1862,6 +1898,33 @@ function createRelayAppWithResolvedRuntime(
         }
         db.setRelaySetting(defaultModelSetting(providerId), model);
       }
+    }
+    if (body.defaultEfforts !== undefined) {
+      if (!isPlainRecord(body.defaultEfforts)) {
+        return c.json(errorBody("bad_request", "defaultEfforts must be an object"), 400);
+      }
+      for (const [providerId, effort] of Object.entries(body.defaultEfforts)) {
+        if (!providerRegistry.has(providerId)) {
+          return c.json(errorBody("invalid_provider", `Unknown agent "${providerId}"`), 400);
+        }
+        if (effort === null || effort === "") {
+          db.setRelaySetting(defaultEffortSetting(providerId), "");
+          continue;
+        }
+        if (typeof effort !== "string" || !VALID_REASONING_EFFORTS.has(effort as ReasoningEffort)) {
+          return c.json(errorBody("bad_request", `Invalid effort level for "${providerId}"`), 400);
+        }
+        db.setRelaySetting(defaultEffortSetting(providerId), effort);
+      }
+    }
+    if (body.defaultAutonomy !== undefined) {
+      if (!SESSION_AUTONOMY_LEVELS.includes(body.defaultAutonomy)) {
+        return c.json(
+          errorBody("bad_request", 'defaultAutonomy must be "ask", "auto" or "full"'),
+          400
+        );
+      }
+      db.setRelaySetting(DEFAULT_AUTONOMY_SETTING, body.defaultAutonomy);
     }
     return c.json(readAgentSettings());
   });
@@ -3675,18 +3738,44 @@ function createRelayAppWithResolvedRuntime(
     }
 
     const defaultModel = db.getRelaySetting(defaultModelSetting(providerId)) || null;
-    const session = db.createSession({
+    const effectiveModel = parsedModel.value ?? defaultModel;
+    if (isOrchestratorModelId(effectiveModel) && typeof parsedEffort.value === "string") {
+      return c.json(
+        errorBody(
+          "bad_request",
+          "Orchestrator models configure Planner and Executor effort in Orchestrator Settings instead of a single session effort level."
+        ),
+        400
+      );
+    }
+    const storedDefaultEffortRaw = db.getRelaySetting(defaultEffortSetting(providerId));
+    const storedDefaultEffort =
+      storedDefaultEffortRaw && VALID_REASONING_EFFORTS.has(storedDefaultEffortRaw as ReasoningEffort)
+        ? (storedDefaultEffortRaw as ReasoningEffort)
+        : null;
+    const effectiveEffort = isOrchestratorModelId(effectiveModel)
+      ? null
+      : (parsedEffort.value ?? storedDefaultEffort);
+    const created = db.createSession({
       repoName,
       attachedResources,
       providerId,
       mode,
-      model: parsedModel.value ?? defaultModel,
-      effort: parsedEffort.value ?? null,
+      model: effectiveModel,
+      effort: effectiveEffort,
       title: typeof body.title === "string" ? body.title : undefined,
       autoBrief: typeof body.autoBrief === "boolean" ? body.autoBrief : false,
       // Plan 48 D2: only the PWA (you) can start a session that reads all memory.
       ...(body.memoryAccess === "all" ? { memoryAccess: "all" as const } : {})
     });
+    const defaultAutonomy = resolveDefaultAutonomy();
+    const session =
+      defaultAutonomy !== "ask"
+        ? (db.setSessionAutonomy(created.id, defaultAutonomy) ?? {
+            ...created,
+            autonomy: defaultAutonomy
+          })
+        : created;
     const payload: CreateSessionResponse = { session };
     return c.json(payload, 201);
   });
@@ -3836,6 +3925,24 @@ function createRelayAppWithResolvedRuntime(
       return c.json(errorBody("bad_request", parsedEffort.message), 400);
     }
 
+    const effectiveTargetModel =
+      parsedModel.value !== undefined ? parsedModel.value : detail.session.model;
+    let nextEffortValue = parsedEffort.value;
+    if (isOrchestratorModelId(effectiveTargetModel)) {
+      if (typeof nextEffortValue === "string") {
+        return c.json(
+          errorBody(
+            "bad_request",
+            "Orchestrator models configure Planner and Executor effort in Orchestrator Settings instead of a single session effort level."
+          ),
+          400
+        );
+      }
+      if (parsedModel.value !== undefined && nextEffortValue === undefined) {
+        nextEffortValue = null;
+      }
+    }
+
     let parsedAcpConfigPatch: Record<string, string> | undefined;
     if (body.acpConfig !== undefined) {
       if (!isPlainRecord(body.acpConfig)) {
@@ -3865,8 +3972,8 @@ function createRelayAppWithResolvedRuntime(
     if (typeof parsedModel.value === "string") {
       configPatch.model = parsedModel.value;
     }
-    if (typeof parsedEffort.value === "string") {
-      configPatch.thought_level = parsedEffort.value;
+    if (typeof nextEffortValue === "string") {
+      configPatch.thought_level = nextEffortValue;
     }
 
     const hasStructuralChange =
@@ -3923,10 +4030,10 @@ function createRelayAppWithResolvedRuntime(
     } else if (parsedModel.value !== undefined) {
       nextAcpConfig.model = parsedModel.value;
     }
-    if (parsedEffort.value === null) {
+    if (nextEffortValue === null) {
       delete nextAcpConfig.thought_level;
-    } else if (parsedEffort.value !== undefined) {
-      nextAcpConfig.thought_level = parsedEffort.value;
+    } else if (nextEffortValue !== undefined) {
+      nextAcpConfig.thought_level = nextEffortValue;
     }
 
     const persistedModel =
@@ -3940,8 +4047,8 @@ function createRelayAppWithResolvedRuntime(
       parsedAcpConfigPatch?.thought_level ??
       parsedAcpConfigPatch?.reasoning_effort;
     const persistedEffort =
-      parsedEffort.value !== undefined
-        ? parsedEffort.value
+      nextEffortValue !== undefined
+        ? nextEffortValue
         : syncedEffortRaw && VALID_REASONING_EFFORTS.has(syncedEffortRaw as ReasoningEffort)
           ? (syncedEffortRaw as ReasoningEffort)
           : undefined;
@@ -3967,7 +4074,7 @@ function createRelayAppWithResolvedRuntime(
     } else if (
       hasStructuralChange ||
       parsedModel.value !== undefined ||
-      parsedEffort.value !== undefined ||
+      nextEffortValue !== undefined ||
       parsedAcpConfigPatch !== undefined
     ) {
       await activeRuntime?.invalidateSession?.(sessionId);
@@ -7462,7 +7569,7 @@ export async function startRelayServer({
   memoryIndex,
   historyStore
 }: RelayAppDependencies): Promise<RunningRelayServer> {
-  const providerRegistry = resolveProviderRegistry(config, providedRegistry);
+  const providerRegistry = resolveProviderRegistry(config, providedRegistry, db);
   const activeRuntime = resolveActiveRuntime(config, runtime, providerRegistry);
   const { app, dispose, drain, egressGate, relayBroker } = createRelayAppWithResolvedRuntime(
     { config, db, runtime: activeRuntime, providerRegistry, eventBus, githubTransport, adbClient, memoryIndex, historyStore },

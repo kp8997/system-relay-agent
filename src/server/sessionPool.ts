@@ -1,4 +1,9 @@
-import { DEFAULT_PROVIDER_ID, type AcpConfigOption, type ProviderMeta } from "../shared/chat.js";
+import {
+  DEFAULT_PROVIDER_ID,
+  isOrchestratorModelId,
+  type AcpConfigOption,
+  type ProviderMeta
+} from "../shared/chat.js";
 import {
   LiveAcpConnection,
   TurnCancelledError,
@@ -56,6 +61,14 @@ interface PoolEntry {
   idleTimer: NodeJS.Timeout | null;
 }
 
+function normalizeAcpConfigForFingerprint(raw?: Record<string, string>): Record<string, string> {
+  if (!raw) {
+    return {};
+  }
+  const entries = Object.entries(raw).sort(([a], [b]) => a.localeCompare(b));
+  return Object.fromEntries(entries);
+}
+
 function computeSessionFingerprint(input: RunTurnInput, extraFingerprint = ""): string {
   const mode = input.mode ?? (input.repoName === null ? "plan" : "execute");
   const providerId = input.providerId ?? DEFAULT_PROVIDER_ID;
@@ -82,7 +95,7 @@ function computeSessionFingerprint(input: RunTurnInput, extraFingerprint = ""): 
     mode,
     model: input.model ?? null,
     effort: input.effort ?? null,
-    acpConfig: input.acpConfig ?? {},
+    acpConfig: normalizeAcpConfigForFingerprint(input.acpConfig),
     attachedResources: normalizedResources,
     extraFingerprint
   });
@@ -466,17 +479,24 @@ export class WarmAcpSessionPool implements AgentRuntime {
     };
     const nextAcpConfig = { ...prev.acpConfig, ...result.configValues };
     const nextModel = nextAcpConfig.model ?? configPatch.model ?? prev.model;
-    const nextEffort =
-      nextAcpConfig.thought_level ??
-      nextAcpConfig.reasoning_effort ??
-      configPatch.thought_level ??
-      configPatch.effort ??
-      prev.effort;
+    let nextEffort: string | null;
+    if (isOrchestratorModelId(nextModel)) {
+      delete nextAcpConfig.thought_level;
+      delete nextAcpConfig.reasoning_effort;
+      nextEffort = null;
+    } else {
+      nextEffort =
+        nextAcpConfig.thought_level ??
+        nextAcpConfig.reasoning_effort ??
+        configPatch.thought_level ??
+        configPatch.effort ??
+        prev.effort;
+    }
     entry.fingerprint = JSON.stringify({
       ...prev,
       model: nextModel,
       effort: nextEffort,
-      acpConfig: nextAcpConfig
+      acpConfig: normalizeAcpConfigForFingerprint(nextAcpConfig)
     });
     return result;
   }

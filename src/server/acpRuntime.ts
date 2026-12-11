@@ -4,12 +4,14 @@ import type { Readable, Writable } from "node:stream";
 import { fileURLToPath, URL as NodeURL } from "node:url";
 import {
   DEFAULT_PROVIDER_ID,
+  isOrchestratorModelId,
   type AcpAgentInfo,
   type AcpAuthMethod,
   type AcpAvailableCommand,
   type AcpConfigOption,
   type AcpConfigOptionChoice,
   type AcpModeInfo,
+  type AcpModelCatalogEntry,
   type AttachedResource,
   type BackgroundTaskKind,
   type BackgroundTaskRecord,
@@ -59,6 +61,7 @@ export interface AcpCapabilitiesSnapshot {
   configOptions: AcpConfigOption[];
   modes: AcpModeInfo[];
   currentModeId: string | null;
+  availableModels?: AcpModelCatalogEntry[];
   availableCommands: AcpAvailableCommand[];
   providerMeta: ProviderMeta | null;
   fetchedAt: string;
@@ -931,6 +934,33 @@ export function parseModes(raw: unknown): { modes: AcpModeInfo[]; currentModeId:
   return { modes, currentModeId };
 }
 
+export function parseAvailableModels(raw: unknown): AcpModelCatalogEntry[] {
+  if (!isPlainRecord(raw)) {
+    return [];
+  }
+  const rawList = Array.isArray(raw.availableModels) ? raw.availableModels : [];
+  const seen = new Set<string>();
+  const models: AcpModelCatalogEntry[] = [];
+  for (const item of rawList) {
+    if (!isPlainRecord(item)) {
+      continue;
+    }
+    const modelId =
+      typeof item.modelId === "string"
+        ? item.modelId.trim()
+        : typeof item.id === "string"
+          ? item.id.trim()
+          : "";
+    if (!modelId || seen.has(modelId)) {
+      continue;
+    }
+    seen.add(modelId);
+    const name = typeof item.name === "string" && item.name.trim().length > 0 ? item.name.trim() : modelId;
+    models.push({ modelId, name });
+  }
+  return models;
+}
+
 function extractTextFromUpdateObj(updateObj: Record<string, unknown>): string | null {
   const content = updateObj.content;
   if (content && typeof content === "object") {
@@ -1679,6 +1709,7 @@ export class LiveAcpConnection {
   private configOptions: AcpConfigOption[] = [];
   private modes: AcpModeInfo[] = [];
   private currentModeId: string | null = null;
+  private availableModels: AcpModelCatalogEntry[] = [];
   private availableCommands: AcpAvailableCommand[] = [];
   private providerMeta: ProviderMeta | null = null;
   private initialized = false;
@@ -2257,9 +2288,13 @@ export class LiveAcpConnection {
       }
       this.pendingRequests.delete(message.id);
       if (message.error) {
-        pending.reject(
-          new Error(message.error.message || `ACP JSON-RPC error (${message.error.code ?? "unknown"})`)
-        );
+        const rpcErr = new Error(
+          message.error.message || `ACP JSON-RPC error (${message.error.code ?? "unknown"})`
+        ) as Error & { code?: number };
+        if (typeof message.error.code === "number") {
+          rpcErr.code = message.error.code;
+        }
+        pending.reject(rpcErr);
       } else {
         pending.resolve(message.result);
       }
@@ -2275,6 +2310,7 @@ export class LiveAcpConnection {
       configOptions: this.configOptions,
       modes: this.modes,
       currentModeId: this.currentModeId,
+      availableModels: this.availableModels,
       availableCommands: this.availableCommands,
       providerMeta: this.providerMeta,
       fetchedAt: new Date().toISOString()
@@ -2310,7 +2346,8 @@ export class LiveAcpConnection {
   }
 
   private async applyConfigPatch(
-    patch: Record<string, string>
+    patch: Record<string, string>,
+    options: { skipUnsupportedEffort?: boolean } = {}
   ): Promise<{ configOptions: AcpConfigOption[]; configValues: Record<string, string> }> {
     const acpSessionId = this.activeAcpSessionId ?? this.defaultSessionId;
 
@@ -2323,7 +2360,28 @@ export class LiveAcpConnection {
       resolvedEntries.set(targetId, rawValue.trim());
     }
 
-    for (const [configId, value] of resolvedEntries.entries()) {
+    const modelConfigId = this.resolveTargetConfigId("model");
+    const thoughtLevelConfigId = this.resolveTargetConfigId("thought_level");
+    // Apply model first so model-dependent options (e.g. orchestrator dropping thought_level) update first.
+    const orderedEntries = [...resolvedEntries.entries()].sort(([a], [b]) => {
+      if (a === modelConfigId && b !== modelConfigId) return -1;
+      if (b === modelConfigId && a !== modelConfigId) return 1;
+      if (a === thoughtLevelConfigId && b !== thoughtLevelConfigId) return 1;
+      if (b === thoughtLevelConfigId && a !== thoughtLevelConfigId) return -1;
+      return 0;
+    });
+
+    for (const [configId, value] of orderedEntries) {
+      if (options.skipUnsupportedEffort && configId === thoughtLevelConfigId) {
+        const effortOpt = findConfigOptionByRole(this.configOptions, "thought_level");
+        if (
+          !effortOpt ||
+          (effortOpt.options.length > 0 && !effortOpt.options.some((choice) => choice.value === value))
+        ) {
+          continue;
+        }
+      }
+
       let result: Record<string, unknown> | undefined;
       try {
         result = await this.sendRequest("session/set_config_option", {
@@ -2333,6 +2391,19 @@ export class LiveAcpConnection {
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        const code =
+          error instanceof Error &&
+          "code" in error &&
+          typeof (error as { code?: unknown }).code === "number"
+            ? (error as { code: number }).code
+            : undefined;
+        if (
+          options.skipUnsupportedEffort &&
+          configId === thoughtLevelConfigId &&
+          (code === -32602 || /not offered|unsupported|invalid params/i.test(message))
+        ) {
+          continue;
+        }
         throw new AcpConfigError(message, "config_rejected");
       }
 
@@ -2466,6 +2537,7 @@ export class LiveAcpConnection {
       const parsedModes = parseModes(newSessionResult?.modes);
       this.modes = parsedModes.modes;
       this.currentModeId = parsedModes.currentModeId;
+      this.availableModels = parseAvailableModels(newSessionResult?.models);
       this.providerMeta = this.extractProviderMeta
         ? this.extractProviderMeta(initResult, newSessionResult)
         : null;
@@ -2513,7 +2585,7 @@ export class LiveAcpConnection {
         }
 
         if (Object.keys(initialPatch).length > 0) {
-          await this.applyConfigPatch(initialPatch);
+          await this.applyConfigPatch(initialPatch, { skipUnsupportedEffort: true });
         }
       } else {
         if (wantPlanMode) {
@@ -2528,7 +2600,7 @@ export class LiveAcpConnection {
             modelId: this.initialModel
           });
         }
-        if (this.initialEffort) {
+        if (this.initialEffort && !isOrchestratorModelId(this.initialModel)) {
           await sendLegacyOptionalConfig("session/set_config_option", {
             sessionId: acpSessionId,
             configId: "reasoning_effort",
