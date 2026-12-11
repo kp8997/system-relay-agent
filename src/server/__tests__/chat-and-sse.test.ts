@@ -1049,6 +1049,47 @@ describe("Chat, Sessions, Repos, Resources, and SSE Relay Endpoints", () => {
     }
   });
 
+  it("continues a turn the agent ended on a blocked tool call, telling it what was blocked", async () => {
+    const reposRoot = createWorkspaceWithRepos(["alpha"]);
+    const db = createDatabase(":memory:");
+    try {
+      const app = createRelayApp({ config: createTestConfig(reposRoot), db });
+      const createRes = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ repoName: "alpha" })
+      });
+      const { session } = (await createRes.json()) as { session: { id: string } };
+
+      const sse = await app.request(`/api/sessions/${session.id}/events`, { headers: AUTH_HEADERS });
+      const eventsPromise = readSseEventsUntil(
+        sse,
+        (all) => all.filter((ev) => ev.type === "turn_done").length >= 2
+      );
+      const sendRes = await app.request(`/api/sessions/${session.id}/messages`, {
+        method: "POST",
+        headers: { ...AUTH_HEADERS, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "[STOP_ON_BLOCK] save a skill" })
+      });
+      expect(sendRes.status).toBe(202);
+
+      const events = await eventsPromise;
+      const denied = events.find((ev) => ev.type === "approval_resolved");
+      expect(denied?.type === "approval_resolved" && denied.payload.approval.detail.autoDenied).toBe(true);
+      const dones = events.filter((ev) => ev.type === "turn_done");
+      expect(dones[0]?.type === "turn_done" && dones[0].payload.message.content).toBe("");
+      const userMessages = events.filter((ev) => ev.type === "user_message");
+      expect(userMessages).toHaveLength(2);
+      const nudge = userMessages[1]!.type === "user_message" ? userMessages[1]!.payload.message.content : "";
+      expect(nudge).toContain("[Relay] Your last turn stopped");
+      expect(nudge).toContain("File .git/info/exclude");
+      expect(nudge).toContain("tell the user what you need");
+      expect(dones[1]?.type === "turn_done" && dones[1].payload.message.content).toContain("Response: [Relay]");
+    } finally {
+      db.close();
+    }
+  });
+
   it("supports GET /api/skills, mid-session repo switching (Repo A -> Repo B -> Read-Only), and re-scoped Layer 2 Path Guard", async () => {
     const workspaceBase = makeTempDir("relay-repo-switch-");
     const reposRoot = path.join(workspaceBase, "repos");
