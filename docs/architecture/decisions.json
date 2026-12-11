@@ -58,6 +58,7 @@
     { "number": "47", "added": "2026-12-09", "area": "chat", "title": "Voice conversation: talk with the agent hands-free" },
     { "number": "48", "added": "2026-12-10", "area": "data", "title": "Brain read path: visibility before ranking, Ask Brain, Brain documents" },
     { "number": "49", "added": "2026-12-10", "area": "agents", "title": "Post-turn wakeups, foreground CI waits, and 30m warm TTL" },
-    { "number": "50", "added": "2026-12-11", "area": "agents", "title": "Report back on background work a deploy restart stopped" }
+    { "number": "50", "added": "2026-12-11", "area": "agents", "title": "Report back on background work a deploy restart stopped" },
+    { "number": "51", "added": "2026-12-11", "area": "agents", "title": "Background waits survive crashes, not only deploys" }
   ]
 }

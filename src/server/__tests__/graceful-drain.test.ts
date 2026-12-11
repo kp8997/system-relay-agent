@@ -50,6 +50,58 @@ async function waitFor<T>(read: () => T | undefined, timeoutMs = 5_000): Promise
 const lastOfType = (db: RelayDatabase, sessionId: string, type: SessionEvent["type"]) =>
   db.listEventsAfter(sessionId).filter((event) => event.type === type).at(-1);
 
+/** A fake runtime whose warm pool reports `watching` as idle with background work open. */
+function watchingRuntime(): { runtime: AgentRuntime; watching: string | null } {
+  const base = createFakeAcpRuntime();
+  const state: { runtime: AgentRuntime; watching: string | null } = {
+    watching: null,
+    runtime: {
+      runTurn: (input) => base.runTurn(input),
+      getPoolSnapshot: () =>
+        state.watching
+          ? [
+              {
+                sessionId: state.watching,
+                providerId: "agy",
+                busy: false,
+                turnCount: 1,
+                lastUsedSeq: 1,
+                createdAt: new Date().toISOString(),
+                lastUsedAt: new Date().toISOString(),
+                openBackgroundWork: true
+              }
+            ]
+          : [],
+      close: async () => {
+        await base.close?.();
+      }
+    }
+  };
+  return state;
+}
+
+async function createAlphaSession(relay: { app: { request: (url: string, init: RequestInit) => Response | Promise<Response> } }): Promise<string> {
+  const res = await relay.app.request("/api/sessions", {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ repoName: "alpha" })
+  });
+  return ((await res.json()) as { session: { id: string } }).session.id;
+}
+
+async function sendMessage(
+  relay: { app: { request: (url: string, init: RequestInit) => Response | Promise<Response> } },
+  sessionId: string,
+  content: string
+): Promise<void> {
+  const res = await relay.app.request(`/api/sessions/${sessionId}/messages`, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ content })
+  });
+  expect(res.status).toBe(202);
+}
+
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -186,7 +238,8 @@ describe("graceful drain on deploy (plan 20)", () => {
     watching = sessionId;
 
     expect(await relay1.drain(100)).toEqual({ finished: 0, interrupted: 0 });
-    expect(db1.listPendingTurns().map((p) => [p.sessionId, p.kind])).toEqual([[sessionId, "background"]]);
+    expect(db1.listBackgroundWaits().map((w) => w.sessionId)).toEqual([sessionId]);
+    expect(db1.listPendingTurns()).toEqual([]);
     relay1.dispose();
     db1.close();
 
@@ -199,9 +252,70 @@ describe("graceful drain on deploy (plan 20)", () => {
       });
       expect(woke.type === "turn_done" && woke.payload.message.content).toContain(CHAT_BACKGROUND_RESUME_PROMPT);
       expect(db2.listPendingTurns()).toEqual([]);
+      expect(db2.listBackgroundWaits()).toEqual([]);
     } finally {
       relay2.dispose();
       db2.close();
+    }
+  });
+
+  it("also wakes a waiting session after a crash, with no drain (plan 51)", async () => {
+    const reposRoot = makeTempDir("relay-drain-repos-");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    const dbPath = path.join(makeTempDir("relay-drain-db-"), "relay.db");
+    const config = testConfig(reposRoot, dbPath);
+
+    const db1 = createDatabase(dbPath);
+    const pool = watchingRuntime();
+    const relay1 = createRelayAppHandle({ config, db: db1, runtime: pool.runtime });
+    const sessionId = await createAlphaSession(relay1);
+    // The agent replies, then keeps watching a deploy after its turn ends.
+    pool.watching = sessionId;
+    await sendMessage(relay1, sessionId, "Merge it; I'll confirm when the deploy is live");
+    const firstDone = await waitFor(() => lastOfType(db1, sessionId, "turn_done"));
+    // Recorded as soon as the turn ends, not only at a drain.
+    await waitFor(() => (db1.listBackgroundWaits().length > 0 ? true : undefined));
+    expect(db1.listBackgroundWaits().map((w) => w.sessionId)).toEqual([sessionId]);
+
+    // Crash: no drain, the process just stops.
+    relay1.dispose();
+    db1.close();
+
+    const db2 = createDatabase(dbPath);
+    const relay2 = createRelayAppHandle({ config, db: db2 });
+    try {
+      const woke = await waitFor(() => {
+        const done = lastOfType(db2, sessionId, "turn_done");
+        return done && done.id > firstDone.id ? done : undefined;
+      });
+      expect(woke.type === "turn_done" && woke.payload.message.content).toContain(CHAT_BACKGROUND_RESUME_PROMPT);
+      expect(db2.listBackgroundWaits()).toEqual([]);
+    } finally {
+      relay2.dispose();
+      db2.close();
+    }
+  });
+
+  it("forgets the wait once the background work ends, so a later restart doesn't wake it (plan 51)", async () => {
+    const reposRoot = makeTempDir("relay-drain-repos-");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    const db = createDatabase(":memory:");
+    const pool = watchingRuntime();
+    const relay = createRelayAppHandle({ config: testConfig(reposRoot, ":memory:"), db, runtime: pool.runtime });
+    try {
+      const sessionId = await createAlphaSession(relay);
+      pool.watching = sessionId;
+      await sendMessage(relay, sessionId, "Watch CI");
+      await waitFor(() => (db.listBackgroundWaits().length > 0 ? true : undefined));
+
+      // The watch finished; the next turn (here a new message) clears it and nothing re-adds it.
+      pool.watching = null;
+      await sendMessage(relay, sessionId, "Thanks");
+      await waitFor(() => (lastOfType(db, sessionId, "turn_done") && db.listBackgroundWaits().length === 0 ? true : undefined));
+      expect(db.listBackgroundWaits()).toEqual([]);
+    } finally {
+      relay.dispose();
+      db.close();
     }
   });
 

@@ -504,12 +504,16 @@ export const CHAT_RESUME_PROMPT =
   "The relay restarted while you were working (an update was deployed). Continue from where you stopped.";
 const RESTART_PAUSE_REASON = `${RESTART_PAUSE_REASON_PREFIX}. It continues automatically after the restart.`;
 /**
- * Plan 50: sent after a deploy into a chat session whose turn had ended while its agent was still
- * waiting on background work (a CI or deploy watch). The restart stopped that work, so without
- * this the agent's "I'll confirm when it's done" never arrives.
+ * Plans 50–51: sent after a restart (a deploy or a crash) into a chat session whose turn had ended
+ * while its agent was still waiting on background work (a CI or deploy watch). The restart stopped
+ * that work, so without this the agent's "I'll confirm when it's done" never arrives.
  */
 export const CHAT_BACKGROUND_RESUME_PROMPT =
-  "The relay restarted for an update while you were still waiting on background work after your last reply (for example a CI run or a deploy watch). The restart stopped that work. Check its result now (for example with `gh run list`, `gh run view` or `gh pr checks`) and tell the user how it went, including anything you said you would confirm.";
+  "The relay restarted (an update was deployed, or it crashed) while you were still waiting on background work after your last reply, for example a CI run or a deploy watch. The restart stopped that work. Check its result now (for example with `gh run list`, `gh run view` or `gh pr checks`; if it is still running, wait for it in this turn) and tell the user how it went, including anything you said you would confirm.";
+/** Background waits older than this at boot are dropped instead of woken (plan 51). */
+const BACKGROUND_WAIT_RESUME_WINDOW_MS = 6 * 60 * 60_000;
+/** How often background_waits is re-synced from the warm pool (plan 51). */
+const BACKGROUND_WAIT_SYNC_MS = 15_000;
 /** Sent into a chat session whose turn a relay crash cut off (plan 26). */
 export const CHAT_CRASH_RESUME_PROMPT =
   "The relay restarted unexpectedly while you were working. Continue from where you stopped.";
@@ -5091,6 +5095,10 @@ function createRelayAppWithResolvedRuntime(
       })
     : null;
   let servicesSweepTimer: NodeJS.Timeout | null = null;
+  // Plan 51: background_waits is synced from boot (after the leftovers are woken) until the drain.
+  let backgroundWaitsLive = false;
+  let backgroundWaitTimer: NodeJS.Timeout | null = null;
+  const syncBackgroundWaitsRef: { current: () => void } = { current: () => {} };
   const repoServices: RepoServicesManager | null = repoServicesDocker
     ? createRepoServicesManager({
         reposRoot: config.reposRoot,
@@ -5985,6 +5993,12 @@ function createRelayAppWithResolvedRuntime(
       }
     })();
 
+    // Plan 51: the agent is working again, so it isn't waiting; recheck once the turn has ended.
+    db.clearBackgroundWait(sessionId);
+    void done.then(
+      () => setTimeout(() => syncBackgroundWaitsRef.current(), 0),
+      () => setTimeout(() => syncBackgroundWaitsRef.current(), 0)
+    );
     activeTurns.set(sessionId, { abortController, done, repoName: detail.session.repoName });
   };
 
@@ -6393,11 +6407,71 @@ function createRelayAppWithResolvedRuntime(
     }
   };
 
+  /**
+   * Plan 51: keep `background_waits` equal to the warm sessions whose turn has ended but whose agent
+   * is still waiting on background work (a CI or deploy watch). Because it is written while the
+   * wait is open, a crash leaves it behind just like a deploy does, and the next boot wakes them.
+   */
+  const syncBackgroundWaits = (): void => {
+    if (!backgroundWaitsLive || !activeRuntime?.getPoolSnapshot) {
+      return;
+    }
+    try {
+      const waiting = new Set<string>();
+      for (const entry of activeRuntime.getPoolSnapshot()) {
+        if (!entry.openBackgroundWork || activeTurns.has(entry.sessionId)) {
+          continue;
+        }
+        const session = db.getSession(entry.sessionId, { limit: 1 })?.session;
+        if (!session || session.taskId) {
+          continue;
+        }
+        waiting.add(entry.sessionId);
+        db.setBackgroundWait(entry.sessionId);
+      }
+      for (const wait of db.listBackgroundWaits()) {
+        if (!waiting.has(wait.sessionId)) {
+          db.clearBackgroundWait(wait.sessionId);
+        }
+      }
+    } catch {
+      // The database may already be closed.
+    }
+  };
+  syncBackgroundWaitsRef.current = syncBackgroundWaits;
+
+  /** Plan 51: after any restart, wake the sessions that were waiting on background work. */
+  const resumeBackgroundWaits = (): void => {
+    const cutoff = Date.now() - BACKGROUND_WAIT_RESUME_WINDOW_MS;
+    for (const wait of db.listBackgroundWaits()) {
+      db.clearBackgroundWait(wait.sessionId);
+      if (activeTurns.has(wait.sessionId) || db.hasPendingTurn(wait.sessionId)) {
+        continue;
+      }
+      if (!db.getSession(wait.sessionId) || Date.parse(wait.startedAt) < cutoff) {
+        continue;
+      }
+      void runPromptInSession(wait.sessionId, CHAT_BACKGROUND_RESUME_PROMPT).catch((error: unknown) => {
+        safeAppendAndPublish(wait.sessionId, "turn_error", {
+          error: `Couldn't continue after the restart: ${error instanceof Error ? error.message : String(error)}`
+        });
+      });
+    }
+  };
+
   queueMicrotask(() => {
     try {
       taskRunner.recoverAfterRestart();
       recoverCrashedTurns();
       resumePendingTurns();
+      resumeBackgroundWaits();
+      backgroundWaitsLive = true;
+      // Only a runtime with a warm pool can have background work to watch.
+      if (activeRuntime?.getPoolSnapshot) {
+        const timer = setInterval(syncBackgroundWaits, BACKGROUND_WAIT_SYNC_MS);
+        timer.unref?.();
+        backgroundWaitTimer = timer;
+      }
     } catch {
       // The database may already be closed (shutdown, or an app created only briefly).
     }
@@ -6413,16 +6487,10 @@ function createRelayAppWithResolvedRuntime(
       await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now()))));
     }
     const remaining = [...activeTurns.entries()];
-    // Plan 50: turns that already ended but left the agent watching something (CI, a deploy).
-    // The restart kills that watch, so wake the session afterwards to check and report back.
-    for (const entry of activeRuntime?.getPoolSnapshot?.() ?? []) {
-      if (!entry.openBackgroundWork || activeTurns.has(entry.sessionId)) {
-        continue;
-      }
-      if (!db.getSession(entry.sessionId)?.session.taskId) {
-        db.addPendingTurn({ sessionId: entry.sessionId, kind: "background" });
-      }
-    }
+    // Plan 51: record sessions still waiting on background work before the sandboxes close, then
+    // stop syncing (a closed pool would look like every wait had ended).
+    syncBackgroundWaits();
+    backgroundWaitsLive = false;
     for (const [sessionId, turn] of remaining) {
       interruptedForRestart.add(sessionId);
       // Task sessions resume through the task runner (the task stays "running").
@@ -7370,6 +7438,8 @@ function createRelayAppWithResolvedRuntime(
       if (adbExportTimer) clearInterval(adbExportTimer);
       storageService.stop();
       if (servicesSweepTimer) clearInterval(servicesSweepTimer);
+      if (backgroundWaitTimer) clearInterval(backgroundWaitTimer);
+      backgroundWaitsLive = false;
       taskRunnerRef.current?.dispose();
       unsubscribePush();
       notificationHub.dispose();
