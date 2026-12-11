@@ -609,3 +609,14 @@ export function MicIcon(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function ClipboardIcon(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="3.5" y="3.5" width="9" height="10.5" rx="1.4" />
+      <path d="M6 3.5V2.7a.7.7 0 0 1 .7-.7h2.6a.7.7 0 0 1 .7.7v.8" />
+      <path d="M5.8 7.5h4.4" />
+      <path d="M5.8 10.2h3" />
+    </BaseIcon>
+  );
+}

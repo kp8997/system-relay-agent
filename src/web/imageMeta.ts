@@ -52,3 +52,51 @@ export function isDirectAcpImageFile(file: Pick<File, "type" | "name">): boolean
   }
   return DIRECT_ACP_IMAGE_EXTENSIONS.test(file.name.trim());
 }
+
+const CLIPBOARD_MIME_EXTENSIONS: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/heic": "heic",
+  "image/heic-sequence": "heic",
+  "image/heif": "heif",
+  "image/heif-sequence": "heif",
+  "image/avif": "avif",
+  "image/gif": "gif"
+};
+
+export function clipboardMimeToExtension(mimeType: string): string {
+  return CLIPBOARD_MIME_EXTENSIONS[normalizeClientMime(mimeType)] ?? "png";
+}
+
+/**
+ * Extracts supported image files from a DOM `paste` event's `clipboardData`,
+ * normalizing unnamed clipboard blobs to sequential filenames.
+ */
+export function extractPastedImageFiles(clipboardData: DataTransfer | null | undefined): File[] {
+  const rawFiles: File[] = [];
+  for (const item of Array.from(clipboardData?.items ?? [])) {
+    if (item.kind === "file") {
+      const file = item.getAsFile();
+      if (file && isSupportedImageFile(file)) {
+        rawFiles.push(file);
+      }
+    }
+  }
+  if (rawFiles.length === 0) {
+    for (const file of Array.from(clipboardData?.files ?? [])) {
+      if (isSupportedImageFile(file)) {
+        rawFiles.push(file);
+      }
+    }
+  }
+  return rawFiles.map((file, index) => {
+    if (file.name.trim()) {
+      return file;
+    }
+    const ext = clipboardMimeToExtension(file.type);
+    return new File([file], `pasted-image-${index + 1}.${ext}`, {
+      type: file.type || "image/png"
+    });
+  });
+}

@@ -118,12 +118,6 @@ export const MessageTurnItem = memo(function MessageTurnItem({
         (hasTurnError || !hasFollowingAssistantReply || hasErrorAssistantReply)
     );
     const showRevertOnUser = Boolean(onRevert);
-    const actionsVisibleByDefault = Boolean(
-      confirmingRevert ||
-        hasTurnError ||
-        hasErrorAssistantReply ||
-        (isLatestUserTurn && !hasFollowingAssistantReply)
-    );
 
     return (
       <>
@@ -190,13 +184,7 @@ export const MessageTurnItem = memo(function MessageTurnItem({
                 </div>
               )}
 
-              <div
-                className={`flex items-center gap-1 transition-opacity ${
-                  actionsVisibleByDefault
-                    ? "opacity-100"
-                    : "opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100"
-                }`}
-              >
+              <div data-testid="user-turn-actions" className="flex items-center gap-1">
                 {showRetryOnUser && (
                   <IconButton
                     label="Retry message"

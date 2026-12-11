@@ -110,6 +110,7 @@ import {
   ShrinkWideIcon,
   ChevronDownIcon,
   ChevronUpIcon,
+  ClipboardIcon,
   ImageIcon,
   MaximizeIcon,
   MessageSquareIcon,
@@ -123,6 +124,8 @@ import {
 } from "./icons.js";
 import {
   CLIENT_MAX_IMAGES_PER_MESSAGE,
+  clipboardMimeToExtension,
+  extractPastedImageFiles,
   formatBytesCompact,
   isDirectAcpImageFile,
   isSupportedImageFile
@@ -2377,6 +2380,52 @@ export function ChatWorkspace({
     },
     [revokeDraftBlobUrl]
   );
+
+  const canPasteFromClipboard =
+    typeof navigator !== "undefined" && typeof navigator.clipboard?.read === "function";
+
+  const handlePasteImageFromClipboard = useCallback(async () => {
+    if (typeof navigator === "undefined" || typeof navigator.clipboard?.read !== "function") {
+      setImageUploadError("Clipboard image paste is unavailable in this browser.");
+      return;
+    }
+    setImageUploadError(null);
+    try {
+      // Invoke read() synchronously in the click handler so iOS/iPadOS Safari keeps transient
+      // user activation and opens the native "Paste" callout pill.
+      const items = await navigator.clipboard.read();
+      const files: File[] = [];
+      for (const item of items) {
+        const imageType = item.types.find((type) => isSupportedImageFile({ type, name: "" }));
+        if (!imageType) {
+          continue;
+        }
+        const blob = await item.getType(imageType);
+        const ext = clipboardMimeToExtension(imageType);
+        files.push(
+          new File([blob], `pasted-image-${files.length + 1}.${ext}`, {
+            type: imageType
+          })
+        );
+      }
+      if (files.length === 0) {
+        setImageUploadError("No image found on the clipboard.");
+        return;
+      }
+      await handleUploadImageFiles(files);
+    } catch (error) {
+      const errorName =
+        error && typeof error === "object" && "name" in error
+          ? (error as { name?: unknown }).name
+          : undefined;
+      if (errorName === "NotAllowedError") {
+        return;
+      }
+      setImageUploadError(
+        error instanceof Error ? error.message : "Couldn't read image from clipboard."
+      );
+    }
+  }, [handleUploadImageFiles]);
 
   const handleRemoveDraftImage = useCallback(
     (localId: string) => {
@@ -5026,23 +5075,7 @@ export function ChatWorkspace({
                     onFocus={() => setComposerActive(true)}
                     value={promptInput}
                     onPaste={(e) => {
-                      const pastedFiles: File[] = [];
-                      const items = Array.from(e.clipboardData?.items ?? []);
-                      for (const item of items) {
-                        if (item.kind === "file") {
-                          const file = item.getAsFile();
-                          if (file && isSupportedImageFile(file)) {
-                            pastedFiles.push(file);
-                          }
-                        }
-                      }
-                      if (pastedFiles.length === 0) {
-                        for (const file of Array.from(e.clipboardData?.files ?? [])) {
-                          if (isSupportedImageFile(file)) {
-                            pastedFiles.push(file);
-                          }
-                        }
-                      }
+                      const pastedFiles = extractPastedImageFiles(e.clipboardData);
                       if (pastedFiles.length > 0) {
                         e.preventDefault();
                         void handleUploadImageFiles(pastedFiles);
@@ -5148,6 +5181,7 @@ export function ChatWorkspace({
                         setPromptExpanded(false);
                         promptTextareaRef.current?.focus();
                       }}
+                      onPasteImages={(files) => void handleUploadImageFiles(files)}
                       textareaRef={expandedTextareaRef}
                       voiceControl={
                         speechAvailable ? (
@@ -5205,6 +5239,20 @@ export function ChatWorkspace({
                       >
                         <ImageIcon />
                       </IconButton>
+
+                      {canPasteFromClipboard && (
+                        <IconButton
+                          label="Paste image"
+                          tooltip="Paste image from clipboard"
+                          disabled={
+                            draftImages.filter((entry) => entry.status !== "error").length >=
+                            CLIENT_MAX_IMAGES_PER_MESSAGE
+                          }
+                          onClick={() => void handlePasteImageFromClipboard()}
+                        >
+                          <ClipboardIcon />
+                        </IconButton>
+                      )}
 
                       {mergedSlashItems.length > 0 && (
                         <button

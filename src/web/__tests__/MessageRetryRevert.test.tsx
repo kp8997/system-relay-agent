@@ -334,4 +334,56 @@ describe("Message retry & revert controls", () => {
     expect(attachmentUploadCount).toBe(0);
     expect(retryCalledFor).toBeNull();
   });
+
+  it("keeps user-turn revert action visible without hover on large screens for both earlier and latest turns", () => {
+    const earlierUser: ChatMessage = {
+      id: "msg-u1",
+      sessionId: "sess-1",
+      role: "user",
+      content: "First question",
+      createdAt: "2026-11-27T10:00:00Z"
+    };
+    const latestUser: ChatMessage = {
+      id: "msg-u2",
+      sessionId: "sess-1",
+      role: "user",
+      content: "Follow-up question",
+      createdAt: "2026-11-27T10:02:00Z"
+    };
+    const onRevert = vi.fn();
+
+    render(
+      <>
+        <MessageTurnItem
+          message={earlierUser}
+          turnUsage={null}
+          repoName="alpha"
+          copied={false}
+          onCopy={() => {}}
+          hasFollowingAssistantReply
+          laterMessageCount={3}
+          onRevert={onRevert}
+        />
+        <MessageTurnItem
+          message={latestUser}
+          turnUsage={null}
+          repoName="alpha"
+          copied={false}
+          onCopy={() => {}}
+          isLatestUserTurn
+          hasFollowingAssistantReply
+          laterMessageCount={1}
+          onRevert={onRevert}
+        />
+      </>
+    );
+
+    const actionBars = screen.getAllByTestId("user-turn-actions");
+    expect(actionBars).toHaveLength(2);
+    for (const bar of actionBars) {
+      expect(bar.className).not.toContain("opacity-0");
+      expect(bar.className).not.toContain("sm:opacity-0");
+    }
+    expect(screen.getAllByRole("button", { name: "Revert message to input" })).toHaveLength(2);
+  });
 });
