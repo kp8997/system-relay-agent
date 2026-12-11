@@ -80,6 +80,7 @@ sequenceDiagram
   Note over Old: up to RELAY_DRAIN_TIMEOUT_MS (30 s) for running turns
   Old->>DB: new message arrives? save it + pending_turns (kind message), reply 202 queued
   Old->>DB: turns still running: pending_turns (kind resume)
+  Old->>DB: ended turns with background work open (CI or deploy watch): pending_turns (kind background)
   Old->>S: abort those turns
   Old->>Old: wait up to 10 s for them to record, then close
   Old->>S: close warm sandboxes
@@ -87,10 +88,15 @@ sequenceDiagram
   New->>DB: recoverCrashedTurns, then resumePendingTurns
   New->>S: resume: continue prompt in the same agent session
   New->>S: message: start the saved turn
+  New->>S: background: ask the agent to check that work and report back
 ```
 
 - **Drain.** `index.ts` calls `drain()` then `close()` on the first `SIGTERM` or `SIGINT`. A
   second signal exits at once. `RELAY_DRAIN_TIMEOUT_MS=0` interrupts at once.
+- **Background work.** An agent can end its reply while still watching something, such as a CI run
+  or this very deploy (plan 49 keeps its sandbox warm for that). The restart stops the watch, so the
+  drain records each such session as `background`. After boot it gets a prompt to check the result
+  and tell you how it went (plan 50).
 - **Tasks.** Task sessions get no `pending_turns` row. The task stays `running`, and the task
   runner's `recoverAfterRestart` picks it up.
 - **Crash recovery.** A crash or OOM kill leaves no `pending_turns`. On boot, the relay finds turns

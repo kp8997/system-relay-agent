@@ -39,6 +39,8 @@ export interface WarmPoolEntrySnapshot {
   lastUsedSeq: number;
   createdAt: string;
   lastUsedAt: string;
+  /** The agent's turn ended but it still has background work open (a CI or deploy watch). */
+  openBackgroundWork?: boolean;
 }
 
 interface PoolEntry {
@@ -145,7 +147,8 @@ export class WarmAcpSessionPool implements AgentRuntime {
       turnCount: entry.turnCount,
       lastUsedSeq: entry.lastUsedSeq,
       createdAt: entry.createdAt,
-      lastUsedAt: entry.lastUsedAt
+      lastUsedAt: entry.lastUsedAt,
+      openBackgroundWork: !entry.busy && entry.connection.hasOpenBackgroundWork()
     }));
   }
 

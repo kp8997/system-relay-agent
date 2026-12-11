@@ -106,7 +106,9 @@ stateDiagram-v2
 - **Cancel** sends `session/cancel` to the agent, then stops the sandbox. The next turn starts a fresh
   sandbox and reopens the stored agent session.
 - **Restart (deploy).** The relay drains: running turns are cancelled with a restart reason and
-  recorded in `pending_turns`, and they are resumed when the new relay boots.
+  recorded in `pending_turns`, and they are resumed when the new relay boots. Sessions whose turn had
+  ended but whose agent was still watching background work are recorded too, and are asked to check
+  that work and report back.
 - **Crash.** On boot, the relay looks for turns from the last hour that started but never ended. It
   keeps the text they had streamed, marks them cancelled, and asks the agent to continue, only once.
 
