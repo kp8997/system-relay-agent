@@ -6,7 +6,9 @@ export {
   AGY_CONTAINER_HOME_DIR,
   AGY_CREDENTIAL_STAT_FILES,
   AGY_DEFAULT_OAUTH_VOLUME,
+  AGY_LEGACY_SETTINGS_RELATIVE_PATH,
   AGY_OAUTH_TOKEN_ENV_KEY,
+  AGY_SETTINGS_RELATIVE_PATH,
   decodeBase64Credential,
   AGY_PROVIDER_ID,
   AGY_SKILLS_CONTAINER_DIR,
@@ -22,6 +24,7 @@ export {
   PROVIDER_ID_REGEX,
   ProviderRegistry,
   ProviderRegistryError,
+  type CreateDefaultProviderRegistryOptions,
   type ProviderRegistryErrorCode,
   type ProviderRegistryOptions
 } from "./registry.js";
@@ -40,16 +43,20 @@ export {
   type ProviderQuotaSnapshot,
   type RememberedPlanStore,
   type ProviderSettingsContext,
+  type ProviderSettingsStore,
   type ProviderSettingsErrorCode,
   type ProviderStatusContext,
   type ProviderStatusSnapshot
 } from "./types.js";
 export {
+  CLAUDE_ALLOWED_SETTING_KEYS,
+  CLAUDE_ALLOWED_SETTINGS_SCHEMA,
   CLAUDE_API_KEY_ENV_KEY,
   CLAUDE_CONTAINER_CONFIG_DIR,
   CLAUDE_DEFAULT_CONFIG_VOLUME,
   CLAUDE_OAUTH_TOKEN_ENV_KEY,
   CLAUDE_PROVIDER_ID,
+  CLAUDE_SETTINGS_STORE_KEY,
   createClaudeProviderAdapter,
   type CreateClaudeProviderOptions
 } from "./claudeProvider.js";

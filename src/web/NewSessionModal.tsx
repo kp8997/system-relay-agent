@@ -1,12 +1,18 @@
 import { lazy, Suspense, useEffect, useState } from "react";
-import { defaultChoiceLabel, selectValue, withoutAgentDefault } from "./modelLabels.js";
-import type {
-  AcpConfigOptionChoice,
-  AttachedResource,
-  ProviderSummary,
-  ReasoningEffort,
-  RepoSummary,
-  SessionMode
+import {
+  defaultChoiceLabel,
+  groupModelChoices,
+  selectValue,
+  withoutAgentDefault
+} from "./modelLabels.js";
+import {
+  isOrchestratorModelId,
+  type AcpConfigOptionChoice,
+  type AttachedResource,
+  type ProviderSummary,
+  type ReasoningEffort,
+  type RepoSummary,
+  type SessionMode
 } from "../shared/chat.js";
 import type { MemorySearchHit } from "../shared/memory.js";
 import { searchMemory } from "./chatClient.js";
@@ -37,6 +43,8 @@ export interface NewSessionModalProps {
   onChangeDraftEffort: (effort: ReasoningEffort | "") => void;
   modelChoices: readonly AcpConfigOptionChoice[];
   effortChoices: readonly AcpConfigOptionChoice[];
+  isOrchestratorSelected?: boolean;
+  orchestratorSummary?: string;
   draftAttachments: readonly AttachedResource[];
   onAttachDraft: (resource: AttachedResource) => void;
   onRemoveDraft: (resource: AttachedResource) => void;
@@ -72,6 +80,8 @@ export function NewSessionModal({
   onChangeDraftEffort,
   modelChoices,
   effortChoices,
+  isOrchestratorSelected = false,
+  orchestratorSummary,
   draftAttachments,
   onAttachDraft,
   onRemoveDraft,
@@ -221,35 +231,59 @@ export function NewSessionModal({
             <select
               id="new-model-select"
               value={selectValue(draftModel)}
-              onChange={(e) => onChangeDraftModel(e.target.value)}
+              onChange={(e) => {
+                const nextModel = e.target.value;
+                onChangeDraftModel(nextModel);
+                if (isOrchestratorModelId(nextModel)) {
+                  onChangeDraftEffort("");
+                }
+              }}
               className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
             >
               <option value="">{defaultChoiceLabel(modelChoices, "Default model")}</option>
-              {withoutAgentDefault(modelChoices).map((choice) => (
-                <option key={choice.value} value={choice.value}>
-                  {choice.name}
-                </option>
+              {groupModelChoices(withoutAgentDefault(modelChoices)).map((group) => (
+                <optgroup key={group.label} label={group.label}>
+                  {group.choices.map((choice) => (
+                    <option key={choice.value} value={choice.value}>
+                      {choice.name}
+                    </option>
+                  ))}
+                </optgroup>
               ))}
             </select>
           </div>
 
           <div className="flex flex-col gap-1">
-            <label htmlFor="new-effort-select" className="text-[11px] font-medium text-zinc-400">
-              Effort
-            </label>
-            <select
-              id="new-effort-select"
-              value={selectValue(draftEffort)}
-              onChange={(e) => onChangeDraftEffort(e.target.value as ReasoningEffort | "")}
-              className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
-            >
-              <option value="">{defaultChoiceLabel(effortChoices, "Default effort")}</option>
-              {withoutAgentDefault(effortChoices).map((choice) => (
-                <option key={choice.value} value={choice.value}>
-                  {choice.name}
-                </option>
-              ))}
-            </select>
+            {isOrchestratorSelected ? (
+              <>
+                <span className="text-[11px] font-medium text-zinc-400">Orchestrator</span>
+                <div className="flex min-h-11 flex-col justify-center rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-1.5 text-xs text-zinc-300 sm:min-h-9">
+                  <span className="truncate font-medium text-zinc-200">
+                    {orchestratorSummary || "Plan: Neon High · Exec: Hydrogen Medium"}
+                  </span>
+                  <span className="text-[10px] text-zinc-500">Adjust in composer or Settings</span>
+                </div>
+              </>
+            ) : (
+              <>
+                <label htmlFor="new-effort-select" className="text-[11px] font-medium text-zinc-400">
+                  Effort
+                </label>
+                <select
+                  id="new-effort-select"
+                  value={selectValue(draftEffort)}
+                  onChange={(e) => onChangeDraftEffort(e.target.value as ReasoningEffort | "")}
+                  className="min-h-11 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-base text-zinc-100 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 sm:min-h-9 sm:text-xs"
+                >
+                  <option value="">{defaultChoiceLabel(effortChoices, "Default effort")}</option>
+                  {withoutAgentDefault(effortChoices).map((choice) => (
+                    <option key={choice.value} value={choice.value}>
+                      {choice.name}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
           </div>
         </div>
 

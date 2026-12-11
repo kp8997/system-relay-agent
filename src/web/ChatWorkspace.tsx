@@ -2,6 +2,13 @@ import { type FormEvent, Fragment, lazy, Suspense, useCallback, useEffect, useLa
 import { defaultChoiceLabel, groupModelChoices, selectValue, withoutAgentDefault } from "./modelLabels.js";
 import { pairTurnUsages } from "./turnUsagePairing.js";
 import {
+  EFFORT_DISPLAY_LABELS,
+  formatConcreteModelLabel,
+  resolveEffortOptionsForModel,
+  resolveOrchestratorDisplay
+} from "./orchestratorModels.js";
+import { OrchestratorSettingsCard } from "./OrchestratorSettingsCard.js";
+import {
   AGY_MODEL_PRESETS,
   DEFAULT_PROVIDER_ID,
   RESTART_PAUSE_REASON_PREFIX,
@@ -17,7 +24,9 @@ import {
   type GitRepoStatusResponse,
   type MessageAttachmentRecord,
   type NotificationRecord,
+  type OrchestratorSettings,
   type ProviderCapabilitiesResponse,
+  type ProviderSettingValue,
   type ProviderSummary,
   type QueuedMessage,
   type QuestionRecord,
@@ -33,7 +42,8 @@ import {
   type TurnApprovalReceipt,
   type TurnToolCallRecord,
   type TurnUsageRecord,
-  formatAgentSessionReceipt
+  formatAgentSessionReceipt,
+  isOrchestratorModelId
 } from "../shared/chat.js";
 
 /** Plan 22: what each autonomy level lets the agent do in a chat session without asking. */
@@ -58,7 +68,9 @@ import {
   fetchGitStatus,
   fetchNotifications,
   fetchProviderCapabilities,
+  fetchProviderSettings,
   fetchProviders,
+  updateProviderSettings,
   fetchRepoRemote,
   fetchRepos,
   fetchSessionDetail,
@@ -511,6 +523,15 @@ export function ChatWorkspace({
   const [capabilitiesByProvider, setCapabilitiesByProvider] = useState<
     Record<string, ProviderCapabilitiesResponse>
   >({});
+  const [sessionConfigOptionsById, setSessionConfigOptionsById] = useState<
+    Record<string, AcpConfigOption[]>
+  >({});
+  const [agyOrchestrator, setAgyOrchestrator] = useState<OrchestratorSettings | null>(null);
+  const [orchestratorPopoverOpen, setOrchestratorPopoverOpen] = useState(false);
+  const [orchestratorDraft, setOrchestratorDraft] = useState<OrchestratorSettings>({});
+  const [isSavingOrchestrator, setIsSavingOrchestrator] = useState(false);
+  const [orchestratorError, setOrchestratorError] = useState<string | null>(null);
+  const [orchestratorNotice, setOrchestratorNotice] = useState<string | null>(null);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [selectedRepo, setSelectedRepo] = useState<string>("");
   const [draftMode, setDraftMode] = useState<SessionMode>("execute");
@@ -1655,30 +1676,26 @@ export function ChatWorkspace({
               return item;
             }
             const nextAcpConfig = { ...item.acpConfig, ...configValues };
+            const nextModel = configValues.model ?? item.model;
             const effortVal = configValues.thought_level;
+            const clearEffortForOrchestrator = isOrchestratorModelId(nextModel) && !effortVal;
             return {
               ...item,
               acpConfig: nextAcpConfig,
               ...(configValues.model ? { model: configValues.model } : {}),
               ...(effortVal && REASONING_EFFORT_OPTIONS.includes(effortVal as ReasoningEffort)
                 ? { effort: effortVal as ReasoningEffort }
-                : {})
+                : clearEffortForOrchestrator
+                  ? { effort: null }
+                  : {})
             };
           })
         );
         if (configOptions.length > 0) {
-          setCapabilitiesByProvider((prev) => {
-            const targetProviderId =
-              sessionsRef.current.find((s) => s.id === sessionId)?.providerId ?? DEFAULT_PROVIDER_ID;
-            const currentCaps = prev[targetProviderId];
-            if (!currentCaps) {
-              return prev;
-            }
-            return {
-              ...prev,
-              [targetProviderId]: { ...currentCaps, configOptions }
-            };
-          });
+          setSessionConfigOptionsById((prev) => ({
+            ...prev,
+            [sessionId]: configOptions
+          }));
         }
       } else if (event.type === "available_commands_update") {
         const commands = event.payload.availableCommands;
@@ -2914,6 +2931,17 @@ export function ChatWorkspace({
     };
   }, [selectedProviderId, activeProviderId, capabilitiesByProvider]);
 
+  useEscapeLayer(orchestratorPopoverOpen, () => {
+    setOrchestratorPopoverOpen(false);
+    setOrchestratorError(null);
+  }, 160);
+
+  useEffect(() => {
+    setOrchestratorPopoverOpen(false);
+    setOrchestratorError(null);
+    setOrchestratorNotice(null);
+  }, [activeSession?.id]);
+
   const draftCapabilities = capabilitiesByProvider[selectedProviderId] ?? null;
   const draftConfigOptions: AcpConfigOption[] = draftCapabilities?.configOptions ?? [];
   const draftModelOpt = draftConfigOptions.find(
@@ -2930,13 +2958,19 @@ export function ChatWorkspace({
     draftModelOpt && draftModelOpt.options.length > 0
       ? draftModelOpt.options
       : AGY_MODEL_PRESETS.map((preset) => ({ value: preset, name: preset }));
-  const draftEffortChoices =
-    draftEffortOpt && draftEffortOpt.options.length > 0
-      ? draftEffortOpt.options
-      : REASONING_EFFORT_OPTIONS.map((level) => ({ value: level, name: level }));
+  const resolvedDraftEfforts = resolveEffortOptionsForModel(
+    draftModel,
+    draftCapabilities,
+    draftEffortOpt
+  );
+  const draftEffortChoices = resolvedDraftEfforts ?? [];
+  const draftIsOrchestratorSelected =
+    selectedProviderId === "agy" && resolvedDraftEfforts === null;
 
   const activeCapabilities = capabilitiesByProvider[activeProviderId] ?? null;
-  const configOptions: AcpConfigOption[] = activeCapabilities?.configOptions ?? [];
+  const configOptions: AcpConfigOption[] = activeSession
+    ? (sessionConfigOptionsById[activeSession.id] ?? activeCapabilities?.configOptions ?? [])
+    : (activeCapabilities?.configOptions ?? []);
   const modelConfigOption = configOptions.find(
     (opt) => opt.category === "model" || opt.id === "model"
   );
@@ -2959,10 +2993,83 @@ export function ChatWorkspace({
     modelConfigOption && modelConfigOption.options.length > 0
       ? modelConfigOption.options
       : AGY_MODEL_PRESETS.map((preset) => ({ value: preset, name: preset }));
-  const effortChoices =
-    effortConfigOption && effortConfigOption.options.length > 0
-      ? effortConfigOption.options
-      : REASONING_EFFORT_OPTIONS.map((level) => ({ value: level, name: level }));
+  const effectiveActiveModelId = activeSession?.model ?? modelConfigOption?.currentValue ?? null;
+  const resolvedActiveEfforts = resolveEffortOptionsForModel(
+    effectiveActiveModelId,
+    activeCapabilities,
+    effortConfigOption
+  );
+  const activeIsOrchestrator = activeProviderId === "agy" && resolvedActiveEfforts === null;
+  const effortChoices = resolvedActiveEfforts ?? [];
+
+  const extractOrchestrator = (value: ProviderSettingValue | undefined): OrchestratorSettings =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as OrchestratorSettings)
+      : {};
+
+  useEffect(() => {
+    const needsAgyOrchestratorSettings =
+      (activeProviderId === "agy" && (activeIsOrchestrator || orchestratorPopoverOpen)) ||
+      (newSessionOpen && selectedProviderId === "agy" && draftIsOrchestratorSelected);
+    if (!needsAgyOrchestratorSettings || agyOrchestrator !== null) {
+      return;
+    }
+    const controller = new AbortController();
+    void fetchProviderSettings("agy", controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setAgyOrchestrator(extractOrchestrator(res.settings.orchestrator));
+        }
+      })
+      .catch(() => {
+        // Ignore transient or mocked fetch errors and keep default orchestrator labels.
+      });
+    return () => controller.abort();
+  }, [
+    activeProviderId,
+    activeIsOrchestrator,
+    orchestratorPopoverOpen,
+    newSessionOpen,
+    selectedProviderId,
+    draftIsOrchestratorSelected,
+    agyOrchestrator
+  ]);
+
+  const agyAvailableModels =
+    capabilitiesByProvider.agy?.availableModels ?? activeCapabilities?.availableModels;
+  const orchestratorDisplay = resolveOrchestratorDisplay(
+    agyOrchestrator ?? undefined,
+    activeIsOrchestrator ? effectiveActiveModelId : draftModel || null
+  );
+  const orchestratorCompactSummary = `Plan: ${formatConcreteModelLabel(
+    orchestratorDisplay.plannerId,
+    agyAvailableModels,
+    true
+  )} · Exec: ${formatConcreteModelLabel(
+    orchestratorDisplay.executorId,
+    agyAvailableModels,
+    true
+  )}`;
+
+  const handleSaveOrchestratorSettings = async () => {
+    setIsSavingOrchestrator(true);
+    setOrchestratorError(null);
+    setOrchestratorNotice(null);
+    try {
+      const updated = await updateProviderSettings("agy", {
+        orchestrator: orchestratorDraft
+      });
+      setAgyOrchestrator(extractOrchestrator(updated.settings.orchestrator));
+      setOrchestratorPopoverOpen(false);
+      setOrchestratorNotice("Orchestrator models saved.");
+    } catch (err) {
+      setOrchestratorError(
+        err instanceof Error ? err.message : "Failed to save Orchestrator settings"
+      );
+    } finally {
+      setIsSavingOrchestrator(false);
+    }
+  };
 
   const activeProviderSkills = skills.filter(
     (skill) =>
@@ -5002,6 +5109,50 @@ export function ChatWorkspace({
 
                   <VoiceErrorNotice dictation={dictation} />
 
+                  {orchestratorNotice && (
+                    <div
+                      role="status"
+                      className="flex items-center justify-between gap-2 rounded-lg border border-sky-500/40 bg-sky-950/30 px-2.5 py-1.5 text-[11px] text-sky-200"
+                    >
+                      <span>{orchestratorNotice}</span>
+                      <button
+                        type="button"
+                        onClick={() => setOrchestratorNotice(null)}
+                        className="text-sky-300 hover:text-sky-100"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+
+                  {activeProviderId === "agy" &&
+                    activeIsOrchestrator &&
+                    orchestratorPopoverOpen && (
+                      <div
+                        role="dialog"
+                        aria-label="Orchestrator configuration"
+                        className="rounded-xl border border-zinc-700/90 bg-zinc-900/95 p-3 shadow-xl"
+                      >
+                        <OrchestratorSettingsCard
+                          compact
+                          value={orchestratorDraft}
+                          availableModels={agyAvailableModels}
+                          sessionModelId={activeSession?.model ?? null}
+                          disabled={isSavingOrchestrator}
+                          isSaving={isSavingOrchestrator}
+                          errorMessage={orchestratorError}
+                          onChange={setOrchestratorDraft}
+                          onApply={() => {
+                            void handleSaveOrchestratorSettings();
+                          }}
+                          onClose={() => {
+                            setOrchestratorPopoverOpen(false);
+                            setOrchestratorError(null);
+                          }}
+                        />
+                      </div>
+                    )}
+
                   {draftImages.length > 0 && activeCapabilities?.supportsImagePrompt === false && (
                     <div
                       role="status"
@@ -5308,7 +5459,14 @@ export function ChatWorkspace({
                         onChange={(e) => {
                           const nextModel = e.target.value || null;
                           if (nextModel !== activeSession.model) {
-                            void handleUpdateActiveSession({ model: nextModel });
+                            const clearEffort = isOrchestratorModelId(nextModel);
+                            if (!clearEffort) {
+                              setOrchestratorPopoverOpen(false);
+                            }
+                            void handleUpdateActiveSession({
+                              model: nextModel,
+                              ...(clearEffort ? { effort: null } : {})
+                            });
                           }
                         }}
                         className="min-h-11 max-w-64 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-base text-zinc-200 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:text-xs"
@@ -5329,29 +5487,59 @@ export function ChatWorkspace({
                         ))}
                       </select>
 
-                      <select
-                        aria-label="Reasoning effort"
-                        value={selectValue(activeSession.effort)}
-                        disabled={isSending || isUpdatingSession}
-                        onChange={(e) => {
-                          const nextEffort = (e.target.value || null) as ReasoningEffort | null;
-                          if (nextEffort !== activeSession.effort) {
-                            void handleUpdateActiveSession({ effort: nextEffort });
-                          }
-                        }}
-                        className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-base text-zinc-200 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:text-xs"
-                      >
-                        <option value="">{defaultChoiceLabel(effortChoices, "Default effort")}</option>
-                        {selectValue(activeSession.effort) &&
-                          !effortChoices.some((choice) => choice.value === activeSession.effort) && (
-                            <option value={activeSession.effort!}>{activeSession.effort}</option>
-                          )}
-                        {withoutAgentDefault(effortChoices).map((choice) => (
-                          <option key={choice.value} value={choice.value}>
-                            {choice.name}
+                      {activeIsOrchestrator ? (
+                        <button
+                          type="button"
+                          aria-label="Orchestrator models and effort"
+                          aria-expanded={orchestratorPopoverOpen}
+                          disabled={isSending || isUpdatingSession}
+                          onClick={() => {
+                            setOrchestratorDraft(agyOrchestrator ?? {});
+                            setOrchestratorError(null);
+                            setOrchestratorPopoverOpen((open) => !open);
+                          }}
+                          className="min-h-11 max-w-full truncate rounded-lg border border-sky-500/40 bg-sky-950/30 px-2.5 py-1 text-left text-xs font-medium text-sky-200 transition hover:border-sky-400 hover:bg-sky-950/50 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8"
+                          title="Configure Orchestrator Planner & Executor models and effort levels"
+                        >
+                          {orchestratorCompactSummary}
+                        </button>
+                      ) : (
+                        <select
+                          aria-label="Reasoning effort"
+                          value={selectValue(activeSession.effort)}
+                          disabled={isSending || isUpdatingSession}
+                          onChange={(e) => {
+                            const nextEffort = (e.target.value || null) as ReasoningEffort | null;
+                            if (nextEffort !== activeSession.effort) {
+                              void handleUpdateActiveSession({ effort: nextEffort });
+                            }
+                          }}
+                          className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-base text-zinc-200 focus:border-sky-500 focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-8 sm:text-xs"
+                        >
+                          <option value="">
+                            {defaultChoiceLabel(
+                              effortChoices,
+                              effortConfigOption?.currentValue &&
+                                effortConfigOption.currentValue !== "default"
+                                ? `Default (${
+                                    EFFORT_DISPLAY_LABELS[
+                                      effortConfigOption.currentValue as ReasoningEffort
+                                    ] ?? effortConfigOption.currentValue
+                                  })`
+                                : "Default effort"
+                            )}
                           </option>
-                        ))}
-                      </select>
+                          {selectValue(activeSession.effort) &&
+                            !effortChoices.some((choice) => choice.value === activeSession.effort) && (
+                              <option value={activeSession.effort!}>{activeSession.effort}</option>
+                            )}
+                          {withoutAgentDefault(effortChoices).map((choice) => (
+                            <option key={choice.value} value={choice.value}>
+                              {choice.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
 
                       {extraConfigOptions.map((opt) => (
                         <select
@@ -5447,6 +5635,8 @@ export function ChatWorkspace({
             onChangeDraftEffort={setDraftEffort}
             modelChoices={draftModelChoices}
             effortChoices={draftEffortChoices}
+            isOrchestratorSelected={draftIsOrchestratorSelected}
+            orchestratorSummary={orchestratorCompactSummary}
             draftAttachments={draftAttachments}
             onAttachDraft={handleAttachDraft}
             onRemoveDraft={handleRemoveDraft}
@@ -5592,6 +5782,7 @@ export function ChatWorkspace({
             initialProviderId={activeProviderId}
             initialTab={providerInspectorTab}
             hideSkillsTab={providerInspectorTab !== "skills"}
+            capabilitiesByProvider={capabilitiesByProvider}
             activeSessionId={activeSession?.id ?? null}
             activeSessionTitle={activeSession?.title ?? null}
             activeModelId={activeSession?.model ?? null}
@@ -5603,6 +5794,11 @@ export function ChatWorkspace({
               setProviders((prev) =>
                 prev.map((provider) => ({ ...provider, isDefault: provider.id === defaultProviderId }))
               );
+            }}
+            onProviderSettingsUpdated={(providerId, settings) => {
+              if (providerId === "agy") {
+                setAgyOrchestrator(extractOrchestrator(settings.settings.orchestrator));
+              }
             }}
             onSkillsChanged={() => {
               void refreshSkills();

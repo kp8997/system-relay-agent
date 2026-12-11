@@ -86,6 +86,11 @@ export interface AcpModeInfo {
   description?: string;
 }
 
+export interface AcpModelCatalogEntry {
+  modelId: string;
+  name: string;
+}
+
 export interface ProviderCapabilitiesResponse {
   providerId: string;
   agentInfo: AcpAgentInfo | null;
@@ -95,6 +100,8 @@ export interface ProviderCapabilitiesResponse {
   configOptions: AcpConfigOption[];
   modes: AcpModeInfo[];
   currentModeId: string | null;
+  /** Full model+effort catalog (e.g. `gemini-4-neon-high`), when the agent advertises `models.availableModels`. */
+  availableModels?: AcpModelCatalogEntry[];
   availableCommands: AcpAvailableCommand[];
   providerMeta: ProviderMeta | null;
   fetchedAt: string;
@@ -178,6 +185,10 @@ export const AGY_MODEL_PRESETS = [
   "claude-sonnet-5-5",
   "gpt-oss-120b-medium"
 ] as const;
+
+export function isOrchestratorModelId(modelId: string | null | undefined): boolean {
+  return typeof modelId === "string" && /^gemini-pro-orchestrator(?:-[a-z0-9-]+)?$/i.test(modelId.trim());
+}
 
 export interface SkillSummary {
   name: string;
@@ -514,16 +525,22 @@ export interface PushNotificationPayload {
   actions?: Array<{ action: "approve" | "approve_session" | "deny"; title: string }>;
 }
 
-/** Settings → Agents: the default agent for new sessions and a default model per agent. */
+/** Settings → Agents: the default agent for new sessions, per-agent default model/effort, and session autonomy. */
 export interface AgentSettingsResponse {
   defaultProviderId: string;
   defaultModels: Record<string, string>;
+  defaultEfforts?: Record<string, ReasoningEffort>;
+  defaultAutonomy?: SessionAutonomy;
 }
 
 export interface UpdateAgentSettingsRequest {
   defaultProviderId?: string;
   /** Model id per agent; "" or null clears it. */
   defaultModels?: Record<string, string | null>;
+  /** Reasoning effort per agent; "" or null clears it. */
+  defaultEfforts?: Record<string, ReasoningEffort | null | "">;
+  /** Default autonomy level applied to newly created manual sessions. */
+  defaultAutonomy?: SessionAutonomy;
 }
 
 // ---- PRD tasks (Phase 13) ---------------------------------------------------------------
@@ -1500,18 +1517,26 @@ export interface RecyclePoolResponse {
   warmPool: ProviderWarmPoolStatus;
 }
 
-export type ProviderSettingFieldType = "boolean" | "select" | "string";
+export type ProviderSettingFieldType = "boolean" | "select" | "string" | "orchestrator";
 
 export interface ProviderSettingOption {
   value: string;
   label: string;
 }
 
+export interface OrchestratorSettings {
+  planner?: string;
+  executor?: string;
+}
+
+export type ProviderSettingValue = string | boolean | OrchestratorSettings;
+
 export interface ProviderSettingFieldSchema {
   key: string;
   label: string;
   description: string;
   type: ProviderSettingFieldType;
+  defaultValue?: string | boolean;
   options?: ProviderSettingOption[];
 }
 
@@ -1521,7 +1546,7 @@ export interface ProviderSettingsResponse {
   settingsPath: string | null;
   allowedKeys: string[];
   schema: ProviderSettingFieldSchema[];
-  settings: Record<string, string | boolean>;
+  settings: Record<string, ProviderSettingValue>;
   recycledCount?: number;
 }
 

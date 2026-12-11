@@ -129,7 +129,7 @@ describe("Modular AgentProviderAdapter & ProviderRegistry", () => {
         displayName: "Claude Code",
         transport: "acp",
         isDefault: false,
-        supportsSettings: false,
+        supportsSettings: true,
         supportsSlashCommands: true,
         supportsQuota: true
       }

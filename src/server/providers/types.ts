@@ -3,6 +3,7 @@ import type {
   ProviderMeta,
   ProviderQuotaResponse,
   ProviderSettingFieldSchema,
+  ProviderSettingValue,
   ProviderTransport
 } from "../../shared/chat.js";
 
@@ -76,10 +77,16 @@ export interface ProviderStatusContext {
   cachedTier?: ProviderMeta["tier"] | null;
 }
 
+export interface ProviderSettingsStore {
+  get(key: string): string | null;
+  set(key: string, value: string): void;
+}
+
 export interface ProviderSettingsContext {
   configHostDir?: string;
   oauthVolume?: string;
   dockerBin?: string;
+  settingsStore?: ProviderSettingsStore;
 }
 
 export interface ProviderQuotaContext {
@@ -193,9 +200,9 @@ export interface AgentProviderAdapter {
   getQuotaSnapshot?(ctx: ProviderQuotaContext): Promise<ProviderQuotaSnapshot>;
   getAllowlistedSettings?(
     ctx: ProviderSettingsContext
-  ): Promise<Record<string, string | boolean>>;
+  ): Promise<Record<string, ProviderSettingValue>>;
   updateAllowlistedSettings?(
     ctx: ProviderSettingsContext,
     patch: Record<string, unknown>
-  ): Promise<Record<string, string | boolean>>;
+  ): Promise<Record<string, ProviderSettingValue>>;
 }

@@ -2,11 +2,15 @@ import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } fro
 import type {
   ExternalSkillRecord,
   GetSessionUsageResponse,
+  OrchestratorSettings,
   ProviderCapabilitiesResponse,
   ProviderQuotaResponse,
+  ProviderSettingValue,
   ProviderSettingsResponse,
   ProviderStatusResponse,
   ProviderSummary,
+  ReasoningEffort,
+  SessionAutonomy,
   SessionUsageContext,
   SkillPreviewItem,
   SkillRecord,
@@ -32,6 +36,8 @@ import { DrawerSheet } from "./DrawerSheet.js";
 import { IconButton } from "./IconButton.js";
 import { AgentDefaultsPanel } from "./AgentDefaultsPanel.js";
 import { RefreshCwIcon, XIcon } from "./icons.js";
+import { OrchestratorSettingsCard } from "./OrchestratorSettingsCard.js";
+import { formatConcreteModelLabel, resolveOrchestratorDisplay } from "./orchestratorModels.js";
 import { OtherAgentsQuota } from "./OtherAgentsQuota.js";
 import { formatQuotaWindowLabel, ProviderQuotaPanel } from "./ProviderQuotaPanel.js";
 import {
@@ -58,6 +64,7 @@ export interface ProviderInspectorProps {
   initialProviderId: string;
   initialTab?: ProviderInspectorTab;
   hideSkillsTab?: boolean;
+  capabilitiesByProvider?: Record<string, ProviderCapabilitiesResponse>;
   activeSessionId: string | null;
   activeSessionTitle?: string | null;
   activeModelId?: string | null;
@@ -65,9 +72,15 @@ export interface ProviderInspectorProps {
   turnUsages?: TurnUsageRecord[];
   onClose: () => void;
   onCapabilitiesUpdated?: (capabilities: ProviderCapabilitiesResponse) => void;
+  onProviderSettingsUpdated?: (providerId: string, settings: ProviderSettingsResponse) => void;
   onSkillsChanged?: () => void;
   /** Settings → Agents saved new defaults. */
-  onAgentDefaultsSaved?: (defaultProviderId: string, defaultModels: Record<string, string>) => void;
+  onAgentDefaultsSaved?: (
+    defaultProviderId: string,
+    defaultModels: Record<string, string>,
+    defaultEfforts?: Record<string, ReasoningEffort>,
+    defaultAutonomy?: SessionAutonomy
+  ) => void;
 }
 
 function formatDurationMs(ms: number): string {
@@ -80,16 +93,40 @@ function formatDurationMs(ms: number): string {
   return `${Math.round(ms)}ms`;
 }
 
-function areSettingsEqual(
-  a: Record<string, string | boolean>,
-  b: Record<string, string | boolean>
-): boolean {
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) {
-    return false;
+function formatIdleTtl(ms: number): string {
+  const totalSeconds = Math.round(ms / 1_000);
+  if (totalSeconds >= 60 && totalSeconds % 60 === 0) {
+    return `${totalSeconds / 60}m`;
   }
-  return keysA.every((key) => Object.prototype.hasOwnProperty.call(b, key) && a[key] === b[key]);
+  return `${totalSeconds}s`;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeSettingForCompare(
+  value: ProviderSettingValue | undefined
+): string | boolean | undefined {
+  if (isPlainRecord(value)) {
+    const planner = typeof value.planner === "string" ? value.planner.trim() : "";
+    const executor = typeof value.executor === "string" ? value.executor.trim() : "";
+    return planner || executor ? JSON.stringify({ planner, executor }) : undefined;
+  }
+  return value as string | boolean | undefined;
+}
+
+function areSettingsEqual(
+  a: Record<string, ProviderSettingValue>,
+  b: Record<string, ProviderSettingValue>
+): boolean {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const key of keys) {
+    if (normalizeSettingForCompare(a[key]) !== normalizeSettingForCompare(b[key])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function ProviderInspector({
@@ -98,6 +135,7 @@ export function ProviderInspector({
   initialProviderId,
   initialTab = "overview",
   hideSkillsTab = false,
+  capabilitiesByProvider,
   activeSessionId,
   activeSessionTitle,
   activeModelId,
@@ -105,6 +143,7 @@ export function ProviderInspector({
   turnUsages = [],
   onClose,
   onCapabilitiesUpdated,
+  onProviderSettingsUpdated,
   onSkillsChanged,
   onAgentDefaultsSaved
 }: ProviderInspectorProps) {
@@ -112,7 +151,10 @@ export function ProviderInspector({
   const [activeTab, setActiveTab] = useState<ProviderInspectorTab>(initialTab);
   const [status, setStatus] = useState<ProviderStatusResponse | null>(null);
   const [settingsData, setSettingsData] = useState<ProviderSettingsResponse | null>(null);
-  const [draftSettings, setDraftSettings] = useState<Record<string, string | boolean>>({});
+  const [draftSettings, setDraftSettings] = useState<Record<string, ProviderSettingValue>>({});
+  const [localCapabilitiesByProvider, setLocalCapabilitiesByProvider] = useState<
+    Record<string, ProviderCapabilitiesResponse>
+  >(() => capabilitiesByProvider ?? {});
   const [sessionUsage, setSessionUsage] = useState<GetSessionUsageResponse | null>(null);
 
   // Skills tab state
@@ -230,6 +272,44 @@ export function ProviderInspector({
       controller.abort();
     };
   }, [open, selectedProviderId, loadProviderData]);
+
+  useEffect(() => {
+    if (capabilitiesByProvider) {
+      setLocalCapabilitiesByProvider((prev) => ({ ...capabilitiesByProvider, ...prev }));
+    }
+  }, [capabilitiesByProvider]);
+
+  useEffect(() => {
+    if (!open || !selectedProviderId) {
+      return;
+    }
+    const needsCapabilities =
+      activeTab === "overview" ||
+      (activeTab === "settings" &&
+        Boolean(settingsData?.schema.some((field) => field.type === "orchestrator")));
+    if (!needsCapabilities || localCapabilitiesByProvider[selectedProviderId]) {
+      return;
+    }
+    const controller = new AbortController();
+    void fetchProviderCapabilities(selectedProviderId, { signal: controller.signal })
+      .then((caps) => {
+        if (!controller.signal.aborted) {
+          setLocalCapabilitiesByProvider((prev) => ({ ...prev, [caps.providerId]: caps }));
+          onCapabilitiesUpdated?.(caps);
+        }
+      })
+      .catch(() => {
+        // Fallback catalogs handle probe unavailability gracefully.
+      });
+    return () => controller.abort();
+  }, [
+    open,
+    activeTab,
+    selectedProviderId,
+    settingsData,
+    localCapabilitiesByProvider,
+    onCapabilitiesUpdated
+  ]);
 
   useEffect(() => {
     if (!open || activeTab !== "skills") {
@@ -370,9 +450,27 @@ export function ProviderInspector({
     setError(null);
     setNotice(null);
     try {
-      const updated = await updateProviderSettings(selectedProviderId, draftSettings);
+      const outgoing: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(draftSettings)) {
+        if (isPlainRecord(value)) {
+          const planner = typeof value.planner === "string" ? value.planner.trim() : "";
+          const executor = typeof value.executor === "string" ? value.executor.trim() : "";
+          if (planner || executor) {
+            outgoing[key] = {
+              ...(planner ? { planner } : {}),
+              ...(executor ? { executor } : {})
+            };
+          } else if (settingsData.settings[key] !== undefined) {
+            outgoing[key] = null;
+          }
+        } else {
+          outgoing[key] = value;
+        }
+      }
+      const updated = await updateProviderSettings(selectedProviderId, outgoing);
       setSettingsData(updated);
       setDraftSettings({ ...updated.settings });
+      onProviderSettingsUpdated?.(selectedProviderId, updated);
       await loadProviderData(selectedProviderId);
       const recycledCount = updated.recycledCount ?? 0;
       setNotice(
@@ -382,6 +480,41 @@ export function ProviderInspector({
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save provider settings");
+    } finally {
+      setIsSavingSettings(false);
+    }
+  };
+
+  const handleResetSettings = async () => {
+    if (!settingsData) {
+      return;
+    }
+    const existingKeys = Object.keys(settingsData.settings);
+    if (existingKeys.length === 0) {
+      setDraftSettings({});
+      return;
+    }
+    setIsSavingSettings(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const resetPatch: Record<string, null> = {};
+      for (const key of existingKeys) {
+        resetPatch[key] = null;
+      }
+      const updated = await updateProviderSettings(selectedProviderId, resetPatch);
+      setSettingsData(updated);
+      setDraftSettings({ ...updated.settings });
+      onProviderSettingsUpdated?.(selectedProviderId, updated);
+      await loadProviderData(selectedProviderId);
+      const recycledCount = updated.recycledCount ?? 0;
+      setNotice(
+        recycledCount > 0
+          ? `Reset to defaults. Recycled ${recycledCount} warm sandbox(es).`
+          : "Reset to defaults."
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to reset provider settings");
     } finally {
       setIsSavingSettings(false);
     }
@@ -656,9 +789,13 @@ export function ProviderInspector({
               value={selectedProviderId}
               onChange={(e) => {
                 setSelectedProviderId(e.target.value);
+                setStatus(null);
+                setSettingsData(null);
+                setDraftSettings({});
                 setQuotaData(null);
                 setQuotaError(null);
                 setConfirmingRecycleAll(false);
+                setError(null);
                 setNotice(null);
               }}
               className="min-h-11 rounded-lg border border-zinc-800 bg-[#111113] px-2.5 py-1 text-base text-zinc-100 focus:border-zinc-500 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-9 sm:text-xs"
@@ -779,6 +916,23 @@ export function ProviderInspector({
                   <div className="mt-0.5 text-zinc-300">
                     Tier: {status.auth.tier?.name ?? "Unknown"}
                   </div>
+                  {selectedProviderId === "agy" && settingsData?.supportsSettings && (() => {
+                    const orch = resolveOrchestratorDisplay(
+                      isPlainRecord(settingsData.settings.orchestrator)
+                        ? (settingsData.settings.orchestrator as OrchestratorSettings)
+                        : undefined
+                    );
+                    const avail = localCapabilitiesByProvider[selectedProviderId]?.availableModels;
+                    return (
+                      <div className="mt-0.5 text-zinc-300">
+                        Orchestrator:{" "}
+                        <span className="text-zinc-200">
+                          {formatConcreteModelLabel(orch.plannerId, avail, true)} →{" "}
+                          {formatConcreteModelLabel(orch.executorId, avail, true)}
+                        </span>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="rounded-xl border border-zinc-800 bg-[#111113] p-3">
@@ -948,7 +1102,7 @@ export function ProviderInspector({
                     Warm Pool: {status.warmPool.activeCount} / {status.warmPool.maxWarmSessions} active
                   </div>
                   <div className="mt-0.5 text-zinc-400 tabular-nums">
-                    Idle TTL: {Math.round(status.warmPool.warmIdleMs / 1_000)}s
+                    Idle TTL: {formatIdleTtl(status.warmPool.warmIdleMs)}
                   </div>
                 </div>
                 {confirmingRecycleAll ? (
@@ -1003,12 +1157,21 @@ export function ProviderInspector({
                       className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-[#111113] p-3"
                     >
                       <div>
-                        <div className="font-medium text-zinc-100">
-                          {entry.sessionTitle || entry.sessionId}
+                        <div className="flex flex-wrap items-center gap-2 font-medium text-zinc-100">
+                          <span>{entry.sessionTitle || entry.sessionId}</span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              entry.busy
+                                ? "bg-amber-500/15 text-amber-300"
+                                : "bg-emerald-500/15 text-emerald-300"
+                            }`}
+                          >
+                            {entry.busy ? "busy" : "idle"}
+                          </span>
                         </div>
                         <div className="mt-0.5 font-mono text-[11px] text-zinc-400 tabular-nums">
                           {entry.sessionId} · turns: {entry.turnCount} · idle:{" "}
-                          {formatDurationMs(entry.idleMs)} · {entry.busy ? "busy" : "idle"}
+                          {formatDurationMs(entry.idleMs)}
                         </div>
                       </div>
                       <button
@@ -1053,8 +1216,15 @@ export function ProviderInspector({
               ) : (
                 <>
                   <div className="rounded-xl border border-zinc-800 bg-[#111113] p-3">
-                    <div className="text-[11px] uppercase tracking-wider text-zinc-400">
-                      Session Context ({activeSessionTitle || activeSessionId})
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-[11px] uppercase tracking-wider text-zinc-400">
+                        Session Context ({activeSessionTitle || activeSessionId})
+                      </div>
+                      {activeModelId && (
+                        <span className="rounded-full bg-zinc-800 px-2 py-0.5 font-mono text-[10px] text-zinc-200">
+                          {activeModelId}
+                        </span>
+                      )}
                     </div>
                     {displayedUsage ? (
                       <div className="mt-1.5 text-zinc-200">
@@ -1074,6 +1244,9 @@ export function ProviderInspector({
                       <div>Thought: {displayedTotals.thoughtTokens.toLocaleString()}</div>
                       <div>Output: {displayedTotals.outputTokens.toLocaleString()}</div>
                       <div>Total: {displayedTotals.totalTokens.toLocaleString()}</div>
+                      {displayedTotals.cachedReadTokens > 0 && (
+                        <div>Cached: {displayedTotals.cachedReadTokens.toLocaleString()}</div>
+                      )}
                     </div>
                   </div>
 
@@ -1125,14 +1298,44 @@ export function ProviderInspector({
                     </div>
                     <div className="mt-0.5 text-zinc-400">
                       Allowlisted keys only ({settingsData.allowedKeys.join(", ")}). Saving recycles
-                      active warm sandboxes so new prompts read updated settings.
+                      active warm sandboxes so new prompts pick up updated settings.
                     </div>
                   </div>
 
                   <div className="space-y-2.5">
                     {settingsData.schema.map((field) => {
                       const rawValue = draftSettings[field.key];
+                      if (field.type === "orchestrator") {
+                        const orchVal = isPlainRecord(rawValue)
+                          ? (rawValue as OrchestratorSettings)
+                          : undefined;
+                        return (
+                          <OrchestratorSettingsCard
+                            key={field.key}
+                            value={orchVal}
+                            availableModels={
+                              localCapabilitiesByProvider[selectedProviderId]?.availableModels
+                            }
+                            sessionModelId={activeModelId}
+                            disabled={isSavingSettings}
+                            onChange={(nextOrch) =>
+                              setDraftSettings((prev) => ({
+                                ...prev,
+                                [field.key]: nextOrch
+                              }))
+                            }
+                          />
+                        );
+                      }
+
                       if (field.type === "boolean") {
+                        const hasDefault = typeof field.defaultValue === "boolean";
+                        const hasSavedOverride = typeof rawValue === "boolean";
+                        const effectiveChecked = hasSavedOverride
+                          ? rawValue
+                          : Boolean(field.defaultValue);
+                        const isCustom =
+                          hasDefault && hasSavedOverride && rawValue !== field.defaultValue;
                         return (
                           <label
                             key={field.key}
@@ -1141,7 +1344,7 @@ export function ProviderInspector({
                             <input
                               type="checkbox"
                               aria-label={field.label}
-                              checked={Boolean(rawValue)}
+                              checked={effectiveChecked}
                               onChange={(e) =>
                                 setDraftSettings((prev) => ({
                                   ...prev,
@@ -1150,8 +1353,21 @@ export function ProviderInspector({
                               }
                               className="mt-0.5 h-4 w-4 accent-zinc-200"
                             />
-                            <div>
-                              <div className="font-medium text-zinc-100">{field.label}</div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5 font-medium text-zinc-100">
+                                <span>{field.label}</span>
+                                {hasDefault && (
+                                  <span
+                                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                                      isCustom
+                                        ? "bg-sky-500/15 text-sky-300"
+                                        : "bg-zinc-800/90 text-zinc-400"
+                                    }`}
+                                  >
+                                    {isCustom ? "Custom" : "Default"}
+                                  </span>
+                                )}
+                              </div>
                               <div className="text-zinc-400">{field.description}</div>
                             </div>
                           </label>
@@ -1159,6 +1375,18 @@ export function ProviderInspector({
                       }
 
                       if (field.type === "select") {
+                        const hasConcreteDefault = field.defaultValue !== undefined;
+                        const defaultString = hasConcreteDefault ? String(field.defaultValue) : "";
+                        const currentValue =
+                          typeof rawValue === "string"
+                            ? rawValue
+                            : hasConcreteDefault
+                              ? defaultString
+                              : "";
+                        const isCustom =
+                          hasConcreteDefault &&
+                          typeof rawValue === "string" &&
+                          rawValue !== defaultString;
                         return (
                           <div
                             key={field.key}
@@ -1166,15 +1394,26 @@ export function ProviderInspector({
                           >
                             <label
                               htmlFor={`setting-${field.key}`}
-                              className="font-medium text-zinc-100"
+                              className="flex flex-wrap items-center gap-1.5 font-medium text-zinc-100"
                             >
-                              {field.label}
+                              <span>{field.label}</span>
+                              {hasConcreteDefault && (
+                                <span
+                                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                                    isCustom
+                                      ? "bg-sky-500/15 text-sky-300"
+                                      : "bg-zinc-800/90 text-zinc-400"
+                                  }`}
+                                >
+                                  {isCustom ? "Custom" : "Default"}
+                                </span>
+                              )}
                             </label>
                             <span className="text-zinc-400">{field.description}</span>
                             <select
                               id={`setting-${field.key}`}
                               aria-label={field.label}
-                              value={typeof rawValue === "string" ? rawValue : ""}
+                              value={currentValue}
                               onChange={(e) => {
                                 const nextVal = e.target.value;
                                 setDraftSettings((prev) => {
@@ -1188,7 +1427,9 @@ export function ProviderInspector({
                               }}
                               className="min-h-11 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-base text-zinc-100 focus:border-zinc-500 focus-visible:ring-2 focus-visible:ring-zinc-400 sm:min-h-10 sm:text-xs"
                             >
-                              <option value="">(Unset / CLI Default)</option>
+                              {!hasConcreteDefault && (
+                                <option value="">(Unset / CLI Default)</option>
+                              )}
                               {(field.options ?? []).map((opt) => (
                                 <option key={opt.value} value={opt.value}>
                                   {opt.label}
@@ -1229,7 +1470,20 @@ export function ProviderInspector({
                     })}
                   </div>
 
-                  <div className="flex justify-end">
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    {Object.keys(settingsData.settings).length > 0 &&
+                      settingsData.schema.some(
+                        (field) => field.defaultValue !== undefined || field.type === "orchestrator"
+                      ) && (
+                        <button
+                          type="button"
+                          disabled={isSavingSettings}
+                          onClick={() => void handleResetSettings()}
+                          className="min-h-11 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-10"
+                        >
+                          Reset to defaults
+                        </button>
+                      )}
                     <button
                       type="submit"
                       disabled={isSavingSettings || !isSettingsDirty}
@@ -1244,7 +1498,11 @@ export function ProviderInspector({
           )}
 
           {activeTab === "agents" && (
-            <AgentDefaultsPanel providers={providers} onSaved={onAgentDefaultsSaved} />
+            <AgentDefaultsPanel
+              providers={providers}
+              capabilitiesByProvider={localCapabilitiesByProvider}
+              onSaved={onAgentDefaultsSaved}
+            />
           )}
 
           {activeTab === "skills" && (

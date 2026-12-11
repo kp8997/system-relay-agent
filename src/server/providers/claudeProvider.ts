@@ -7,17 +7,24 @@ import {
   otherKnownWindows,
   rateLimitBuckets
 } from "./claudeUsage.js";
-import type { AgentRateLimitInfo } from "../../shared/chat.js";
 import type {
-  AgentProviderAdapter,
-  ProviderCredentialResolution,
-  ProviderLaunchContext,
-  ProviderLaunchSpec,
-  ProviderQuotaContext,
-  RememberedPlanStore,
-  ProviderQuotaSnapshot,
-  ProviderStatusContext,
-  ProviderStatusSnapshot
+  AgentRateLimitInfo,
+  ProviderSettingFieldSchema,
+  ProviderSettingValue
+} from "../../shared/chat.js";
+import {
+  ProviderSettingsError,
+  type AgentProviderAdapter,
+  type ProviderCredentialResolution,
+  type ProviderLaunchContext,
+  type ProviderLaunchSpec,
+  type ProviderQuotaContext,
+  type RememberedPlanStore,
+  type ProviderQuotaSnapshot,
+  type ProviderSettingsContext,
+  type ProviderSettingsStore,
+  type ProviderStatusContext,
+  type ProviderStatusSnapshot
 } from "./types.js";
 
 /**
@@ -48,9 +55,90 @@ export const CLAUDE_OAUTH_TOKEN_ENV_KEY = "CLAUDE_CODE_OAUTH_TOKEN";
 /** Pay-per-use API key. Used when no subscription token is set. */
 export const CLAUDE_API_KEY_ENV_KEY = "ANTHROPIC_API_KEY";
 
+export const CLAUDE_SETTINGS_STORE_KEY = "provider_settings:claude";
+
+export const CLAUDE_ALLOWED_SETTINGS_SCHEMA: readonly ProviderSettingFieldSchema[] = [
+  {
+    key: "thinkingMode",
+    label: "Thinking Mode",
+    description:
+      "Controls Claude adaptive thinking or fixed thinking token budgets (MAX_THINKING_TOKENS).",
+    type: "select",
+    defaultValue: "adaptive",
+    options: [
+      { value: "adaptive", label: "Adaptive (Default)" },
+      { value: "disabled", label: "Disabled" },
+      { value: "16000", label: "Fixed 16k tokens" },
+      { value: "32000", label: "Fixed 32k tokens" }
+    ]
+  },
+  {
+    key: "thinkingDisplay",
+    label: "Thinking Display",
+    description: "Whether thinking traces are summarized or omitted in Claude Code responses.",
+    type: "select",
+    defaultValue: "summarized",
+    options: [
+      { value: "summarized", label: "Summarized (Default)" },
+      { value: "omitted", label: "Omitted" }
+    ]
+  },
+  {
+    key: "autoCompact",
+    label: "Auto-Compact Context",
+    description:
+      "Automatically compact long conversations before hitting the context window ceiling.",
+    type: "boolean",
+    defaultValue: true
+  }
+];
+
+export const CLAUDE_ALLOWED_SETTING_KEYS: readonly string[] = CLAUDE_ALLOWED_SETTINGS_SCHEMA.map(
+  (field) => field.key
+);
+
+const CLAUDE_SETTINGS_SCHEMA_MAP = new Map(
+  CLAUDE_ALLOWED_SETTINGS_SCHEMA.map((field) => [field.key, field])
+);
+
+const FORBIDDEN_SETTING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isValidClaudeSettingValue(
+  field: ProviderSettingFieldSchema,
+  value: unknown
+): value is string | boolean {
+  if (field.type === "boolean") {
+    return typeof value === "boolean";
+  }
+  if (typeof value !== "string") {
+    return false;
+  }
+  return field.options ? field.options.some((opt) => opt.value === value) : value.trim().length > 0;
+}
+
+function filterClaudeSettings(raw: Record<string, unknown>): Record<string, ProviderSettingValue> {
+  const result: Record<string, ProviderSettingValue> = {};
+  for (const field of CLAUDE_ALLOWED_SETTINGS_SCHEMA) {
+    if (!Object.prototype.hasOwnProperty.call(raw, field.key)) {
+      continue;
+    }
+    const candidate = raw[field.key];
+    if (isValidClaudeSettingValue(field, candidate)) {
+      result[field.key] = candidate;
+    }
+  }
+  return result;
+}
+
 export interface CreateClaudeProviderOptions {
   defaultImage?: string;
   configVolume?: string;
+  /** Durable key/value store (relay_settings) so Claude runtime settings survive restarts and reach sandbox launches. */
+  settingsStore?: ProviderSettingsStore;
   /** Override the `/usage` probe (tests). */
   usageProbe?: typeof runClaudeUsageProbe;
   /** Override the OAuth usage endpoint call (tests). */
@@ -61,6 +149,25 @@ export function createClaudeProviderAdapter(
   options: CreateClaudeProviderOptions = {}
 ): AgentProviderAdapter {
   const configVolume = options.configVolume?.trim() || CLAUDE_DEFAULT_CONFIG_VOLUME;
+  const fallbackMap = new Map<string, string>();
+  const defaultStore: ProviderSettingsStore = options.settingsStore ?? {
+    get: (key) => fallbackMap.get(key) ?? null,
+    set: (key, value) => {
+      fallbackMap.set(key, value);
+    }
+  };
+  const readStoredSettings = (store: ProviderSettingsStore): Record<string, ProviderSettingValue> => {
+    const raw = store.get(CLAUDE_SETTINGS_STORE_KEY);
+    if (!raw || !raw.trim()) {
+      return {};
+    }
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return isPlainRecord(parsed) ? filterClaudeSettings(parsed) : {};
+    } catch {
+      return {};
+    }
+  };
   /** The last real plan reading (from a Refresh), shown on normal loads so they cost nothing. */
   // In memory unless the relay passes a store that survives restarts (ctx.rememberedPlan).
   let memoryPlan: { snapshot: ProviderQuotaSnapshot; at: number } | null = null;
@@ -87,10 +194,12 @@ export function createClaudeProviderAdapter(
     id: CLAUDE_PROVIDER_ID,
     displayName: "Claude Code",
     transport: "acp",
-    supportsSettings: false,
+    supportsSettings: true,
     supportsSlashCommands: true,
     supportsQuota: true,
     allowedEgressHosts: CLAUDE_ALLOWED_PROXY_HOSTS,
+    settingsSchema: CLAUDE_ALLOWED_SETTINGS_SCHEMA,
+    settingsPathLabel: "Relay database (applied via Claude sandbox environment)",
 
     credentials: {
       envKeys: [CLAUDE_OAUTH_TOKEN_ENV_KEY, CLAUDE_API_KEY_ENV_KEY],
@@ -133,19 +242,40 @@ export function createClaudeProviderAdapter(
 
     buildLaunchSpec(ctx: ProviderLaunchContext): ProviderLaunchSpec {
       const image = ctx.image?.trim() || options.defaultImage?.trim();
+      const savedSettings = readStoredSettings(defaultStore);
+      const thinkingMode =
+        typeof savedSettings.thinkingMode === "string" ? savedSettings.thinkingMode : undefined;
+      const thinkingDisplay =
+        typeof savedSettings.thinkingDisplay === "string" ? savedSettings.thinkingDisplay : undefined;
+      const autoCompact =
+        typeof savedSettings.autoCompact === "boolean" ? savedSettings.autoCompact : undefined;
+
+      const env: Record<string, string> = {
+        // The sandbox root is read-only: keep ~/.claude.json inside the config volume.
+        CLAUDE_CONFIG_DIR: CLAUDE_CONTAINER_CONFIG_DIR,
+        CLAUDE_AGENT_ACP_PROTOCOL: "v1",
+        DISABLE_TELEMETRY: "1",
+        DISABLE_ERROR_REPORTING: "1",
+        DISABLE_AUTOUPDATER: "1",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+      };
+      if (thinkingMode === "disabled") {
+        env.MAX_THINKING_TOKENS = "0";
+      } else if (thinkingMode === "16000" || thinkingMode === "32000") {
+        env.MAX_THINKING_TOKENS = thinkingMode;
+      }
+      if (thinkingDisplay === "summarized" || thinkingDisplay === "omitted") {
+        env.CLAUDE_CODE_THINKING_DISPLAY = thinkingDisplay;
+      }
+      if (autoCompact === false) {
+        env.DISABLE_COMPACT = "1";
+      }
+
       return {
         ...(image ? { image } : {}),
         command: ["claude-agent-acp"],
         volumeMounts: [`${configVolume}:${CLAUDE_CONTAINER_CONFIG_DIR}:rw`],
-        env: {
-          // The sandbox root is read-only: keep ~/.claude.json inside the config volume.
-          CLAUDE_CONFIG_DIR: CLAUDE_CONTAINER_CONFIG_DIR,
-          CLAUDE_AGENT_ACP_PROTOCOL: "v1",
-          DISABLE_TELEMETRY: "1",
-          DISABLE_ERROR_REPORTING: "1",
-          DISABLE_AUTOUPDATER: "1",
-          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
-        },
+        env,
         skillsContainerDir: CLAUDE_SKILLS_CONTAINER_DIR,
         ...(ctx.addDirs.length > 0 ? { additionalDirectories: [...ctx.addDirs] } : {})
       };
@@ -322,6 +452,67 @@ export function createClaudeProviderAdapter(
       }
     },
 
+    async getAllowlistedSettings(
+      ctx: ProviderSettingsContext
+    ): Promise<Record<string, ProviderSettingValue>> {
+      return readStoredSettings(ctx.settingsStore ?? defaultStore);
+    },
+
+    async updateAllowlistedSettings(
+      ctx: ProviderSettingsContext,
+      patch: Record<string, unknown>
+    ): Promise<Record<string, ProviderSettingValue>> {
+      if (!isPlainRecord(patch)) {
+        throw new ProviderSettingsError("invalid_setting", "Settings payload must be an object", 400);
+      }
+      const keys = Object.getOwnPropertyNames(patch);
+      if (keys.length === 0) {
+        throw new ProviderSettingsError(
+          "invalid_setting",
+          "At least one setting must be provided",
+          400
+        );
+      }
+      for (const key of keys) {
+        if (FORBIDDEN_SETTING_KEYS.has(key)) {
+          throw new ProviderSettingsError(
+            "invalid_setting",
+            `Setting key "${key}" is forbidden`,
+            400
+          );
+        }
+        const field = CLAUDE_SETTINGS_SCHEMA_MAP.get(key);
+        if (!field) {
+          throw new ProviderSettingsError(
+            "invalid_setting",
+            `Setting key "${key}" is not in the allowlist (${CLAUDE_ALLOWED_SETTING_KEYS.join(", ")})`,
+            400
+          );
+        }
+        const value = patch[key];
+        if (value !== null && !isValidClaudeSettingValue(field, value)) {
+          throw new ProviderSettingsError(
+            "invalid_setting",
+            `Invalid value for setting "${key}"`,
+            400
+          );
+        }
+      }
+
+      const store = ctx.settingsStore ?? defaultStore;
+      const merged: Record<string, unknown> = { ...readStoredSettings(store) };
+      for (const key of keys) {
+        if (patch[key] === null) {
+          delete merged[key];
+        } else {
+          merged[key] = patch[key];
+        }
+      }
+      const filtered = filterClaudeSettings(merged);
+      store.set(CLAUDE_SETTINGS_STORE_KEY, JSON.stringify(filtered));
+      return filtered;
+    },
+
     async getStatusSnapshot(ctx: ProviderStatusContext): Promise<ProviderStatusSnapshot> {
       const hasCredential = Boolean(
         process.env[CLAUDE_OAUTH_TOKEN_ENV_KEY]?.trim() || process.env[CLAUDE_API_KEY_ENV_KEY]?.trim()
@@ -337,6 +528,9 @@ export function createClaudeProviderAdapter(
               ? "API key"
               : undefined,
           files: []
+        },
+        details: {
+          configDirConfigured: true
         }
       };
     }

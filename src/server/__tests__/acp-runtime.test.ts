@@ -597,6 +597,111 @@ describe("StdioAcpRuntime and scripts/fake-acp-agent.mjs", () => {
     }
   });
 
+  it("captures availableModels from session/new, applies model before thought_level, and skips unsupported thought_level on orchestrator cold-start", async () => {
+    const repoDir = path.join(makeTempDir("relay-acp-orch-"), "demo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const script = [
+      "const readline = require('node:readline');",
+      "const rl = readline.createInterface({ input: process.stdin });",
+      "let activeModel = 'gemini-4-neon';",
+      "const calls = [];",
+      "const buildConfigOptions = () => {",
+      "  const base = [{ id: 'model', category: 'model', name: 'Model', type: 'select', currentValue: activeModel, options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }, { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' }] }];",
+      "  if (!activeModel.includes('orchestrator')) {",
+      "    base.push({ id: 'thought_level', category: 'thought_level', name: 'Reasoning effort', type: 'select', currentValue: 'high', options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] });",
+      "  }",
+      "  return base;",
+      "};",
+      "rl.on('line', (line) => {",
+      "  const msg = JSON.parse(line);",
+      "  if (msg.method === 'initialize') {",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');",
+      "  } else if (msg.method === 'session/new') {",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {",
+      "      sessionId: 'orch-sess-1',",
+      "      models: {",
+      "        currentModelId: 'gemini-4-neon-high',",
+      "        availableModels: [",
+      "          { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon High' },",
+      "          { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon Extra High' },",
+      "          { modelId: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' }",
+      "        ]",
+      "      },",
+      "      configOptions: buildConfigOptions()",
+      "    } }) + '\\n');",
+      "  } else if (msg.method === 'session/set_config_option') {",
+      "    calls.push(msg.params.configId + ':' + msg.params.value);",
+      "    if (msg.params.configId === 'model') {",
+      "      activeModel = msg.params.value;",
+      "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { configOptions: buildConfigOptions() } }) + '\\n');",
+      "    } else if (msg.params.configId === 'thought_level' && activeModel.includes('orchestrator')) {",
+      "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Thinking level is not offered for model Orchestrator' } }) + '\\n');",
+      "    } else {",
+      "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { configOptions: buildConfigOptions() } }) + '\\n');",
+      "    }",
+      "  } else if (msg.method === 'session/prompt') {",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'calls=' + calls.join(',') } } } }) + '\\n');",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');",
+      "  }",
+      "});"
+    ].join("\n");
+
+    const conn = new LiveAcpConnection({
+      spec: { command: process.execPath, args: ["-e", script], cwd: repoDir },
+      providerId: "agy",
+      defaultSessionId: "orch-sess-1",
+      defaultRepoPath: repoDir,
+      initialRepoName: "demo"
+    });
+    try {
+      const caps = await conn.probeCapabilities();
+      expect(caps.availableModels?.map((m) => m.modelId)).toEqual([
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-pro-orchestrator-neon"
+      ]);
+    } finally {
+      await conn.close();
+    }
+
+    const runtime = new StdioAcpRuntime({
+      buildProcessSpec(input) {
+        return { command: process.execPath, args: ["-e", script], cwd: input.repoPath };
+      }
+    });
+    const result = await runtime.runTurn({
+      sessionId: "orch-turn-1",
+      repoName: "demo",
+      repoPath: repoDir,
+      model: "gemini-pro-orchestrator-neon",
+      effort: "high",
+      prompt: "hello",
+      onDelta() {}
+    });
+    expect(result.fullText).toBe("calls=model:gemini-pro-orchestrator-neon");
+
+    // Also verify cold-start skips -32602 on thought_level if server still advertises it before rejecting
+    const staleOptionsScript = script.replace(
+      "if (!activeModel.includes('orchestrator')) {",
+      "if (true) {"
+    );
+    const toleratingRuntime = new StdioAcpRuntime({
+      buildProcessSpec(input) {
+        return { command: process.execPath, args: ["-e", staleOptionsScript], cwd: input.repoPath };
+      }
+    });
+    const tolerated = await toleratingRuntime.runTurn({
+      sessionId: "orch-turn-2",
+      repoName: "demo",
+      repoPath: repoDir,
+      model: "gemini-pro-orchestrator-neon",
+      effort: "high",
+      prompt: "hello",
+      onDelta() {}
+    });
+    expect(tolerated.fullText).toBe("calls=model:gemini-pro-orchestrator-neon,thought_level:high");
+  });
+
   it("streams plan_update events and enriched tool_call locations + diff stats over ACP stdio", async () => {
     const repoDir = path.join(makeTempDir("relay-acp-plan-"), "demo");
     fs.mkdirSync(repoDir, { recursive: true });
