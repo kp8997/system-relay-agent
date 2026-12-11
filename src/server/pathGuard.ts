@@ -694,8 +694,10 @@ export function parseMutatingRelayCtlAction(command: string): string | null {
 }
 
 function isMutatingShellCommand(command: string): boolean {
-  return /(^|[;&|\s])(touch|mkdir|tee|cp|mv|chmod|chown|truncate|sed\s+-i|perl\s+-i)\s|[>]{1,2}/i.test(
-    command
+  return (
+    /(^|[;&|\s])(touch|mkdir|tee|cp|mv|chmod|chown|truncate|sed\s+-i|perl\s+-i)\s|[>]{1,2}/i.test(command) ||
+    // `find` reads, unless it deletes or runs something on what it finds.
+    /\bfind\b[^;&|]*\s-(delete|exec|execdir|ok|okdir|fprint\w*|fls)\b/i.test(command)
   );
 }
 
@@ -1092,11 +1094,14 @@ export function classifyPermissionRequest(
         ? params.title
         : "";
 
+  // Antigravity's run_command sends `CommandLine` (the title is the command line too).
   const commandCandidate =
     typeof rawInput?.command === "string"
       ? rawInput.command
-      : typeof rawInput?.cmd === "string"
-        ? rawInput.cmd
+      : typeof rawInput?.CommandLine === "string"
+        ? rawInput.CommandLine
+        : typeof rawInput?.cmd === "string"
+          ? rawInput.cmd
         : typeof toolCall?.command === "string"
           ? toolCall.command
           : typeof params?.command === "string"
