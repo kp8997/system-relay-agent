@@ -236,7 +236,8 @@ export function PermissionCard({
   const isBrokerReasonCard =
     isBrokerPrompt ||
     approval.detail.kind === "relay_broker_action" ||
-    approval.detail.kind === "relay_broker_escalation";
+    approval.detail.kind === "relay_broker_escalation" ||
+    approval.detail.kind === "relay_skill_save";
   const brokerReason =
     isBrokerReasonCard && typeof approval.detail.reason === "string" ? approval.detail.reason : null;
   const repoGrant = approval.detail.repoGrant as { repoName?: unknown } | undefined;
@@ -356,7 +357,7 @@ export function PermissionCard({
 
       {noteProposal && (
         <div
-          aria-label="Proposed note diff"
+          aria-label={approval.detail.kind === "relay_skill_save" ? "Proposed skill" : "Proposed note diff"}
           className="flex flex-col gap-1.5 rounded-lg border border-zinc-800/90 bg-[#111113] p-2.5 text-xs"
         >
           <div className="font-mono text-[11px] text-zinc-300">

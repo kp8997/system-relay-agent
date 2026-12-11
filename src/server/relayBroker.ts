@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import type { LocalSkillSavePreview } from "./skillsManager.js";
 import type {
   BrokerGrantScope,
   DocumentRecord,
@@ -77,6 +78,8 @@ const VERIFICATION_STATES = new Set<VerificationState>([
 ]);
 
 const MAX_BODY_BYTES = 16_384;
+/** `relay-ctl skill save` sends a whole skill folder (text files, at most MAX_SAVED_SKILL_BYTES). */
+const MAX_SKILL_SAVE_BODY_BYTES = 768 * 1024;
 
 export interface BrokerIdentity {
   tokenFor(sessionId: string): string;
@@ -178,7 +181,14 @@ export interface RelayBrokerDeps {
     repoName: string | null;
     action: string;
     summary: string;
+    /** Shown on the approval card: the file being changed and its diff. */
+    preview?: { relativePath: string; unifiedDiff: string; files?: string[] };
   }) => Promise<BrokerPromptDecision>;
+  /** Saving a skill globally (`relay-ctl skill save`); always asks the user first. */
+  skills?: {
+    preview(input: { name: string; files: unknown[] }): LocalSkillSavePreview;
+    save(input: { name: string; files: unknown[] }): Promise<{ name: string; recycledCount: number }>;
+  };
   promptTaskEscalation?: (input: {
     sessionId: string;
     repoName: string;
@@ -1411,6 +1421,91 @@ export function createRelayBroker(deps: RelayBrokerDeps): RelayBroker {
       );
     }
 
+    if (method === "POST" && pathname === "/broker/skills/save") {
+      if (!deps.skills || !deps.promptAction) {
+        return respond(caller, action, 503, "repo_action", "unavailable", {
+          error: "unavailable",
+          message: "Saving global skills is not available on this relay"
+        });
+      }
+      let body: Record<string, unknown> | null = null;
+      try {
+        body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : null;
+      } catch {
+        body = null;
+      }
+      const name = typeof body?.name === "string" ? body.name.trim() : "";
+      const files = Array.isArray(body?.files) ? (body.files as unknown[]) : [];
+      if (!name || files.length === 0) {
+        return respond(caller, action, 400, "repo_action", "bad_request", {
+          error: "bad_request",
+          message: "Fields 'name' and 'files' are required"
+        });
+      }
+      // A skill loads into every future session, so it must not carry a relay secret.
+      try {
+        if (JSON.stringify(deps.redactor.redactValue(files)) !== JSON.stringify(files)) {
+          return respond(caller, action, 422, "repo_action", "contains_secret", {
+            error: "contains_secret",
+            message: "The skill contains a secret value; remove it and save again"
+          });
+        }
+      } catch {
+        return respond(caller, action, 422, "repo_action", "redaction_error", {
+          error: "redaction_failed",
+          message: "The skill failed secret redaction"
+        });
+      }
+      let preview: LocalSkillSavePreview;
+      try {
+        preview = deps.skills.preview({ name, files });
+      } catch (error) {
+        return respond(caller, action, 400, "repo_action", "bad_request", {
+          error: "bad_request",
+          message: error instanceof Error ? error.message : String(error)
+        });
+      }
+      // Always the user's call: never covered by autonomy, session grants or pending command grants.
+      let decision: BrokerPromptDecision = "deny";
+      try {
+        decision = await deps.promptAction({
+          sessionId: caller.session.id,
+          repoName: caller.repoName,
+          action: "skill_save",
+          summary: `${preview.replaces ? "Replace" : "Save"} global skill "${preview.name}" for all agents and repos`,
+          preview: {
+            relativePath: `skills/${preview.name}/SKILL.md`,
+            unifiedDiff: preview.unifiedDiff,
+            files: preview.files
+          }
+        });
+      } catch {
+        decision = "deny";
+      }
+      if (decision !== "approve" && decision !== "approve_session") {
+        return respond(caller, action, 403, "repo_action", "denied", {
+          error: "forbidden",
+          message:
+            decision === "timeout"
+              ? "The user didn't answer the save request in time"
+              : "The user declined saving this skill"
+        });
+      }
+      try {
+        const saved = await deps.skills.save({ name, files });
+        return respond(caller, action, 201, "repo_action", "ok", saved, {
+          skill: saved.name,
+          files: preview.files.length,
+          replaced: preview.replaces
+        });
+      } catch (error) {
+        return respond(caller, action, 400, "repo_action", "error", {
+          error: "save_failed",
+          message: error instanceof Error ? error.message : String(error)
+        });
+      }
+    }
+
     return respond(caller, action, 404, "repo_read", "not_found", {
       error: "not_found",
       message: "Unknown broker route"
@@ -1478,7 +1573,7 @@ export async function startBrokerSocketServer(
     req.setEncoding("utf8");
     req.on("data", (chunk: string) => {
       raw += chunk;
-      if (raw.length > MAX_BODY_BYTES) {
+      if (raw.length > (req.url?.startsWith("/broker/skills/save") ? MAX_SKILL_SAVE_BODY_BYTES : MAX_BODY_BYTES)) {
         exceeded = true;
         reply(413, { error: "payload_too_large", message: "Request body too large" });
         req.destroy();

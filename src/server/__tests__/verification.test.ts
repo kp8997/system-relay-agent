@@ -416,7 +416,7 @@ describe("Sandbox #1 verification collector", () => {
   it("installs relay-managed skills without overwriting user edits", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-skills-"));
     tempDirs.push(root);
-    expect(installBuiltinSkills(root)).toEqual(["verify-feature", "relay-diagnostics", "relay-memory"]);
+    expect(installBuiltinSkills(root)).toEqual(["verify-feature", "relay-diagnostics", "relay-memory", "learn"]);
     const verifyFile = path.join(root, "verify-feature", "SKILL.md");
     const diagFile = path.join(root, "relay-diagnostics", "SKILL.md");
     const memFile = path.join(root, "relay-memory", "SKILL.md");

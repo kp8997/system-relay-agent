@@ -141,6 +141,7 @@ but failing, the agent gets the same SQLite fallback as the PWA, still labelled 
 | `relay-ctl memory propose` (new Brain note) | Always a tier 2 approval card titled "Save agent-proposed Brain note". Autonomy settings and session grants never skip it. It times out after 2 minutes. The card warns when a similar note (≥ 0.85) already exists. On approval the note is redacted, saved to `notes/brain/`, committed and indexed. |
 | Agent edits a file in `uploaded_documents/notes/` | The mount is read-only, so the edit arrives as a permission request. You see a diff; on approval the relay writes, commits and indexes it. `Auto` session autonomy and `auto_edits` task autonomy still ask; only `full` skips the card. |
 | Search or read in other repos (`--all`) | `admin_read` approval. |
+| `relay-ctl skill save` (new global skill) | Always a tier 2 card showing the skill's `SKILL.md`; autonomy never skips it. See [Security boundaries](03_security_boundaries.md). |
 
 ## The memory brief
 
