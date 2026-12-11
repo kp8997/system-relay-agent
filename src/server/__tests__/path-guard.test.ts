@@ -510,6 +510,30 @@ describe("reading the notes library in a read-only session", () => {
     expect(cat.action).not.toBe("auto_deny");
   });
 
+  it("reads Antigravity's CommandLine: a find over notes is a read, a write is still blocked", () => {
+    const { scope } = setup();
+    // Antigravity's run_command: the command is rawInput.CommandLine and the title is the command.
+    const agy = (commandLine: string) =>
+      classifyPermissionRequest(
+        {
+          toolCall: {
+            toolName: "run_command",
+            kind: "execute",
+            title: commandLine,
+            rawInput: { CommandLine: commandLine, Cwd: "/workspace", WaitMsBeforeAsync: 5000 }
+          }
+        },
+        scope
+      );
+    const find = agy("find /workspace/uploaded_documents/notes -maxdepth 4 -not -path '*/.*' | sort");
+    expect(find.command).toContain("find /workspace/uploaded_documents/notes");
+    expect(find.action).not.toBe("auto_deny");
+    expect(find.accessMode).toBe("read");
+    expect(agy("ls -la /workspace/uploaded_documents/notes").action).not.toBe("auto_deny");
+    expect(agy("echo hi > /workspace/uploaded_documents/notes/cv.md").action).toBe("auto_deny");
+    expect(agy("find /workspace/uploaded_documents/notes -name '*.md' -delete").action).toBe("auto_deny");
+  });
+
   it("still blocks a shell write into notes from a read-only session", () => {
     const { scope } = setup();
     const write = shell(
