@@ -10,6 +10,10 @@ Store all plans, architecture specs, and decision records under `ai_plan/` as th
 
 ## Agent skills
 
+### Worktree & fix-to-deploy workflow
+
+When asked to fix or change code in a shared checkout, always `git fetch origin master` first and create an isolated worktree under `.worktrees/<name>` from `origin/master` (never switch branches, stash, reset, or run `gh pr merge --delete-branch` in the repository root). For fix → PR → merge → deploy requests, follow `_agents/skills/fix-pr-deploy/SKILL.md`.
+
 ### Issue tracker
 
 GitHub Issues via the `gh` CLI (`kp8997/system-relay-agent`). See `docs/agents/issue-tracker.md`.
