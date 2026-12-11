@@ -1,15 +1,17 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage } from "../../shared/chat.js";
 import { ChatWorkspace } from "../ChatWorkspace.js";
+import { resetCursorStoreForTests } from "../cursorStore.js";
 import { extractPastedImageFiles } from "../imageMeta.js";
 import { MessageTurnItem } from "../MessageTurnItem.js";
 
 describe("Chat image attachments UI & MessageTurnItem lightbox", () => {
   afterEach(() => {
     cleanup();
+    resetCursorStoreForTests();
     vi.restoreAllMocks();
   });
 
@@ -434,7 +436,8 @@ describe("Chat image attachments UI & MessageTurnItem lightbox", () => {
     }
 
     const promptInput = screen.getByLabelText("Prompt");
-    fireEvent.change(promptInput, { target: { value: "Compare all six" } });
+    promptInput.textContent = "Compare all six";
+    fireEvent.input(promptInput);
 
     const sendBtn = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
     await waitFor(() => {
@@ -580,7 +583,8 @@ describe("Chat image attachments UI & MessageTurnItem lightbox", () => {
     expect(screen.queryByText("Optimizing…")).toBeNull();
 
     const promptInput = screen.getByLabelText("Prompt");
-    fireEvent.change(promptInput, { target: { value: "Prompt without image" } });
+    promptInput.textContent = "Prompt without image";
+    fireEvent.input(promptInput);
 
     const sendBtn = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
     expect(sendBtn.disabled).toBe(false);
@@ -606,29 +610,8 @@ describe("Chat image attachments UI & MessageTurnItem lightbox", () => {
     expect(extracted[0]?.type).toBe("image/png");
   });
 
-  it("reads clipboard images via Paste image button and handles empty or dismissed clipboard states", async () => {
-    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: "image/png" });
-    const readMock = vi
-      .fn<() => Promise<Array<{ types: string[]; getType: (type: string) => Promise<Blob> }>>>()
-      .mockResolvedValueOnce([
-        {
-          types: ["image/png"],
-          getType: async () => pngBlob
-        }
-      ])
-      .mockResolvedValueOnce([
-        {
-          types: ["text/plain"],
-          getType: async () => new Blob(["plain text"], { type: "text/plain" })
-        }
-      ])
-      .mockRejectedValueOnce(new DOMException("User dismissed paste callout", "NotAllowedError"));
-
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: { read: readMock }
-    });
+  it("uploads images pasted natively into the contenteditable Prompt via paste and beforeinput without a dedicated Paste button", async () => {
+    let uploadCount = 0;
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof Request ? input.url : "";
@@ -675,7 +658,7 @@ describe("Chat image attachments UI & MessageTurnItem lightbox", () => {
                 mode: "plan",
                 model: null,
                 effort: null,
-                title: "Clipboard Session",
+                title: "Native Paste Session",
                 createdAt: "2026-12-01T08:00:00Z",
                 updatedAt: "2026-12-01T08:00:00Z"
               }
@@ -696,7 +679,7 @@ describe("Chat image attachments UI & MessageTurnItem lightbox", () => {
               mode: "plan",
               model: null,
               effort: null,
-              title: "Clipboard Session",
+              title: "Native Paste Session",
               createdAt: "2026-12-01T08:00:00Z",
               updatedAt: "2026-12-01T08:00:00Z"
             },
@@ -732,16 +715,17 @@ describe("Chat image attachments UI & MessageTurnItem lightbox", () => {
         );
       }
       if (url === "/api/sessions/sess-clip-1/attachments" && init?.method === "POST") {
+        uploadCount += 1;
         return new Response(
           JSON.stringify({
             attachment: {
-              id: "att-clip-1",
+              id: `att-native-${uploadCount}`,
               sessionId: "sess-clip-1",
               messageId: null,
-              filename: "pasted-image-1.png",
+              filename: `native-shot-${uploadCount}.png`,
               mimeType: "image/png",
               sizeBytes: 4,
-              url: "/api/sessions/sess-clip-1/attachments/att-clip-1",
+              url: `/api/sessions/sess-clip-1/attachments/att-native-${uploadCount}`,
               createdAt: "2026-12-01T08:00:00Z"
             }
           }),
@@ -768,34 +752,40 @@ describe("Chat image attachments UI & MessageTurnItem lightbox", () => {
       return new Response(JSON.stringify({}), { status: 200 });
     });
 
-    try {
-      render(<ChatWorkspace />);
+    render(<ChatWorkspace />);
+    fireEvent.click(await screen.findByText("Native Paste Session"));
 
-      fireEvent.click(await screen.findByText("Clipboard Session"));
+    const promptInput = await screen.findByRole("textbox", { name: "Prompt" });
+    expect(promptInput.getAttribute("contenteditable")).toBe("true");
+    expect(screen.queryByRole("button", { name: "Paste image" })).toBeNull();
 
-      const pasteBtn = await screen.findByRole("button", { name: "Paste image" });
-      fireEvent.click(pasteBtn);
-
-      await waitFor(() => expect(readMock).toHaveBeenCalledTimes(1));
-      expect(await screen.findByText("pasted-image-1.png")).toBeTruthy();
-
-      // Text-only clipboard surfaces a clear message.
-      fireEvent.click(pasteBtn);
-      await waitFor(() => expect(readMock).toHaveBeenCalledTimes(2));
-      expect(await screen.findByText("No image found on the clipboard.")).toBeTruthy();
-
-      // Dismissing the native iOS Paste callout (NotAllowedError) clears the error silently.
-      fireEvent.click(pasteBtn);
-      await waitFor(() => expect(readMock).toHaveBeenCalledTimes(3));
-      await waitFor(() => {
-        expect(screen.queryByText("No image found on the clipboard.")).toBeNull();
-      });
-    } finally {
-      if (originalClipboard) {
-        Object.defineProperty(navigator, "clipboard", originalClipboard);
-      } else {
-        delete (navigator as { clipboard?: unknown }).clipboard;
+    // 1. Native paste event with unnamed screenshot blob
+    const png1 = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "", { type: "image/png" });
+    const pasteEv = createEvent.paste(promptInput, {
+      clipboardData: {
+        types: ["Files"],
+        items: [{ kind: "file", getAsFile: () => png1 }],
+        files: [png1],
+        getData: () => ""
       }
-    }
+    });
+    fireEvent(promptInput, pasteEv);
+    expect(await screen.findByText("native-shot-1.png")).toBeTruthy();
+
+    // 2. Deferred beforeinput insertFromPaste event after dedup window (> 100ms)
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const png2 = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "", { type: "image/png" });
+    const beforeInputEv = new Event("beforeinput", { bubbles: true, cancelable: true }) as Event & {
+      inputType: string;
+      dataTransfer: unknown;
+    };
+    beforeInputEv.inputType = "insertFromPaste";
+    beforeInputEv.dataTransfer = {
+      items: [{ kind: "file", getAsFile: () => png2 }],
+      files: [png2],
+      getData: () => ""
+    };
+    promptInput.dispatchEvent(beforeInputEv);
+    expect(await screen.findByText("native-shot-2.png")).toBeTruthy();
   });
 });

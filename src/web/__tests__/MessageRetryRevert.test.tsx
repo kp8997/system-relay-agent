@@ -319,8 +319,8 @@ describe("Message retry & revert controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "Revert failed turn to input" }));
 
     await waitFor(() => {
-      const textarea = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
-      expect(textarea.value).toBe("Fix bug in screenshot");
+      const prompt = screen.getByLabelText("Prompt");
+      expect(prompt.textContent).toBe("Fix bug in screenshot");
     });
 
     expect(screen.getByAltText("ipad-shot.png")).toBeTruthy();

@@ -161,20 +161,20 @@ describe("Wide view and split view", () => {
     await getCursorStore().setActiveSessionId("sess-w-1");
     render(<ChatWorkspace />);
     await waitFor(() => expect(screen.getAllByText("First answer").length).toBe(1));
-    const prompt = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    const prompt = screen.getByLabelText("Prompt");
     const form = prompt.closest("form") as HTMLFormElement;
     // Normal mode: full composer.
-    expect(prompt.rows).toBe(2);
+    expect(prompt.getAttribute("data-rows")).toBe("2");
     expect(form.getAttribute("data-compact")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Read mode" }));
-    expect(prompt.rows).toBe(1);
+    expect(prompt.getAttribute("data-rows")).toBe("1");
     expect(form.getAttribute("data-compact")).toBe("true");
     expect(screen.getByRole("button", { name: "Send" }).closest("div.hidden")).toBeTruthy();
 
     // Focusing it brings the tools back; a tap inside the form (Attach, Send) keeps them.
     fireEvent.focus(prompt);
-    expect(prompt.rows).toBe(2);
+    expect(prompt.getAttribute("data-rows")).toBe("2");
     expect(screen.getByRole("button", { name: "Send" }).closest("div.hidden")).toBeNull();
     const tapOn = (el: Element, from = { x: 50, y: 50 }, to = from) => {
       fireEvent.pointerDown(el, { pointerId: 1, clientX: from.x, clientY: from.y });
@@ -201,7 +201,8 @@ describe("Wide view and split view", () => {
     expect(document.activeElement).not.toBe(prompt);
     // ...but a draft keeps it open.
     fireEvent.focus(prompt);
-    fireEvent.change(prompt, { target: { value: "draft" } });
+    prompt.textContent = "draft";
+    fireEvent.input(prompt);
     tapOn(panes);
     expect(form.getAttribute("data-compact")).toBeNull();
   });
