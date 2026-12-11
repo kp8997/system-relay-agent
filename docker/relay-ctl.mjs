@@ -7,6 +7,7 @@
  */
 import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 
 const DEFAULT_SOCKET = "/run/relay-broker/broker.sock";
 
@@ -31,6 +32,8 @@ Commands:
   memory related <id> [--all] [--limit N] Fetch graph edges & semantic neighbors
   memory propose --title T [--kind K] [--body M | --body-file P] [--repos R] [--tags T] [--supersedes ID]
                                           Propose a new Brain note (requires user approval)
+  skill save <folder> [--name N]          Save a skill folder (SKILL.md + text files) as a global
+                                          skill for every agent and repo (asks the user every time)
   logs [target] [--tail N] [--since D]    Tail allowlisted relay container logs (PR C)
   monitor                                 Show host/container monitor snapshot (PR C)
   backups [--limit N]                     Show backup status and jobs (PR C)
@@ -76,6 +79,32 @@ function buildQuery(entries) {
   }
   const qs = params.toString();
   return qs ? `?${qs}` : "";
+}
+
+/** Text files of a skill folder, as `{ path, content }` with `/` separators. Hidden entries are skipped. */
+function readSkillFolder(dir) {
+  const root = path.resolve(dir);
+  if (!fs.existsSync(path.join(root, "SKILL.md"))) {
+    throw new Error(`${root} has no SKILL.md`);
+  }
+  const files = [];
+  const walk = (current, prefix) => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      if (entry.name.startsWith(".")) continue;
+      const full = path.join(current, entry.name);
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isSymbolicLink()) throw new Error(`Symbolic links aren't allowed in a skill (${rel})`);
+      if (entry.isDirectory()) {
+        walk(full, rel);
+      } else if (entry.isFile()) {
+        const content = fs.readFileSync(full, "utf8");
+        if (content.includes("\0")) throw new Error(`Only text files can be saved in a skill (${rel})`);
+        files.push({ path: rel, content });
+      }
+    }
+  };
+  walk(root, "");
+  return files;
 }
 
 function resolveRoute(positionals, flags) {
@@ -245,6 +274,17 @@ function resolveRoute(positionals, flags) {
         };
       }
       throw new Error("Usage: relay-ctl memory <search|get|related|propose> ...");
+    }
+    case "skill": {
+      if (sub !== "save" || !rest) {
+        throw new Error("Usage: relay-ctl skill save <folder> [--name <skill-name>]");
+      }
+      return {
+        method: "POST",
+        path: "/broker/skills/save",
+        body: { name: flagStr("name") ?? path.basename(path.resolve(rest)), files: readSkillFolder(rest) },
+        view: "skill_save"
+      };
     }
     default:
       throw new Error(`Unknown command "${cmd ?? ""}". Run "relay-ctl --help" for usage.`);
@@ -500,6 +540,8 @@ function formatText(view, data) {
       const n = data.note ?? {};
       return `Proposed and saved Brain note ${n.id ?? ""}: ${n.title ?? ""} (${n.relativePath ?? ""})`;
     }
+    case "skill_save":
+      return `Saved global skill "${data.name}". New sessions load it; use it as /${data.name}.`;
     default:
       return JSON.stringify(data, null, 2);
   }

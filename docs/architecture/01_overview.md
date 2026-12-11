@@ -73,7 +73,7 @@ Both agents speak the Agent Client Protocol (ACP): JSON-RPC over the sandbox's s
 | `/workspace/context`, `/workspace/uploaded_documents` | reference material and the document library | read-only |
 | `/workspace/session_attachments` | images and files you attached | read-only |
 | `/workspace/outputs` | files the agent makes for you to download | read-write |
-| skills folder, `/run/relay-broker` | skills, and the socket `relay-ctl` uses | read-only |
+| skills folder, `/run/relay-broker` | skills (agents add one with `relay-ctl skill save`, after you approve), and the socket `relay-ctl` uses | read-only |
 | `~/.gemini` or `~/.claude`, `/toolbox`, `/pnpm-store` | agent credentials, per-repo tools, package cache | read-write volumes |
 
 ## Where in the code

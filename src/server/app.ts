@@ -419,6 +419,8 @@ import {
 import {
   discoverExternalSkills,
   importExternalSkill,
+  previewLocalSkillSave,
+  saveLocalSkill,
   installSkillsFromGitHub,
   listAllSkills,
   previewSkillsFromGitHub,
@@ -4541,7 +4543,35 @@ function createRelayAppWithResolvedRuntime(
     repoName: string | null;
     action: string;
     summary: string;
+    preview?: { relativePath: string; unifiedDiff: string; files?: string[] };
   }): Promise<BrokerPromptDecision> {
+    if (input.action === "skill_save") {
+      // Tier 2 with its own kind: autonomy never approves it and there's no "for this session".
+      const approval = db.createApproval({
+        sessionId: input.sessionId,
+        toolName: "relay_broker",
+        tier: 2,
+        title: `${input.summary}?`,
+        detail: {
+          kind: "relay_skill_save",
+          action: input.action,
+          reason: input.summary,
+          accessMode: "write",
+          ...(input.preview
+            ? {
+                targetPaths: (input.preview.files ?? []).map(
+                  (file) => `${path.posix.dirname(input.preview!.relativePath)}/${file}`
+                ),
+                noteProposal: {
+                  relativePath: input.preview.relativePath,
+                  unifiedDiff: input.preview.unifiedDiff
+                }
+              }
+            : {})
+        }
+      });
+      return awaitApprovalDecision(approval, BROKER_PROMPT_TIMEOUT_MS);
+    }
     const isBrainPropose = input.action === "brain_note_propose";
     const approval = db.createApproval({
       sessionId: input.sessionId,
@@ -4788,6 +4818,21 @@ function createRelayAppWithResolvedRuntime(
           adminRepos: new Set(config.broker.adminRepos),
           promptAdminRead: promptForBrokerAdmin,
           promptAction: promptForBrokerAction,
+          skills: {
+            preview: ({ name, files }) =>
+              previewLocalSkillSave({ skillsRoot: config.sandbox?.skillsRoot, name, files }),
+            async save({ name, files }) {
+              const skill = saveLocalSkill({
+                skillsRoot: config.sandbox?.skillsRoot,
+                name,
+                files,
+                knownProviderIds: knownProviderIds()
+              });
+              // Idle sandboxes restart to pick it up; busy ones on their next start.
+              const recycledCount = await recycleAfterSkillChange(skill.providers);
+              return { name: skill.name, recycledCount };
+            }
+          },
           promptTaskEscalation: promptForTaskEscalation,
           startVerification: publishVerificationFromSandbox,
           runTask: (taskId) => taskRunnerProxy.runAgain(taskId),
@@ -6769,7 +6814,8 @@ function createRelayAppWithResolvedRuntime(
         detail.kind === "repo_image" ||
         detail.kind === "repo_services" ||
         detail.kind === "relay_broker" ||
-        detail.kind === "relay_broker_escalation"
+        detail.kind === "relay_broker_escalation" ||
+        detail.kind === "relay_skill_save"
       ) {
         continue; // Hosts, sandbox images, and Tier 2 broker prompts are always the user's call.
       }

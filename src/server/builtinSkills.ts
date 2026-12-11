@@ -161,10 +161,70 @@ Only propose a note when it adds durable value (decisions, root causes, conventi
 - The relay redacts secrets fail-closed, checks for similar existing notes (>= 85%), and always prompts the user before writing \`notes/brain/*.md\`.
 `;
 
+export const LEARN_SKILL_VERSION = 1;
+
+export const LEARN_SKILL = `---
+name: learn
+description: Use when the user says /learn, or asks you to learn, remember or always follow a workflow ("whenever I say fix something, do these steps"). Writes the steps as a skill and saves it globally, for every agent and repo, after the user approves.
+relay-managed: true
+relay-version: ${LEARN_SKILL_VERSION}
+---
+
+# Learn a workflow as a global skill
+
+A skill saved this way loads into every future session: every repo, every agent (Claude, Antigravity…). The relay shows the user the full text and asks before saving. Nothing is saved until they approve.
+
+## 1. Work out the procedure
+
+Take the steps from what the user asked for and from what you just did in this session. Write down:
+
+- **When it applies:** the words or situations that should trigger it ("when the user asks to fix a bug").
+- **The steps, in order,** as commands or checks someone could follow without this conversation. Include the user's preferences: pull latest master first, work in a worktree, record a video, merge and deploy.
+- **When to stop and ask** instead of continuing.
+
+Keep it short. Leave out anything specific to today's task, like file names, PR numbers or the bug itself.
+
+## 2. Pick a name and check for an existing skill
+
+Use a short kebab-case name that says what it does, such as \`fix-flow\`. If an installed skill already covers this, read its \`SKILL.md\` and extend it under the same name instead of adding a near-duplicate. Saving replaces your earlier version, but not a skill installed from GitHub or shipped with the relay: pick a new name for those.
+
+## 3. Draft it in scratch
+
+Write \`/workspace/outputs/.scratch/skills/<name>/SKILL.md\`:
+
+\`\`\`markdown
+---
+name: <name>
+description: Use when <trigger>. <One line on what it does.>
+---
+
+# <Title>
+
+1. ...
+\`\`\`
+
+\`name\` must match the folder name. \`description\` is what makes agents pick the skill, so name the trigger words. Supporting text files (scripts, templates) can sit beside \`SKILL.md\`. Never put tokens, passwords or other secrets in a skill.
+
+## 4. Save it (the user approves)
+
+\`\`\`bash
+relay-ctl skill save /workspace/outputs/.scratch/skills/<name>
+\`\`\`
+
+The command waits while the user reviews the card. Then:
+
+- **Saved:** tell the user the name, that new sessions will use it, and that they can turn it off or delete it on the Skills page.
+- **Declined or timed out:** ask what they'd like changed. Don't resave unchanged.
+- **Error** (bad frontmatter, name taken, contains a secret): fix it and run the command again.
+
+If the user wants it in this repository only, save it to \`.agents/skills/<name>/SKILL.md\` in the repo instead and commit it through a PR.
+`;
+
 const BUILTIN_SKILLS: ReadonlyArray<{ name: string; version: number; content: string }> = [
   { name: "verify-feature", version: VERIFY_FEATURE_SKILL_VERSION, content: VERIFY_FEATURE_SKILL },
   { name: "relay-diagnostics", version: RELAY_DIAGNOSTICS_SKILL_VERSION, content: RELAY_DIAGNOSTICS_SKILL },
-  { name: "relay-memory", version: RELAY_MEMORY_SKILL_VERSION, content: RELAY_MEMORY_SKILL }
+  { name: "relay-memory", version: RELAY_MEMORY_SKILL_VERSION, content: RELAY_MEMORY_SKILL },
+  { name: "learn", version: LEARN_SKILL_VERSION, content: LEARN_SKILL }
 ];
 
 /** Install or update relay-managed skills; returns the names written. */

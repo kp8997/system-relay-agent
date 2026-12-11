@@ -14,6 +14,7 @@ import type {
   SkillSourceType,
   SyncSkillsResponse
 } from "../shared/chat.js";
+import { computeLineUnifiedDiff } from "./notes.js";
 import { discoverSkills, extractSkillDescription, extractSkillName } from "./skills.js";
 
 const execFileAsync = promisify(execFile);
@@ -1500,4 +1501,205 @@ export function importExternalSkill(options: {
     throw new SkillsManagerError("not_found", `Skill "${cleanName}" missing after import`, 404);
   }
   return refreshed;
+}
+
+/** Limits for a skill an agent saves through the broker (text files only). */
+export const MAX_SAVED_SKILL_FILES = 20;
+export const MAX_SAVED_SKILL_BYTES = 512 * 1024;
+
+export interface SavedSkillFile {
+  /** Path inside the skill folder, e.g. `SKILL.md` or `scripts/run.sh`. */
+  path: string;
+  content: string;
+}
+
+export interface LocalSkillSavePreview {
+  name: string;
+  /** True when a skill with this name is already installed (it will be replaced). */
+  replaces: boolean;
+  files: string[];
+  /** SKILL.md as a diff against the installed copy (all `+` lines for a new skill). */
+  unifiedDiff: string;
+}
+
+interface ValidatedLocalSkill {
+  skillsRoot: string;
+  name: string;
+  files: SavedSkillFile[];
+  activeDir: string;
+  disabledDir: string;
+}
+
+function validateSavedSkillPath(raw: unknown): string {
+  if (typeof raw !== "string") {
+    throw new SkillsManagerError("bad_request", "Each file needs a string 'path'", 400);
+  }
+  const cleaned = raw.trim().replace(/^\.\//, "");
+  const segments = cleaned.split("/");
+  if (
+    !cleaned ||
+    cleaned.startsWith("/") ||
+    cleaned.includes("\\") ||
+    cleaned.includes("\0") ||
+    segments.some((seg) => seg === "" || seg === "." || seg === ".." || seg.startsWith("."))
+  ) {
+    throw new SkillsManagerError("bad_request", `Invalid skill file path "${raw}"`, 400);
+  }
+  return cleaned;
+}
+
+/**
+ * Checks a skill an agent wants to save globally: a valid name matching SKILL.md's frontmatter,
+ * plain relative paths, size limits, and no clash with a skill that came from GitHub or ships
+ * with the relay (those are managed elsewhere and would overwrite it).
+ */
+function validateLocalSkill(options: {
+  skillsRoot: string | undefined;
+  name: string;
+  files: readonly unknown[];
+}): ValidatedLocalSkill {
+  const skillsRoot = assertSkillsRootConfigured(options.skillsRoot);
+  const name = validateSkillName(options.name);
+  if (!Array.isArray(options.files) || options.files.length === 0) {
+    throw new SkillsManagerError("bad_request", "A skill needs at least SKILL.md", 400);
+  }
+  if (options.files.length > MAX_SAVED_SKILL_FILES) {
+    throw new SkillsManagerError(
+      "quota_exceeded",
+      `A saved skill can have at most ${MAX_SAVED_SKILL_FILES} files`,
+      413
+    );
+  }
+  const files: SavedSkillFile[] = [];
+  const seen = new Set<string>();
+  let totalBytes = 0;
+  for (const raw of options.files) {
+    const entry = (raw ?? {}) as Partial<SavedSkillFile>;
+    const filePath = validateSavedSkillPath(entry.path);
+    if (typeof entry.content !== "string") {
+      throw new SkillsManagerError("bad_request", `File "${filePath}" needs string 'content'`, 400);
+    }
+    if (seen.has(filePath)) {
+      throw new SkillsManagerError("bad_request", `File "${filePath}" is listed twice`, 400);
+    }
+    seen.add(filePath);
+    totalBytes += Buffer.byteLength(entry.content, "utf8");
+    files.push({ path: filePath, content: entry.content });
+  }
+  if (totalBytes > MAX_SAVED_SKILL_BYTES) {
+    throw new SkillsManagerError(
+      "quota_exceeded",
+      `A saved skill can be at most ${MAX_SAVED_SKILL_BYTES} bytes`,
+      413
+    );
+  }
+  const skillFile = files.find((file) => file.path === "SKILL.md");
+  if (!skillFile) {
+    throw new SkillsManagerError("bad_request", "The skill folder must contain SKILL.md", 400);
+  }
+  const declared = extractSkillName(skillFile.content)?.trim();
+  if (declared !== name) {
+    throw new SkillsManagerError(
+      "bad_request",
+      `SKILL.md must start with frontmatter containing "name: ${name}" (found ${declared ? `"${declared}"` : "none"})`,
+      400
+    );
+  }
+  if (!extractSkillDescription(skillFile.content)) {
+    throw new SkillsManagerError(
+      "bad_request",
+      "SKILL.md frontmatter needs a 'description' saying when to use the skill",
+      400
+    );
+  }
+
+  const activeDir = path.join(skillsRoot, name);
+  const disabledDir = path.join(skillsRoot, SKILLS_DISABLED_DIRNAME, name);
+  const exists = fs.existsSync(activeDir) || fs.existsSync(disabledDir);
+  const prior = readSkillsManifest(skillsRoot).skills[name];
+  if (exists && (!prior || prior.sourceType !== "local")) {
+    throw new SkillsManagerError(
+      "bad_request",
+      `"${name}" is already installed from ${prior?.sourceRepo ?? "the relay"}; pick a different name`,
+      400
+    );
+  }
+  return { skillsRoot, name, files, activeDir, disabledDir };
+}
+
+/** What saving would change, for the approval card. Throws if the skill can't be saved. */
+export function previewLocalSkillSave(options: {
+  skillsRoot: string | undefined;
+  name: string;
+  files: readonly unknown[];
+}): LocalSkillSavePreview {
+  const skill = validateLocalSkill(options);
+  const installedDir = fs.existsSync(skill.activeDir)
+    ? skill.activeDir
+    : fs.existsSync(skill.disabledDir)
+      ? skill.disabledDir
+      : null;
+  const installedSkillFile = installedDir ? path.join(installedDir, "SKILL.md") : null;
+  const oldText =
+    installedSkillFile && fs.existsSync(installedSkillFile) ? fs.readFileSync(installedSkillFile, "utf8") : "";
+  const newText = skill.files.find((file) => file.path === "SKILL.md")!.content;
+  return {
+    name: skill.name,
+    replaces: installedDir !== null,
+    files: skill.files.map((file) => file.path).sort(),
+    unifiedDiff: computeLineUnifiedDiff(`skills/${skill.name}/SKILL.md`, oldText, newText).unifiedDiff
+  };
+}
+
+/**
+ * Installs (or replaces) a skill an agent wrote, for every provider, as a `local` skill the
+ * Skills page can disable or delete. Callers must have the user's approval first.
+ */
+export function saveLocalSkill(options: {
+  skillsRoot: string | undefined;
+  name: string;
+  files: readonly unknown[];
+  knownProviderIds?: readonly string[];
+}): SkillRecord {
+  const skill = validateLocalSkill(options);
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), `relay-skill-${skill.name}-`));
+  try {
+    for (const file of skill.files) {
+      const target = path.join(staging, ...file.path.split("/"));
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, file.content, { mode: 0o644 });
+    }
+    const replacedBytes = fs.existsSync(skill.activeDir) ? measureDirectoryBytes(skill.activeDir) : 0;
+    const newBytes = measureDirectoryBytes(staging);
+    if (measureTotalSkillsBytes(skill.skillsRoot) - replacedBytes + newBytes > MAX_TOTAL_SKILLS_BYTES) {
+      throw new SkillsManagerError(
+        "quota_exceeded",
+        `Saving "${skill.name}" exceeds the total skills quota (${MAX_TOTAL_SKILLS_BYTES} bytes)`,
+        413
+      );
+    }
+    installSingleSkillDir(skill.skillsRoot, skill.name, staging, true);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+
+  const manifest = readSkillsManifest(skill.skillsRoot);
+  const now = new Date().toISOString();
+  const prior = manifest.skills[skill.name];
+  manifest.skills[skill.name] = {
+    name: skill.name,
+    sourceType: "local",
+    installedAt: prior?.installedAt ?? now,
+    updatedAt: now,
+    enabled: true,
+    providers: prior?.providers ?? ["*"]
+  };
+  writeSkillsManifest(skill.skillsRoot, manifest);
+  reconcileProviderSkillViews(skill.skillsRoot, options.knownProviderIds ?? []);
+
+  const saved = listAllSkills(skill.skillsRoot).find((item) => item.name === skill.name);
+  if (!saved) {
+    throw new SkillsManagerError("not_found", `Skill "${skill.name}" missing after saving`, 404);
+  }
+  return saved;
 }

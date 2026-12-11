@@ -93,8 +93,19 @@ use the session's level and task sessions use the task's.
 | `full` | everything the guard allows |
 
 "Allow installs for this session" adds the narrow `@new-dependency` grant. Tier 2 can't be approved
-for the session any other way. Host prompts, sandbox image prompts and tier 2 broker prompts are
-never answered by autonomy.
+for the session any other way. Host prompts, sandbox image prompts, tier 2 broker prompts and
+global skill saves are never answered by autonomy.
+
+### Global skills
+
+The skills folder is mounted read-only, because a skill there loads into every future session.
+An agent saves one with `relay-ctl skill save <folder>` (the built-in `learn` skill explains how).
+The relay checks it first: a name matching `SKILL.md`, text files only, at most 20 files and
+512 KB, and no relay secret in it. A skill installed from GitHub or shipped with the relay is
+never replaced. Then it shows a tier 2 card with the full `SKILL.md` (a diff when updating). On
+approval the skill is installed as a `local` skill for every provider, and idle sandboxes restart
+to load it. The guard lets the `relay-ctl skill save` command itself through without a prompt, so
+you are asked once.
 
 ## 5. Network egress
 

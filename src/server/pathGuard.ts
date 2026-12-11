@@ -695,6 +695,10 @@ export function isReadOnlyRelayCtlCommand(command: string): boolean {
   if (/^relay-ctl\s+memory\s+(?:search|get|related)(?:\s|$)/.test(trimmed)) {
     return true;
   }
+  // Only reads the folder here; the relay itself asks the user before saving the skill.
+  if (/^relay-ctl\s+skill\s+save\s+[A-Za-z0-9_./-]+(?:\s+--name\s+[a-z0-9][a-z0-9._-]*)?(?:\s+--json)?$/.test(trimmed)) {
+    return true;
+  }
   return /^relay-ctl\s+task\s+(?!(?:run|stop)(?:\s|$))[A-Za-z0-9._-]+(?:\s+--json)?$/.test(trimmed);
 }
 
