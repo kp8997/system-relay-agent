@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import type { GetSessionResponse, SendMessageResponse, SessionEvent } from "../../shared/chat.js";
-import { CHAT_RESUME_PROMPT, createRelayAppHandle } from "../app.js";
+import { createFakeAcpRuntime, type AgentRuntime } from "../acpRuntime.js";
+import { CHAT_BACKGROUND_RESUME_PROMPT, CHAT_RESUME_PROMPT, createRelayAppHandle } from "../app.js";
 import type { ServerConfig } from "../config.js";
 import { createDatabase, type RelayDatabase } from "../db.js";
 
@@ -134,6 +136,104 @@ describe("graceful drain on deploy (plan 20)", () => {
     } finally {
       relay2.dispose();
       db2.close();
+    }
+  });
+
+  it("wakes a session whose agent was still watching background work, to check it and report back (plan 50)", async () => {
+    const reposRoot = makeTempDir("relay-drain-repos-");
+    fs.mkdirSync(path.join(reposRoot, "alpha", ".git"), { recursive: true });
+    const dbPath = path.join(makeTempDir("relay-drain-db-"), "relay.db");
+    const config = testConfig(reposRoot, dbPath);
+
+    const db1 = createDatabase(dbPath);
+    const base = createFakeAcpRuntime();
+    let watching: string | null = null;
+    // Like the warm pool after a reply that started a deploy watch: idle, background work open.
+    const runtime: AgentRuntime = {
+      runTurn: (input) => base.runTurn(input),
+      getPoolSnapshot: () =>
+        watching
+          ? [
+              {
+                sessionId: watching,
+                providerId: "agy",
+                busy: false,
+                turnCount: 1,
+                lastUsedSeq: 1,
+                createdAt: new Date().toISOString(),
+                lastUsedAt: new Date().toISOString(),
+                openBackgroundWork: true
+              }
+            ]
+          : [],
+      close: async () => {
+        await base.close?.();
+      }
+    };
+    const relay1 = createRelayAppHandle({ config, db: db1, runtime });
+    const created = await relay1.app.request("/api/sessions", {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ repoName: "alpha" })
+    });
+    const sessionId = ((await created.json()) as { session: { id: string } }).session.id;
+    await relay1.app.request(`/api/sessions/${sessionId}/messages`, {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ content: "Merge it; I'll confirm when the deploy is live" })
+    });
+    const firstDone = await waitFor(() => lastOfType(db1, sessionId, "turn_done"));
+    watching = sessionId;
+
+    expect(await relay1.drain(100)).toEqual({ finished: 0, interrupted: 0 });
+    expect(db1.listPendingTurns().map((p) => [p.sessionId, p.kind])).toEqual([[sessionId, "background"]]);
+    relay1.dispose();
+    db1.close();
+
+    const db2 = createDatabase(dbPath);
+    const relay2 = createRelayAppHandle({ config, db: db2 });
+    try {
+      const woke = await waitFor(() => {
+        const done = lastOfType(db2, sessionId, "turn_done");
+        return done && done.id > firstDone.id ? done : undefined;
+      });
+      expect(woke.type === "turn_done" && woke.payload.message.content).toContain(CHAT_BACKGROUND_RESUME_PROMPT);
+      expect(db2.listPendingTurns()).toEqual([]);
+    } finally {
+      relay2.dispose();
+      db2.close();
+    }
+  });
+
+  it("upgrades an existing pending_turns table so it can hold 'background' (plan 50)", () => {
+    const dbPath = path.join(makeTempDir("relay-drain-db-"), "relay.db");
+    const first = createDatabase(dbPath);
+    const session = first.createSession({ repoName: null, title: "Old" });
+    first.addPendingTurn({ sessionId: session.id, kind: "resume" });
+    first.close();
+    // Put back the table as plan 20 created it (CHECK without 'background').
+    const raw = new Database(dbPath);
+    raw.exec(`
+      CREATE TABLE pending_turns_old (
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('resume', 'message')),
+        message_id TEXT,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO pending_turns_old SELECT * FROM pending_turns;
+      DROP TABLE pending_turns;
+      ALTER TABLE pending_turns_old RENAME TO pending_turns;
+    `);
+    raw.close();
+
+    const upgraded = createDatabase(dbPath);
+    try {
+      expect(upgraded.listPendingTurns().map((p) => p.kind)).toEqual(["resume"]);
+      upgraded.deletePendingTurn(session.id);
+      expect(upgraded.addPendingTurn({ sessionId: session.id, kind: "background" })).toBe(true);
+      expect(upgraded.listPendingTurns().map((p) => p.kind)).toEqual(["background"]);
+    } finally {
+      upgraded.close();
     }
   });
 

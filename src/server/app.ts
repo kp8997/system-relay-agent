@@ -495,6 +495,13 @@ export interface DrainResult {
 export const CHAT_RESUME_PROMPT =
   "The relay restarted while you were working (an update was deployed). Continue from where you stopped.";
 const RESTART_PAUSE_REASON = `${RESTART_PAUSE_REASON_PREFIX}. It continues automatically after the restart.`;
+/**
+ * Plan 50: sent after a deploy into a chat session whose turn had ended while its agent was still
+ * waiting on background work (a CI or deploy watch). The restart stopped that work, so without
+ * this the agent's "I'll confirm when it's done" never arrives.
+ */
+export const CHAT_BACKGROUND_RESUME_PROMPT =
+  "The relay restarted for an update while you were still waiting on background work after your last reply (for example a CI run or a deploy watch). The restart stopped that work. Check its result now (for example with `gh run list`, `gh run view` or `gh pr checks`) and tell the user how it went, including anything you said you would confirm.";
 /** Sent into a chat session whose turn a relay crash cut off (plan 26). */
 export const CHAT_CRASH_RESUME_PROMPT =
   "The relay restarted unexpectedly while you were working. Continue from where you stopped.";
@@ -6255,6 +6262,8 @@ function createRelayAppWithResolvedRuntime(
           startTurnForSavedMessage(pending.sessionId, pending.messageId);
         } else if (pending.kind === "resume") {
           void runPromptInSession(pending.sessionId, CHAT_RESUME_PROMPT).catch(reportFailure);
+        } else if (pending.kind === "background") {
+          void runPromptInSession(pending.sessionId, CHAT_BACKGROUND_RESUME_PROMPT).catch(reportFailure);
         }
       } catch (error) {
         reportFailure(error);
@@ -6320,6 +6329,16 @@ function createRelayAppWithResolvedRuntime(
       await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now()))));
     }
     const remaining = [...activeTurns.entries()];
+    // Plan 50: turns that already ended but left the agent watching something (CI, a deploy).
+    // The restart kills that watch, so wake the session afterwards to check and report back.
+    for (const entry of activeRuntime?.getPoolSnapshot?.() ?? []) {
+      if (!entry.openBackgroundWork || activeTurns.has(entry.sessionId)) {
+        continue;
+      }
+      if (!db.getSession(entry.sessionId)?.session.taskId) {
+        db.addPendingTurn({ sessionId: entry.sessionId, kind: "background" });
+      }
+    }
     for (const [sessionId, turn] of remaining) {
       interruptedForRestart.add(sessionId);
       // Task sessions resume through the task runner (the task stays "running").

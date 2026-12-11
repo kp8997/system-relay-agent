@@ -1051,10 +1051,11 @@ const AUXILIARY_TABLES_SQL = `
   CREATE INDEX IF NOT EXISTS idx_benchmark_runs_started ON benchmark_runs(started_at);
 
   -- Plan 20: work to pick up after a relay restart. 'resume' = a turn the shutdown interrupted;
-  -- 'message' = a message sent while the relay was draining.
+  -- 'message' = a message sent while the relay was draining; 'background' = a session whose turn
+  -- had ended but whose agent was still waiting on background work (a CI or deploy watch).
   CREATE TABLE IF NOT EXISTS pending_turns (
     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('resume', 'message')),
+    kind TEXT NOT NULL CHECK (kind IN ('resume', 'message', 'background')),
     message_id TEXT,
     created_at TEXT NOT NULL
   );
@@ -1095,7 +1096,7 @@ const AUXILIARY_TABLES_SQL = `
 ${STORAGE_JOBS_TABLE_SQL}
 `;
 
-export type PendingTurnKind = "resume" | "message";
+export type PendingTurnKind = "resume" | "message" | "background";
 
 export interface PendingTurnRecord {
   sessionId: string;
@@ -2259,6 +2260,27 @@ function ensurePlan32Columns(db: Database.Database): void {
  * location/size/MIME columns. SQLite can't alter a CHECK constraint, so the table is rebuilt
  * once, losslessly (ids are kept, so artifacts_fts rows stay valid).
  */
+/** Plan 50: let pending_turns hold 'background' (rebuilds the table to widen its CHECK). */
+function ensurePendingTurnBackgroundKind(db: Database.Database): void {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pending_turns'")
+    .get() as { sql: string } | undefined;
+  if (!row || row.sql.includes("'background'")) {
+    return;
+  }
+  const createSql = row.sql
+    .replace(/CREATE TABLE\s+(IF NOT EXISTS\s+)?"?pending_turns"?/i, "CREATE TABLE pending_turns_v50")
+    .replace(/kind IN \('resume',\s*'message'\)/, "kind IN ('resume', 'message', 'background')");
+  db.transaction(() => {
+    db.exec(createSql);
+    db.exec(`
+      INSERT INTO pending_turns_v50 SELECT * FROM pending_turns;
+      DROP TABLE pending_turns;
+      ALTER TABLE pending_turns_v50 RENAME TO pending_turns;
+    `);
+  })();
+}
+
 function ensureArtifactOutputs(db: Database.Database): void {
   const row = db
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'artifacts'")
@@ -2317,6 +2339,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     `);
     ensurePlan32Columns(db);
     ensureArtifactOutputs(db);
+    ensurePendingTurnBackgroundKind(db);
     db.pragma("foreign_keys = ON");
     return;
   }
@@ -2351,6 +2374,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     ensureVerificationJobColumns(db);
     ensurePlan32Columns(db);
     ensureArtifactOutputs(db);
+    ensurePendingTurnBackgroundKind(db);
     db.pragma("foreign_keys = ON");
     return;
   }
@@ -2419,6 +2443,7 @@ function initializeOrMigrateSchema(db: Database.Database): void {
     ensureVerificationJobColumns(db);
     ensurePlan32Columns(db);
     ensureArtifactOutputs(db);
+    ensurePendingTurnBackgroundKind(db);
 
     const turnUsageColumns = getColumnNames(db, "turn_usage");
     if (!turnUsageColumns.has("message_id")) {
