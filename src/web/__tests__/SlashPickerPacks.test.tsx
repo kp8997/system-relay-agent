@@ -187,15 +187,28 @@ describe("ChatWorkspace Pack-Aware Slash Command Picker (#44)", () => {
     const sessionBtn = await screen.findByRole("button", { name: /UI cleanup/ });
     fireEvent.click(sessionBtn);
 
+    const setPromptText = (el: HTMLElement, text: string) => {
+      el.textContent = text;
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      fireEvent.input(el);
+    };
+
     const promptInput = await screen.findByLabelText("Prompt");
-    fireEvent.change(promptInput, { target: { value: "/" } });
+    setPromptText(promptInput, "/");
 
     const listbox = await screen.findByRole("listbox", { name: "Slash commands menu" });
     expect(within(listbox).getByText("mattpocock")).toBeTruthy();
     expect(within(listbox).getByText("impeccable")).toBeTruthy();
     expect(within(listbox).getByText("command")).toBeTruthy();
 
-    fireEvent.change(promptInput, { target: { value: "/impeccable" } });
+    setPromptText(promptInput, "/impeccable");
     await waitFor(() => {
       expect(within(listbox).getByText("/polish")).toBeTruthy();
       expect(within(listbox).queryByText("/tdd")).toBeNull();
@@ -207,7 +220,7 @@ describe("ChatWorkspace Pack-Aware Slash Command Picker (#44)", () => {
     render(<ChatWorkspace />);
 
     fireEvent.click(await screen.findByRole("button", { name: /UI cleanup/ }));
-    const promptInput = (await screen.findByLabelText("Prompt")) as HTMLTextAreaElement;
+    const promptInput = await screen.findByLabelText("Prompt");
     const fetchMock = vi.mocked(fetch);
     const sentMessages = () =>
       fetchMock.mock.calls.filter(
@@ -215,7 +228,8 @@ describe("ChatWorkspace Pack-Aware Slash Command Picker (#44)", () => {
           String(input).endsWith("/api/sessions/sess-1/messages") && init?.method === "POST"
       );
 
-    fireEvent.change(promptInput, { target: { value: "first line" } });
+    promptInput.textContent = "first line";
+    fireEvent.input(promptInput);
     fireEvent.keyDown(promptInput, { key: "Enter", shiftKey: true });
     expect(sentMessages()).toHaveLength(0);
 
@@ -230,12 +244,22 @@ describe("ChatWorkspace Pack-Aware Slash Command Picker (#44)", () => {
     render(<ChatWorkspace />);
 
     fireEvent.click(await screen.findByRole("button", { name: /UI cleanup/ }));
-    const promptInput = (await screen.findByLabelText("Prompt")) as HTMLTextAreaElement;
+    const promptInput = await screen.findByLabelText("Prompt");
 
-    const typed = "/tdd then /pol";
-    fireEvent.change(promptInput, {
-      target: { value: typed, selectionStart: typed.length, selectionEnd: typed.length }
-    });
+    const setPromptAtEnd = (text: string) => {
+      promptInput.textContent = text;
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(promptInput);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      fireEvent.input(promptInput);
+    };
+
+    setPromptAtEnd("/tdd then /pol");
 
     const listbox = await screen.findByRole("listbox", { name: "Slash commands menu" });
     await waitFor(() => {
@@ -245,15 +269,12 @@ describe("ChatWorkspace Pack-Aware Slash Command Picker (#44)", () => {
 
     fireEvent.keyDown(promptInput, { key: "Enter" });
     await waitFor(() => {
-      expect(promptInput.value).toBe("/tdd then /polish ");
+      expect(promptInput.textContent).toBe("/tdd then /polish ");
     });
     expect(screen.queryByRole("listbox", { name: "Slash commands menu" })).toBeNull();
 
     // A path containing "/" mid-word never opens the menu.
-    const pathText = "look at src/web";
-    fireEvent.change(promptInput, {
-      target: { value: pathText, selectionStart: pathText.length, selectionEnd: pathText.length }
-    });
+    setPromptAtEnd("look at src/web");
     expect(screen.queryByRole("listbox", { name: "Slash commands menu" })).toBeNull();
   });
 });

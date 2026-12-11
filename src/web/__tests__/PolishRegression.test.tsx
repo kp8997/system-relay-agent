@@ -466,7 +466,7 @@ describe("Polish regression checks", () => {
     await user.type(promptInput, "/");
     expect(await screen.findByRole("listbox", { name: "Slash commands menu" })).toBeInTheDocument();
     await user.keyboard("{ArrowDown}{Enter}");
-    expect(promptInput).toHaveValue("/plan ");
+    expect(promptInput.textContent).toBe("/plan ");
 
     // Failed send restores promptInput
     await user.clear(promptInput);
@@ -474,7 +474,7 @@ describe("Polish regression checks", () => {
     await user.click(screen.getByRole("button", { name: /^Send$/i }));
     await waitFor(() => {
       expect(screen.getByRole("alert")).toHaveTextContent(/Gateway offline/i);
-      expect(promptInput).toHaveValue("Keep my prompt safe");
+      expect(promptInput.textContent).toBe("Keep my prompt safe");
     });
   });
 
@@ -632,7 +632,7 @@ describe("Polish regression checks", () => {
     const slashMenu = await screen.findByRole("listbox", { name: "Slash commands menu" });
     expect(within(slashMenu).getByRole("option", { name: /\/tdd/i })).toHaveTextContent("mattpocock");
     await user.click(within(slashMenu).getByRole("option", { name: /\/tdd/i }));
-    expect(promptInput).toHaveValue("/tdd ");
+    expect(promptInput.textContent).toBe("/tdd ");
 
     // Emit a live multi-step turn (6 tool calls, thought, approval_required, then resolve + turn_done)
     const emitEvent = (id: number, type: string, payload: unknown) => {

@@ -87,6 +87,7 @@ import { getCursorStore } from "./cursorStore.js";
 import { useEscapeLayer } from "./keyboardLayers.js";
 import { IconButton } from "./IconButton.js";
 import { ExpandedPromptEditor } from "./ExpandedPromptEditor.js";
+import { PromptInput, type PromptInputHandle } from "./PromptInput.js";
 import {
   useVoiceConversation,
   VoiceConversationButton,
@@ -110,7 +111,6 @@ import {
   ShrinkWideIcon,
   ChevronDownIcon,
   ChevronUpIcon,
-  ClipboardIcon,
   ImageIcon,
   MaximizeIcon,
   MessageSquareIcon,
@@ -124,8 +124,6 @@ import {
 } from "./icons.js";
 import {
   CLIENT_MAX_IMAGES_PER_MESSAGE,
-  clipboardMimeToExtension,
-  extractPastedImageFiles,
   formatBytesCompact,
   isDirectAcpImageFile,
   isSupportedImageFile
@@ -688,7 +686,7 @@ export function ChatWorkspace({
   const notificationBellRef = useRef<HTMLButtonElement | null>(null);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
   const lastHiddenAtRef = useRef<number | null>(null);
-  const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const promptEditorRef = useRef<PromptInputHandle | null>(null);
   const [promptExpanded, setPromptExpanded] = useState<boolean>(false);
   const expandedTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const handleCancelTurnRef = useRef<() => Promise<void> | void>(() => {});
@@ -2175,26 +2173,46 @@ export function ChatWorkspace({
   const dictation = useDictation({
     language: voiceLanguage,
     onTranscript: (text) => {
-      const textarea = promptExpanded ? expandedTextareaRef.current : promptTextareaRef.current;
       const current = promptInputRef.current;
-      const hasCaret = textarea !== null && textarea.value === current;
-      const result = insertTranscript(
-        current,
-        hasCaret ? textarea.selectionStart : current.length,
-        hasCaret ? textarea.selectionEnd : current.length,
-        text
-      );
+      let start = current.length;
+      let end = current.length;
+      let target: {
+        isFocused: () => boolean;
+        setSelectionRange: (s: number, e: number) => void;
+      } | null = null;
+      if (promptExpanded) {
+        const textarea = expandedTextareaRef.current;
+        if (textarea && textarea.value === current) {
+          start = textarea.selectionStart;
+          end = textarea.selectionEnd;
+        }
+        if (textarea) {
+          target = {
+            isFocused: () => document.activeElement === textarea,
+            setSelectionRange: (s, e) => textarea.setSelectionRange(s, e)
+          };
+        }
+      } else {
+        const editor = promptEditorRef.current;
+        if (editor && editor.getValue() === current) {
+          const sel = editor.getSelection();
+          start = sel.start;
+          end = sel.end;
+        }
+        target = editor;
+      }
+      const result = insertTranscript(current, start, end, text);
       promptInputRef.current = result.value;
       setPromptInput(result.value);
       setPromptCaret(result.caret);
       if (activeSessionId) {
         writeSessionDraft(activeSessionId, result.value);
       }
-      if (textarea) {
+      if (target) {
         requestAnimationFrame(() => {
           // Only move the caret of a focused field: focusing would pop the iOS keyboard.
-          if (document.activeElement === textarea) {
-            textarea.setSelectionRange(result.caret, result.caret);
+          if (target.isFocused()) {
+            target.setSelectionRange(result.caret, result.caret);
           }
         });
       }
@@ -2380,52 +2398,6 @@ export function ChatWorkspace({
     },
     [revokeDraftBlobUrl]
   );
-
-  const canPasteFromClipboard =
-    typeof navigator !== "undefined" && typeof navigator.clipboard?.read === "function";
-
-  const handlePasteImageFromClipboard = useCallback(async () => {
-    if (typeof navigator === "undefined" || typeof navigator.clipboard?.read !== "function") {
-      setImageUploadError("Clipboard image paste is unavailable in this browser.");
-      return;
-    }
-    setImageUploadError(null);
-    try {
-      // Invoke read() synchronously in the click handler so iOS/iPadOS Safari keeps transient
-      // user activation and opens the native "Paste" callout pill.
-      const items = await navigator.clipboard.read();
-      const files: File[] = [];
-      for (const item of items) {
-        const imageType = item.types.find((type) => isSupportedImageFile({ type, name: "" }));
-        if (!imageType) {
-          continue;
-        }
-        const blob = await item.getType(imageType);
-        const ext = clipboardMimeToExtension(imageType);
-        files.push(
-          new File([blob], `pasted-image-${files.length + 1}.${ext}`, {
-            type: imageType
-          })
-        );
-      }
-      if (files.length === 0) {
-        setImageUploadError("No image found on the clipboard.");
-        return;
-      }
-      await handleUploadImageFiles(files);
-    } catch (error) {
-      const errorName =
-        error && typeof error === "object" && "name" in error
-          ? (error as { name?: unknown }).name
-          : undefined;
-      if (errorName === "NotAllowedError") {
-        return;
-      }
-      setImageUploadError(
-        error instanceof Error ? error.message : "Couldn't read image from clipboard."
-      );
-    }
-  }, [handleUploadImageFiles]);
 
   const handleRemoveDraftImage = useCallback(
     (localId: string) => {
@@ -2722,9 +2694,8 @@ export function ChatWorkspace({
         return;
       }
       // Let go of the prompt too, so the iPad keyboard closes and the chat takes touches again.
-      const prompt = promptTextareaRef.current;
-      if (prompt && document.activeElement === prompt) {
-        prompt.blur();
+      if (promptEditorRef.current?.isFocused()) {
+        promptEditorRef.current.blur();
       }
       setComposerActive(false);
     };
@@ -3078,8 +3049,9 @@ export function ChatWorkspace({
   }, [caretSlashToken?.start, dismissedSlashStart]);
 
   const applySlashCommand = (name: string) => {
-    const textarea = promptTextareaRef.current;
-    const caret = textarea?.selectionStart ?? promptCaret;
+    const caret = promptEditorRef.current?.isFocused()
+      ? promptEditorRef.current.getSelection().start
+      : promptCaret;
     const token = findSlashTokenAtCaret(promptInput, caret);
     let baseText = promptInput;
     let insertAt = caret;
@@ -3100,7 +3072,7 @@ export function ChatWorkspace({
     }
     setSlashMenuOpen(false);
     requestAnimationFrame(() => {
-      const el = promptTextareaRef.current;
+      const el = promptEditorRef.current;
       if (!el) {
         return;
       }
@@ -3456,7 +3428,7 @@ export function ChatWorkspace({
       }
       setDraftImages(nextDrafts.slice(0, CLIENT_MAX_IMAGES_PER_MESSAGE));
       setImageUploadError(null);
-      promptTextareaRef.current?.focus();
+      promptEditorRef.current?.focus();
     } catch (error) {
       if (activeSessionIdRef.current === targetSessionId) {
         setTurnError(error instanceof Error ? error.message : "Failed to revert message");
@@ -3992,7 +3964,7 @@ export function ChatWorkspace({
                       if (activeSessionId) {
                         writeSessionDraft(activeSessionId, nextVal);
                       }
-                      promptTextareaRef.current?.focus();
+                      promptEditorRef.current?.focus();
                     }}
                   />
                 </Suspense>
@@ -4794,7 +4766,7 @@ export function ChatWorkspace({
                     setDismissedQuestionMessageIds((prev) =>
                       new Set(prev).add(latestAssistantMessage.id)
                     );
-                    promptTextareaRef.current?.focus();
+                    promptEditorRef.current?.focus();
                   }}
                 />
               )}
@@ -5039,9 +5011,6 @@ export function ChatWorkspace({
                     </div>
                   )}
 
-                  <label htmlFor="prompt-input" className="sr-only">
-                    Prompt
-                  </label>
                   <div className="relative">
                   <button
                     type="button"
@@ -5068,28 +5037,28 @@ export function ChatWorkspace({
                     dictation={dictation}
                     className="absolute inset-0 z-20 min-h-12"
                   />
-                  <textarea
-                    ref={promptTextareaRef}
+                  <PromptInput
+                    ref={promptEditorRef}
                     id="prompt-input"
-                    rows={composerCompact ? 1 : 2}
-                    onFocus={() => setComposerActive(true)}
+                    ariaLabel="Prompt"
+                    compact={composerCompact}
                     value={promptInput}
-                    onPaste={(e) => {
-                      const pastedFiles = extractPastedImageFiles(e.clipboardData);
-                      if (pastedFiles.length > 0) {
-                        e.preventDefault();
-                        void handleUploadImageFiles(pastedFiles);
-                      }
-                    }}
-                    aria-activedescendant={
+                    placeholder={
+                      isSending
+                        ? "Queue a follow-up — it starts when the agent finishes…"
+                        : `Ask about ${activeSession.repoName ?? "this workspace"}…`
+                    }
+                    ariaActiveDescendant={
                       isSlashMenuVisible && filteredCommands[safeSlashIndex]
                         ? `slash-option-${filteredCommands[safeSlashIndex]!.name}`
                         : undefined
                     }
-                    onSelect={(e) => setPromptCaret(e.currentTarget.selectionStart ?? 0)}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      setPromptCaret(e.target.selectionStart ?? next.length);
+                    paddingRightClass={speechAvailable ? "pr-28" : "pr-10"}
+                    onFocus={() => setComposerActive(true)}
+                    onSelectCaret={setPromptCaret}
+                    onPasteImages={(files) => void handleUploadImageFiles(files)}
+                    onChange={(next, caret) => {
+                      setPromptCaret(caret);
                       setPromptInput(next);
                       if (activeSessionId) {
                         writeSessionDraft(activeSessionId, next);
@@ -5146,12 +5115,6 @@ export function ChatWorkspace({
                         }
                       }
                     }}
-                    placeholder={
-                      isSending
-                        ? "Queue a follow-up — it starts when the agent finishes…"
-                        : `Ask about ${activeSession.repoName ?? "this workspace"}…`
-                    }
-                    className={`w-full ${speechAvailable ? "pr-28" : "pr-10"} resize-none bg-transparent text-base leading-relaxed text-zinc-100 placeholder:text-zinc-400 outline-none focus:outline-none focus-visible:outline-none disabled:opacity-60 sm:text-sm`}
                   />
                   </div>
                   {promptExpanded && (
@@ -5179,7 +5142,7 @@ export function ChatWorkspace({
                       }}
                       onClose={() => {
                         setPromptExpanded(false);
-                        promptTextareaRef.current?.focus();
+                        promptEditorRef.current?.focus();
                       }}
                       onPasteImages={(files) => void handleUploadImageFiles(files)}
                       textareaRef={expandedTextareaRef}
@@ -5239,20 +5202,6 @@ export function ChatWorkspace({
                       >
                         <ImageIcon />
                       </IconButton>
-
-                      {canPasteFromClipboard && (
-                        <IconButton
-                          label="Paste image"
-                          tooltip="Paste image from clipboard"
-                          disabled={
-                            draftImages.filter((entry) => entry.status !== "error").length >=
-                            CLIENT_MAX_IMAGES_PER_MESSAGE
-                          }
-                          onClick={() => void handlePasteImageFromClipboard()}
-                        >
-                          <ClipboardIcon />
-                        </IconButton>
-                      )}
 
                       {mergedSlashItems.length > 0 && (
                         <button
