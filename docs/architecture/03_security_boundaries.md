@@ -55,15 +55,20 @@ repos, context, documents, attachments and skills are mounted `:ro`. The full li
 When the agent asks permission (ACP `session/request_permission`), `classifyPermissionRequest`
 collects every path in the tool call, plus any `/workspace/...` path named in a shell command. It
 resolves them with `realpath` and sorts the call into a tier. If any check fails, the call is
-denied before you see it (`auto_deny`, recorded in the log).
+denied before you see it (`auto_deny`, recorded in the log). Some agents (Antigravity) end the
+whole turn when a call is denied. If the agent writes nothing after a denied call, the relay sends a
+follow-up message naming what was blocked and why, so the agent carries on another way or asks
+you. It does this at most twice in a row, and not in task sessions or when you have a message queued.
 
 It refuses:
 
 - paths with `..`, backslashes, NUL or newlines, and symlinks that dangle or point outside the zone
 - `/workspace/...` paths outside the known zones (repos, context, uploaded documents, outputs)
 - writes outside the active repo, except `/workspace/outputs`
-- writes to hidden paths in the repo (`.git`, `.env`, `.claude/`, `.relay/`). Two exceptions:
-  `.worktrees/<name>/` and `.relay/verify-output/`
+- writes to hidden paths in the repo (`.git`, `.env`, `.claude/`, `.relay/`). The exceptions are
+  `.worktrees/<name>/`, `.relay/verify-output/`, and skill and rule folders (`.agents/skills/`,
+  `.agents/rules/`, `.agent/skills/`, `.agent/rules/`, `.claude/skills/`). Those can also be read;
+  the rest of `.agents/` and `.claude/` (settings, hooks, MCP keys) stays blocked
 - any write in a context-only session (no repo), except `/workspace/outputs`
 - reads outside the repo, the attached resources and `/workspace/outputs`
 - note edits that are not a `.md` file under `uploaded_documents/notes/`. Valid ones become a diff

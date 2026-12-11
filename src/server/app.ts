@@ -355,6 +355,12 @@ import {
   uploadVerificationJobToDrive,
   type VerifyOutputLocation
 } from "./verification.js";
+import {
+  buildBlockedToolContinuePrompt,
+  MAX_BLOCKED_TOOL_CONTINUES,
+  stoppedAfterBlock,
+  type BlockedToolCall
+} from "./blockedToolContinue.js";
 import { AdbClient } from "./adb/client.js";
 import { lexicalCosineSimilarity } from "./adb/dedup.js";
 import {
@@ -1090,6 +1096,8 @@ function createRelayAppWithResolvedRuntime(
   const verificationMediaRootRef = { current: "" };
   const verificationListeners = new Set<(job: VerificationJobRecord) => void>();
   const pendingManualVerificationBySession = new Map<string, { jobId: string; kind: VerificationKind }>();
+  /** Continue prompts sent in a row after a turn ended on a blocked tool call. */
+  const blockedContinuesBySession = new Map<string, number>();
   const publishedJobBySessionTurn = new Map<string, { jobId: string; reportNote: string }>();
   // Routes are registered before the runner exists; they reach it through this ref.
   const taskRunnerRef: { current: TaskRunner | null } = { current: null };
@@ -5276,6 +5284,9 @@ function createRelayAppWithResolvedRuntime(
       // What the agent has written so far, kept as its reply if the turn is cut off.
       let streamedText = "";
       let hadOutput = false;
+      // Tool calls the path guard blocked this turn, and how much reply text existed at the last one.
+      const turnBlockedCalls: BlockedToolCall[] = [];
+      let streamedLengthAtLastBlock = 0;
       const turnOutcome: { kind: "completed" | "failed" | "cancelled" } = { kind: "failed" };
       const savePartialReply = (kind: TurnInterruption): ChatMessage | undefined => {
         if (!streamedText.trim() && !hadOutput) {
@@ -5446,6 +5457,16 @@ function createRelayAppWithResolvedRuntime(
           const classification = classifyPermissionRequest(params, pathScope);
           if (classification.action === "auto_deny") {
             recordAutoDeny(sessionId, params, classification);
+            turnBlockedCalls.push({
+              title: formatApprovalTitle(
+                params,
+                classification.toolName,
+                classification.targetPaths,
+                classification.command
+              ),
+              reason: classification.denyReason ?? "Blocked by the session's path policy"
+            });
+            streamedLengthAtLastBlock = streamedText.length;
             return buildPermissionOutcome(params, "deny");
           }
           if (classification.action === "allow") {
@@ -5893,10 +5914,28 @@ function createRelayAppWithResolvedRuntime(
       // turn holds the queue (the user decides: "Send now" or delete) so one failure can't
       // cascade through everything waiting.
       if (turnOutcome.kind === "completed") {
+        let startedQueued = false;
         try {
-          drainQueue(sessionId);
+          startedQueued = drainQueue(sessionId);
         } catch (error) {
           console.warn("Couldn't start the next queued message", error);
+        }
+        // An agent that ended its turn on a blocked tool call gets told what happened and carries
+        // on (or asks the user). A queued message from the user goes first; tasks have their own loop.
+        const stopped = stoppedAfterBlock({
+          blockedCount: turnBlockedCalls.length,
+          textAfterLastBlock: streamedText.slice(streamedLengthAtLastBlock)
+        });
+        const continues = blockedContinuesBySession.get(sessionId) ?? 0;
+        if (!stopped || startedQueued || detail.session.origin === "auto") {
+          blockedContinuesBySession.delete(sessionId);
+        } else if (continues >= MAX_BLOCKED_TOOL_CONTINUES) {
+          blockedContinuesBySession.delete(sessionId);
+        } else {
+          blockedContinuesBySession.set(sessionId, continues + 1);
+          void runPromptInSession(sessionId, buildBlockedToolContinuePrompt(turnBlockedCalls)).catch(
+            (error: unknown) => console.warn("Couldn't continue the turn after a blocked tool call", error)
+          );
         }
       }
     })();

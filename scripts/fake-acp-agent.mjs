@@ -732,6 +732,26 @@ async function handleMessage(msg) {
         extraChunks.push(`Escape=${formatPermissionOutcome(res)} `);
       }
 
+      // Like Antigravity: a rejected tool call ends the turn at once, with no reply.
+      if (currentPromptText.includes("[STOP_ON_BLOCK]")) {
+        const res = await sendClientRequest("session/request_permission", {
+          sessionId: targetSessionId,
+          toolCall: {
+            toolCallId: "perm-stop-on-block-1",
+            toolName: "read_file",
+            kind: "read",
+            title: "File .git/info/exclude",
+            locations: [{ path: ".git/info/exclude" }],
+            rawInput: { path: ".git/info/exclude" }
+          },
+          options: DEFAULT_PERMISSION_OPTIONS
+        });
+        if (formatPermissionOutcome(res).includes("reject")) {
+          send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          return;
+        }
+      }
+
       if (currentPromptText.includes("[NEED_READ_UNATTACHED]")) {
         const res = await sendClientRequest("session/request_permission", {
           sessionId: targetSessionId,

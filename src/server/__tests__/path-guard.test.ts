@@ -406,6 +406,74 @@ describe("verification captures under .relay/verify-output/", () => {
   });
 });
 
+describe("agent skills and rules under .agents/ and .claude/skills/", () => {
+  function setup() {
+    const { roots } = createWorkspaceFixtures();
+    const repo = path.join(roots.reposRoot, "app-a");
+    fs.mkdirSync(path.join(repo, ".worktrees", "feat"), { recursive: true });
+    const scope: SessionPathScope = { roots, repoName: "app-a", attachedResources: [] };
+    return { repo: fs.realpathSync(repo), scope };
+  }
+
+  it("lets agents read and save skills and rules, in the checkout and in a worktree", () => {
+    const { repo, scope } = setup();
+    expect(
+      assertPathWithinScope("/workspace/repos/app-a/.agents/skills/fix-flow/SKILL.md", "write", scope)
+    ).toBe(path.join(repo, ".agents", "skills", "fix-flow", "SKILL.md"));
+    for (const file of [
+      ".agents/skills/fix-flow/SKILL.md",
+      ".agents/skills/fix-flow/scripts/run.sh",
+      ".agents/rules/workflow.md",
+      ".agent/skills/x/SKILL.md",
+      ".claude/skills/x/SKILL.md",
+      ".worktrees/feat/.agents/skills/fix-flow/SKILL.md"
+    ]) {
+      expect(() => assertPathWithinScope(file, "write", scope), file).not.toThrow();
+      const write = classifyPermissionRequest(
+        { toolCall: { kind: "edit", title: "Write", rawInput: { file_path: `/workspace/repos/app-a/${file}` } } },
+        scope
+      );
+      expect(write.action, file).toBe("prompt");
+      const read = classifyPermissionRequest(
+        { toolCall: { kind: "read", title: "Read", rawInput: { file_path: `/workspace/repos/app-a/${file}` } } },
+        scope
+      );
+      expect(read.action, file).toBe("allow");
+    }
+    const mkdir = classifyPermissionRequest(
+      { toolCall: { kind: "execute", rawInput: { CommandLine: "mkdir -p /workspace/repos/app-a/.agents/skills/fix-flow" } } },
+      scope
+    );
+    expect(mkdir.action).toBe("prompt");
+  });
+
+  it("keeps agent settings, MCP config and nested hidden paths blocked", () => {
+    const { scope } = setup();
+    for (const file of [
+      ".agents/mcp_config.json",
+      ".agents/settings.json",
+      ".agents/skillsx/a.md",
+      ".agents/skills/x/.env",
+      ".agents/rules/.git/config",
+      ".claude/settings.json",
+      ".claude/hooks/pre.sh",
+      ".gemini/skills/x/SKILL.md",
+      ".worktrees/.hidden/.agents/skills/x/SKILL.md"
+    ]) {
+      expect(() => assertPathWithinScope(file, "write", scope), file).toThrow(PathGuardError);
+      expect(() => assertPathWithinScope(file, "read", scope), file).toThrow(PathGuardError);
+    }
+  });
+
+  it("doesn't let read-only sessions write skills", () => {
+    const { roots } = createWorkspaceFixtures();
+    const scope: SessionPathScope = { roots, repoName: null, attachedResources: [] };
+    expect(() => assertPathWithinScope("/workspace/repos/app-a/.agents/skills/x/SKILL.md", "write", scope)).toThrow(
+      PathGuardError
+    );
+  });
+});
+
 describe("agent worktrees under .worktrees/", () => {
   function setup() {
     const { roots } = createWorkspaceFixtures();
@@ -764,7 +832,8 @@ describe("reading hidden paths: allowed unless they hold secrets or agent config
       ".agy/config.json",
       ".claude/settings.local.json",
       ".cursor/mcp.json",
-      ".agents/skills/x.md",
+      ".agents/mcp_config.json",
+      ".claude/settings.json",
       ".codex/config.toml",
       ".mcp.json",
       ".vscode/mcp.json",

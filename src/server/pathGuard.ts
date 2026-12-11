@@ -266,6 +266,32 @@ function isVerifyOutputPath(relative: string): boolean {
   return first === ".relay" && second === "verify-output" && !hasHiddenRelativeSegment(rest.join(path.sep));
 }
 
+/**
+ * Folders where agents keep skills and rules: plain Markdown (plus a skill's own scripts) that the
+ * agent loads on demand. The rest of `.agents/`, `.agent/` and `.claude/` (settings, hooks, MCP
+ * config with keys) stays blocked.
+ */
+const AGENT_SKILL_DIRS = new Set([
+  ".agents/skills",
+  ".agents/rules",
+  ".agent/skills",
+  ".agent/rules",
+  ".claude/skills"
+]);
+
+/**
+ * A skills or rules folder (or a path under it with no other hidden segment), in the checkout or in
+ * an agent worktree (`.worktrees/<name>/.agents/skills/...`), so agents can read and save skills.
+ */
+function isAgentSkillPath(relative: string): boolean {
+  let segments = relative.split(path.sep);
+  if (segments[0] === AGENT_WORKTREES_DIR && segments.length > 2 && !segments[1]!.startsWith(".")) {
+    segments = segments.slice(2);
+  }
+  const [first, second, ...rest] = segments;
+  return AGENT_SKILL_DIRS.has(`${first}/${second}`) && !hasHiddenRelativeSegment(rest.join(path.sep));
+}
+
 /** `dir`, or a path under it with no other hidden segment. */
 function isUnderTopLevelDir(relative: string, dir: string): boolean {
   const [first, ...rest] = relative.split(path.sep);
@@ -281,6 +307,9 @@ function isSameOrWithin(allowed: AllowedTarget, candidateRealPath: string): bool
     return relative === "";
   }
   if (allowed.allowAgentWorktrees && (isAgentWorktreePath(relative) || isVerifyOutputPath(relative))) {
+    return true;
+  }
+  if ((allowed.allowAgentWorktrees || allowed.allowNonSecretHidden) && isAgentSkillPath(relative)) {
     return true;
   }
   if (
@@ -518,7 +547,7 @@ export function assertPathWithinScope(
       const inside = !relative.startsWith("..") && !path.isAbsolute(relative);
       throw new PathGuardError(
         inside
-          ? `Writes to hidden paths are not permitted (except ${AGENT_WORKTREES_DIR}/<name>/ and .relay/verify-output/): "${rawPath}"`
+          ? `Writes to hidden paths are not permitted (except ${AGENT_WORKTREES_DIR}/<name>/, .relay/verify-output/, .agents/skills/ and .agents/rules/): "${rawPath}"`
           : `Write path escapes active repository "${scope.repoName}": "${rawPath}"`
       );
     }
