@@ -34,35 +34,47 @@ function measureSafeAreaTop(): number {
  * covering the content. They hide again when the pointer moves away, a touch scroll moves down,
  * or a tap lands outside them.
  * Elements marked `data-chrome-overlay` define the area that keeps them open, and so does an open menu
- * inside them (`aria-expanded="true"`) or keyboard focus (`:focus-visible`, not a mouse click).
+ * inside them (`aria-expanded="true"`, except non-menu controls marked `data-chrome-no-pin`) or
+ * keyboard focus (`:focus-visible`, not a mouse click).
  */
 export function useAutoHideChrome(active: boolean) {
   const [revealed, setRevealed] = useState(false);
   const revealedRef = useRef(false);
+  const introTimerRef = useRef<number | undefined>(undefined);
 
   const set = useCallback((next: boolean) => {
     revealedRef.current = next;
     setRevealed(next);
   }, []);
 
+  const cancelIntro = useCallback(() => {
+    window.clearTimeout(introTimerRef.current);
+    introTimerRef.current = undefined;
+  }, []);
+
   useEffect(() => {
     if (!active) {
+      cancelIntro();
       set(false);
       return;
     }
     set(true);
-    let intro: number | undefined = window.setTimeout(() => set(false), INTRO_MS);
-    const cancelIntro = () => {
-      window.clearTimeout(intro);
-      intro = undefined;
-    };
+    cancelIntro();
+    introTimerRef.current = window.setTimeout(() => {
+      introTimerRef.current = undefined;
+      set(false);
+    }, INTRO_MS);
     const revealEdge = measureSafeAreaTop() + REVEAL_EDGE_PX;
     let lastPointerType = "mouse";
     const scrollTops = new WeakMap<EventTarget, number>();
 
     const overlays = () => Array.from(document.querySelectorAll<HTMLElement>("[data-chrome-overlay]"));
     const keepOpen = (els: HTMLElement[]) =>
-      els.some((el) => el.querySelector('[aria-expanded="true"]') || el.querySelector(":focus-visible"));
+      els.some(
+        (el) =>
+          el.querySelector('[aria-expanded="true"]:not([data-chrome-no-pin])') ||
+          el.querySelector(":focus-visible")
+      );
 
     const onMove = (event: PointerEvent) => {
       lastPointerType = event.pointerType || "mouse";
@@ -146,8 +158,17 @@ export function useAutoHideChrome(active: boolean) {
       document.removeEventListener("pointerdown", onDown, true);
       document.removeEventListener("scroll", onScroll, true);
     };
-  }, [active, set]);
+  }, [active, cancelIntro, set]);
 
-  const toggle = useCallback(() => set(!revealedRef.current), [set]);
-  return { revealed, toggle };
+  const toggle = useCallback(() => {
+    cancelIntro();
+    set(!revealedRef.current);
+  }, [cancelIntro, set]);
+
+  const hide = useCallback(() => {
+    cancelIntro();
+    set(false);
+  }, [cancelIntro, set]);
+
+  return { revealed, toggle, hide };
 }

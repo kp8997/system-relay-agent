@@ -182,7 +182,8 @@ export function App() {
   // Read mode (from the chat) tucks the header away; the chat offers a button to bring it back.
   const readModeActive = tab === "agent" && readMode;
   const autoHide = readModeActive && !toolbarPinned;
-  const { revealed: chromeRevealed, toggle: toggleChrome } = useAutoHideChrome(autoHide);
+  const { revealed: chromeRevealed, toggle: toggleChrome, hide: hideChrome } =
+    useAutoHideChrome(autoHide);
   const headerHeight = chromeRevealed && autoHide ? (headerRef.current?.offsetHeight ?? 0) : 0;
 
   return (
@@ -196,7 +197,7 @@ export function App() {
           aria-label="Show toolbar"
           title="Show toolbar (or move the pointer to the top edge, or press Esc to leave read mode)"
           onClick={toggleChrome}
-          className="group fixed top-[env(safe-area-inset-top)] left-1/2 z-[60] flex h-11 w-28 -translate-x-1/2 items-start justify-center pt-1.5 focus-visible:outline-none"
+          className="group fixed top-[env(safe-area-inset-top)] left-1/2 z-[35] flex h-11 w-28 -translate-x-1/2 items-start justify-center pt-1.5 focus-visible:outline-none"
         >
           <span className="flex h-6 items-center gap-1 rounded-full border border-zinc-700/80 bg-zinc-900/90 px-3 text-zinc-300 shadow-lg backdrop-blur transition group-hover:border-zinc-500 group-hover:text-zinc-100 group-focus-visible:ring-2 group-focus-visible:ring-sky-400">
             <ChevronDownIcon className="h-3.5 w-3.5" />
@@ -209,7 +210,7 @@ export function App() {
         aria-hidden={autoHide && !chromeRevealed ? true : undefined}
         className={`${
           autoHide
-            ? `fixed inset-x-0 top-0 z-50 shadow-xl transition-[transform,visibility] duration-200 ${
+            ? `fixed inset-x-0 top-0 z-[35] shadow-xl transition-[transform,visibility] duration-200 ${
                 chromeRevealed ? "visible translate-y-0" : "invisible -translate-y-full"
               }`
             : "sticky top-0 z-20"
@@ -333,6 +334,7 @@ export function App() {
                 chromeAutoHide={autoHide}
                 chromeRevealed={chromeRevealed}
                 chromeOffset={headerHeight}
+                onHideChrome={hideChrome}
               />
             </div>
             {tab === "monitor" && <MonitorView />}

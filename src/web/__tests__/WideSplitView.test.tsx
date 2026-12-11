@@ -277,4 +277,29 @@ describe("Wide view and split view", () => {
     await waitFor(() => expect(screen.getByTestId("chat-split-pane")).toBeTruthy());
     expect(screen.getByRole("button", { name: "Close split view" })).toBeTruthy();
   });
+
+  it("opening the left sidebar in auto-hide read mode calls onHideChrome and orders z-index above chat-header", async () => {
+    mockApi();
+    await getCursorStore().setActiveSessionId("sess-w-1");
+    const onHideChrome = vi.fn();
+    render(<ChatWorkspace chromeAutoHide chromeRevealed onHideChrome={onHideChrome} />);
+    await waitFor(() => expect(screen.getAllByText("First answer").length).toBe(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Read mode" }));
+    const toggleBtn = screen.getByRole("button", { name: "Toggle sidebar" });
+    expect(toggleBtn.hasAttribute("data-chrome-no-pin")).toBe(true);
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+
+    const chatHeader = screen.getByTestId("chat-header");
+    expect(chatHeader.className).toContain("z-[32]");
+    expect(chatHeader.className).not.toContain("z-40");
+
+    fireEvent.click(toggleBtn);
+    await waitFor(() => expect(onHideChrome).toHaveBeenCalledTimes(1));
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(toggleBtn.hasAttribute("data-chrome-no-pin")).toBe(true);
+    expect(screen.getByTestId("sidebar-backdrop").className).toContain("z-40");
+    expect(screen.getByTestId("sidebar-drawer").className).toContain("z-[45]");
+    expect(screen.getByTestId("chat-header").className).toContain("z-[32]");
+  });
 });
