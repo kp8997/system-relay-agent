@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage } from "../../shared/chat.js";
 import { ChatWorkspace } from "../ChatWorkspace.js";
+import { extractPastedImageFiles } from "../imageMeta.js";
 import { MessageTurnItem } from "../MessageTurnItem.js";
 
 describe("Chat image attachments UI & MessageTurnItem lightbox", () => {
@@ -583,5 +584,218 @@ describe("Chat image attachments UI & MessageTurnItem lightbox", () => {
 
     const sendBtn = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
     expect(sendBtn.disabled).toBe(false);
+  });
+
+  it("extractPastedImageFiles filters supported images and names unnamed clipboard blobs", () => {
+    const unnamedPng = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "", {
+      type: "image/png"
+    });
+    const textBlob = new File(["hello"], "note.txt", { type: "text/plain" });
+    const clipboardData = {
+      items: [
+        { kind: "string", getAsFile: () => null },
+        { kind: "file", getAsFile: () => textBlob },
+        { kind: "file", getAsFile: () => unnamedPng }
+      ],
+      files: []
+    } as unknown as DataTransfer;
+
+    const extracted = extractPastedImageFiles(clipboardData);
+    expect(extracted).toHaveLength(1);
+    expect(extracted[0]?.name).toBe("pasted-image-1.png");
+    expect(extracted[0]?.type).toBe("image/png");
+  });
+
+  it("reads clipboard images via Paste image button and handles empty or dismissed clipboard states", async () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: "image/png" });
+    const readMock = vi
+      .fn<() => Promise<Array<{ types: string[]; getType: (type: string) => Promise<Blob> }>>>()
+      .mockResolvedValueOnce([
+        {
+          types: ["image/png"],
+          getType: async () => pngBlob
+        }
+      ])
+      .mockResolvedValueOnce([
+        {
+          types: ["text/plain"],
+          getType: async () => new Blob(["plain text"], { type: "text/plain" })
+        }
+      ])
+      .mockRejectedValueOnce(new DOMException("User dismissed paste callout", "NotAllowedError"));
+
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { read: readMock }
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : "";
+      if (url === "/api/repos") {
+        return new Response(JSON.stringify({ repos: [{ name: "alpha" }] }), { status: 200 });
+      }
+      if (url === "/api/providers") {
+        return new Response(
+          JSON.stringify({
+            defaultProviderId: "agy",
+            providers: [
+              {
+                id: "agy",
+                displayName: "Antigravity",
+                transport: "acp",
+                isDefault: true,
+                supportsSettings: false,
+                supportsSlashCommands: true
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/skills" || url.startsWith("/api/notifications")) {
+        if (url === "/api/notifications/stream") {
+          return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+        }
+        return new Response(
+          JSON.stringify({ skills: [], notifications: [], unreadCount: 0, pendingApprovalCount: 0 }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/sessions") {
+        return new Response(
+          JSON.stringify({
+            sessions: [
+              {
+                id: "sess-clip-1",
+                repoName: "alpha",
+                attachedResources: [],
+                providerId: "agy",
+                acpConfig: {},
+                mode: "plan",
+                model: null,
+                effort: null,
+                title: "Clipboard Session",
+                createdAt: "2026-12-01T08:00:00Z",
+                updatedAt: "2026-12-01T08:00:00Z"
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith("/api/sessions/sess-clip-1?limit=")) {
+        return new Response(
+          JSON.stringify({
+            session: {
+              id: "sess-clip-1",
+              repoName: "alpha",
+              attachedResources: [],
+              providerId: "agy",
+              acpConfig: {},
+              mode: "plan",
+              model: null,
+              effort: null,
+              title: "Clipboard Session",
+              createdAt: "2026-12-01T08:00:00Z",
+              updatedAt: "2026-12-01T08:00:00Z"
+            },
+            messages: [],
+            latestEventId: 0,
+            activeTurn: false,
+            pendingApprovals: [],
+            pendingQuestions: [],
+            hasMoreMessages: false,
+            totalMessageCount: 0,
+            artifactCount: 0
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/providers/agy/capabilities") {
+        return new Response(
+          JSON.stringify({
+            providerId: "agy",
+            agentInfo: null,
+            agentCapabilities: { promptCapabilities: { image: true } },
+            supportsImagePrompt: true,
+            authMethods: [],
+            configOptions: [],
+            modes: [],
+            currentModeId: null,
+            availableCommands: [],
+            providerMeta: null,
+            fetchedAt: "2026-12-01T08:00:00Z",
+            cached: true
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/sessions/sess-clip-1/attachments" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            attachment: {
+              id: "att-clip-1",
+              sessionId: "sess-clip-1",
+              messageId: null,
+              filename: "pasted-image-1.png",
+              mimeType: "image/png",
+              sizeBytes: 4,
+              url: "/api/sessions/sess-clip-1/attachments/att-clip-1",
+              createdAt: "2026-12-01T08:00:00Z"
+            }
+          }),
+          { status: 201 }
+        );
+      }
+      if (url.includes("/git/status") || url.includes("/git/fetch")) {
+        return new Response(
+          JSON.stringify({
+            repoName: "alpha",
+            branch: "main",
+            upstream: null,
+            ahead: 0,
+            behind: 0,
+            clean: true,
+            files: []
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/events")) {
+        return new Response(null, { status: 404 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    try {
+      render(<ChatWorkspace />);
+
+      fireEvent.click(await screen.findByText("Clipboard Session"));
+
+      const pasteBtn = await screen.findByRole("button", { name: "Paste image" });
+      fireEvent.click(pasteBtn);
+
+      await waitFor(() => expect(readMock).toHaveBeenCalledTimes(1));
+      expect(await screen.findByText("pasted-image-1.png")).toBeTruthy();
+
+      // Text-only clipboard surfaces a clear message.
+      fireEvent.click(pasteBtn);
+      await waitFor(() => expect(readMock).toHaveBeenCalledTimes(2));
+      expect(await screen.findByText("No image found on the clipboard.")).toBeTruthy();
+
+      // Dismissing the native iOS Paste callout (NotAllowedError) clears the error silently.
+      fireEvent.click(pasteBtn);
+      await waitFor(() => expect(readMock).toHaveBeenCalledTimes(3));
+      await waitFor(() => {
+        expect(screen.queryByText("No image found on the clipboard.")).toBeNull();
+      });
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
   });
 });

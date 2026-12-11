@@ -161,4 +161,23 @@ describe("ExpandedPromptEditor", () => {
     textarea.setSelectionRange(3, 3);
     expect(dragOnText(3000, 3500)).toBe(false);
   });
+
+  it("extracts pasted images and forwards them via onPasteImages without inserting garbage", () => {
+    const onPasteImages = vi.fn();
+    setup({ onPasteImages });
+    const textarea = screen.getByLabelText("Prompt (full screen)");
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "", { type: "image/png" });
+    const pasteEvent = createEvent.paste(textarea, {
+      clipboardData: {
+        items: [{ kind: "file", getAsFile: () => png }],
+        files: []
+      }
+    });
+    fireEvent(textarea, pasteEvent);
+    expect(pasteEvent.defaultPrevented).toBe(true);
+    expect(onPasteImages).toHaveBeenCalledTimes(1);
+    const forwarded = onPasteImages.mock.calls[0]?.[0] as File[];
+    expect(forwarded).toHaveLength(1);
+    expect(forwarded[0]?.name).toBe("pasted-image-1.png");
+  });
 });

@@ -1,6 +1,7 @@
 import { type MutableRefObject, type ReactNode, useEffect, useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { XIcon } from "./icons.js";
+import { extractPastedImageFiles } from "./imageMeta.js";
 import { useEscapeLayer } from "./keyboardLayers.js";
 
 interface ExpandedPromptEditorProps {
@@ -11,6 +12,7 @@ interface ExpandedPromptEditorProps {
   onChange: (next: string) => void;
   onSend: () => void;
   onClose: () => void;
+  onPasteImages?: (files: readonly File[]) => void;
   /** Plan 46: receives the editor's textarea so dictation can insert at its caret. */
   textareaRef?: MutableRefObject<HTMLTextAreaElement | null>;
   /** Plan 46: the mic button, shown before Done. */
@@ -156,6 +158,7 @@ export function ExpandedPromptEditor({
   onChange,
   onSend,
   onClose,
+  onPasteImages,
   textareaRef: externalTextareaRef,
   voiceControl,
   voiceNotice
@@ -238,6 +241,16 @@ export function ExpandedPromptEditor({
           aria-label="Prompt (full screen)"
           value={value}
           placeholder={placeholder}
+          onPaste={(e) => {
+            if (!onPasteImages) {
+              return;
+            }
+            const pastedFiles = extractPastedImageFiles(e.clipboardData);
+            if (pastedFiles.length > 0) {
+              e.preventDefault();
+              onPasteImages(pastedFiles);
+            }
+          }}
           onChange={(e) => onChange(e.target.value)}
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && canSend) {
